@@ -83,17 +83,30 @@ let seq = 0;
 
 // A fresh provider node with one account (connection) whose fake key is `st-<n>`; the mock
 // answers for that key in `mode`.
-async function account(mode, { resetInSec } = {}) {
+async function account(mode, { resetInSec, chat = false, noCooling = false } = {}) {
   const n = ++seq;
   const prefix = `st${n}`;
   const node = await api("/api/provider-nodes", {
     method: "POST",
-    body: { name: `Status ${n}`, prefix, type: "anthropic-compatible", baseUrl: mockUrl + "/v1" },
+    body: chat
+      ? {
+          name: `Status ${n}`,
+          prefix,
+          type: "openai-compatible",
+          apiType: "chat",
+          baseUrl: mockUrl + "/v1",
+        }
+      : { name: `Status ${n}`, prefix, type: "anthropic-compatible", baseUrl: mockUrl + "/v1" },
   });
   const nodeId = node.json?.node?.id;
   const conn = await api("/api/providers", {
     method: "POST",
-    body: { provider: nodeId, name: `st-${n}`, apiKey: `st-${n}` },
+    body: {
+      provider: nodeId,
+      name: `st-${n}`,
+      apiKey: `st-${n}`,
+      ...(noCooling ? { providerSpecificData: { disableCooling: true } } : {}),
+    },
   });
   const connectionId = conn.json?.connection?.id;
   if (!nodeId || !connectionId) throw new Error(`could not create account ${n}: ${node.text}`);
@@ -101,13 +114,13 @@ async function account(mode, { resetInSec } = {}) {
   return { model: `${prefix}/${MODEL}`, connectionId, key: `st-${n}` };
 }
 
-async function combo(accounts) {
+async function combo(accounts, strategy = "priority") {
   const name = `st-combo-${++seq}`;
   const r = await api("/api/combos", {
     method: "POST",
     body: {
       name,
-      strategy: "priority",
+      strategy,
       models: accounts.map((a) => ({
         kind: "model",
         model: a.model,
@@ -168,6 +181,7 @@ async function call(model, { dialect, stream, key = apiKey, accept }) {
     text,
     ms: Date.now() - t0,
     retryAfter: res.headers.get("retry-after"),
+    shouldRetry: res.headers.get("x-should-retry"),
     unifiedStatus: res.headers.get("anthropic-ratelimit-unified-status"),
     unifiedReset: res.headers.get("anthropic-ratelimit-unified-reset"),
     unified5h: res.headers.get("anthropic-ratelimit-unified-5h-utilization"),
@@ -184,7 +198,9 @@ const VARIANTS = [
 ].filter(
   (v) => !process.env.STATUS_VARIANTS || process.env.STATUS_VARIANTS.split(",").includes(label(v))
 );
-const SECTIONS = (process.env.STATUS_SECTIONS || "headers,single,combo,late").split(",");
+const SECTIONS = (process.env.STATUS_SECTIONS || "headers,single,refusal,classes,combo,late").split(
+  ","
+);
 const show = (r) =>
   `status ${r.status} type ${r.type} retry-after ${r.retryAfter} unified ${r.unifiedStatus}/${r.unifiedReset} ${r.ms} ms ${r.status >= 400 ? r.text.slice(0, 140).replace(/\s+/g, " ") : ""}`;
 const nowSec = () => Math.floor(Date.now() / 1000);
@@ -251,9 +267,7 @@ for (const v of SECTIONS.includes("single") ? VARIANTS : []) {
     const r = await call(a.model, v);
     check(
       `[${L}] short burst 429: 429 without a long retry-after`,
-      r.status === 429 &&
-        typeOk(r, v, "rate_limit_error") &&
-        retryAfterAtMost(r, 60),
+      r.status === 429 && typeOk(r, v, "rate_limit_error") && retryAfterAtMost(r, 60),
       show(r)
     );
   }
@@ -313,16 +327,215 @@ for (const v of SECTIONS.includes("single") ? VARIANTS : []) {
     ["hang", "time-out", [504]],
   ]) {
     const a = await account(mode);
-    outage(
-      `[${L}] ${what}: ${statuses.join(" or ")}, never 429`,
-      await call(a.model, v),
-      statuses
-    );
+    outage(`[${L}] ${what}: ${statuses.join(" or ")}, never 429`, await call(a.model, v), statuses);
     outage(
       `[${L}] ${what}, next request in the gateway's cooldown: no 429`,
       await call(a.model, v),
       [...statuses, 502, 503, 504]
     );
+  }
+}
+
+// ── a refusal with no output is an answer: a finished turn that says so, never a 5xx ─────
+// (a client retries a 5xx; real Claude Code retried a 502 here ten times, for minutes)
+for (const v of SECTIONS.includes("refusal") ? VARIANTS : []) {
+  const L = label(v);
+  for (const chat of [false, true]) {
+    const a = await account("refuse", { chat });
+    const r = await call(a.model, v);
+    let stop = null;
+    if (v.dialect === "anthropic") {
+      const j = v.stream
+        ? null
+        : (() => {
+            try {
+              return JSON.parse(r.text);
+            } catch {
+              return null;
+            }
+          })();
+      const m = v.stream ? /"stop_reason":"(\w+)"/.exec(r.text) : null;
+      stop = v.stream ? (m?.[1] ?? null) : (j?.stop_reason ?? null);
+    } else {
+      const m = /"finish_reason":"(\w+)"/.exec(r.text);
+      stop = m?.[1] ?? null;
+    }
+    const want = v.dialect === "anthropic" ? "refusal" : "content_filter";
+    check(
+      `[${L}] ${chat ? "chat" : "Anthropic"} upstream refuses with no output: 200, ${want}, no error`,
+      r.status === 200 && stop === want && r.type === null,
+      `stop ${stop} ${show(r)}`
+    );
+  }
+}
+
+// A combo: a step that refuses with no output hands the request to the next step; when no
+// step answers, the refusal is the answer (never a 502).
+function stopOf(r, v) {
+  if (v.dialect === "anthropic") {
+    if (v.stream) return /"stop_reason":"(\w+)"/.exec(r.text)?.[1] ?? null;
+    try {
+      return JSON.parse(r.text).stop_reason ?? null;
+    } catch {
+      return null;
+    }
+  }
+  return /"finish_reason":"(\w+)"/.exec(r.text)?.[1] ?? null;
+}
+for (const v of SECTIONS.includes("refusal") ? VARIANTS : []) {
+  const L = label(v);
+  const refusal = v.dialect === "anthropic" ? "refusal" : "content_filter";
+  const done = v.dialect === "anthropic" ? "end_turn" : "stop";
+  for (const strategy of ["priority", "round-robin"]) {
+    const two = await combo([await account("refuse"), await account("ok")], strategy);
+    const r = await call(two, v);
+    check(
+      `[${L}] ${strategy} combo, the first step refuses with no output: the next step answers`,
+      r.status === 200 && /Hello from account/.test(r.text) && stopOf(r, v) === done,
+      `stop ${stopOf(r, v)} ${show(r)}`
+    );
+    const one = await combo([await account("refuse")], strategy);
+    const o = await call(one, v);
+    check(
+      `[${L}] ${strategy} combo of one step that refuses: 200 ${refusal}, not 502`,
+      o.status === 200 && stopOf(o, v) === refusal && o.type === null,
+      `stop ${stopOf(o, v)} ${show(o)}`
+    );
+  }
+}
+
+// A combo step that thinks and then refuses (no text, no tool call) hands the request on too,
+// and the refused step's thinking never reaches the client. A step that thinks and answers
+// keeps every character of its thinking.
+function thinkingOf(r, v) {
+  const lines = r.text.split("\n").filter((l) => l.startsWith("data: {"));
+  const parse = (l) => {
+    try {
+      return JSON.parse(l.slice(6));
+    } catch {
+      return null;
+    }
+  };
+  if (v.dialect === "anthropic" && !v.stream) {
+    try {
+      return (JSON.parse(r.text).content || [])
+        .filter((b) => b.type === "thinking")
+        .map((b) => b.thinking)
+        .join("");
+    } catch {
+      return "";
+    }
+  }
+  if (!v.stream) {
+    try {
+      return JSON.parse(r.text).choices?.[0]?.message?.reasoning_content || "";
+    } catch {
+      return "";
+    }
+  }
+  return lines
+    .map(parse)
+    .map((j) =>
+      v.dialect === "anthropic"
+        ? j?.delta?.type === "thinking_delta"
+          ? j.delta.thinking
+          : ""
+        : j?.choices?.[0]?.delta?.reasoning_content || ""
+    )
+    .join("");
+}
+const THOUGHT = "I weigh the request step by step. ".repeat(40);
+for (const v of SECTIONS.includes("refusal") ? VARIANTS : []) {
+  const L = label(v);
+  for (const chat of [false, true]) {
+    const where = chat ? "chat" : "Anthropic";
+    const two = await combo([await account("think-refuse", { chat }), await account("ok")]);
+    const r = await call(two, v);
+    check(
+      `[${L}] combo, ${where} step thinks then refuses: the next step answers, the refused thinking is not sent`,
+      r.status === 200 &&
+        /Hello from account/.test(r.text) &&
+        !r.text.includes("I weigh the request"),
+      `stop ${stopOf(r, v)} ${show(r)}`
+    );
+    const ok = await combo([await account("think-ok", { chat }), await account("ok")]);
+    const o = await call(ok, v);
+    check(
+      `[${L}] combo, ${where} step thinks then answers: its whole thinking and answer arrive`,
+      o.status === 200 && /Thought, then answered/.test(o.text) && thinkingOf(o, v) === THOUGHT,
+      `${thinkingOf(o, v).length}/${THOUGHT.length} ${show(o)}`
+    );
+  }
+}
+
+// ── the upstream's error class reaches the client, also from an OpenAI-format upstream and
+// through a combo named by its model (no account pinned) ───────────────────────────────────
+// A client acts on the class: a bad key is not retried, a rate limit waits for its
+// retry-after, an overloaded upstream is retried soon. A 502 for all of them made Claude Code
+// retry a revoked key ten times, for minutes.
+async function comboOf(model) {
+  const name = `st-one-${++seq}`;
+  const r = await api("/api/combos", {
+    method: "POST",
+    body: { name, strategy: "priority", models: [model] },
+  });
+  if (r.status >= 300) throw new Error(`could not create combo: ${r.status} ${r.text}`);
+  return name;
+}
+for (const v of SECTIONS.includes("classes") ? VARIANTS : []) {
+  const L = label(v);
+  for (const [chat, viaCombo, noCooling] of [
+    [true, false, false],
+    [true, true, false],
+    [false, false, false],
+    [false, true, false],
+    [true, true, true],
+    [false, true, true],
+  ]) {
+    {
+      const opts = { chat, noCooling };
+      const where = `${chat ? "chat" : "Anthropic"} upstream${viaCombo ? ", one-step combo" : ""}${noCooling ? ", cooldown off" : ""}`;
+      {
+        const a = await account("badkey", opts);
+        const model = viaCombo ? await comboOf(a.model) : a.model;
+        const r = await call(model, v);
+        const again = await call(model, v);
+        check(
+          `[${L}] ${where}, the account's key is refused (401): 401 authentication_error, twice, never overloaded${v.dialect === "anthropic" ? ", x-should-retry false" : ""}`,
+          r.status === 401 &&
+            typeOk(r, v, "authentication_error") &&
+            again.status === 401 &&
+            typeOk(again, v, "authentication_error") &&
+            (v.dialect !== "anthropic" ||
+              (r.shouldRetry === "false" && again.shouldRetry === "false")),
+          `${show(r)} | next: ${show(again)}`
+        );
+      }
+      {
+        const a = await account("limit", { ...opts, resetInSec: 1200 });
+        const model = viaCombo ? await comboOf(a.model) : a.model;
+        const r = await call(model, v);
+        const ra = Number(r.retryAfter);
+        check(
+          `[${L}] ${where}, rate limit with retry-after: 429 rate_limit_error, the upstream's retry-after`,
+          r.status === 429 && typeOk(r, v, "rate_limit_error") && ra >= 1100 && ra <= 1200,
+          show(r)
+        );
+      }
+      {
+        const a = await account("overloaded", opts);
+        const model = viaCombo ? await comboOf(a.model) : a.model;
+        const r = await call(model, v);
+        const want = v.dialect === "anthropic" ? 529 : 503;
+        check(
+          `[${L}] ${where}, overloaded: ${want}${v.dialect === "anthropic" ? " overloaded_error" : ""}`,
+          r.status === want &&
+            (v.dialect !== "anthropic" || typeOk(r, v, "overloaded_error")) &&
+            retryAfterAtMost(r, 60),
+          show(r)
+        );
+      }
+    }
   }
 }
 

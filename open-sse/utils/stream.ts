@@ -483,6 +483,8 @@ type ClaudeEmptyResponseLifecycle = {
   hasMessageDelta: boolean;
   hasMessageStop: boolean;
   hasError: boolean;
+  // The message ended with stop_reason "refusal": an answer with no content, not an empty one.
+  refused?: boolean;
   syntheticContentInjected: boolean;
   warningLogged: boolean;
 };
@@ -529,6 +531,7 @@ function updateClaudeEmptyResponseLifecycle(
       break;
     case "message_delta":
       lifecycle.hasMessageDelta = true;
+      if (isClaudeRefusalDelta(payload)) lifecycle.refused = true;
       break;
     case "message_stop":
       lifecycle.hasMessageStop = true;
@@ -541,6 +544,11 @@ function updateClaudeEmptyResponseLifecycle(
   }
 }
 
+function isClaudeRefusalDelta(payload: unknown): boolean {
+  const delta = (payload as JsonRecord | null)?.delta as JsonRecord | undefined;
+  return !!delta && typeof delta === "object" && delta.stop_reason === "refusal";
+}
+
 function hasClaudeAssistantLifecycle(lifecycle: ClaudeEmptyResponseLifecycle): boolean {
   return lifecycle.hasMessageStart || lifecycle.hasMessageDelta || lifecycle.hasMessageStop;
 }
@@ -550,13 +558,19 @@ function shouldInjectClaudeEmptyResponseBeforeCurrentEvent(
   payload: unknown
 ): boolean {
   const type = getClaudeEventType(payload);
-  if (!type || lifecycle.hasError || lifecycle.hasContentBlock) return false;
+  if (!type || lifecycle.hasError || lifecycle.hasContentBlock || lifecycle.refused) return false;
   if (!hasClaudeAssistantLifecycle(lifecycle)) return false;
+  if (type === "message_delta") {
+    // A refusal is the model's answer. An `event:` line alone does not carry the stop reason
+    // yet: its data line is judged when it arrives.
+    const delta = (payload as JsonRecord).delta;
+    if (delta === undefined || isClaudeRefusalDelta(payload)) return false;
+  }
   return type === "message_delta" || type === "message_stop";
 }
 
 function shouldInjectClaudeEmptyResponseOnFlush(lifecycle: ClaudeEmptyResponseLifecycle): boolean {
-  if (lifecycle.hasError || lifecycle.hasContentBlock) return false;
+  if (lifecycle.hasError || lifecycle.hasContentBlock || lifecycle.refused) return false;
   return hasClaudeAssistantLifecycle(lifecycle);
 }
 

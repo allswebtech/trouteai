@@ -19,7 +19,7 @@ import { getModelsByProviderId } from "../../open-sse/config/providerModels.ts";
 import { modelHasNativeContext1m } from "../../open-sse/config/claudeCodeCompatibleIdentity.ts";
 import * as clientVersion from "../../src/shared/constants/claudeCodeClient.ts";
 import { createSSEStream } from "../../open-sse/utils/stream.ts";
-import { initTranslators } from "../../open-sse/translator/index.ts";
+import { initTranslators, translateRequest } from "../../open-sse/translator/index.ts";
 import { normalizeClaudeHaikuConstraints } from "../../open-sse/services/claudeHaikuConstraints.ts";
 import { normalizeThinkingForModel } from "../../src/shared/constants/modelSpecs.ts";
 import { POST as countPost } from "../../src/app/api/v1/messages/count_tokens/route.ts";
@@ -838,6 +838,104 @@ async function sendSubscription(
   } finally {
     globalThis.fetch = realFetch;
   }
+}
+
+// ---- A thinking block without a signature, sent back by Claude Code ------------------------------
+// An upstream with no signature of its own (OpenAI Responses, OpenAI chat reasoning) gives the
+// client a thinking block without one; Claude Code sends it back on the next turn. Whatever the
+// next upstream is, the block must not reach a service that refuses it, and the turn's text and
+// tool call must arrive.
+{
+  initTranslators();
+  const replay = {
+    model: "m",
+    max_tokens: 200,
+    stream: true,
+    thinking: { type: "adaptive" },
+    messages: [
+      { role: "user", content: "read a" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "I should read the file first." },
+          { type: "text", text: "Reading it now." },
+          { type: "tool_use", id: "toolu_replay_1", name: "Read", input: { path: "a" } },
+        ],
+      },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "toolu_replay_1", content: "file a" }],
+      },
+    ],
+    tools: [{ name: "Read", input_schema: { type: "object" } }],
+  };
+  const to = (target: string, provider: string, model = "claude-opus-5-5") =>
+    translateRequest(
+      "claude",
+      target,
+      model,
+      structuredClone(replay),
+      true,
+      { providerSpecificData: {} },
+      provider
+    ) as Record<string, any>;
+
+  const anthropic = to("claude", "anthropic-compatible-replay");
+  const aMsg = anthropic.messages.find((m: any) => m.role === "assistant");
+  const aBlocks = Array.isArray(aMsg?.content) ? aMsg.content : [];
+  check(
+    "unsigned thinking sent back -> Anthropic upstream: the block is dropped, text and tool call kept",
+    !aBlocks.some((b: any) => b.type === "thinking" || b.type === "redacted_thinking") &&
+      aBlocks.some((b: any) => b.type === "text" && b.text === "Reading it now.") &&
+      aBlocks.some((b: any) => b.type === "tool_use" && b.id === "toolu_replay_1"),
+    JSON.stringify(aBlocks).slice(0, 160)
+  );
+
+  const kiro = to("kiro", "kiro", "claude-sonnet-5");
+  const kAsst = kiro.conversationState.history.find(
+    (h: any) => h.assistantResponseMessage
+  )?.assistantResponseMessage;
+  check(
+    "unsigned thinking sent back -> Kiro: no reasoningContent, text and tool call kept",
+    !!kAsst &&
+      kAsst.reasoningContent === undefined &&
+      String(kAsst.content).includes("Reading it now.") &&
+      kAsst.toolUses?.[0]?.toolUseId === "toolu_replay_1",
+    JSON.stringify(kAsst).slice(0, 160)
+  );
+
+  const chat = to("openai", "openai-compatible-chat-replay", "gpt-x");
+  const cAsst = chat.messages.find((m: any) => m.role === "assistant");
+  check(
+    "unsigned thinking sent back -> OpenAI chat upstream: no signature field, text and tool call kept",
+    !!cAsst &&
+      !JSON.stringify(chat).includes('"signature"') &&
+      String(
+        typeof cAsst.content === "string" ? cAsst.content : JSON.stringify(cAsst.content)
+      ).includes("Reading it now.") &&
+      cAsst.tool_calls?.[0]?.id === "toolu_replay_1",
+    JSON.stringify(cAsst).slice(0, 160)
+  );
+
+  const responses = to("openai-responses", "openai-compatible-responses-replay", "gpt-x");
+  const items = Array.isArray(responses.input) ? responses.input : [];
+  check(
+    "unsigned thinking sent back -> OpenAI Responses upstream: no reasoning item (it needs a server id), text and tool call kept",
+    !items.some((it: any) => it?.type === "reasoning") &&
+      JSON.stringify(items).includes("Reading it now.") &&
+      items.some((it: any) => it?.type === "function_call" && it.call_id === "toolu_replay_1"),
+    JSON.stringify(items.map((it: any) => it?.type || it?.role)).slice(0, 160)
+  );
+
+  const gemini = to("gemini", "gemini", "gemini-3-pro");
+  const gParts = (gemini.contents || []).flatMap((c: any) => c.parts || []);
+  check(
+    "unsigned thinking sent back -> Gemini: no made-up thought signature on the thought text, tool call kept",
+    !gParts.some((p: any) => p.thought === true && p.thoughtSignature) &&
+      gParts.some((p: any) => p.functionCall?.name === "Read") &&
+      gParts.some((p: any) => p.text === "Reading it now."),
+    JSON.stringify(gParts).slice(0, 200)
+  );
 }
 
 write(failed ? `\n${failed} FAILED` : "\nall passed");

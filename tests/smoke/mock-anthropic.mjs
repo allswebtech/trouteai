@@ -8,7 +8,11 @@
 //                            overflow-kiro-slow (the same after 3.5 s, past the keepalive
 //                            threshold) | limit-slow (the usage-limit 429 with retry-after,
 //                            after 3 s) | slow (a normal answer after 3 s) | responses-overflow (POST /v1/responses: a 200 stream
-//                            that fails with context_length_exceeded after response.created)
+//                            that fails with context_length_exceeded after response.created) |
+//                            refuse (a refusal with no output: stop_reason "refusal", or on
+//                            POST /v1/chat/completions finish_reason "content_filter") |
+//                            think-refuse (a thinking block, then that refusal) | think-ok
+//                            (a thinking block, then a normal answer)
 //   POST /__control          {key, model, mode}: the mode for that one model id only, the
 //                            account's own mode for every other id. Extra mode here:
 //                            missing (a 404 not_found_error naming the model); the overflow
@@ -241,6 +245,155 @@ http
           },
         })
       );
+    }
+    if (acc.mode === "think-refuse" || acc.mode === "think-ok") {
+      const thought = "I weigh the request step by step. ".repeat(40);
+      const refuse = acc.mode === "think-refuse";
+      const said = refuse ? "" : `Thought, then answered by ${key}`;
+      const pieces = thought.match(/.{1,50}/gs) || [];
+      if (req.url.endsWith("/chat/completions")) {
+        const base = { id: "chatcmpl-think", created: 1, model };
+        const finish = refuse ? "content_filter" : "stop";
+        if (!parsed.stream) {
+          return json(res, 200, {
+            ...base,
+            object: "chat.completion",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: said, reasoning_content: thought },
+                finish_reason: finish,
+              },
+            ],
+            usage: { prompt_tokens: 5, completion_tokens: 9, total_tokens: 14 },
+          });
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const chunk = (choice) =>
+          `data: ${JSON.stringify({ ...base, object: "chat.completion.chunk", choices: [choice] })}\n\n`;
+        res.write(chunk({ index: 0, delta: { role: "assistant" }, finish_reason: null }));
+        for (const piece of pieces)
+          res.write(chunk({ index: 0, delta: { reasoning_content: piece }, finish_reason: null }));
+        if (said) res.write(chunk({ index: 0, delta: { content: said }, finish_reason: null }));
+        res.write(chunk({ index: 0, delta: {}, finish_reason: finish }));
+        return res.end("data: [DONE]\n\n");
+      }
+      const blocks = [
+        { type: "thinking", thinking: thought, signature: "SIGmockthink" },
+        ...(said ? [{ type: "text", text: said }] : []),
+      ];
+      const stop = refuse ? "refusal" : "end_turn";
+      if (!parsed.stream) {
+        return json(res, 200, {
+          id: "msg_think",
+          type: "message",
+          role: "assistant",
+          model,
+          content: blocks,
+          stop_reason: stop,
+          stop_sequence: null,
+          usage: { input_tokens: 5, output_tokens: 9 },
+        });
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const ev = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+      res.write(
+        ev("message_start", {
+          message: {
+            id: "msg_think",
+            type: "message",
+            role: "assistant",
+            model,
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 5, output_tokens: 0 },
+          },
+        })
+      );
+      res.write(
+        ev("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "" } })
+      );
+      for (const piece of pieces)
+        res.write(
+          ev("content_block_delta", {
+            index: 0,
+            delta: { type: "thinking_delta", thinking: piece },
+          })
+        );
+      res.write(
+        ev("content_block_delta", {
+          index: 0,
+          delta: { type: "signature_delta", signature: "SIGmockthink" },
+        })
+      );
+      res.write(ev("content_block_stop", { index: 0 }));
+      if (said) {
+        res.write(
+          ev("content_block_start", { index: 1, content_block: { type: "text", text: "" } })
+        );
+        res.write(
+          ev("content_block_delta", { index: 1, delta: { type: "text_delta", text: said } })
+        );
+        res.write(ev("content_block_stop", { index: 1 }));
+      }
+      res.write(ev("message_delta", { delta: { stop_reason: stop }, usage: { output_tokens: 9 } }));
+      return res.end(ev("message_stop", {}));
+    }
+    if (acc.mode === "refuse") {
+      if (req.url.endsWith("/chat/completions")) {
+        const base = { id: "chatcmpl-refuse", created: 1, model };
+        if (!parsed.stream) {
+          return json(res, 200, {
+            ...base,
+            object: "chat.completion",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "" },
+                finish_reason: "content_filter",
+              },
+            ],
+            usage: { prompt_tokens: 5, completion_tokens: 0, total_tokens: 5 },
+          });
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const chunk = (choice) =>
+          `data: ${JSON.stringify({ ...base, object: "chat.completion.chunk", choices: [choice] })}\n\n`;
+        res.write(chunk({ index: 0, delta: { role: "assistant" }, finish_reason: null }));
+        res.write(chunk({ index: 0, delta: {}, finish_reason: "content_filter" }));
+        return res.end("data: [DONE]\n\n");
+      }
+      if (!parsed.stream) {
+        return json(res, 200, {
+          id: "msg_refuse",
+          type: "message",
+          role: "assistant",
+          model,
+          content: [],
+          stop_reason: "refusal",
+          stop_sequence: null,
+          usage: { input_tokens: 5, output_tokens: 0 },
+        });
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const ev = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+      res.write(
+        ev("message_start", {
+          message: {
+            id: "msg_refuse",
+            type: "message",
+            role: "assistant",
+            model,
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 5, output_tokens: 0 },
+          },
+        })
+      );
+      res.write(
+        ev("message_delta", { delta: { stop_reason: "refusal" }, usage: { output_tokens: 0 } })
+      );
+      return res.end(ev("message_stop", {}));
     }
     if (acc.mode === "limit-slow" || acc.mode === "slow") {
       // past the 2 s early keepalive threshold, so a wrapped answer is already a 200

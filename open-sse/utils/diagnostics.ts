@@ -211,6 +211,8 @@ export function detectMalformedNonStream(resp: unknown): MalformedReason | null 
   // `choices`. Without this branch every non-streaming Claude response (incl. plain text)
   // falls through to `empty_choices` → a false 502.
   if (body.type === "message" && Array.isArray(body.content)) {
+    // A refusal is an answer with no content (the Messages API's own shape for it).
+    if (body.stop_reason === "refusal") return null;
     const hasOutput = (body.content as unknown[]).some((block) => {
       // A malformed/partial provider response could carry a null (or non-object)
       // entry in `content`; guard before type-asserting so the detector never
@@ -255,6 +257,8 @@ export function detectMalformedNonStream(resp: unknown): MalformedReason | null 
 
   const anyHasOutput = choices.some((choice) => {
     const c = choice as Record<string, unknown>;
+    // A refusal (content filter) is an answer with no content.
+    if (c?.finish_reason === "content_filter") return true;
     const msg = c?.message as Record<string, unknown> | undefined;
     if (typeof msg?.content === "string" && (msg.content as string).length > 0) return true;
     // Some OpenAI-compatible upstreams (e.g. Cline via OAuth) return

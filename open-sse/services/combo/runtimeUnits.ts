@@ -193,6 +193,8 @@ export async function executeRuntimeUnitCombo(args: {
   // a 5xx; a 429 only when every attempt was limited) and not just the last unit's status
   const failedAttempts: ComboFailedAttempt[] = [];
   let lastResponse: Response | null = null;
+  // The first unit answer that was a refusal with no output: sent when no unit answers.
+  let refusedResponse: Response | null = null;
   let fallbackCount = 0;
 
   for (const unit of orderedUnits) {
@@ -256,7 +258,8 @@ export async function executeRuntimeUnitCombo(args: {
           unitClone,
           clientRequestedStream,
           args.log,
-          args.config.responseValidation as ResponseValidationConfig | undefined
+          args.config.responseValidation as ResponseValidationConfig | undefined,
+          { holdReasoning: orderedUnits.indexOf(unit) < orderedUnits.length - 1 }
         );
         releaseQualityClone(unitClone, response, quality);
         if (quality.valid) {
@@ -268,6 +271,12 @@ export async function executeRuntimeUnitCombo(args: {
             target: { executionKey: unit.executionKey, stepId: unit.stepId, label: unit.label },
           });
           return { response, unit };
+        }
+        if (quality.refused && quality.refusedBody !== undefined && !refusedResponse) {
+          refusedResponse = new Response(quality.refusedBody, {
+            status: response.status,
+            headers: response.headers,
+          });
         }
         // an answer that fails the quality check counts as a bad gateway, as in the shared loop
         failedAttempts.push({ status: 502 });
@@ -285,6 +294,7 @@ export async function executeRuntimeUnitCombo(args: {
     strategy: effectiveStrategy,
   });
   // A last answer that was a 200 and failed only the quality check is returned as before.
+  if (refusedResponse) return { response: refusedResponse, unit: null };
   if (lastResponse?.ok) return { response: lastResponse, unit: null };
   return {
     response:

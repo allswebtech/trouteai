@@ -105,6 +105,12 @@ async function postHandler(request: any, context: any, preParsedBody: any = null
 const guardedPost = withInjectionGuard(postHandler);
 
 // Errors leave this route in the Messages API's own shape ({type: "error", error: {type, ...}}).
+// A refused key (401) is not cured by asking again: `x-should-retry: false` tells the client so
+// (Claude Code otherwise retried it ten times, for minutes), as the count-tokens route does.
 export async function POST(request: any, context: any) {
-  return withAnthropicErrorShape(await guardedPost(request, context));
+  const response = await withAnthropicErrorShape(await guardedPost(request, context));
+  if (response.status !== 401 || response.headers.get("x-should-retry")) return response;
+  const headers = new Headers(response.headers);
+  headers.set("x-should-retry", "false");
+  return new Response(response.body, { status: response.status, headers });
 }

@@ -3,6 +3,34 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.1.4 (2026-12-02): Claude Code sessions keep going
+
+### Fixed in this release
+
+- **A long thinking block no longer ends a Claude Code session (Kiro).** With thinking on, Claude
+  Opus 5.5 on Kiro sometimes thought for a long time and then refused to answer ("safeguards
+  flagged this message ... reasoning_extraction"). Claude Code showed that as an error and ended
+  the session. The gateway now holds the thinking back until it is clear an answer follows. When
+  such a refusal comes instead, it asks the same model once more without the line that asks it
+  to write out its reasoning (and, if that is refused too, the fallback model), and you get that
+  answer. The refused attempt's thinking is dropped, so you see only the thinking of the answer
+  you get, and it appears when it is complete rather than piece by piece. A refusal of any other
+  kind still reaches the client as a refusal.
+- **A refusal with no answer is a finished turn, not a server error.** When a model refused and
+  wrote nothing, the gateway answered 502 "empty response", and Claude Code retried it again and
+  again for minutes. It now reaches the client the way the Claude service sends it: a finished
+  turn that stops with `refusal` (`content_filter` for OpenAI-format clients), streamed or not,
+  from an Anthropic or an OpenAI-format upstream. Claude Code then says the model declined, at
+  once. In a combo, a step that refuses, also after thinking, hands the request to the next step
+  first, and the refused step's thinking is not sent; only when no step answers is the refusal
+  sent. An answer that is really empty is still an error, as before.
+- **A refused key is an authentication error, every time.** When a provider refused an
+  account's key, the first request got 401, but the next ones got "no active credentials" or
+  "overloaded", so Claude Code kept retrying for minutes. Every request now gets 401
+  `authentication_error` (with `x-should-retry: false`) while that account's key stays refused,
+  and Claude Code stops at once and says it failed to authenticate. A rate limit from an OpenAI-format provider now keeps the provider's own `retry-after`
+  (it was cut to a few seconds), so a client waits as long as the provider asked.
+
 ## 1.1.3 (2026-12-02): streamed answers keep their spaces
 
 ### Fixed in this release

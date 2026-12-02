@@ -102,11 +102,13 @@ async function run(model: string, kiroBody: Record<string, unknown>, canned: Can
   const sentModels: string[] = [];
   const sentKeys: string[] = [];
   const sentReasoning: boolean[] = [];
+  const sentContents: string[] = [];
   let i = 0;
   globalThis.fetch = (async (_url: unknown, init: { body?: string }) => {
     const sent = JSON.parse(String(init?.body || "{}"));
     sentModels.push(sent?.conversationState?.currentMessage?.userInputMessage?.modelId || "?");
     sentKeys.push(Object.keys(sent).sort().join(","));
+    sentContents.push(String(sent?.conversationState?.currentMessage?.userInputMessage?.content));
     sentReasoning.push(
       (sent?.conversationState?.history || []).some(
         (h: any) => h?.assistantResponseMessage?.reasoningContent
@@ -168,6 +170,7 @@ async function run(model: string, kiroBody: Record<string, unknown>, canned: Can
       sentModels,
       sentKeys,
       sentReasoning,
+      sentContents,
       warnings,
       done: doneCount === 1,
     };
@@ -2212,6 +2215,160 @@ const tools = { userInputMessageContext: { tools: [{ toolSpecification: { name: 
     )
   );
   check("other OpenAI-format targets: no redacted data sent", !other.includes(ENC));
+}
+
+// 20. A refusal that comes after a long thinking block (REASONING_EXTRACTION, seen with Claude
+// Code on Opus 5.5): the thinking is held back until it is clear an answer follows; then the
+// request is sent once more without the thinking directive and the client gets that answer,
+// not a refusal that ends its session.
+{
+  const DIRECTIVE =
+    "<thinking_mode>enabled</thinking_mode><max_thinking_length>32000</max_thinking_length>";
+  const longThought = "I consider the request step by step. ".repeat(250);
+  const textFrames = (text: string, size = 6) =>
+    (text.match(new RegExp(`.{1,${size}}`, "gs")) || []).map((t) =>
+      frame("assistantResponseEvent", { content: t })
+    );
+  const reasoningFrames = (text: string) => [
+    ...(text.match(/.{1,8}/gs) || []).map((t) => frame("reasoningContentEvent", { text: t })),
+    frame("reasoningContentEvent", { signature: "SIG".repeat(300) }),
+  ];
+  const thinkThenRefuse = (category = "REASONING_EXTRACTION") =>
+    concat([
+      ...reasoningFrames(longThought),
+      refusal(category),
+      frame("meteringEvent", { unit: "credit", usage: 0.1 }),
+    ]);
+  const thinkingBody = (modelId: string, text = "fix the bug") => ({
+    ...kiroBody(modelId, `${DIRECTIVE}\n\n${text}`),
+    additionalModelRequestFields: {
+      output_config: { effort: "high" },
+      thinking: { type: "adaptive", display: "summarized" },
+    },
+  });
+
+  const r = await run("claude-opus-5.5", thinkingBody("claude-opus-5.5"), [
+    { bytes: thinkThenRefuse() },
+    { bytes: answer("RETRY-OK") },
+  ]);
+  check(
+    "refusal after 9 000 characters of thinking: asked once more without the directive, the client gets the answer (stop), not a refusal",
+    r.status === 200 &&
+      r.text === "RETRY-OK" &&
+      r.finish === "stop" &&
+      !r.sse.includes("content_filter") &&
+      r.done &&
+      r.sentModels.join(",") === "claude-opus-5.5,claude-opus-5.5" &&
+      r.sentContents[0].startsWith("<thinking_mode>") &&
+      !r.sentContents[1].includes("<thinking_mode>") &&
+      r.sentContents[1].endsWith("fix the bug"),
+    JSON.stringify({
+      text: r.text,
+      finish: r.finish,
+      sent: r.sentModels,
+      second: r.sentContents[1]?.slice(0, 60),
+    })
+  );
+  check(
+    "the refused attempt's thinking and signature never reach the client; the answer's own do",
+    r.reasoning === "thinking about it" && !r.sse.includes("SIGSIGSIG"),
+    `reasoning ${r.reasoning.length} chars`
+  );
+  check(
+    "the second ask is logged once",
+    r.warnings.length === 1 && /REASONING_EXTRACTION/.test(r.warnings[0] || ""),
+    r.warnings.join(" | ")
+  );
+
+  const twice = await run("claude-opus-5.5", thinkingBody("claude-opus-5.5"), [
+    { bytes: thinkThenRefuse() },
+    { bytes: thinkThenRefuse() },
+    { bytes: answer("FALLBACK-OK") },
+  ]);
+  check(
+    "refused again without the directive: the fallback model answers (also without it)",
+    twice.text === "FALLBACK-OK" &&
+      twice.finish === "stop" &&
+      twice.sentModels.join(",") === "claude-opus-5.5,claude-opus-5.5,claude-opus-4.8" &&
+      !twice.sentContents[2].includes("<thinking_mode>"),
+    JSON.stringify({ text: twice.text, sent: twice.sentModels })
+  );
+  const cyber = await run("claude-opus-5.5", thinkingBody("claude-opus-5.5"), [
+    { bytes: thinkThenRefuse("CYBER") },
+    { bytes: answer("FALLBACK-OK") },
+  ]);
+  check(
+    "another category after thinking on a model with a fallback: unchanged to the client, one request",
+    cyber.sentModels.length === 1 &&
+      cyber.finish === "content_filter" &&
+      cyber.reasoning === longThought &&
+      cyber.text === "",
+    JSON.stringify({ finish: cyber.finish, sent: cyber.sentModels })
+  );
+
+  const inline = await run("claude-opus-5.5", thinkingBody("claude-opus-5.5"), [
+    {
+      bytes: concat([
+        ...textFrames(`<thinking>${longThought}</thinking>`),
+        refusal("REASONING_EXTRACTION"),
+      ]),
+    },
+    { bytes: answer("RETRY-OK") },
+  ]);
+  check(
+    "inline <thinking> text, then the refusal: asked once more as well",
+    inline.text === "RETRY-OK" && inline.finish === "stop" && inline.sentModels.length === 2,
+    JSON.stringify({ text: inline.text.slice(0, 40), finish: inline.finish })
+  );
+
+  const other = await run("claude-haiku-5.5", thinkingBody("claude-haiku-5.5"), [
+    { bytes: thinkThenRefuse("CYBER") },
+  ]);
+  check(
+    "another category on a model without a fallback: the thinking and the refusal reach the client unchanged, one request",
+    other.sentModels.length === 1 &&
+      other.finish === "content_filter" &&
+      other.reasoning === longThought &&
+      other.text === "",
+    JSON.stringify({ finish: other.finish, reasoning: other.reasoning.length })
+  );
+
+  const afterText = await run("claude-opus-5.5", thinkingBody("claude-opus-5.5"), [
+    {
+      bytes: concat([
+        ...reasoningFrames("short thought"),
+        frame("assistantResponseEvent", { content: "Visible start. " }),
+        refusal("REASONING_EXTRACTION"),
+      ]),
+    },
+  ]);
+  check(
+    "a refusal after visible text stays a refusal (the text is kept, no second request)",
+    afterText.text === "Visible start. " &&
+      afterText.finish === "content_filter" &&
+      afterText.sentModels.length === 1,
+    JSON.stringify({ text: afterText.text, finish: afterText.finish })
+  );
+
+  const normal = await run("claude-opus-5.5", thinkingBody("claude-opus-5.5"), [
+    {
+      bytes: concat([
+        ...reasoningFrames(longThought),
+        frame("assistantResponseEvent", { content: "The answer." }),
+        frame("metadataEvent", { stopReason: "END_TURN" }),
+        frame("contextUsageEvent", { contextUsagePercentage: 1 }),
+      ]),
+    },
+  ]);
+  check(
+    "a normal answer after long thinking: every character of thinking and answer, one request",
+    normal.reasoning === longThought &&
+      normal.text === "The answer." &&
+      normal.finish === "stop" &&
+      normal.sentModels.length === 1 &&
+      normal.signature === "SIG".repeat(300),
+    `${normal.reasoning.length}/${longThought.length}`
+  );
 }
 
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");

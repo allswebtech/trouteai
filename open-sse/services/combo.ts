@@ -882,6 +882,8 @@ export async function handleComboChat({
     let lastError: string | null = null;
     let earliestRetryAfter: ComboRetryAfter | null = null;
     let lastStatus: number | null = null;
+    // The first step answer that was a refusal with no output: sent when no step answers.
+    let refusedAnswer: Response | null = null;
     // Every failed step's status, and whether every 429 among them was a used-up usage window:
     // the final answer is a 429 only when every step was refused for a limit.
     const stepStatuses: number[] = [];
@@ -1268,7 +1270,8 @@ export async function handleComboChat({
               qualityClone,
               clientRequestedStream,
               log,
-              config.responseValidation
+              config.responseValidation,
+              { holdReasoning: i < orderedTargets.length - 1 }
             );
             releaseQualityClone(qualityClone, result, quality);
             if (!quality.valid) {
@@ -1280,6 +1283,12 @@ export async function handleComboChat({
               // A quality-rejected 200 never marks the connection row
               // unhealthy, so the sticky pin's lazy headroom recheck would never
               // catch it either — release it here, on the failing response.
+              if (quality.refused && quality.refusedBody !== undefined && !refusedAnswer) {
+                refusedAnswer = new Response(quality.refusedBody, {
+                  status: result.status,
+                  headers: result.headers,
+                });
+              }
               releaseStickyPinOnFailure(_sticky.messageHash, effectiveConnectionId);
               recordComboRequest(combo.name, modelStr, {
                 success: false,
@@ -1295,7 +1304,8 @@ export async function handleComboChat({
               lastStatus = 502;
               stepStatuses.push(502);
               if (i > 0) fallbackCount++;
-              if (provider && rawModel) {
+              // A refusal is about this request, not the model: no lockout for it.
+              if (provider && rawModel && !quality.refused) {
                 const mlSettings = resolveModelLockoutSettings(settings);
                 if (mlSettings.enabled && mlSettings.errorCodes.includes(502)) {
                   recordModelLockoutFailure(
@@ -2103,6 +2113,9 @@ export async function handleComboChat({
       // Retry the entire set if more attempts remain
       if (setTry < maxSetRetries) continue;
 
+      // No step answered, and one refused with no output: that refusal is the answer.
+      if (refusedAnswer) return refusedAnswer;
+
       // All set retries exhausted — return the final error
       if (!lastStatus) {
         notifyWebhookEvent("request.failed", {
@@ -2550,6 +2563,8 @@ async function handleRoundRobinCombo({
   const startTime = Date.now();
   let lastError: string | null = null;
   let lastStatus: number | null = null;
+  // The first step answer that was a refusal with no output: sent when no step answers.
+  let refusedAnswer: Response | null = null;
   let earliestRetryAfter: ComboRetryAfter | null = null;
   const stepStatuses: number[] = [];
   let limitsAreUsageLimits = true;
@@ -2790,11 +2805,18 @@ async function handleRoundRobinCombo({
               rrClone,
               clientRequestedStream,
               log,
-              config.responseValidation
+              config.responseValidation,
+              { holdReasoning: visitOrder.length > 0 }
             );
             releaseQualityClone(rrClone, result, quality);
             if (!quality.valid) {
               releaseRejectedQualityResponse(rrClone, result);
+              if (quality.refused && quality.refusedBody !== undefined && !refusedAnswer) {
+                refusedAnswer = new Response(quality.refusedBody, {
+                  status: result.status,
+                  headers: result.headers,
+                });
+              }
               log.warn(
                 "COMBO-RR",
                 `${modelStr} returned 200 but failed quality check: ${quality.reason}`
@@ -3239,6 +3261,9 @@ async function handleRoundRobinCombo({
       strategy: "round-robin",
     });
   }
+
+  // No step answered, and one refused with no output: that refusal is the answer.
+  if (refusedAnswer) return refusedAnswer;
 
   if (!lastStatus) {
     return new Response(

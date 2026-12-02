@@ -2023,6 +2023,7 @@ async function handleSingleModelChatInner(
                   (failureKind === "rate_limit" || failureKind === "transient")
                 ),
                 isCombo,
+                retryAfterMs: typeof result.retryAfterMs === "number" ? result.retryAfterMs : null,
               }
             );
 
