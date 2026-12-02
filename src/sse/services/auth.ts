@@ -1456,6 +1456,15 @@ export async function getProviderCredentials(
         excludedConnectionIds
       );
       if (syntheticFallback) return syntheticFallback;
+      // Every account left is one whose key the provider refused (401): say so, as for
+      // switched-off accounts. Answering "unavailable" here made a client read a refused key as
+      // an outage and retry it for minutes. Out-of-credit and banned accounts keep their old
+      // answer (a combo's global fallback still answers for them).
+      const left = connections.filter((c) => !excludedConnectionIds.has(c.id));
+      if (left.length > 0 && left.every((c) => normalizeStatus(c.testStatus) === "expired")) {
+        log.warn("AUTH", `${provider} | all ${left.length} accounts have a refused key`);
+        return { allExpired: true, expiredCount: left.length, expiredStatus: "expired" };
+      }
       log.warn("AUTH", `${provider} | all ${connections.length} accounts unavailable`);
       return null;
     }
@@ -1987,6 +1996,8 @@ export async function markAccountUnavailable(
     persistUnavailableState?: boolean;
     /** Caller is the combo engine — it records its own model-level lockouts. */
     isCombo?: boolean;
+    /** The upstream's own Retry-After (ms), read from its answer headers. */
+    retryAfterMs?: number | null;
   } = {}
 ) {
   const currentMutex = markMutexes.get(connectionId) || Promise.resolve();
@@ -2101,13 +2112,19 @@ export async function markAccountUnavailable(
     // lockout sites (per-model quota, grok-web 403, local 404) never did, so the cap
     // fell back to BACKOFF_CONFIG.max here. Resolve it once and pass it at every site.
     const mlSettings = resolveModelLockoutSettings(await getCachedSettings());
+    // The upstream's Retry-After travels as a number (the headers are gone by now); without it
+    // a rate limit of 20 minutes from an OpenAI-format upstream became a 3 s cooldown.
+    const retryAfterSec =
+      typeof options.retryAfterMs === "number" && options.retryAfterMs > 0
+        ? Math.ceil(options.retryAfterMs / 1000)
+        : 0;
     const fallbackResult = checkFallbackError(
       status,
       errorText,
       backoffLevel,
       model,
       provider,
-      null,
+      retryAfterSec > 0 ? { "retry-after": String(retryAfterSec) } : null,
       effectiveProviderProfile
     );
 

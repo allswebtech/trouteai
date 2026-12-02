@@ -124,6 +124,28 @@ function answer(body) {
     body.additionalModelRequestFields.thinking.display !== "omitted";
   const failure = failureScript(current.content || "");
   if (failure) return failure;
+  // MOCK-THINK-REFUSE: with TRouteAI's thinking directive in the message, about 9 000
+  // characters of thinking and then a REASONING_EXTRACTION refusal with no answer; without the
+  // directive a normal answer.
+  if (/MOCK-THINK-REFUSE/.test(current.content || "")) {
+    if (!String(current.content).startsWith("<thinking_mode>"))
+      return [...textFrames("RETRY-OK"), ...end("END_TURN")];
+    return [
+      ...thinking("I weigh the request and plan the answer. ".repeat(220)),
+      frame("metadataEvent", {
+        stopReason: "CONTENT_FILTERED",
+        stopDetails: {
+          refusal: {
+            category: "REASONING_EXTRACTION",
+            explanation:
+              "The selected model cannot continue this conversation. Please select a different model.",
+          },
+        },
+      }),
+      frame("contextUsageEvent", { contextUsagePercentage: 0.2 }),
+      frame("meteringEvent", { unit: "credit", unitPlural: "credits", usage: 0.01 }),
+    ];
+  }
   // Image requests (vision-e2e.mjs): say how many images arrived.
   if (Array.isArray(current.images) && current.images.length > 0)
     return [...textFrames(`I see ${current.images.length} image`), ...end("END_TURN")];
@@ -186,7 +208,12 @@ http
       }
       if (req.method === "POST" && req.url?.startsWith("/generateAssistantResponse")) {
         const msg = body.conversationState?.currentMessage?.userInputMessage || {};
-        received.push({ modelId: msg.modelId || "", images: msg.images || [] });
+        received.push({
+          modelId: msg.modelId || "",
+          images: msg.images || [],
+          directive: String(msg.content || "").startsWith("<thinking_mode>"),
+          marker: (/MOCK-[A-Z-]+-[a-z0-9]+/.exec(String(msg.content || "")) || [""])[0],
+        });
         const history = body.conversationState?.history || [];
         const foreign = history.some((h) => {
           const sig = h.assistantResponseMessage?.reasoningContent?.reasoningText?.signature;

@@ -401,6 +401,75 @@ async function logRow(asked) {
   await settings({ globalFallbackModel: "" });
 }
 
+// A combo whose accounts all have a key the provider refused (401). The first request meets the
+// refusal itself and keeps its 401, as before. From then on the account is known to be refused:
+// with a global fallback model set, that model answers (as for any combo with no usable
+// account); without one, every request is a 401 that a client does not retry.
+{
+  const refusedCombo = async (n) => {
+    const nodeR = await api("/api/provider-nodes", {
+      method: "POST",
+      body: {
+        name: `Answers Refused ${n}`,
+        prefix: `ar${n}`,
+        type: "anthropic-compatible",
+        baseUrl: mockUrl + "/v1",
+      },
+    });
+    const keyName = `ans-refused-${n}`;
+    const connId = (
+      await api("/api/providers", {
+        method: "POST",
+        body: { provider: nodeR.json?.node?.id, name: keyName, apiKey: keyName },
+      })
+    ).json?.connection?.id;
+    await mock("/__control", { key: keyName, mode: "badkey" });
+    const name = `ans-refused-combo-${n}`;
+    const made = await combo(name, [
+      { kind: "model", model: `ar${n}/claude-opus-mock`, connectionId: connId },
+    ]);
+    return made ? name : "";
+  };
+
+  const withFallback = await refusedCombo(1);
+  await settings({ globalFallbackModel: "am/claude-opus-mock" });
+  const first = await ask("messages", withFallback, false);
+  check(
+    "refused keys, global fallback set: the request that meets the refusal keeps its 401",
+    !!withFallback && first.status === 401,
+    `${first.status} ${first.text.slice(0, 120)}`
+  );
+  const next = await ask("messages", withFallback, false);
+  check(
+    "refused keys, global fallback set: the next request is answered by the global fallback",
+    next.status === 200 &&
+      header(next, "fallback") === "global" &&
+      header(next, "model") === "claude-opus-mock",
+    `${next.status} ${header(next, "fallback")} ${header(next, "model")} ${next.text.slice(0, 120)}`
+  );
+  await settings({ globalFallbackModel: "" });
+
+  const noFallback = await refusedCombo(2);
+  const a = await ask("messages", noFallback, false);
+  const b = await ask("messages", noFallback, false);
+  const typeOf = (r) => {
+    try {
+      return JSON.parse(r.text)?.error?.type ?? null;
+    } catch {
+      return null;
+    }
+  };
+  check(
+    "refused keys, no global fallback: 401 authentication_error, not retried, every time",
+    !!noFallback &&
+      a.status === 401 &&
+      b.status === 401 &&
+      typeOf(b) === "authentication_error" &&
+      b.headers.get("x-should-retry") === "false",
+    `${a.status} ${b.status} ${typeOf(b)} ${b.headers.get("x-should-retry")} ${b.text.slice(0, 120)}`
+  );
+}
+
 // The shared combo loop's mark reaches the log row too
 {
   const r = await ask("chat", "ans-fallback", false);

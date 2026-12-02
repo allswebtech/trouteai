@@ -62,6 +62,8 @@ interface SseLifecycleFlags {
   hasContentBlock: boolean;
   hasRealContent: boolean;
   hasLifecycleEnd: boolean;
+  // The message ended with stop_reason "refusal": an answer, even with no content.
+  refused?: boolean;
 }
 
 /** Read `parsed.<key>` as a nested object bag, or null when absent/not an object. */
@@ -95,6 +97,33 @@ function contentBlockDeltaIsRealSignal(parsed: Record<string, unknown>): boolean
   return typeof text === "string" && text.length > 0;
 }
 
+/** A frame that carries only thinking (Claude, OpenAI chat or Responses shape). */
+function isReasoningOnlyPayload(parsed: Record<string, unknown>, eventType: string): boolean {
+  const type = (typeof parsed.type === "string" ? parsed.type : "") || eventType;
+  if (type === "content_block_start") {
+    const blockType = asObject(parsed, "content_block")?.type;
+    return blockType === "thinking" || blockType === "redacted_thinking";
+  }
+  if (type === "content_block_delta") {
+    const deltaType = asObject(parsed, "delta")?.type;
+    return deltaType === "thinking_delta" || deltaType === "signature_delta";
+  }
+  if (type.startsWith("response.reasoning")) return true;
+  if (!Array.isArray(parsed.choices) || parsed.choices.length === 0) return false;
+  return parsed.choices.every((choice) => {
+    const delta =
+      choice && typeof choice === "object"
+        ? ((choice as Record<string, unknown>).delta as Record<string, unknown> | undefined)
+        : undefined;
+    if (!delta || typeof delta !== "object") return false;
+    if (typeof delta.content === "string" && delta.content.length > 0) return false;
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) return false;
+    return ["reasoning_content", "reasoning", "reasoning_text", "reasoning_signature"].some(
+      (k) => typeof delta[k] === "string" && (delta[k] as string).length > 0
+    );
+  });
+}
+
 /** A message_delta closes the lifecycle once it carries a stop_reason. */
 function messageDeltaEndsLifecycle(parsed: Record<string, unknown>): boolean {
   return asObject(parsed, "delta")?.stop_reason != null;
@@ -111,6 +140,8 @@ function messageDeltaEndsLifecycle(parsed: Record<string, unknown>): boolean {
 interface OpenAiLifecycleFlags {
   hasChoicePayload: boolean;
   hasTerminalMarker: boolean;
+  // A choice finished with "content_filter" (a refusal).
+  refused?: boolean;
 }
 
 /** Update `flags` in place from one parsed OpenAI-shape SSE `data:` payload. */
@@ -121,6 +152,8 @@ function applyOpenAiLifecycleEvent(
   if (!isOpenAIChoicesPayload(parsed)) return;
   flags.hasChoicePayload = true;
   if (hasOpenAIFinishReason(parsed)) flags.hasTerminalMarker = true;
+  const choices = parsed.choices as Array<Record<string, unknown> | null>;
+  if (choices.some((c) => c?.finish_reason === "content_filter")) flags.refused = true;
 }
 
 /**
@@ -158,6 +191,7 @@ function applySseLifecycleEvent(
       return false;
     case "message_delta":
       if (messageDeltaEndsLifecycle(parsed)) flags.hasLifecycleEnd = true;
+      if (asObject(parsed, "delta")?.stop_reason === "refusal") flags.refused = true;
       return false;
     default:
       return false;
@@ -224,8 +258,19 @@ export async function validateResponseQuality(
   response: Response,
   isStreaming: boolean,
   log: { warn?: (...args: unknown[]) => void },
-  responseValidation?: ResponseValidationConfig | null
-): Promise<{ valid: boolean; reason?: string; clonedResponse?: Response }> {
+  responseValidation?: ResponseValidationConfig | null,
+  // With another step left, thinking is not an answer yet: it is held until text, a tool call
+  // or the end follows, so a refusal after the thinking can still hand the request on.
+  options: { holdReasoning?: boolean } = {}
+): Promise<{
+  valid: boolean;
+  reason?: string;
+  clonedResponse?: Response;
+  // A refusal with no output: invalid for this step (another step may answer), and the whole
+  // body, so the combo can send it when no step answers.
+  refused?: boolean;
+  refusedBody?: string;
+}> {
   // For Claude SSE streaming responses, use a BOUNDED PEEK to
   // detect the empty-content-block pattern (content_filter stop_reason with
   // no content_block_* events) WITHOUT de-streaming non-empty responses.
@@ -275,6 +320,9 @@ export async function validateResponseQuality(
       hasLifecycleEnd: false,
     };
     let anyContentFound = false;
+    let sawReasoning = false;
+    let bufferedBytes = 0;
+    const holdReasoning = options.holdReasoning === true;
     // OpenAI-shape lifecycle tracking, parallel to `sse` above.
     const openAi: OpenAiLifecycleFlags = { hasChoicePayload: false, hasTerminalMarker: false };
     // User log 1784230812441-bf3789: the previous `!sawAnyBytes` gate below let
@@ -376,6 +424,11 @@ export async function validateResponseQuality(
 
         if (isTerminalUsageOnlyChunk(parsed, eventType)) sawTerminator = true;
 
+        if (holdReasoning && isReasoningOnlyPayload(parsed, eventType)) {
+          sawReasoning = true;
+          continue;
+        }
+
         if (isKnownNonClaudeStreamPayload(parsed, eventType)) {
           return "content";
         }
@@ -446,6 +499,17 @@ export async function validateResponseQuality(
             return { valid: false, reason: "streaming upstream error" };
           }
 
+          if (!sse.hasRealContent && (sse.refused || openAi.refused)) {
+            return {
+              valid: false,
+              reason: sawReasoning ? "refusal after thinking only" : "refusal with no output",
+              refused: true,
+              refusedBody: Buffer.concat(bufferedChunks).toString("utf8"),
+            };
+          }
+          // Thinking that ended without a refusal is passed on as it came.
+          if (sawReasoning) return { valid: true, clonedResponse: buildReplayResponse(reader) };
+
           if (sse.hasMessageStart && sse.hasLifecycleEnd && !sse.hasRealContent) {
             // Complete Claude lifecycle with zero content blocks, or with
             // content_block_start/stop pairs that never carried real text/
@@ -509,6 +573,11 @@ export async function validateResponseQuality(
 
         // Accumulate raw bytes for potential replay.
         bufferedChunks.push(value);
+        bufferedBytes += value.length;
+        // Very long thinking is not held past 1 MB: it streams on as before.
+        if (sawReasoning && bufferedBytes > 1024 * 1024) {
+          return { valid: true, clonedResponse: buildReplayResponse(reader) };
+        }
 
         // Decode incrementally (stream:true keeps multi-byte char state).
         decodedSoFar += decoder.decode(value, { stream: true });
@@ -641,6 +710,18 @@ export async function validateResponseQuality(
     };
   }
 
+  // A Messages-shape refusal with no content (the Claude service's own form of it).
+  if (
+    json?.type === "message" &&
+    json.stop_reason === "refusal" &&
+    Array.isArray(json.content) &&
+    json.content.every(
+      (b: { type?: unknown } | null) => b?.type === "thinking" || b?.type === "redacted_thinking"
+    )
+  ) {
+    return { valid: false, reason: "refusal with no output", refused: true, refusedBody: text };
+  }
+
   if (!Array.isArray(choices) || choices.length === 0) {
     // `json?.error` is already handled unconditionally above; reaching
     // here means no error envelope was present.
@@ -652,6 +733,16 @@ export async function validateResponseQuality(
   const message = firstChoice?.message || firstChoice?.delta;
   if (!message) {
     return { valid: false, reason: "choice has no message object" };
+  }
+  // A refusal (content filter) with no content: the model's answer, not an empty response.
+  if (
+    firstChoice?.finish_reason === "content_filter" &&
+    (message.content == null ||
+      message.content === "" ||
+      (Array.isArray(message.content) && message.content.length === 0)) &&
+    !(Array.isArray(message.tool_calls) && message.tool_calls.length > 0)
+  ) {
+    return { valid: false, reason: "refusal with no output", refused: true, refusedBody: text };
   }
 
   const content = message.content;

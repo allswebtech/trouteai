@@ -86,19 +86,24 @@ writeFileSync(file, `id ${key.id || "-"}\n${key.key}\n`, { mode: 0o600 });
 
 node "$HERE/anthropic-conformance.mjs" "$DATA/key" "http://127.0.0.1:$PORT" kiro/claude-sonnet-5
 STATUS=$?
-node "$HERE/kiro-stream-failures.mjs" "$DATA/key" "http://127.0.0.1:$PORT" kiro/claude-sonnet-5 || STATUS=1
+node "$HERE/kiro-stream-failures.mjs" "$DATA/key" "http://127.0.0.1:$PORT" kiro/claude-sonnet-5 \
+  "http://127.0.0.1:$MOCK_PORT" || STATUS=1
 node "$HERE/vision-e2e.mjs" "$DATA/key" "http://127.0.0.1:$PORT" "http://127.0.0.1:$MOCK_PORT" || STATUS=1
 # KIRO_MOCK_CLAUDE_CODE=1: also real Claude Code (the installed `claude`) through the server; its
-# first answer is cut off by the fake Kiro, so it must retry and print the full answer.
+# first answer is cut off by the fake Kiro, so it must retry and print the full answer. With
+# THINK-REFUSE the fake Kiro thinks and then refuses; the session must go on with the answer.
 if [ "${KIRO_MOCK_CLAUDE_CODE:-0}" = "1" ] && command -v claude >/dev/null 2>&1; then
   CC=$(mktemp -d "${TMPDIR:-/tmp}/cc-kiromock.XXXXXX")
   mkdir -p "$CC/cfg" "$CC/proj"
-  for MARK in CUTOFF MIDSTREAM-EXCEPTION; do
+  for MARK in CUTOFF MIDSTREAM-EXCEPTION THINK-REFUSE; do
+    # The -high suffix asks for thinking, so the gateway sends its thinking line to the fake Kiro.
+    CC_MODEL=kiro/claude-sonnet-5
+    [ "$MARK" = "THINK-REFUSE" ] && CC_MODEL=kiro/claude-sonnet-5-high
     OUT=$(cd "$CC/proj" && echo "Reply with the answer you get. MOCK-$MARK-cc$$" | CLAUDE_CONFIG_DIR="$CC/cfg" \
       ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT" ANTHROPIC_AUTH_TOKEN="$(sed -n 2p "$DATA/key")" \
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude -p --model kiro/claude-sonnet-5 2>&1 | tail -3)
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude -p --model "$CC_MODEL" 2>&1 | tail -3)
     if printf "%s" "$OUT" | grep -q "RETRY-OK"; then
-      echo "PASS  real Claude Code retried a $MARK answer and printed the full one"
+      echo "PASS  real Claude Code after a $MARK answer printed the full one"
     else
       echo "FAIL  real Claude Code after a $MARK answer: $OUT"
       STATUS=1

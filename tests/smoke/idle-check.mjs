@@ -5,7 +5,8 @@ import fs from "node:fs";
 // Timers shorter than a minute that may stay alive on an idle server, each with the reason.
 const ALLOWED_SHORT_TIMERS = [
   {
-    owner: /^node:_http_server/,
+    // Node 26 names the module node:internal/http/server, older versions node:_http_server.
+    owner: /^node:(?:_http_server|internal\/http\/server)/,
     why: "Node's HTTP server checks open connections for header and request timeouts",
   },
 ];

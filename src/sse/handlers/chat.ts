@@ -725,6 +725,11 @@ async function handleChatRequest(
     let comboEarliestRetryAfterMs: number | null = null;
     const comboSkipStatuses: number[] = [];
     let comboSkipsAreUsageLimits = true;
+    // Steps answered 401 because every account of the step has a key the provider refused (known
+    // before any request), and steps answered 401 by the upstream itself. Only the first kind
+    // lets the global fallback answer, as when such a step was skipped; an upstream 401 stays.
+    let comboRefusedKeyAnswers = 0;
+    let comboOther401Answers = 0;
     const comboHiddenModelCache = new Map<string, boolean>();
     const noteComboRetryAfter = (creds: any) => {
       const status = Number(creds?.cooldownStatus) || Number(creds?.lastErrorCode) || 429;
@@ -923,6 +928,11 @@ async function handleChatRequest(
           target?.effectiveComboStrategy ?? combo.strategy,
           true
         ).then(async (res: Response) => {
+          if (res?.status === 401) {
+            const pre = comboPreselectedCredentials.get(getComboCredentialCacheKey(m, target));
+            if (pre?.allExpired && pre.expiredStatus === "expired") comboRefusedKeyAnswers++;
+            else comboOther401Answers++;
+          }
           // Auto-promote the winning combo model to position #1 (opt-in flag).
           if (res?.ok)
             await promoteSuccessfulComboModel(
@@ -951,9 +961,11 @@ async function handleChatRequest(
 
     // ── Global Fallback Provider ────────────────────────────────────
     // If combo exhausted all models, try the global fallback before giving up.
+    const allRefusedKeys =
+      response.status === 401 && comboRefusedKeyAnswers > 0 && comboOther401Answers === 0;
     if (
       !response.ok &&
-      [502, 503].includes(response.status) &&
+      ([502, 503].includes(response.status) || allRefusedKeys) &&
       typeof (settings as any)?.globalFallbackModel === "string" &&
       (settings as any).globalFallbackModel.trim()
     ) {
@@ -2023,6 +2035,7 @@ async function handleSingleModelChatInner(
                   (failureKind === "rate_limit" || failureKind === "transient")
                 ),
                 isCombo,
+                retryAfterMs: typeof result.retryAfterMs === "number" ? result.retryAfterMs : null,
               }
             );
 

@@ -486,7 +486,8 @@ export function translateNonStreamingResponse(
   else if (targetFormat === FORMATS.CLAUDE) {
     const root = toRecord(responseBody);
     const contentBlocks = Array.isArray(root.content) ? root.content : [];
-    if (contentBlocks.length > 0) {
+    // A refusal has no content blocks; it is still an answer for the client.
+    if (contentBlocks.length > 0 || root.stop_reason === "refusal") {
       let textContent = "";
       let thinkingContent = "";
       const toolCalls: JsonRecord[] = [];
@@ -528,6 +529,8 @@ export function translateNonStreamingResponse(
       let finishReason = toString(root.stop_reason, "stop");
       if (finishReason === "end_turn") finishReason = "stop";
       if (finishReason === "tool_use") finishReason = "tool_calls";
+      if (finishReason === "refusal") finishReason = "content_filter";
+      if (finishReason === "stop_sequence") finishReason = "stop";
 
       const result: JsonRecord = {
         id: `chatcmpl-${toString(root.id, String(Date.now()))}`,
@@ -645,9 +648,11 @@ function convertOpenAINonStreamingToClaude(openaiResponse: JsonRecord): JsonReco
     messageObj.content !== undefined && messageObj.content !== null
       ? toString(messageObj.content)
       : "";
+  // A refusal has no content in the Messages API; the placeholder is only for an empty answer.
+  const refused = choiceObj.finish_reason === "content_filter";
   if (resolvedText) {
     content.push({ type: "text", text: resolvedText });
-  } else if (!hasToolCalls && !reasoningText) {
+  } else if (!hasToolCalls && !reasoningText && !refused) {
     content.push({ type: "text", text: "(empty response)" });
   }
 
