@@ -214,6 +214,7 @@ import { kenariProvider } from "./registry/kenari/index.ts";
 import { navyProvider } from "./registry/navy/index.ts";
 import { naraProvider } from "./registry/nara/index.ts";
 import { requestyProvider } from "./registry/requesty/index.ts";
+import { opperProvider } from "./registry/opper/index.ts";
 import { sealionProvider } from "./registry/sealion/index.ts";
 import { routewayProvider } from "./registry/routeway/index.ts";
 import { digitaloceanProvider } from "./registry/digitalocean/index.ts";
@@ -436,6 +437,7 @@ export const REGISTRY: Record<string, RegistryEntry> = {
   navy: navyProvider,
   nara: naraProvider,
   requesty: requestyProvider,
+  opper: opperProvider,
   sealion: sealionProvider,
   routeway: routewayProvider,
   digitalocean: digitaloceanProvider,

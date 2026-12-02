@@ -68,6 +68,21 @@ export const APIKEY_PROVIDERS_GATEWAYS = {
       "Create an API key at https://app.requesty.ai, then paste it here as a Bearer token. " +
       "OpenAI-compatible endpoint at https://router.requesty.ai/v1, with a live /v1/models catalog.",
   },
+  opper: {
+    id: "opper",
+    alias: "opper",
+    name: "Opper",
+    icon: "router",
+    color: "#1B2E40",
+    textIcon: "OP",
+    passthroughModels: true,
+    website: "https://opper.ai",
+    hasFree: true,
+    freeNote: "No credit card to sign up; free models work with the key straight away",
+    apiHint:
+      "Create an API key at https://platform.opper.ai, then paste it here as a Bearer token. " +
+      "OpenAI-compatible endpoint at https://api.opper.ai/v3/compat, with a live /v3/compat/models catalog.",
+  },
   dgrid: {
     id: "dgrid",
     alias: "dgrid",

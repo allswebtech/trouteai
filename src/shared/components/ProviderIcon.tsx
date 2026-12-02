@@ -172,6 +172,7 @@ const KNOWN_SVGS = new Set([
   "openclaw",
   "opencode",
   "openrouter",
+  "opper",
   "orcarouter",
   "ovhcloud",
   "perplexity",

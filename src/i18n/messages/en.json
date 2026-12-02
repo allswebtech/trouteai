@@ -4604,6 +4604,7 @@
       "opencode-zen": "Connect OpenCode Zen with an API key.",
       "openrouter": "Free models at $0/token with :free suffix - 20 RPM / 200 RPD",
       "openvecta": "Free credits on signup for OpenAI-compatible inference across LLMs, embeddings, and reasoning models",
+      "opper": "Create an API key at https://platform.opper.ai, then paste it here as a Bearer token. OpenAI-compatible endpoint at https://api.opper.ai/v3/compat, with a live /v3/compat/models catalog.",
       "orcarouter": "Create an API key (starts with sk-orca-) at https://www.orcarouter.ai, then paste it as a Bearer token. OpenAI-compatible endpoint at https://api.orcarouter.ai/v1.",
       "ovhcloud": "Connect OVHcloud AI with an API key.",
       "perplexity": "Connect Perplexity with an API key.",
