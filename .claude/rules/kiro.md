@@ -12,6 +12,16 @@ paths:
 Kiro's API differs from the Anthropic Messages API in ways that are easy to break. Each point
 below has a check in `tests/checks/`; run `npm test` after any change here.
 
+- **Two client formats, one set of Kiro rules.** OpenAI-format clients go through
+  `openai-to-kiro.ts` and get OpenAI chunks (`executors/kiro/openaiAnswer.ts`). Claude Messages
+  clients go straight through `claude-to-kiro.ts` and get Anthropic events
+  (`translator/response/kiro-to-claude.ts`); `TROUTEAI_KIRO_CLAUDE_DIRECT=0` sends them through
+  the OpenAI format again. The request rules live once in `openai-to-kiro/kiroTurns.ts` and
+  `kiroPayload.ts`, the answer rules once in `executors/kiro/answer.ts`: change a rule there,
+  never in one front end. The OpenAI path must give the same bytes as before
+  (`check-kiro-openai-golden.mts`); the Claude path may differ from the old one only as
+  `check-kiro-claude-request.mts` and `check-kiro-claude-answer.mts` list.
+
 - **Client identity.** Every Kiro call takes its headers from `open-sse/config/kiroIdentity.ts`.
   Kiro refuses old client versions with 403, so the version lives in that one file.
 - **Profile.** Calls send the account's own profile, looked up by `findKiroProfileArn()` and
