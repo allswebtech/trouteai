@@ -18,7 +18,7 @@
  * model writes as text, the internal reasoning placeholder, the Read tool's input shim) are the
  * ones openai-to-claude.ts uses, shared, not copied.
  */
-import { randomBytes } from "node:crypto";
+import { randomInt } from "node:crypto";
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import {
@@ -38,6 +38,7 @@ import {
 import { hasValidUsage } from "../../utils/usageTracking.ts";
 import {
   kiroAnswerFinishReason,
+  kiroFinishReason,
   type KiroAnswerSink,
   type KiroAnswerWriter,
   type KiroStreamError,
@@ -50,9 +51,8 @@ const ENCODER = new TextEncoder();
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 function base62(length: number): string {
-  const bytes = randomBytes(length);
   let out = "";
-  for (const b of bytes) out += BASE62[b % 62];
+  for (let i = 0; i < length; i++) out += BASE62[randomInt(62)];
   return out;
 }
 
@@ -145,9 +145,9 @@ type ToolCall = {
   name: string;
   /** The Read tool and others get their input checked as a whole (toolCallShim.ts). */
   shimmed: boolean;
-  /** Text pieces as they came, and joined as openai-to-claude joins them. */
-  rawArgs: string;
+  /** The text pieces joined (Kiro sends deltas), and whether any held more than whitespace. */
   args: string;
+  hasText: boolean;
   /**
    * The latest input Kiro sent as a growing object: the reader's JSON of it (`canonical`), and
    * the same value with its keys in the order they first appeared (`snapshot`, `keyOrder`).
@@ -157,8 +157,9 @@ type ToolCall = {
   keyOrder: JsonKeyOrder;
   /** The input came as an object first: a text piece of only whitespace is not part of it. */
   objectForm: boolean;
-  /** What has been sent as input_json_delta. */
+  /** What has been sent as input_json_delta, and whether that is `args` as it is. */
   streamed: string;
+  streamedIsArgs: boolean;
   blockIndex: number;
   started: boolean;
   closed: boolean;
@@ -199,8 +200,7 @@ export function createClaudeAnswerWriter(
   /** The input JSON openai-to-claude assembles from Kiro's pieces, at the end of a tool call. */
   const finalArgs = (tool: ToolCall): string => {
     let args = tool.snapshot ? appendToolCallArgumentDelta(tool.args, tool.snapshot) : tool.args;
-    if ((tool.snapshot || tool.rawArgs).trim() === "")
-      args = appendToolCallArgumentDelta(args, "{}");
+    if (!tool.snapshot && !tool.hasText) args = appendToolCallArgumentDelta(args, "{}");
     return args;
   };
   /** Send what `upTo` adds to the input sent so far; nothing while it does not extend it. */
@@ -209,6 +209,7 @@ export function createClaudeAnswerWriter(
     const piece = upTo.slice(tool.streamed.length);
     if (!piece) return;
     tool.streamed = upTo;
+    tool.streamedIsArgs = upTo === tool.args;
     delta(tool.blockIndex, { type: "input_json_delta", partial_json: piece });
   };
   const closeTool = (tool: ToolCall) => {
@@ -240,6 +241,8 @@ export function createClaudeAnswerWriter(
    */
   const takeSnapshot = (tool: ToolCall, json: string) => {
     if (json === tool.canonical) return;
+    // An empty object after one with content adds nothing (it would drop what came).
+    if (json === "{}" && tool.canonical) return;
     if (!tool.canonical && !tool.args) tool.objectForm = true;
     tool.canonical = json;
     let value: unknown;
@@ -384,13 +387,14 @@ export function createClaudeAnswerWriter(
         id: claudeToolUseId(id),
         name,
         shimmed: hasToolCallShim(name),
-        rawArgs: "",
         args: "",
+        hasText: false,
         canonical: "",
         snapshot: "",
         keyOrder: newJsonKeyOrder(),
         objectForm: false,
         streamed: "",
+        streamedIsArgs: true,
         blockIndex: -1,
         started: false,
         closed: false,
@@ -418,9 +422,19 @@ export function createClaudeAnswerWriter(
         // An empty piece adds nothing, and one of only whitespace after an object is not part
         // of it (Kiro's closing frame can carry `input: ""`).
         if (!fragment || (tool.objectForm && fragment.trim() === "")) return;
-        tool.rawArgs += fragment;
-        tool.args = appendToolCallArgumentDelta(tool.args, fragment);
-        streamArgs(tool, tool.args);
+        if (!tool.hasText && fragment.trim() !== "") tool.hasText = true;
+        // Kiro's text pieces are deltas and are appended as they come, as OpenAI clients get
+        // them, also when a piece repeats the start of the input.
+        tool.args += fragment;
+        if (tool.shimmed) return;
+        if (tool.streamedIsArgs) {
+          // Everything so far went out as it came: the piece is the next one (no comparison
+          // with the input so far, which would cost its whole length on every piece).
+          tool.streamed = tool.args;
+          delta(tool.blockIndex, { type: "input_json_delta", partial_json: fragment });
+        } else {
+          streamArgs(tool, tool.args);
+        }
       });
     },
     toolSnapshot(index, _id, json) {
@@ -481,7 +495,16 @@ export function createClaudeAnswerWriter(
         if (json !== "{}") delta(index, { type: "input_json_delta", partial_json: json });
         send({ type: "content_block_stop", index });
       }
-      const finishReason = xmlToolCalls.length > 0 ? "tool_calls" : kiroAnswerFinishReason(state);
+      // An answer cut by a token limit (Kiro's, or the client's max_tokens) or refused says so
+      // also when it holds tool calls, as the Messages API does: the last tool call may be
+      // incomplete and must not run. (OpenAI chunks keep "tool_calls" for these.)
+      const kiroReason = kiroFinishReason(state.stopReason);
+      const finishReason =
+        kiroReason === "length" || kiroReason === "content_filter"
+          ? kiroReason
+          : xmlToolCalls.length > 0
+            ? "tool_calls"
+            : kiroAnswerFinishReason(state);
       for (const event of claudeFinalEvents({
         finishReason,
         stopSequence:
