@@ -51,6 +51,45 @@ const textOf = (j) =>
     .filter((c) => c.type === "text")
     .map((c) => c.text)
     .join("");
+const streamText = (text) =>
+  sse(text)
+    .filter((e) => e.json?.delta?.type === "text_delta")
+    .map((e) => e.json.delta.text)
+    .join("");
+// The anthropic-beta values Claude Code sends (the set open-sse/config/anthropicHeaders.ts takes
+// from it, and the ones it adds for some requests), and one that does not exist.
+const CLAUDE_CODE_BETAS = [
+  "claude-code-20250219",
+  "oauth-2025-04-20",
+  "interleaved-thinking-2025-05-14",
+  "context-management-2025-06-27",
+  "fine-grained-tool-streaming-2025-05-14",
+  "prompt-caching-scope-2026-01-05",
+  "advanced-tool-use-2025-11-20",
+  "effort-2025-11-24",
+  "structured-outputs-2025-12-15",
+  "fast-mode-2026-02-01",
+  "redact-thinking-2026-02-12",
+  "token-efficient-tools-2026-03-28",
+  "extended-cache-ttl-2025-04-11",
+  "context-1m-2025-08-07",
+  "tool-search-tool-2025-10-19",
+  "mid-conversation-output-config-2026-07-01",
+  "thinking-display-updates-2026-08-18",
+  "made-up-beta-2099-01-01",
+].join(",");
+const WEATHER_TOOL = {
+  name: "get_weather",
+  description: "Get the weather for a city",
+  input_schema: {
+    type: "object",
+    properties: { city: { type: "string" } },
+    required: ["city"],
+  },
+};
+// A 1x1 PNG.
+const PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 const jobs = {
   async basic() {
@@ -441,6 +480,177 @@ const jobs = {
       r.status === 200 && r.json?.input_tokens > 0,
       `${r.status} ${r.text.slice(0, 160)}`
     );
+  },
+  // count_tokens with what Claude Code counts: tools, system blocks with cache_control, an image
+  // and a tool round trip, on ?beta=true as Claude Code calls it.
+  async countTokensRich() {
+    const system = [
+      { type: "text", text: "You are a helpful assistant.", cache_control: { type: "ephemeral" } },
+      { type: "text", text: "Answer briefly." },
+    ];
+    const tools = [
+      WEATHER_TOOL,
+      { ...WEATHER_TOOL, name: "get_time", description: "Current time in a city" },
+    ];
+    const messages = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What is in this picture, and what is the weather in Paris?" },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "toolu_count_1", name: "get_weather", input: { city: "Paris" } },
+        ],
+      },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "toolu_count_1", content: "Sunny, 21" }],
+      },
+    ];
+    const path = "/v1/messages/count_tokens?beta=true";
+    const rich = await post(
+      { model, system, tools, messages },
+      { ...H, "anthropic-beta": "token-counting-2024-11-01" },
+      path
+    );
+    const noTools = await post({ model, system, messages }, H, path);
+    check(
+      "count_tokens with tools, system blocks, an image and a tool round trip: 200, input_tokens > 0, the tools counted",
+      rich.status === 200 &&
+        rich.json?.input_tokens > 0 &&
+        noTools.status === 200 &&
+        rich.json.input_tokens > noTools.json?.input_tokens,
+      `${rich.status} ${rich.text.slice(0, 100)}; without the tools ${noTools.status} ${noTools.text.slice(0, 100)}`
+    );
+  },
+  // What Claude Code adds to a request never makes it fail: its anthropic-beta values (and one
+  // made up), ?beta=true on the URL, and body fields the gateway does not know, at the top
+  // level, inside content blocks and in a tool definition.
+  async unknownFields() {
+    const headers = { ...H, "anthropic-beta": CLAUDE_CODE_BETAS };
+    const topLevel = {
+      context_management: {
+        edits: [
+          { type: "clear_tool_uses_20250919", trigger: { type: "input_tokens", value: 100000 } },
+        ],
+      },
+      container: "container_011CZmock",
+      mcp_servers: [{ type: "url", url: "https://mcp.example.invalid/sse", name: "example" }],
+      service_tier: "auto",
+      trouteai_made_up_field: { nested: [1, 2, 3] },
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Reply with the single word: pong",
+              citations: null,
+              made_up_block_field: { a: 1 },
+            },
+          ],
+        },
+      ],
+    };
+    const inBlocks = {
+      tools: [{ ...WEATHER_TOOL, cache_control: { type: "ephemeral" }, made_up_tool_field: true }],
+      messages: [
+        ...user("What is the weather in Paris? Use the tool."),
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Let me check.", citations: [] },
+            {
+              type: "tool_use",
+              id: "toolu_extra_1",
+              name: "get_weather",
+              input: { city: "Paris" },
+              caller: { type: "direct" },
+              made_up_block_field: 1,
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_extra_1",
+              content: [{ type: "text", text: "Sunny, 21 degrees", made_up_block_field: true }],
+              made_up_result_field: "x",
+            },
+          ],
+        },
+      ],
+    };
+    for (const [what, body, answer] of [
+      ["unknown top-level fields and fields in a text block", topLevel, /pong/i],
+      ["unknown fields in a tool definition and in tool_use / tool_result blocks", inBlocks, /21/],
+    ]) {
+      const seen = [];
+      for (const stream of [false, true]) {
+        const r = await post(
+          { model, max_tokens: 100, stream, ...body },
+          headers,
+          "/v1/messages?beta=true"
+        );
+        const text = stream ? streamText(r.text) : textOf(r.json);
+        const errorEvents = stream ? sse(r.text).filter((e) => e.ev === "error").length : 0;
+        seen.push({
+          ok: r.status === 200 && answer.test(text) && !errorEvents,
+          line: `${stream ? "stream" : "non-stream"} ${r.status} ${JSON.stringify(text || r.text.slice(0, 100))}`,
+        });
+      }
+      check(
+        `${what}, Claude Code's anthropic-beta values and ?beta=true: 200 with the answer (stream and non-stream)`,
+        seen.every((s) => s.ok),
+        seen.map((s) => s.line).join("; ")
+      );
+    }
+  },
+  // Kiro has no tool_choice and no disable_parallel_tool_use: each still gets an answer, never
+  // an error.
+  async toolChoice() {
+    for (const tool_choice of [
+      { type: "any" },
+      { type: "tool", name: "get_weather" },
+      { type: "none" },
+      { type: "auto", disable_parallel_tool_use: true },
+      { type: "tool", name: "get_weather", disable_parallel_tool_use: true },
+    ]) {
+      const seen = [];
+      for (const stream of [false, true]) {
+        const r = await post({
+          model,
+          max_tokens: 300,
+          stream,
+          tools: [WEATHER_TOOL],
+          tool_choice,
+          messages: user("What is the weather in Paris? Use the tool."),
+        });
+        const ev = stream ? sse(r.text).filter((e) => e.ev !== "ping") : [];
+        const stop = stream
+          ? ev.find((e) => e.ev === "message_delta")?.json?.delta?.stop_reason
+          : r.json?.stop_reason;
+        seen.push({
+          ok:
+            r.status === 200 &&
+            (stream
+              ? ev.at(-1)?.ev === "message_stop" && !ev.some((e) => e.ev === "error")
+              : r.json?.type === "message"),
+          line: `${stream ? "stream" : "non-stream"} ${r.status} stop_reason ${stop}`,
+        });
+      }
+      check(
+        `tool_choice ${JSON.stringify(tool_choice)}: 200 with a message, no error (stream and non-stream)`,
+        seen.every((s) => s.ok),
+        seen.map((s) => s.line).join("; ")
+      );
+    }
   },
   async errors() {
     const shape = (r, type) =>

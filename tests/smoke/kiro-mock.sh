@@ -7,7 +7,8 @@
 # Env: KIRO_MOCK_SMOKE_PORT (default 8796), KIRO_MOCK_PORT (default 20995),
 #      KIRO_MOCK_KEEP_LOG=<file> keeps the server log,
 #      KIRO_MOCK_CLAUDE_CODE=1 also runs an installed `claude` (Claude Code) through the server
-#      with a temporary config folder (no login needed: it talks only to this server).
+#      (claude-code-e2e.mjs, temporary config folders, no login needed: it talks only to this
+#      server); KIRO_MOCK_CAPTURE_DIR=<dir> then also writes every /v1/messages body it sends.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 APP_DIR=$(cd "$HERE/../.." && pwd) || exit 1
@@ -89,26 +90,11 @@ STATUS=$?
 node "$HERE/kiro-stream-failures.mjs" "$DATA/key" "http://127.0.0.1:$PORT" kiro/claude-sonnet-5 \
   "http://127.0.0.1:$MOCK_PORT" || STATUS=1
 node "$HERE/vision-e2e.mjs" "$DATA/key" "http://127.0.0.1:$PORT" "http://127.0.0.1:$MOCK_PORT" || STATUS=1
-# KIRO_MOCK_CLAUDE_CODE=1: also real Claude Code (the installed `claude`) through the server; its
-# first answer is cut off by the fake Kiro, so it must retry and print the full answer. With
-# THINK-REFUSE the fake Kiro thinks and then refuses; the session must go on with the answer.
+# KIRO_MOCK_CLAUDE_CODE=1: also real Claude Code (the installed `claude`) through the server, in
+# the sixteen scenarios of claude-code-e2e.mjs (tools, thinking, compaction, refusals, retries,
+# an interrupt, a sub-agent, ...), each with its own temporary config and project folder.
 if [ "${KIRO_MOCK_CLAUDE_CODE:-0}" = "1" ] && command -v claude >/dev/null 2>&1; then
-  CC=$(mktemp -d "${TMPDIR:-/tmp}/cc-kiromock.XXXXXX")
-  mkdir -p "$CC/cfg" "$CC/proj"
-  for MARK in CUTOFF MIDSTREAM-EXCEPTION THINK-REFUSE; do
-    # The -high suffix asks for thinking, so the gateway sends its thinking line to the fake Kiro.
-    CC_MODEL=kiro/claude-sonnet-5
-    [ "$MARK" = "THINK-REFUSE" ] && CC_MODEL=kiro/claude-sonnet-5-high
-    OUT=$(cd "$CC/proj" && echo "Reply with the answer you get. MOCK-$MARK-cc$$" | CLAUDE_CONFIG_DIR="$CC/cfg" \
-      ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT" ANTHROPIC_AUTH_TOKEN="$(sed -n 2p "$DATA/key")" \
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude -p --model "$CC_MODEL" 2>&1 | tail -3)
-    if printf "%s" "$OUT" | grep -q "RETRY-OK"; then
-      echo "PASS  real Claude Code after a $MARK answer printed the full one"
-    else
-      echo "FAIL  real Claude Code after a $MARK answer: $OUT"
-      STATUS=1
-    fi
-  done
-  rm -rf "$CC"
+  node "$HERE/claude-code-e2e.mjs" "$DATA/key" "http://127.0.0.1:$PORT" \
+    "http://127.0.0.1:$MOCK_PORT" kiro/claude-sonnet-5 || STATUS=1
 fi
 exit $STATUS

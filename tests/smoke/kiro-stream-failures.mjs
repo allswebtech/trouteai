@@ -1,8 +1,12 @@
 // Kiro answers that fail inside the stream, through the whole TRouteAI server against the fake
 // Kiro (mock-kiro.mjs failure markers): the client must get an error it retries, never a
-// cut-off answer marked complete. Run by kiro-mock.sh after the conformance checks.
+// cut-off answer marked complete. Then the model names a Claude client sends, and Kiro's HTTP
+// errors from every account (last, as they retire accounts and put them back afterwards). Those
+// two parts need the mock URL, and the HTTP errors also the server's command token in DATA_DIR,
+// which kiro-mock.sh sets. Run by kiro-mock.sh after the conformance checks.
 // Usage: node kiro-stream-failures.mjs <key-file> <base-url> [model] [mock-url]
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 const [keyFile, base, model = "kiro/claude-sonnet-5", mockUrl = ""] = process.argv.slice(2);
 const key = readFileSync(keyFile, "utf8").trim().split("\n").pop();
@@ -213,6 +217,229 @@ async function claude(marker, stream = true, extra = {}) {
         !raw.includes("I weigh the request") &&
         (asked === null || asked.join(",") === "true,false"),
       JSON.stringify({ status: a.status, text, stop, asked })
+    );
+  }
+}
+
+const received = async () => (await fetch(`${mockUrl}/__received`)).json();
+const textOf = (json) =>
+  (json?.content || [])
+    .filter((c) => c.type === "text")
+    .map((c) => c.text)
+    .join("");
+
+// 7. Model names a Claude client may send (the catalog and the aliases in
+// open-sse/translator/request/openai-to-kiro/adaptiveThinking.ts): each reaches Kiro as the model
+// id it maps to today, with the effort its suffix names (also next to Claude Code's adaptive
+// thinking, whose default effort must not replace the suffix's), and the answer names the model
+// the client asked for. The fake Kiro's MOCK-ECHO answer says what the request asked Kiro for.
+if (mockUrl) {
+  const adaptive = { thinking: { type: "adaptive" } };
+  for (const [name, extra, modelId, effort] of [
+    ["kiro/claude-sonnet-5", {}, "claude-sonnet-5", "-"],
+    ["kiro/claude-sonnet-4-6", {}, "claude-sonnet-4.6", "-"],
+    ["kiro/claude-sonnet-4.6", {}, "claude-sonnet-4.6", "-"],
+    ["kiro/claude-opus-5.5-max", {}, "claude-opus-5.5", "max"],
+    ["kiro/claude-sonnet-5-thinking", {}, "claude-sonnet-5", "high"],
+    ["kiro/claude-opus-5.5-max", adaptive, "claude-opus-5.5", "max"],
+    ["kiro/claude-sonnet-5-thinking", adaptive, "claude-sonnet-5", "high"],
+  ]) {
+    const seen = [];
+    for (const stream of [false, true]) {
+      const before = (await received()).length;
+      const a = await claude(`MOCK-ECHO-${stream ? "s" : "n"}${run}`, stream, {
+        model: name,
+        ...extra,
+      });
+      const sent = (await received()).slice(before).map((r) => r.modelId);
+      const answered = stream
+        ? a.events.find((e) => e.data?.type === "message_start")?.data?.message?.model
+        : a.json?.model;
+      seen.push({
+        stream,
+        status: a.status,
+        answered,
+        sent,
+        echo: stream ? a.text : textOf(a.json),
+      });
+    }
+    check(
+      `model ${name}${extra.thinking ? " with adaptive thinking" : ""}: Kiro gets ${modelId} ${effort === "-" ? "without an effort" : `with effort ${effort}`}, the answer names ${name} (stream and non-stream)`,
+      seen.every(
+        (s) =>
+          s.status === 200 &&
+          s.answered === name &&
+          s.sent.length === 1 &&
+          s.sent[0] === modelId &&
+          s.echo.startsWith(`ECHO model=${modelId} effort=${effort} `)
+      ),
+      seen
+        .map(
+          (s) =>
+            `${s.stream ? "stream" : "non-stream"} ${s.status} model=${s.answered} sent=${s.sent.join(",")} ${s.echo.slice(0, 90)}`
+        )
+        .join("; ")
+    );
+  }
+} else {
+  check("model names: the fake Kiro's URL is needed (run through kiro-mock.sh)", false);
+}
+
+// 8. Kiro HTTP errors before any content, the same from every account (MOCK-HTTP-<KIND>
+// markers): the server's retry and next-account logic runs and then gives up, and the client
+// gets an HTTP error in Anthropic's error JSON. The expected status, type and number of upstream
+// attempts (counted in the fake Kiro's /__received) are today's, as measured on the path through
+// the OpenAI format (TROUTEAI_KIRO_CLAUDE_DIRECT=0); the direct path must give the same.
+// These errors cool the accounts down or retire them (a 401 marks an account expired, a 403
+// banned), so this part runs last: before each request every Kiro account is made active again
+// through the management API, as the dashboard does, with the command token in the server's data
+// folder, and at the end each account is put back as it was.
+{
+  let manage = null;
+  try {
+    const token = readFileSync(join(process.env.DATA_DIR || "", "cli-token"), "utf8").trim();
+    manage = { "x-trouteai-cli-token": token, "content-type": "application/json" };
+  } catch {}
+  const kiroAccounts = async () => {
+    const r = await fetch(`${base}/api/providers`, { headers: manage });
+    const list = r.ok ? (await r.json()).connections || [] : [];
+    return list.filter((c) => c.provider === "kiro");
+  };
+  // rateLimitedUntil null also makes the server forget the account's cooldowns kept in memory.
+  const setAccount = async (account, testStatus, isActive) => {
+    const r = await fetch(`${base}/api/providers/${account.id}`, {
+      method: "PUT",
+      headers: manage,
+      body: JSON.stringify({ testStatus, isActive, rateLimitedUntil: null }),
+    });
+    const updated = (await r.json().catch(() => null))?.connection;
+    return r.ok && updated?.testStatus === testStatus && updated?.isActive === isActive;
+  };
+  const accounts = mockUrl && manage ? await kiroAccounts() : [];
+  // Every Kiro account active, with no cooldown and no backoff, as on a fresh server. The
+  // management API has no field for the backoff level a cooldown leaves (it doubles the next
+  // cooldown); the server lowers it by itself when it next picks an account, so one ordinary
+  // request is sent and the lowered level awaited.
+  const freshAccounts = async () => {
+    for (const account of accounts) if (!(await setAccount(account, "active", true))) return false;
+    const noBackoff = async () => (await kiroAccounts()).every((a) => !a.backoffLevel);
+    if (await noBackoff()) return true;
+    await claude("pong", false);
+    for (let i = 0; i < 20; i++) {
+      if (await noBackoff()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+  };
+  // Claude Code asks for JSON (Accept: application/json) on streams too.
+  const errorRequest = async (marker, stream) => {
+    const r = await fetch(`${base}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 200,
+        stream,
+        messages: [{ role: "user", content: `Answer please. ${marker}` }],
+      }),
+    });
+    const raw = await r.text();
+    let json = null;
+    try {
+      json = JSON.parse(raw);
+    } catch {}
+    return { status: r.status, retryAfter: r.headers.get("retry-after"), json, raw };
+  };
+  if (!accounts.length) {
+    check(
+      "Kiro HTTP errors from every account: the fake Kiro's URL, the command token in DATA_DIR and the Kiro accounts (run through kiro-mock.sh)",
+      false,
+      `mock url ${mockUrl || "-"}, token ${manage ? "read" : "missing"}, ${accounts.length} accounts`
+    );
+  } else {
+    for (const c of [
+      { kind: "400", kiro: "400 ValidationException", status: 400, type: "invalid_request_error" },
+      // Kiro's "high load" answer moves on to the next account without a cooldown.
+      {
+        kind: "500",
+        kiro: "500 InternalServerException (high load)",
+        status: 500,
+        type: "api_error",
+      },
+      { kind: "401", kiro: "401", status: 401, type: "authentication_error" },
+      // A 403 bans each account, and once all are banned the client is told so, as a 401.
+      {
+        kind: "403",
+        kiro: "403 AccessDeniedException",
+        status: 401,
+        type: "authentication_error",
+        message: /banned/,
+        note: "saying every account is banned",
+      },
+      // Each attempt puts its account on a short cooldown. The server tries every account, then
+      // waits for the first cooldown to end and asks again, 3 times at most. A later round
+      // reaches the other accounts only if their cooldowns have ended too, and a wait of a few
+      // milliseconds for one of them also counts as one of the 3. So the count depends on a few
+      // milliseconds, on both paths (5 to 12 attempts seen, 12 most of the time): it is checked
+      // within bounds and printed.
+      {
+        kind: "429",
+        kiro: "429 ThrottlingException",
+        status: 429,
+        type: "rate_limit_error",
+        cooldown: true,
+        note: "with retry-after",
+      },
+      // TRouteAI answers Kiro's capacity error as 529; it cools the accounts down as a 429 does.
+      {
+        kind: "CAPACITY",
+        kiro: "429 INSUFFICIENT_MODEL_CAPACITY",
+        status: 529,
+        type: "overloaded_error",
+        cooldown: true,
+      },
+    ]) {
+      const n = accounts.length;
+      for (const stream of [false, true]) {
+        const reset = await freshAccounts();
+        const before = (await received()).length;
+        const a = await errorRequest(`MOCK-HTTP-${c.kind}-${stream ? "s" : "n"}${run}`, stream);
+        const sent = (await received()).slice(before);
+        const error = a.json?.type === "error" ? a.json.error : null;
+        const accountsOf = (list) => new Set(list.map((s) => s.tokenEnd)).size;
+        const attemptsOk = c.cooldown
+          ? accountsOf(sent.slice(0, n)) === n && sent.length > n && sent.length <= 4 * n
+          : sent.length === n && accountsOf(sent) === n;
+        check(
+          `Kiro ${c.kiro} from every account (${stream ? "stream" : "non-stream"}): ${c.status} ${c.type}${c.note ? ` ${c.note}` : ""}, in Anthropic's error JSON, ${c.cooldown ? `after every account was tried and asked again past the cooldown (${n + 1} to ${4 * n} upstream attempts)` : `after ${n} upstream attempts, one per account`}`,
+          reset &&
+            a.status === c.status &&
+            error?.type === c.type &&
+            typeof error?.message === "string" &&
+            (!c.message || c.message.test(error.message)) &&
+            (c.kind !== "429" || Number(a.retryAfter) > 0) &&
+            attemptsOk &&
+            sent.every((s) => s.marker.startsWith(`MOCK-HTTP-${c.kind}`)),
+          `${a.status} ${error?.type ?? "-"} retry-after=${a.retryAfter ?? "-"} attempts=${sent.length} on ${accountsOf(sent)} accounts: ${String(error?.message ?? a.raw).slice(0, 100)}`
+        );
+      }
+    }
+    // Every account as it was before this part, and the model answering again.
+    let back = true;
+    for (const account of accounts)
+      back =
+        (await setAccount(account, account.testStatus || "active", account.isActive !== false)) &&
+        back;
+    const p = await claude("pong", false);
+    check(
+      "after the HTTP error checks every Kiro account is back as it was and the model answers again",
+      back && p.status === 200 && textOf(p.json) === "pong",
+      `${accounts.map((a) => `${a.name}:${a.testStatus}`).join(" ")}; ${p.status} ${p.raw.slice(0, 100)}`
     );
   }
 }

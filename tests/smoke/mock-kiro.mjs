@@ -4,8 +4,15 @@
 // contextUsageEvent, meteringEvent). The answer is scripted from the prompts of
 // anthropic-conformance.mjs, so that script can run against TRouteAI without Kiro.
 // A thinking signature other than the mock's own gets 400 THINKING_SIGNATURE_INVALID, like Kiro.
+// The real Claude Code runs of claude-code-e2e.mjs pick their answers with MOCK-<NAME>-<id>
+// markers anywhere in the conversation (see claudeCodeScenario below). GET /__received lists
+// what every request carried and how it was answered.
+// The server-level checks of kiro-stream-failures.mjs use MOCK-HTTP-<KIND>-<id> (an HTTP error
+// from every account, see httpErrorScript) and MOCK-ECHO-<id> (an answer that says what the
+// request asked Kiro for).
 // TRouteAI must run with TROUTEAI_KIRO_RUNTIME_URL=http://127.0.0.1:<port>.
 // Usage: node mock-kiro.mjs <port>
+import { randomBytes } from "node:crypto";
 import http from "node:http";
 
 const port = Number(process.argv[2] || 20995);
@@ -106,6 +113,326 @@ function failureScript(all) {
   ];
 }
 
+// Kiro's HTTP errors before any content (the error checks of kiro-stream-failures.mjs): every
+// request whose current message carries MOCK-HTTP-<KIND>-<id> gets that error, whichever account
+// sends it, so the server's retry and next-account logic runs and then gives up. KIND is the
+// status, or CAPACITY for Kiro's 429 about a model without room (TRouteAI answers it as 529).
+// The bodies have Kiro's shape; the exception type travels in x-amzn-errortype.
+const HTTP_ERRORS = {
+  400: { status: 400, type: "ValidationException", message: "Improperly formed request." },
+  401: { status: 401, message: "The bearer token included in the request is invalid." },
+  403: {
+    status: 403,
+    type: "AccessDeniedException",
+    message: "You do not have sufficient access to perform this action.",
+  },
+  429: {
+    status: 429,
+    type: "ThrottlingException",
+    message: "Rate exceeded",
+    headers: { "retry-after": "2" },
+  },
+  500: {
+    status: 500,
+    type: "InternalServerException",
+    message: "Encountered unexpectedly high load when processing the request, please try again.",
+  },
+  CAPACITY: {
+    status: 429,
+    type: "ThrottlingException",
+    message: "I am experiencing high traffic, please try again shortly.",
+    reason: "INSUFFICIENT_MODEL_CAPACITY",
+  },
+};
+function httpErrorScript(content) {
+  const m = /MOCK-HTTP-(400|401|403|429|500|CAPACITY)-[a-z0-9]+/.exec(content);
+  if (!m) return null;
+  const e = HTTP_ERRORS[m[1]];
+  return {
+    status: e.status,
+    headers: { ...(e.type && { "x-amzn-errortype": e.type }), ...e.headers },
+    json: { message: e.message, reason: e.reason ?? null },
+  };
+}
+
+// MOCK-ECHO-<id>: the answer says what the request asked Kiro for (model, effort, thinking and
+// its length limit), so a check can read what the gateway made of the client's model name.
+function echoScript(body) {
+  const msg = body.conversationState?.currentMessage?.userInputMessage || {};
+  const content = String(msg.content || "");
+  if (!/MOCK-ECHO-[a-z0-9]+/.test(content)) return null;
+  const extra = body.additionalModelRequestFields || {};
+  const fields = [
+    `model=${msg.modelId || "-"}`,
+    `effort=${extra.output_config?.effort || "-"}`,
+    `thinking=${extra.thinking ? `${extra.thinking.type}/${extra.thinking.display}` : "-"}`,
+    `limit=${/<max_thinking_length>(\d+)</.exec(content)?.[1] || "-"}`,
+  ];
+  return [...textFrames(`ECHO ${fields.join(" ")}`), ...end("END_TURN")];
+}
+
+// Real Claude Code scenarios (claude-code-e2e.mjs). Tool calls are shaped like Kiro's own: an id
+// "tooluse_" + 22 letters and digits, the input JSON in string fragments, then a stop frame.
+const ID_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const toolUseId = () =>
+  "tooluse_" + Array.from(randomBytes(22), (b) => ID_CHARS[b % ID_CHARS.length]).join("");
+const toolCall = (name, input) => {
+  const id = toolUseId();
+  const json = JSON.stringify(input);
+  const step = Math.ceil(json.length / 3);
+  const out = [];
+  for (let i = 0; i < json.length; i += step)
+    out.push(frame("toolUseEvent", { toolUseId: id, name, input: json.slice(i, i + step) }));
+  return [...out, frame("toolUseEvent", { toolUseId: id, name, stop: true })];
+};
+// Claude Code's summary request (the /compact command and its automatic compaction) ends with
+// this instruction.
+const COMPACT_ASK = /Your task is to create a detailed summary of the conversation so far/;
+// An OVERFLOW conversation is too long for the fake Kiro once it has grown this many characters
+// past its first request. Measured from the first request, so the limit does not depend on the
+// size of Claude Code's own prompt; each turn of the check adds about 100 000.
+const OVERFLOW_GROWTH = 50_000;
+const overflowStart = new Map();
+const SCENARIO_NAMES = [
+  "PLAIN",
+  "THINKING",
+  "TOOL",
+  "PARALLEL",
+  "FAILTOOL",
+  "IMAGE",
+  "COMPACT",
+  "OVERFLOW",
+  "REFUSAL",
+  "THROTTLE",
+  "SLOW",
+  "MAXTOK",
+  "SUBAGENT",
+  "SUBRUN",
+  "NONSTREAM",
+];
+const SCENARIO = new RegExp(`MOCK-(${SCENARIO_NAMES.join("|")})-([a-z0-9]+)`);
+const scenarioSeen = new Map();
+
+const conversation = (body) => {
+  const state = body.conversationState || {};
+  const current = state.currentMessage?.userInputMessage || {};
+  const history = Array.isArray(state.history) ? state.history : [];
+  const cur = String(current.content || "");
+  const all = [
+    ...history.map((h) => h.userInputMessage?.content || h.assistantResponseMessage?.content || ""),
+    cur,
+  ].join("\n");
+  return { current, history, cur, all };
+};
+
+// The answer for a MOCK-<NAME>-<id> marker of claude-code-e2e.mjs, looked for in the current
+// message first and then in the earlier user turns (a tool result turn has no text of its own).
+// Null for every other request, so the answers in answer() stay as they are. The result is
+// { frames } (sent at once), { frames, delayMs } (one frame per delay) or { status, headers, json }
+// (an HTTP error).
+function claudeCodeScenario(body) {
+  const { current, history, cur, all } = conversation(body);
+  const userTurns = history.map((h) => h.userInputMessage?.content || "").reverse();
+  const m = SCENARIO.exec([cur, ...userTurns].join("\n"));
+  if (!m) return null;
+  const [marker, name, id] = m;
+  const results = current.userInputMessageContext?.toolResults || [];
+  const resultText = results
+    .map((r) => (r.content || []).map((c) => c.text || "").join(""))
+    .join(" | ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const says = (text, size) => ({ frames: [...textFrames(text, size), ...end("END_TURN")] });
+  const asks = (...calls) => ({ frames: [...calls.flat(), ...end("TOOL_USE")] });
+  const file = /FILE=(\S+)/.exec(all)?.[1] || "";
+  const turn2 = /\bTURN2\b/.test(cur);
+  // Every compaction request gets a short summary. It keeps the marker, so the turns after the
+  // compaction still find their scenario, and COMPACTED-SUMMARY shows that it replaced them.
+  if (COMPACT_ASK.test(cur))
+    return says(
+      `<analysis>A short test conversation.</analysis>\n<summary>\nCOMPACTED-SUMMARY\n` +
+        `1. Primary Request and Intent: the user runs the ${marker} check.\n` +
+        `2. Pending Tasks: none.\n</summary>`,
+      40
+    );
+  const afterSummary = /COMPACTED-SUMMARY/.test(all);
+  switch (name) {
+    case "PLAIN":
+      return says("PLAIN-OK");
+    case "THINKING": {
+      if (turn2) {
+        const own = history.some(
+          (h) => h.assistantResponseMessage?.reasoningContent?.reasoningText?.signature === SIG
+        );
+        return says(own ? "THINK-TURN2-OK" : "THINK-TURN2-NO-SIGNATURE");
+      }
+      const thinkingOn =
+        !!body.additionalModelRequestFields?.thinking &&
+        body.additionalModelRequestFields.thinking.display !== "omitted";
+      if (!thinkingOn) return says("THINK-OFF");
+      return {
+        frames: [
+          ...thinking("The user asks for the thinking check, so I think first and then answer."),
+          ...textFrames("THINK-TURN1-OK"),
+          ...end("END_TURN"),
+        ],
+      };
+    }
+    case "TOOL":
+      if (results.length) return says(`TOOL-OK got: ${resultText.slice(0, 200)}`);
+      return asks(
+        toolCall("Bash", { command: `echo TOOL-OUT-${id}`, description: "Print a mark" })
+      );
+    case "PARALLEL":
+      if (results.length)
+        return says(`PARALLEL-OK ${results.length} results: ${resultText.slice(0, 300)}`);
+      return asks(
+        toolCall("Read", { file_path: file }),
+        toolCall("Bash", { command: `echo PAR-BASH-${id}`, description: "Print a mark" })
+      );
+    case "FAILTOOL":
+      if (results.length)
+        return says(`FAILTOOL-OK status=${results.map((r) => r.status).join(",")}`);
+      return asks(
+        toolCall("Bash", { command: `ls /no/such/dir-${id}`, description: "List a missing folder" })
+      );
+    case "IMAGE": {
+      const n = (current.images || []).length;
+      if (n) return says(`I see ${n} image`);
+      if (results.length) return says(`NO-IMAGE got: ${resultText.slice(0, 120)}`);
+      return asks(toolCall("Read", { file_path: file }));
+    }
+    case "COMPACT":
+      return says(/AFTER-COMPACT/.test(cur) ? "AFTER-COMPACT-OK" : "COMPACT-TURN-OK");
+    case "OVERFLOW": {
+      if (!overflowStart.has(marker)) overflowStart.set(marker, all.length);
+      if (all.length <= overflowStart.get(marker) + OVERFLOW_GROWTH)
+        return says(afterSummary ? "OVERFLOW-OK" : "OVERFLOW-TURN-OK");
+      // Kiro's answer to a request over its size limit, at most 20 times per marker, so a client
+      // that never compacts cannot loop for ever.
+      const n = (scenarioSeen.get(marker) || 0) + 1;
+      scenarioSeen.set(marker, n);
+      if (n > 20) return says("OVERFLOW-GAVE-UP");
+      return {
+        status: 400,
+        json: { message: "Input is too long.", reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD" },
+      };
+    }
+    case "REFUSAL":
+      if (turn2) return says("AFTER-REFUSAL-OK");
+      return {
+        frames: [
+          frame("metadataEvent", {
+            stopReason: "CONTENT_FILTERED",
+            stopDetails: {
+              refusal: {
+                category: "HARMFUL_CONTENT",
+                explanation: "This request was blocked by the content filter.",
+              },
+            },
+          }),
+          frame("contextUsageEvent", { contextUsagePercentage: 0.2 }),
+          frame("meteringEvent", { unit: "credit", unitPlural: "credits", usage: 0.01 }),
+        ],
+      };
+    case "THROTTLE":
+      if (scenarioSeen.has(marker)) return says("THROTTLE-OK");
+      scenarioSeen.set(marker, 1);
+      return {
+        status: 429,
+        headers: { "retry-after": "2", "x-amzn-errortype": "ThrottlingException" },
+        json: { __type: "ThrottlingException", message: "Rate exceeded" },
+      };
+    case "SLOW":
+      return {
+        frames: [
+          ...Array.from({ length: 30 }, (_, i) =>
+            frame("assistantResponseEvent", { content: `Slow line ${i + 1} of 30. ` })
+          ),
+          ...end("END_TURN"),
+        ],
+        delayMs: 500,
+      };
+    case "MAXTOK":
+      return says(Array.from({ length: 300 }, (_, i) => i + 1).join(" "), 20);
+    case "SUBRUN":
+      return says("SUBAGENT-OK");
+    case "SUBAGENT": {
+      if (results.length)
+        return says(
+          /SUBAGENT-OK/.test(resultText)
+            ? "PARENT-OK the sub-agent said SUBAGENT-OK"
+            : `PARENT-OK without the sub-agent's answer: ${resultText.slice(0, 120)}`
+        );
+      // Claude Code's own sub-agent tool, with the name and the fields its request declares.
+      const spec = (current.userInputMessageContext?.tools || [])
+        .map((t) => t.toolSpecification)
+        .find((s) => s?.name === "Agent" || s?.name === "Task");
+      if (!spec) return says("NO-SUBAGENT-TOOL");
+      const props = spec.inputSchema?.json?.properties || {};
+      return asks(
+        toolCall(spec.name, {
+          description: "Run a test sub-agent",
+          prompt: `Reply with the answer you get. MOCK-SUBRUN-${id}`,
+          ...("subagent_type" in props && { subagent_type: "general-purpose" }),
+          // In the foreground, so the tool result is the sub-agent's answer.
+          ...("run_in_background" in props && { run_in_background: false }),
+        })
+      );
+    }
+    case "NONSTREAM":
+      return says("NONSTREAM-OK");
+  }
+  return null;
+}
+
+// What claude-code-e2e.mjs reads back for each request. Only the end of the token is kept.
+function requestDetails(body, req) {
+  const { current, history, cur, all } = conversation(body);
+  const results = current.userInputMessageContext?.toolResults || [];
+  const signatures = history
+    .map((h) => h.assistantResponseMessage?.reasoningContent?.reasoningText?.signature)
+    .filter((s) => typeof s === "string");
+  const own = signatures.filter((s) => s === SIG).length;
+  return {
+    markers: [...new Set(all.match(/MOCK-[A-Z-]+-[a-z0-9]+/g) || [])],
+    tokenEnd: String(req.headers.authorization || "").slice(-8),
+    toolResults: results.length,
+    toolStatuses: results.map((r) => r.status),
+    imageCount: (current.images || []).length,
+    compaction: COMPACT_ASK.test(cur),
+    afterSummary: /COMPACTED-SUMMARY/.test(all),
+    ownSignatures: own,
+    foreignSignatures: signatures.length - own,
+    historyTurns: history.length,
+    chars: all.length,
+    maxTokens: body.inferenceConfig?.maxTokens ?? null,
+    at: Date.now(),
+    status: 0,
+    framesSent: 0,
+    framesTotal: 0,
+    aborted: false,
+    abortedAt: 0,
+  };
+}
+
+// One frame per delay, so a client can leave in the middle; stops when the connection closes.
+function streamSlowly(res, rec, frames, delayMs) {
+  rec.status = 200;
+  rec.framesTotal = frames.length;
+  res.writeHead(200, { "content-type": "application/vnd.amazon.eventstream" });
+  res.flushHeaders();
+  const timer = setInterval(() => {
+    if (res.destroyed) return clearInterval(timer);
+    res.write(frames[rec.framesSent++]);
+    if (rec.framesSent === frames.length) {
+      clearInterval(timer);
+      res.end();
+    }
+  }, delayMs);
+  res.on("close", () => clearInterval(timer));
+}
+
 function answer(body) {
   const state = body.conversationState || {};
   const current = state.currentMessage?.userInputMessage || {};
@@ -124,6 +451,8 @@ function answer(body) {
     body.additionalModelRequestFields.thinking.display !== "omitted";
   const failure = failureScript(current.content || "");
   if (failure) return failure;
+  const echo = echoScript(body);
+  if (echo) return echo;
   // MOCK-THINK-REFUSE: with TRouteAI's thinking directive in the message, about 9 000
   // characters of thinking and then a REASONING_EXTRACTION refusal with no answer; without the
   // directive a normal answer.
@@ -200,7 +529,8 @@ http
       try {
         body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
       } catch {}
-      // What each request carried: its model and the images on its current message.
+      // What each request carried: its model and the images on its current message, and the
+      // details requestDetails() adds; status, frames and aborted are filled in as it is answered.
       if (req.method === "GET" && req.url === "/__received") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(received));
@@ -208,11 +538,19 @@ http
       }
       if (req.method === "POST" && req.url?.startsWith("/generateAssistantResponse")) {
         const msg = body.conversationState?.currentMessage?.userInputMessage || {};
-        received.push({
+        const rec = {
           modelId: msg.modelId || "",
           images: msg.images || [],
           directive: String(msg.content || "").startsWith("<thinking_mode>"),
           marker: (/MOCK-[A-Z-]+-[a-z0-9]+/.exec(String(msg.content || "")) || [""])[0],
+          ...requestDetails(body, req),
+        };
+        received.push(rec);
+        // The gateway closed the connection before the whole answer was written.
+        res.on("close", () => {
+          if (res.writableEnded) return;
+          rec.aborted = true;
+          rec.abortedAt = Date.now();
         });
         const history = body.conversationState?.history || [];
         const foreign = history.some((h) => {
@@ -220,6 +558,7 @@ http
           return typeof sig === "string" && sig !== SIG;
         });
         if (foreign) {
+          rec.status = 400;
           res.writeHead(400, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -229,8 +568,20 @@ http
           );
           return;
         }
+        // A scripted HTTP error is the same for every account, the "limited" one too.
+        const httpError = httpErrorScript(String(msg.content || ""));
+        if (httpError) {
+          rec.status = httpError.status;
+          res.writeHead(httpError.status, {
+            "content-type": "application/json",
+            ...httpError.headers,
+          });
+          res.end(JSON.stringify(httpError.json));
+          return;
+        }
         // The "limited" test account is at its monthly limit, as Kiro answers it.
         if (String(req.headers.authorization || "").includes("token-limited")) {
+          rec.status = 402;
           res.writeHead(402, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
@@ -240,7 +591,20 @@ http
           );
           return;
         }
-        const frames = answer(body).filter(Boolean);
+        const scripted = claudeCodeScenario(body);
+        if (scripted?.status) {
+          rec.status = scripted.status;
+          res.writeHead(scripted.status, {
+            "content-type": "application/json",
+            ...scripted.headers,
+          });
+          res.end(JSON.stringify(scripted.json));
+          return;
+        }
+        if (scripted?.delayMs) return streamSlowly(res, rec, scripted.frames, scripted.delayMs);
+        const frames = (scripted?.frames || answer(body)).filter(Boolean);
+        rec.status = 200;
+        rec.framesSent = rec.framesTotal = frames.length;
         res.writeHead(200, { "content-type": "application/vnd.amazon.eventstream" });
         for (const f of frames) res.write(f);
         res.end();
