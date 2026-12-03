@@ -148,16 +148,6 @@ type KiroTool = {
   [key: string]: unknown;
 };
 
-/**
- * A tool name as Kiro takes it: names longer than 64 characters become their first 56
- * characters, `_` and 7 hex digits of their SHA-256, the same for the same name every time.
- */
-export function kiroToolName(name: string): string {
-  if (name.length <= MAX_TOOL_NAME_LENGTH) return name;
-  const hash = createHash("sha256").update(name).digest("hex").slice(0, 7);
-  return `${name.slice(0, 56)}_${hash}`;
-}
-
 export interface SanitizeKiroToolsResult<T = unknown> {
   tools: T;
   /** Map of truncated tool name → original name, for response reverse-mapping. */
@@ -190,7 +180,8 @@ export function sanitizeKiroTools<T>(tools: T): SanitizeKiroToolsResult<T> {
     const originalName = spec.name;
     let name = originalName;
     if (typeof name === "string" && name.length > MAX_TOOL_NAME_LENGTH) {
-      name = kiroToolName(name);
+      const hash = createHash("sha256").update(name).digest("hex").slice(0, 7);
+      name = `${name.slice(0, 56)}_${hash}`;
       nameMap.set(name, originalName as string);
     }
 
@@ -214,4 +205,14 @@ export function sanitizeKiroTools<T>(tools: T): SanitizeKiroToolsResult<T> {
   });
 
   return { tools: sanitized as T, nameMap };
+}
+
+/**
+ * A tool name as Kiro takes it, the one sanitizeKiroTools gives the tool list: a name longer than
+ * 64 characters is shortened the same way every time.
+ */
+export function kiroToolName(name: string): string {
+  if (name.length <= MAX_TOOL_NAME_LENGTH) return name;
+  const [tool] = sanitizeKiroTools([{ toolSpecification: { name } }]).tools;
+  return tool.toolSpecification.name;
 }
