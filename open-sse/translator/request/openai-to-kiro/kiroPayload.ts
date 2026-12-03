@@ -1,0 +1,394 @@
+/**
+ * The Kiro request body (`conversationState`, `inferenceConfig`, `additionalModelRequestFields`,
+ * `_clientLimits`) from what a client request asks for. Shared by the OpenAI translator
+ * (openai-to-kiro.ts) and the Claude translator (claude-to-kiro.ts): each reads its own format
+ * into a KiroRequest, and every Kiro rule below exists once.
+ */
+import { v4 as uuidv4, v5 as uuidv5 } from "uuid";
+import { capMaxOutputTokens, capThinkingBudget } from "@/lib/modelCapabilities";
+import { modelRefusesSamplingParams } from "../../../services/claudeCodeConstraints.ts";
+import {
+  kiroEffortForModel,
+  resolveKiroModelAlias,
+  supportsKiroAdaptiveThinking,
+} from "./adaptiveThinking.ts";
+import { KiroTurnBuilder } from "./kiroTurns.ts";
+
+/**
+ * Anthropic's direct-provider `[1m]` context-1m beta suffix. Kiro is AWS
+ * Bedrock-backed and does not honor it, so forwarding a `kr/*` model id that
+ * carries `[1m]` produces a malformed upstream model id at Bedrock.
+ */
+export const KIRO_UNSUPPORTED_CONTEXT_1M_SUFFIX = "[1m]";
+export const KIRO_UNSUPPORTED_CONTEXT_1M_MESSAGE =
+  "[kr/*] '[1m]' suffix is not supported by Kiro upstream. Kiro is AWS " +
+  "Bedrock-backed and does not honor Anthropic's context-1m beta. Use a " +
+  "direct-Anthropic provider for 1M-context routing.";
+
+/**
+ * Kiro is AWS Bedrock-backed, so Anthropic's direct-provider `[1m]` context
+ * beta cannot be forwarded as part of a `kr/*` model id.
+ */
+export function hasUnsupportedKiroContextSuffix(model: unknown): boolean {
+  return (
+    typeof model === "string" && model.toLowerCase().includes(KIRO_UNSUPPORTED_CONTEXT_1M_SUFFIX)
+  );
+}
+
+/** What a client request asks of Kiro, read from the client's own format. */
+export type KiroRequest = {
+  /** Tool definitions (`{function: {name, description, parameters}}` or `{name, ...}`). */
+  tools: unknown[];
+  /**
+   * Tool names used in the history, in order: the schema Kiro needs when no tools came. Read
+   * after the model checks, so a bad model id is reported before a malformed history.
+   */
+  historyToolNames: () => string[];
+  /** Feeds the client's messages to the builder; returns kiroSystemTurnSplit()'s value. */
+  buildTurns: (builder: KiroTurnBuilder) => number;
+  /** The request's max_tokens (32000 when it sent none). */
+  maxTokens: number | undefined;
+  temperature: unknown;
+  topP: unknown;
+  /** Words that stand in for a structured-output field (kiroJsonInstruction), or "". */
+  jsonInstruction: string;
+  /** The reasoning effort the request asks for (kiroEffortLevel), or "". */
+  effort: string;
+  /**
+   * The effort when neither the request nor the model id names one (Anthropic's default for
+   * adaptive thinking), or "". The model id's effort suffix comes first.
+   */
+  defaultEffort?: string;
+  /** The client switched thinking off. */
+  thinkingOff: boolean;
+  /** The client's stop sequences and max_tokens, applied by the executor (`_clientLimits`). */
+  clientStop: string[];
+  clientMaxTokens: number;
+  /** Set by the Claude translator: the executor answers in Anthropic events, not OpenAI chunks. */
+  answerFormat?: string;
+};
+
+/** Kiro's accepted reasoning-effort levels (`output_config.effort`). */
+const KIRO_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+
+/** A requested effort as Kiro's level: OpenAI's `minimal` is `low`; anything else unknown is "". */
+export function kiroEffortLevel(effort: string): string {
+  const level = effort === "minimal" ? "low" : effort;
+  return KIRO_EFFORT_LEVELS.includes(level) ? level : "";
+}
+
+/**
+ * The instruction that stands in for a structured-output request (Kiro has no format field):
+ * one JSON value matching `schema`, or one JSON object.
+ */
+export function kiroJsonInstruction(kind: "json_schema" | "json_object", schema?: unknown): string {
+  if (kind === "json_schema") {
+    let text = "";
+    try {
+      text = JSON.stringify(schema);
+    } catch {
+      return "";
+    }
+    return (
+      "Reply with exactly one JSON value that matches this JSON Schema, and nothing else: no code " +
+      `fence, no text before or after it.\nSchema: ${text}`
+    );
+  }
+  return "Reply with exactly one JSON object and nothing else: no code fence, no text before or after it.";
+}
+
+/**
+ * Soft `<max_thinking_length>` budget for the Kiro prompt directive, per effort
+ * level. Anthropic publishes no effort→token mapping (effort is "a behavioral
+ * signal, not a strict token budget"), so this is a heuristic tuned against the
+ * live CodeWhisperer stream, where a larger budget measurably deepens reasoning
+ * up to the model cap. It is a hint the model may honor, not a hard cap (the hard
+ * enable signal is `<thinking_mode>`); the caller clamps it to the model's cap.
+ */
+function thinkingLengthForEffort(effort: string): number {
+  switch (effort) {
+    case "max":
+      return 120000;
+    case "xhigh":
+      return 64000;
+    case "high":
+      return 32000;
+    case "medium":
+      return 16000;
+    default:
+      return 8000; // low
+  }
+}
+
+const NAMESPACE_KIRO = "34f7193f-561d-4050-bc84-9547d953d6bf";
+
+/**
+ * Build the Kiro payload for `model` from what the request asks (`request`). `credentials`
+ * carries the account's profile and, from chatCore, `_preCompressionBody` (the client's body
+ * before compression, whose first user message seeds the conversation id).
+ */
+export function assembleKiroPayload(model, request: KiroRequest, credentials) {
+  // Reject the Anthropic-only `[1m]` context beta before it reaches Bedrock —
+  // Kiro cannot honor it and a forwarded `kr/*[1m]` id is malformed upstream.
+  if (hasUnsupportedKiroContextSuffix(model)) {
+    throw new Error(KIRO_UNSUPPORTED_CONTEXT_1M_MESSAGE);
+  }
+  // Normalize model name: Claude Code sends dashes (claude-sonnet-4-6),
+  // Kiro API expects dots (claude-sonnet-4.6). Convert trailing version segment.
+  // The minor group is bounded to 1-2 digits so date-suffixed ids (e.g.
+  // claude-opus-4-20250514) are never mistaken for a dash-separated minor
+  // version and corrupted into claude-opus-4.20250514.
+  // The supported `-thinking` selector is a local alias: strip it before the request leaves
+  // TRouteAI so Kiro only receives a real upstream model ID. Non-functional agentic and
+  // auto-kiro aliases are rejected above instead of silently degrading to another model.
+  const {
+    upstream: normalizedModel,
+    thinking: modelRequestsThinking,
+    effort: suffixEffort,
+  } = resolveKiroModelAlias(model);
+  let tools = request.tools;
+  const maxTokens = request.maxTokens ?? 32000;
+  const temperature = request.temperature;
+  const topP = request.topP;
+
+  // Kiro rejects history that references toolUses/toolResults without a tools
+  // schema in userInputMessageContext. When callers omit the tools but the
+  // message history still contains tool calls, synthesize a minimal tool schema
+  // from the tool names present in history so Kiro accepts the request instead
+  // of returning `Improperly formed request`. This preserves tool-call history
+  // and is a no-op when tools were sent.
+  if (tools.length === 0) {
+    const seen = new Set<string>();
+    const synthesized: Array<Record<string, unknown>> = [];
+    for (const name of request.historyToolNames()) {
+      if (typeof name === "string" && name && !seen.has(name)) {
+        seen.add(name);
+        synthesized.push({
+          type: "function",
+          function: {
+            name,
+            description: `Tool: ${name}`,
+            parameters: { type: "object", properties: {}, required: [] },
+          },
+        });
+      }
+    }
+    if (synthesized.length > 0) {
+      tools = synthesized;
+    }
+  }
+
+  const builder = new KiroTurnBuilder(tools, normalizedModel);
+  const systemTurnSplit = request.buildTurns(builder);
+  const { history, currentMessage } = builder.finish(systemTurnSplit);
+
+  const profileArn = credentials?.providerSpecificData?.profileArn || "";
+
+  let finalContent = currentMessage?.userInputMessage?.content || "";
+  // Kiro has no structured-output field: a JSON answer is asked for in words (measured
+  // 2026-11-10: Sonnet 5, Haiku 5.5, Opus 5.5 answered valid schema JSON 6 of 6 times).
+  if (request.jsonInstruction) {
+    finalContent = `${finalContent}\n\n${request.jsonInstruction}`.trim();
+  }
+  const timestamp = new Date().toISOString();
+  finalContent = `[Context: Current time is ${timestamp}]\n\n${finalContent}`;
+
+  const payload: {
+    conversationState: {
+      chatTriggerType: string;
+      conversationId: string;
+      currentMessage: {
+        userInputMessage: {
+          content: string;
+          modelId: string;
+          origin: string;
+          images?: Array<{ format: string; source: { bytes: string } }>;
+          userInputMessageContext?: Record<string, unknown>;
+        };
+      };
+      history: unknown[];
+    };
+    profileArn?: string;
+    inferenceConfig?: {
+      maxTokens?: number;
+      temperature?: number;
+      topP?: number;
+    };
+    additionalModelRequestFields?: {
+      thinking?: { type: string; display?: string };
+      output_config?: { effort: string };
+      max_tokens?: number;
+    };
+  } = {
+    conversationState: {
+      chatTriggerType: "MANUAL",
+      conversationId: uuidv4(), // We must override this with deterministic ID
+      currentMessage: {
+        userInputMessage: {
+          content: finalContent,
+          modelId: normalizedModel,
+          origin: "AI_EDITOR",
+          ...(currentMessage?.userInputMessage?.images?.length && {
+            images: currentMessage.userInputMessage.images,
+          }),
+          ...(currentMessage?.userInputMessage?.userInputMessageContext && {
+            userInputMessageContext: currentMessage.userInputMessage.userInputMessageContext,
+          }),
+        },
+      },
+      history: history,
+    },
+  };
+
+  // Deterministic session caching for Kiro.
+  // Skip synthetic placeholder turns ("(empty)" injected for assistant-first
+  // conversations or alternating-role gaps) — otherwise unrelated assistant-
+  // first chats would all hash to the same uuidv5(empty) and reuse the same
+  // upstream Kiro/AWS conversation context, leaking prior state across
+  // sessions. See KiroTurnBuilder.finish() for the `__synthetic` marker.
+  //
+  // Priority 1: Extract first user message from pre-compression body (passed by chatCore before
+  // compressContext runs). This keeps conversationId stable even when compression alters content.
+  // Priority 2: Deterministic hash from first user message in translated history (fallback).
+  const preCompressionBody = credentials?._preCompressionBody as
+    Record<string, unknown> | null | undefined;
+  const preCompressionMessages = Array.isArray(preCompressionBody?.messages)
+    ? preCompressionBody.messages
+    : null;
+  const preCompressionFirstUser = preCompressionMessages?.find(
+    (m: Record<string, unknown>) => m.role === "user"
+  );
+  const seedFromPreCompression = preCompressionFirstUser
+    ? typeof preCompressionFirstUser.content === "string"
+      ? preCompressionFirstUser.content
+      : Array.isArray(preCompressionFirstUser.content)
+        ? (preCompressionFirstUser.content as Array<{ type: string; text?: string }>)
+            .filter((b) => b.type === "text")
+            .map((b) => b.text || "")
+            .join(" ")
+        : ""
+    : "";
+  const firstRealUserTurn = history.find((h) => h?.userInputMessage?.content && !h.__synthetic);
+  // Without a history the question itself (not finalContent, which starts with the changing
+  // time line) seeds the id, so call 1 and call 2 of a session get the same one.
+  const firstContent =
+    seedFromPreCompression ||
+    firstRealUserTurn?.userInputMessage?.content ||
+    currentMessage?.userInputMessage?.content ||
+    finalContent;
+
+  // Use uuidv5 with the hash of the system prompt / first message to maintain AWS Builder ID context cache
+  payload.conversationState.conversationId = uuidv5(
+    (firstContent || "").substring(0, 4000),
+    NAMESPACE_KIRO
+  );
+
+  if (profileArn) {
+    payload.profileArn = profileArn;
+  }
+
+  // The Claude models that refuse sampling fields (Claude 5.x, Opus 4.7 and later, Fable,
+  // Mythos: the same set the Claude provider strips them for) never get them, with or without
+  // an effort. Models that take them (GPT-5.6, the 4.5 models) keep the client's values.
+  const samplingAllowed = !modelRefusesSamplingParams(normalizedModel);
+  const sendTemperature = samplingAllowed && temperature !== undefined;
+  const sendTopP = samplingAllowed && topP !== undefined;
+  if (maxTokens || sendTemperature || sendTopP) {
+    payload.inferenceConfig = {};
+    if (maxTokens) payload.inferenceConfig.maxTokens = maxTokens;
+    if (sendTemperature) payload.inferenceConfig.temperature = temperature as number;
+    if (sendTopP) payload.inferenceConfig.topP = topP as number;
+  }
+
+  // Thinking mode for Claude models on Kiro (ported from javargasm/pi-kiro).
+  // Two coordinated signals steer reasoning on the CodeWhisperer surface:
+  //   1. a `<thinking_mode>enabled</thinking_mode><max_thinking_length>N</...>`
+  //      directive prepended to the user message — makes Claude emit reasoning
+  //      INLINE, split back into reasoning by the executor (kiroThinking.ts);
+  //   2. top-level `additionalModelRequestFields` (output_config.effort +
+  //      thinking:{type:"adaptive"} + a clamped max_tokens), forwarded to AWS by
+  //      the Kiro executor's transformRequest allowlist — the graded effort lever,
+  //      gated on Kiro's adaptive-thinking allowlist, not supportsReasoning().
+  const requestedEffort =
+    request.effort ||
+    suffixEffort ||
+    request.defaultEffort ||
+    (modelRequestsThinking ? "high" : "");
+  const kiroEffort = kiroEffortForModel(normalizedModel, requestedEffort);
+  if (kiroEffort) {
+    // `<thinking_mode>` / `<max_thinking_length>` are Kiro/CodeWhisperer prompt
+    // conventions (NOT Anthropic API params); the length is a soft hint (the hard
+    // enable signal is `<thinking_mode>`), clamped to the model's thinking cap.
+    const thinkingLength = capThinkingBudget(normalizedModel, thinkingLengthForEffort(kiroEffort));
+    const directive =
+      `<thinking_mode>enabled</thinking_mode>` +
+      `<max_thinking_length>${thinkingLength}</max_thinking_length>`;
+    payload.conversationState.currentMessage.userInputMessage.content = `${directive}\n\n${payload.conversationState.currentMessage.userInputMessage.content}`;
+
+    const fields: {
+      output_config: { effort: string };
+      thinking: { type: string; display: string };
+      max_tokens?: number;
+    } = {
+      output_config: { effort: kiroEffort },
+      thinking: { type: "adaptive", display: "summarized" },
+    };
+    // Forward max_tokens only when the client set one, clamped to the model's
+    // output window (floor 1024) — matches pi-kiro and avoids an over-budget reject.
+    if (maxTokens > 0) {
+      const capped = capMaxOutputTokens(normalizedModel, maxTokens) ?? maxTokens;
+      fields.max_tokens = Math.max(Math.floor(capped), 1024);
+    }
+    payload.additionalModelRequestFields = fields;
+
+    // Adaptive-only Claude models (Opus 4.7/4.8, Sonnet 5, Fable 5) reject a
+    // non-default temperature / top_p with a 400 while thinking is active, so
+    // strip both. Drop inferenceConfig entirely if nothing else remains.
+    if (payload.inferenceConfig) {
+      delete payload.inferenceConfig.temperature;
+      delete payload.inferenceConfig.topP;
+      if (Object.keys(payload.inferenceConfig).length === 0) {
+        delete payload.inferenceConfig;
+      }
+    }
+  }
+
+  // Kiro ignores `inferenceConfig.maxTokens` and has no stop sequences (measured 2026-11-10:
+  // max 1 still answers in full). The executor applies both to the answer itself; this field
+  // never leaves TRouteAI (the executor's transformRequest only forwards Kiro's own fields).
+  const clientStop = request.clientStop;
+  const clientMaxTokens = request.clientMaxTokens;
+  if (clientStop.length > 0 || clientMaxTokens > 0) {
+    (payload as Record<string, unknown>)._clientLimits = {
+      ...(clientStop.length > 0 ? { stop: clientStop } : {}),
+      ...(clientMaxTokens > 0 ? { maxTokens: Math.floor(clientMaxTokens) } : {}),
+    };
+  }
+
+  // Thinking switched off by the client (`reasoning_effort: "none"`, Anthropic
+  // `thinking: {type: "disabled"}`). Kiro's schema only knows "adaptive" (a "disabled" value
+  // gets 400), and without any field Opus 5.5 thinks by itself: measured 2026-11-10 on a
+  // 140 KB prompt, 8.5-10.5 s with a reasoning block against 4.9 s with the lowest effort and
+  // hidden thinking. So that is what "off" becomes; every model of the table accepts it.
+  if (!kiroEffort && !requestedEffort && request.thinkingOff) {
+    if (supportsKiroAdaptiveThinking(normalizedModel)) {
+      payload.additionalModelRequestFields = {
+        output_config: { effort: "low" },
+        thinking: { type: "adaptive", display: "omitted" },
+      };
+      if (payload.inferenceConfig) {
+        delete payload.inferenceConfig.temperature;
+        delete payload.inferenceConfig.topP;
+        if (Object.keys(payload.inferenceConfig).length === 0) delete payload.inferenceConfig;
+      }
+    }
+  }
+
+  // The format the executor answers in: an Anthropic event stream for the Claude translator's
+  // requests. Like `_clientLimits`, it never leaves TRouteAI.
+  if (request.answerFormat) {
+    (payload as Record<string, unknown>)._answerFormat = request.answerFormat;
+  }
+
+  return payload;
+}
