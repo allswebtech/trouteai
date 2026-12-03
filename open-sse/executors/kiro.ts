@@ -19,202 +19,88 @@ import {
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_HEADER,
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_VALUE,
 } from "../services/kiroExternalIdp.ts";
+import { splitInlineThinking, type KiroThinkingState } from "./kiroThinking.ts";
+import { ByteQueue, parseEventFrame } from "./kiro/eventstream.ts";
 import {
-  splitInlineThinking,
-  flushPendingThinking,
-  type KiroThinkingState,
-} from "./kiroThinking.ts";
-import { ByteQueue, TEXT_ENCODER, parseEventFrame } from "./kiro/eventstream.ts";
+  KIRO_CAPACITY_REASON,
+  KIRO_CONTENT_EVENTS,
+  KIRO_DEFAULT_CONTEXT_WINDOW,
+  KIRO_INCOMPLETE_ANSWER,
+  kiroAnswerStream,
+  kiroRefusalStopDetails,
+  kiroStreamErrorOf,
+  readKiroClientLimits,
+  readKiroStopMetadata,
+  type KiroClientLimits,
+  type KiroStreamError,
+} from "./kiro/answer.ts";
+import { createOpenAIAnswerWriter } from "./kiro/openaiAnswer.ts";
 import {
   findKiroProfileArn,
   kiroRuntimeHost,
   resolveKiroRuntimeRegion,
 } from "../services/kiroRegion.ts";
-import { estimateOutputTokens } from "../utils/usageTracking.ts";
-import { claudeCharsPerToken } from "../config/claudeTokens.ts";
+import { FORMATS } from "../translator/formats.ts";
+import {
+  createClaudeAnswerWriter,
+  kiroClaudeRefusalAnswer,
+} from "../translator/response/kiro-to-claude.ts";
+import { estimateRequestInputTokens } from "../config/claudeTokens.ts";
+import { isContextOverflowText, promptTooLongMessage } from "../utils/contextOverflowError.ts";
 import { getModelContextLimit } from "../../src/lib/modelCapabilities.ts";
+
+export {
+  kiroFinishReason,
+  kiroRefusalStopDetails,
+  kiroStreamErrorOf,
+  readKiroStopMetadata,
+  type KiroClientLimits,
+  type KiroStreamError,
+} from "./kiro/answer.ts";
 
 type JsonRecord = Record<string, unknown>;
 
-type UsageSummary = {
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-  cache_read_input_tokens?: number;
-  cache_creation_input_tokens?: number;
-};
-
-type KiroStreamState = {
-  endDetected: boolean;
-  finishEmitted: boolean;
-  startEmitted: boolean;
-  stopSeen: boolean;
-  hasToolCalls: boolean;
-  toolCallIndex: number;
-  seenToolIds: Map<string, number>;
-  toolArgsEmitted: Map<string, string>;
-  toolArgsBuffered: Map<string, { toolIndex: number; canonical: string }>;
-  totalContentLength?: number;
-  contextUsagePercentage?: number;
-  // The model's context window: contextUsagePercentage is a share of it.
-  contextWindowTokens?: number;
-  hasContextUsage?: boolean;
-  hasMeteringEvent?: boolean;
-  usage?: UsageSummary;
-  // Counts from `metadataEvent.usage`. What the real service puts there has not been seen yet,
-  // so they stay apart and are used only when neither metricsEvent nor the context-usage
-  // estimate gave a prompt count (kiroUsageFromMetadata).
-  metadataUsage?: {
-    inputTokens: number;
-    outputTokens: number;
-    cacheReadTokens: number;
-    cacheCreationTokens: number;
-  };
-  hasReasoningContent?: boolean;
-  reasoningChunkCount?: number;
-  // Kiro's own stop reason from `metadataEvent` (END_TURN, MAX_TOKENS, CONTENT_FILTERED, ...).
-  stopReason?: string;
-  // Anthropic `stop_details` of a refusal (category, explanation), sent with the finish chunk.
-  refusalDetails?: JsonRecord;
-  // Frame types seen and an EventStream exception, for the "ended without a stop reason" log.
-  frameCounts?: Record<string, number>;
-  exception?: string;
-  // The client's stop sequence that ended the answer (applied here: Kiro has none).
-  stopSequence?: string;
-  // Inline-thinking splitter state (populated only when thinkingExpected=true).
-  thinking?: KiroThinkingState;
-};
-
 /**
- * Flush buffered tool arguments at finish boundaries.
- *
- * Kiro/CodeWhisperer streams toolUseEvent.input as PARTIAL OBJECTS that grow over time
- * (e.g. {command:"cat /home"} then {command:"cat /home/user"}). Re-stringifying each one
- * and emitting it as an OpenAI argument delta produces overlapping prefixes that
- * concatenate into unparseable garbage downstream ("Unterminated string").
- *
- * Fix: defer object-form payloads into state.toolArgsBuffered keyed by toolCallId, keep
- * only the latest canonical, and emit ONCE here as the complete arguments string (the
- * final object is the source of truth — intermediate states are noise). String-form
- * payloads are already concatenable deltas and are emitted incrementally.
+ * The format the answer is written in: Anthropic events for a Claude client's request that the
+ * Claude translator built (`_answerFormat`, never sent to Kiro), OpenAI chunks for every other
+ * request (and for a caller that names no client format).
  */
-export function flushBufferedToolArgs(
-  state: Pick<KiroStreamState, "toolArgsBuffered" | "toolArgsEmitted" | "totalContentLength">,
-  controller: { enqueue: (chunk: Uint8Array) => void },
-  ctx: { responseId: string; created: number; model: string }
-): void {
-  if (!state.toolArgsBuffered || state.toolArgsBuffered.size === 0) return;
-  const { responseId, created, model } = ctx;
-  for (const [toolCallId, info] of state.toolArgsBuffered) {
-    const alreadyEmitted = state.toolArgsEmitted.get(toolCallId) || "";
-    if (info.canonical && info.canonical !== alreadyEmitted) {
-      const argsChunk: JsonRecord = {
-        id: responseId,
-        object: "chat.completion.chunk",
-        created,
-        model,
-        choices: [
-          {
-            index: 0,
-            delta: {
-              tool_calls: [
-                {
-                  index: info.toolIndex,
-                  function: { arguments: info.canonical },
-                },
-              ],
-            },
-            finish_reason: null,
-          },
-        ],
-      };
-      controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(argsChunk)}\n\n`));
-      state.toolArgsEmitted.set(toolCallId, info.canonical);
-      // Count the final tool arguments once for the output-token estimate.
-      state.totalContentLength = (state.totalContentLength || 0) + info.canonical.length;
-    }
-  }
-  state.toolArgsBuffered.clear();
+function kiroAnswerFormat(body: unknown, clientResponseFormat: unknown): string {
+  return (body as JsonRecord | null | undefined)?._answerFormat === FORMATS.CLAUDE &&
+    clientResponseFormat === FORMATS.CLAUDE
+    ? FORMATS.CLAUDE
+    : FORMATS.OPENAI;
 }
 
 /**
- * Give tool calls that received no input a parseable `"{}"` at the end of the answer. Kiro sends
- * no input for a tool without parameters (or one whose optional parameters were all left out),
- * so the client would reassemble `""`, which strict OpenAI clients reject; OpenAI itself sends
- * `"{}"`. Only at the end: earlier, a late argument fragment could still follow.
+ * Kiro's "the input is too long" (HTTP 400 `Input is too long.` /
+ * CONTENT_LENGTH_EXCEEDS_THRESHOLD, or the same words in an exception before any content) as
+ * Anthropic's own sentence with the token numbers, for a Claude client: Claude Code compacts the
+ * conversation by itself when it reads "prompt is too long: N tokens > M maximum". Kiro names no
+ * numbers; N is the request's estimate (as message_start reports it), at least one more than the
+ * model's window M, since Kiro said it does not fit. Any other response is returned as it is.
  */
-export function flushEmptyToolCallArgs(
-  state: Pick<KiroStreamState, "seenToolIds" | "toolArgsEmitted">,
-  controller: { enqueue: (chunk: Uint8Array) => void },
-  ctx: { responseId: string; created: number; model: string }
-): void {
-  if (!state.seenToolIds || state.seenToolIds.size === 0) return;
-  for (const [toolCallId, toolIndex] of state.seenToolIds) {
-    const emitted = state.toolArgsEmitted.get(toolCallId) || "";
-    if (emitted.trim() !== "") continue;
-    const argsChunk: JsonRecord = {
-      id: ctx.responseId,
-      object: "chat.completion.chunk",
-      created: ctx.created,
-      model: ctx.model,
-      choices: [
-        {
-          index: 0,
-          delta: { tool_calls: [{ index: toolIndex, function: { arguments: "{}" } }] },
-          finish_reason: null,
-        },
-      ],
-    };
-    controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(argsChunk)}\n\n`));
-    state.toolArgsEmitted.set(toolCallId, emitted + "{}");
+async function kiroContextOverflowForClaude(
+  response: Response,
+  body: unknown,
+  model: string
+): Promise<Response> {
+  if (response.ok || (response.status !== 400 && response.status !== 413)) return response;
+  const text = await response
+    .clone()
+    .text()
+    .catch(() => "");
+  if (!isContextOverflowText(text) || /prompt is too long: \d+ tokens > \d+ maximum/.test(text)) {
+    return response;
   }
-}
-
-function buildKiroFinishChunk(
-  state: KiroStreamState,
-  responseId: string,
-  created: number,
-  model: string,
-  includeUsage: boolean
-): JsonRecord {
-  const finishChunk: JsonRecord = {
-    id: responseId,
-    object: "chat.completion.chunk",
-    created,
-    model,
-    choices: [
-      {
-        index: 0,
-        delta: {},
-        finish_reason: state.hasToolCalls ? "tool_calls" : kiroFinishReason(state.stopReason),
-        // Read by the OpenAI -> Claude step (stop_reason "stop_sequence"); ignored elsewhere.
-        ...(state.stopSequence !== undefined && !state.hasToolCalls
-          ? { stop_sequence: state.stopSequence }
-          : {}),
-        // Read by the OpenAI -> Claude step (Anthropic's `stop_details` of a refusal).
-        ...(state.refusalDetails &&
-        !state.hasToolCalls &&
-        kiroFinishReason(state.stopReason) === "content_filter"
-          ? { stop_details: state.refusalDetails }
-          : {}),
-      },
-    ],
-  };
-
-  if (includeUsage && state.usage) {
-    finishChunk.usage = state.usage;
-  }
-
-  return finishChunk;
-}
-
-/** An error inside a Kiro answer, as the client should see it (OpenAI-shaped `error`). */
-export type KiroStreamError = { status: number; type: string; code: string; message: string };
-
-const KIRO_CAPACITY_REASON = "INSUFFICIENT_MODEL_CAPACITY";
-
-function isKiroCapacityReason(reason: unknown): boolean {
-  return typeof reason === "string" && reason.toUpperCase() === KIRO_CAPACITY_REASON;
+  await response.body?.cancel().catch(() => {});
+  const limit = getModelContextLimit("kiro", model) || KIRO_DEFAULT_CONTEXT_WINDOW;
+  const estimate = estimateRequestInputTokens(body, model, "kiro");
+  const message = promptTooLongMessage(Math.max(estimate, limit + 1), limit);
+  return new Response(
+    JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }),
+    { status: 400, headers: { "Content-Type": "application/json" } }
+  );
 }
 
 /**
@@ -244,72 +130,6 @@ export async function kiroCapacityErrorAsOverload(response: Response): Promise<R
   });
 }
 
-/**
- * A Kiro EventStream exception (`:message-type` exception / error) as the error the client gets,
- * by the AWS exception type (CodeWhisperer streaming: ThrottlingException, ValidationException,
- * AccessDeniedException, InternalServerException, ...).
- */
-export function kiroStreamErrorOf(
-  exceptionType: string,
-  message: string,
-  reason: unknown = ""
-): KiroStreamError {
-  const t = exceptionType.toLowerCase();
-  const text = (message || "").trim() || `Kiro stopped the answer (${exceptionType || "error"})`;
-  // The model has no room right now (Kiro sends it as a ThrottlingException): an overload of the
-  // model, not a limit of the account, so it must not cool the account down.
-  if (isKiroCapacityReason(reason)) {
-    return { status: 529, type: "overloaded_error", code: KIRO_CAPACITY_REASON, message: text };
-  }
-  if (t.includes("throttl") || t.includes("quota")) {
-    return { status: 429, type: "rate_limit_error", code: exceptionType, message: text };
-  }
-  if (t.includes("validation")) {
-    return { status: 400, type: "invalid_request_error", code: exceptionType, message: text };
-  }
-  if (t.includes("accessdenied")) {
-    return { status: 403, type: "permission_error", code: exceptionType, message: text };
-  }
-  return {
-    status: 500,
-    type: "api_error",
-    code: exceptionType || "kiro_stream_error",
-    message: text,
-  };
-}
-
-/** Every complete Kiro answer ends with these (all 16 models, text and tool calls, 2026-11-10). */
-function kiroAnswerClosed(state: KiroStreamState): boolean {
-  return !!(state.stopReason || state.hasContextUsage || state.hasMeteringEvent || state.stopSeen);
-}
-
-/** A Kiro answer that stopped before its end: Claude Code and other clients retry an error. */
-const KIRO_INCOMPLETE_ANSWER: KiroStreamError = {
-  status: 502,
-  type: "api_error",
-  code: "kiro_stream_incomplete",
-  message: "Kiro ended the answer before it was complete. Please retry.",
-};
-
-function kiroErrorChunk(error: KiroStreamError): Uint8Array {
-  return TEXT_ENCODER.encode(`data: ${JSON.stringify({ error })}\n\n`);
-}
-const KIRO_DEFAULT_CONTEXT_WINDOW = 200000;
-
-/** The client's `stop` / `max_tokens`, stashed by the request builder as `_clientLimits`. */
-export type KiroClientLimits = { stop?: string[]; maxTokens?: number };
-
-function readKiroClientLimits(body: unknown): KiroClientLimits | null {
-  const raw = (body as JsonRecord | null | undefined)?._clientLimits as JsonRecord | undefined;
-  if (!raw || typeof raw !== "object") return null;
-  const stop = Array.isArray(raw.stop)
-    ? raw.stop.filter((x): x is string => typeof x === "string" && x.length > 0)
-    : [];
-  const maxTokens = typeof raw.maxTokens === "number" && raw.maxTokens > 0 ? raw.maxTokens : 0;
-  if (!stop.length && !maxTokens) return null;
-  return { ...(stop.length ? { stop } : {}), ...(maxTokens ? { maxTokens } : {}) };
-}
-
 function kiroHistoryEntries(body: unknown): JsonRecord[] {
   const state = (body as JsonRecord | null | undefined)?.conversationState as
     JsonRecord | undefined;
@@ -328,65 +148,6 @@ export function stripKiroHistoryReasoning(body: unknown): void {
   for (const h of kiroHistoryEntries(body)) {
     const msg = h?.assistantResponseMessage as JsonRecord | undefined;
     if (msg && "reasoningContent" in msg) delete msg.reasoningContent;
-  }
-}
-
-/**
- * Kiro ends every answer with a `metadataEvent` carrying its stop reason. A model refusal is
- * `{"stopReason":"CONTENT_FILTERED","stopDetails":{"refusal":{"category":"CYBER"|
- * "REASONING_EXTRACTION"|...,"explanation":"The selected model cannot continue this
- * conversation. Please select a different model, ..."}}}` with no content frames at all
- * (seen live 2026-11-10 on Claude Opus 5.5 / Sonnet 5.5 / Opus 5).
- */
-export function readKiroStopMetadata(payload: unknown): {
-  stopReason: string;
-  refused: boolean;
-  category: string;
-  explanation: string;
-} | null {
-  if (!payload || typeof payload !== "object") return null;
-  const p = payload as JsonRecord;
-  const stopReason = typeof p.stopReason === "string" ? p.stopReason.toUpperCase() : "";
-  const details = p.stopDetails as JsonRecord | undefined;
-  const refusal =
-    details && typeof details === "object"
-      ? (details.refusal as JsonRecord | undefined)
-      : undefined;
-  if (!stopReason && !refusal) return null;
-  const category = refusal && typeof refusal.category === "string" ? refusal.category : "";
-  const explanation = refusal && typeof refusal.explanation === "string" ? refusal.explanation : "";
-  return {
-    stopReason: stopReason || "CONTENT_FILTERED",
-    refused: !!refusal || stopReason === "CONTENT_FILTERED",
-    category,
-    explanation,
-  };
-}
-
-/**
- * Anthropic's `stop_details` for a refusal: `{type: "refusal", category, explanation}` with the
- * category in lower case ("cyber", "reasoning_extraction", ...) or null when there is none.
- */
-export function kiroRefusalStopDetails(category: string, explanation: string): JsonRecord {
-  return {
-    type: "refusal",
-    category: category ? category.toLowerCase() : null,
-    explanation: explanation || null,
-  };
-}
-
-/** Kiro stop reason → OpenAI finish_reason ("content_filter" becomes Claude's "refusal"). */
-export function kiroFinishReason(stopReason: string | undefined): string {
-  switch (stopReason) {
-    case "CONTENT_FILTERED":
-    case "GUARDRAIL_INTERVENED":
-      return "content_filter";
-    case "MAX_TOKENS":
-    case "MAX_OUTPUT_TOKENS":
-    case "LENGTH":
-      return "length";
-    default:
-      return "stop";
   }
 }
 
@@ -437,29 +198,44 @@ function kiroFailureBeforeContent(
   });
 }
 
-/** The SSE answer for a refusal with no output: an empty turn that stops with "content_filter". */
-function kiroRefusalSseResponse(model: string, category = "", explanation = ""): Response {
-  const base = {
-    id: `chatcmpl-${Date.now()}`,
-    object: "chat.completion.chunk",
-    created: Math.floor(Date.now() / 1000),
-    model,
-  };
-  const frames = [
-    { ...base, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] },
-    {
-      ...base,
-      choices: [
-        {
-          index: 0,
-          delta: {},
-          finish_reason: "content_filter",
-          stop_details: kiroRefusalStopDetails(category, explanation),
-        },
-      ],
-    },
-  ];
-  const text = frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("") + "data: [DONE]\n\n";
+/**
+ * The SSE answer for a refusal with no output: an empty turn that stops with "content_filter"
+ * (OpenAI chunks), or with `stop_reason: "refusal"` (Anthropic events for `answerFormat`
+ * claude).
+ */
+function kiroRefusalSseResponse(
+  model: string,
+  category = "",
+  explanation = "",
+  answerFormat: string = FORMATS.OPENAI
+): Response {
+  const stopDetails = kiroRefusalStopDetails(category, explanation);
+  let text: string;
+  if (answerFormat === FORMATS.CLAUDE) {
+    text = kiroClaudeRefusalAnswer(model, stopDetails);
+  } else {
+    const base = {
+      id: `chatcmpl-${Date.now()}`,
+      object: "chat.completion.chunk",
+      created: Math.floor(Date.now() / 1000),
+      model,
+    };
+    const frames = [
+      { ...base, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] },
+      {
+        ...base,
+        choices: [
+          {
+            index: 0,
+            delta: {},
+            finish_reason: "content_filter",
+            stop_details: stopDetails,
+          },
+        ],
+      },
+    ];
+    text = frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("") + "data: [DONE]\n\n";
+  }
   return new Response(text, {
     status: 200,
     headers: {
@@ -571,12 +347,6 @@ function forgetKiroHelperRefusal(key: string): void {
   kiroHelperRefusals.delete(key);
 }
 
-const KIRO_CONTENT_EVENTS = new Set([
-  "assistantResponseEvent",
-  "reasoningContentEvent",
-  "toolUseEvent",
-  "codeEvent",
-]);
 const KIRO_PEEK_LIMIT_BYTES = 256 * 1024;
 // Thinking is held back until it is clear an answer follows (a refusal can come after it). A
 // thinking block of 60 000 characters in Kiro's small frames fits; a longer one streams on.
@@ -751,81 +521,6 @@ export async function peekKiroRefusal(
   };
 }
 
-function ensureKiroUsage(state: KiroStreamState, model = "") {
-  const metricsOutput = state.usage?.completion_tokens || 0;
-  fillKiroUsage(state, model);
-  if (state.usage && state.usage.prompt_tokens > 0) return;
-  const fromMetadata = kiroUsageFromMetadata(state, metricsOutput);
-  if (fromMetadata) state.usage = fromMetadata;
-}
-
-/**
- * The usage from `metadataEvent.usage`, for an answer where neither a metricsEvent nor the
- * context-usage estimate gave a prompt count (before, that answer reported zero or nothing). Its
- * cache counts are attached only here, so numbers of two sources are never mixed in one usage. An
- * output count from a metricsEvent stays; else the frame's own, else the estimate from the length.
- */
-function kiroUsageFromMetadata(state: KiroStreamState, metricsOutput: number): UsageSummary | null {
-  const meta = state.metadataUsage;
-  if (!meta || meta.inputTokens <= 0) return null;
-  const completion =
-    metricsOutput > 0
-      ? metricsOutput
-      : meta.outputTokens > 0
-        ? meta.outputTokens
-        : state.usage?.completion_tokens || 0;
-  return {
-    prompt_tokens: meta.inputTokens,
-    completion_tokens: completion,
-    total_tokens: meta.inputTokens + completion,
-    ...(meta.cacheReadTokens > 0 && { cache_read_input_tokens: meta.cacheReadTokens }),
-    ...(meta.cacheCreationTokens > 0 && {
-      cache_creation_input_tokens: meta.cacheCreationTokens,
-    }),
-  };
-}
-
-function fillKiroUsage(state: KiroStreamState, model: string) {
-  // Output estimate covers text, reasoning, code and tool calls (names + final args). Claude's
-  // tokenizer makes about 2.5 characters a token (5.x), not 3.5 (config/claudeTokens.ts).
-  const charsPerToken = claudeCharsPerToken(model);
-  const contentLength = state.totalContentLength || 0;
-  const estimatedOutputTokens =
-    charsPerToken && contentLength > 0
-      ? Math.max(1, Math.ceil(contentLength / charsPerToken))
-      : estimateOutputTokens(contentLength);
-
-  if (state.usage) {
-    // Keep real metricsEvent counts; only backfill a missing output count.
-    if (!state.usage.completion_tokens && estimatedOutputTokens > 0) {
-      state.usage.completion_tokens = estimatedOutputTokens;
-      state.usage.total_tokens = (state.usage.prompt_tokens || 0) + estimatedOutputTokens;
-    }
-    return;
-  }
-
-  // Kiro reports how full the model's window is, not a token count. Use the model's own
-  // window (1M for Claude Opus/Sonnet 5.x): a fixed 200k reported a fifth of the real input,
-  // so agents such as Claude Code never compacted in time. The share already includes this
-  // answer, hidden thinking too (measured 2026-11-10: +1500 for a 3,460-character answer; a
-  // 4000-token thinking budget filled exactly), so the input is that total minus the output.
-  const windowTokens = state.contextWindowTokens || KIRO_DEFAULT_CONTEXT_WINDOW;
-  const contextTokens =
-    state.contextUsagePercentage && state.contextUsagePercentage > 0
-      ? Math.floor((state.contextUsagePercentage * windowTokens) / 100)
-      : 0;
-  const estimatedInputTokens =
-    contextTokens > 0 ? Math.max(0, contextTokens - estimatedOutputTokens) : 0;
-
-  if (estimatedInputTokens <= 0 && estimatedOutputTokens <= 0) return;
-
-  state.usage = {
-    prompt_tokens: estimatedInputTokens,
-    completion_tokens: estimatedOutputTokens,
-    total_tokens: contextTokens > 0 ? contextTokens : estimatedOutputTokens,
-  };
-}
-
 /**
  * Resolve the RUNTIME AWS region for a Kiro/CodeWhisperer connection.
  *
@@ -971,6 +666,7 @@ export class KiroExecutor extends BaseExecutor {
     signal,
     log,
     upstreamExtraHeaders,
+    clientResponseFormat,
   }: ExecuteInput) {
     const profileArn = await this.resolveRequestProfileArn(credentials);
     // Route to the region-specific CodeWhisperer/Amazon Q endpoint. Enterprise IAM Identity
@@ -985,6 +681,14 @@ export class KiroExecutor extends BaseExecutor {
     const transformedBody = (await this.transformRequest(model, body, stream, credentials)) as
       Record<string, unknown> | undefined;
     if (profileArn && transformedBody?.conversationState) transformedBody.profileArn = profileArn;
+    // Anthropic events for a request the Claude translator built, OpenAI chunks otherwise.
+    const answerFormat = kiroAnswerFormat(body, clientResponseFormat);
+    // A failure before any content goes back as an HTTP error (retry, other account, next combo
+    // step); a Claude client reads a too-long input in Anthropic's own words.
+    const failure = (failed: Response) =>
+      answerFormat === FORMATS.CLAUDE
+        ? kiroContextOverflowForClaude(failed, transformedBody, model)
+        : Promise.resolve(failed);
 
     // A helper prompt (no tools, no history) that this model refused a moment ago for asking
     // it to write out its reasoning will be refused again: go to the fallback model directly
@@ -1011,7 +715,7 @@ export class KiroExecutor extends BaseExecutor {
         const failedDirect = kiroFailureBeforeContent(peekedDirect, knownRefusalFallback, log);
         if (failedDirect) {
           await peekedDirect.response.body?.cancel().catch(() => {});
-          return { response: failedDirect, url, headers, transformedBody };
+          return { response: await failure(failedDirect), url, headers, transformedBody };
         }
         // The answer comes from the fallback model, and says so (as the real API's `model`).
         const directResponse = this.transformEventStreamToSSE(
@@ -1020,6 +724,7 @@ export class KiroExecutor extends BaseExecutor {
           {
             thinkingExpected: kiroThinkingDirectiveSent(tbDirect),
             limits: readKiroClientLimits(body),
+            answerFormat,
           }
         );
         directResponse.headers.set("x-trouteai-answering-model", knownRefusalFallback);
@@ -1060,7 +765,7 @@ export class KiroExecutor extends BaseExecutor {
     }
 
     if (!response.ok) {
-      response = await kiroCapacityErrorAsOverload(response);
+      response = await failure(await kiroCapacityErrorAsOverload(response));
       return { response, url, headers, transformedBody };
     }
 
@@ -1080,7 +785,7 @@ export class KiroExecutor extends BaseExecutor {
     const failedBeforeContent = kiroFailureBeforeContent(peeked, sentModelId, log);
     if (failedBeforeContent) {
       await response.body?.cancel().catch(() => {});
-      return { response: failedBeforeContent, url, headers, transformedBody };
+      return { response: await failure(failedBeforeContent), url, headers, transformedBody };
     }
     // A refusal that came after the model's thinking. Only one kind is the gateway's own doing:
     // REASONING_EXTRACTION of a request that carried TRouteAI's thinking directive (which asks
@@ -1116,7 +821,12 @@ export class KiroExecutor extends BaseExecutor {
         log?.warn?.("KIRO", `${sentModelId} could not be asked once more (${again.status})`);
         if (!fallbackModelId) {
           return {
-            response: kiroRefusalSseResponse(model, peeked.category, peeked.explanation),
+            response: kiroRefusalSseResponse(
+              model,
+              peeked.category,
+              peeked.explanation,
+              answerFormat
+            ),
             url,
             headers,
             transformedBody,
@@ -1128,7 +838,7 @@ export class KiroExecutor extends BaseExecutor {
         const failedAgain = kiroFailureBeforeContent(peeked, sentModelId, log);
         if (failedAgain) {
           await response.body?.cancel().catch(() => {});
-          return { response: failedAgain, url, headers, transformedBody: sentBody };
+          return { response: await failure(failedAgain), url, headers, transformedBody: sentBody };
         }
       }
     }
@@ -1155,7 +865,12 @@ export class KiroExecutor extends BaseExecutor {
         // stays what Kiro gave, a refusal. It must not become an error or a second charge.
         await retry.body?.cancel().catch(() => {});
         return {
-          response: kiroRefusalSseResponse(model, peeked.category, peeked.explanation),
+          response: kiroRefusalSseResponse(
+            model,
+            peeked.category,
+            peeked.explanation,
+            answerFormat
+          ),
           url,
           headers,
           transformedBody,
@@ -1164,18 +879,17 @@ export class KiroExecutor extends BaseExecutor {
     }
 
     // For Kiro, we need to transform the binary EventStream to SSE.
-    // Create a TransformStream to convert binary to SSE text.
     //
     // When the user enabled thinking, Claude on Kiro streams its reasoning
     // **inline** as `<thinking>…</thinking>` blocks inside
     // `assistantResponseEvent.content` rather than as separate
     // `reasoningContentEvent` frames. We pass a hint so the transform stream
-    // can split that inline reasoning into the OpenAI `delta.reasoning_content`
-    // channel.
+    // can split that inline reasoning out.
     const thinkingExpected = kiroThinkingDirectiveSent(sentBody as Record<string, unknown>);
     const transformedResponse = this.transformEventStreamToSSE(response, answeringModel, {
       thinkingExpected,
       limits: readKiroClientLimits(body),
+      answerFormat,
     });
     if (answeringModel !== model) {
       transformedResponse.headers.set("x-trouteai-answering-model", answeringModel);
@@ -1185,697 +899,33 @@ export class KiroExecutor extends BaseExecutor {
   }
 
   /**
-   * Transform AWS EventStream binary response to SSE text stream.
-   * Using TransformStream instead of ReadableStream.pull() to avoid Workers timeout.
+   * Transform AWS EventStream binary response to SSE text stream: Kiro's answer read with Kiro's
+   * rules once (kiro/answer.ts), written as OpenAI chunks (kiro/openaiAnswer.ts) or, for a
+   * request the Claude translator built, as Anthropic Messages events
+   * (translator/response/kiro-to-claude.ts).
    *
    * @param response        Upstream raw fetch response (binary EventStream).
-   * @param model           Logical model id (kept in OpenAI chunks for clients).
-   * @param opts
+   * @param model           Logical model id (named in the answer).
    * @param opts.thinkingExpected  When true, scan inbound
    *   `assistantResponseEvent.content` for inline `<thinking>…</thinking>`
-   *   blocks and split them into the OpenAI `delta.reasoning_content` channel.
-   *   Required for Claude on Kiro when `<thinking_mode>enabled</thinking_mode>`
-   *   is in the system prompt, because Kiro streams reasoning inline rather
-   *   than as separate `reasoningContentEvent` frames.
+   *   blocks and split them into reasoning. Required for Claude on Kiro when
+   *   `<thinking_mode>enabled</thinking_mode>` is in the prompt, because Kiro
+   *   streams reasoning inline rather than as separate `reasoningContentEvent` frames.
+   * @param opts.limits     The client's stop sequences and max_tokens.
+   * @param opts.answerFormat  "claude" for Anthropic events, else OpenAI chunks.
    */
   transformEventStreamToSSE(
     response: Response,
     model: string,
-    opts: { thinkingExpected?: boolean; limits?: KiroClientLimits | null } = {}
+    opts: {
+      thinkingExpected?: boolean;
+      limits?: KiroClientLimits | null;
+      answerFormat?: string;
+    } = {}
   ) {
-    const thinkingExpected = !!opts.thinkingExpected;
-    // The client's stop sequences and max_tokens, applied to the visible text (Kiro applies
-    // neither).
-    const stopList = (opts.limits?.stop || []).filter((x) => typeof x === "string" && x.length > 0);
-    // Characters per token: about 2.5 on Claude 5.x (config/claudeTokens.ts), 4 otherwise.
-    const maxChars =
-      opts.limits?.maxTokens && opts.limits.maxTokens > 0
-        ? Math.ceil(opts.limits.maxTokens * (claudeCharsPerToken(model) || 4))
-        : 0;
-    const gated = stopList.length > 0 || maxChars > 0;
-    let heldText = "";
-    let emittedChars = 0;
-    let cut = false;
-    let cutAt = 0;
-    const buffer = new ByteQueue();
-    let chunkIndex = 0;
-    const responseId = `chatcmpl-${Date.now()}`;
-    const created = Math.floor(Date.now() / 1000);
-    const state: KiroStreamState = {
-      endDetected: false,
-      finishEmitted: false,
-      startEmitted: false,
-      stopSeen: false,
-      hasToolCalls: false,
-      toolCallIndex: 0,
-      seenToolIds: new Map(),
-      toolArgsEmitted: new Map(),
-      toolArgsBuffered: new Map(),
-      hasReasoningContent: false,
-      reasoningChunkCount: 0,
-      thinking: thinkingExpected ? { thinkingMode: false, pendingTag: "" } : undefined,
-      contextWindowTokens: getModelContextLimit("kiro", model) || KIRO_DEFAULT_CONTEXT_WINDOW,
-    };
-
-    type Sink = { enqueue: (chunk: Uint8Array) => void };
-    const emitText = (controller: Sink, text: string) => {
-      if (!text) return;
-      const out: JsonRecord = {
-        id: responseId,
-        object: "chat.completion.chunk",
-        created,
-        model,
-        choices: [
-          {
-            index: 0,
-            delta: chunkIndex === 0 ? { role: "assistant", content: text } : { content: text },
-            finish_reason: null,
-          },
-        ],
-      };
-      chunkIndex++;
-      controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(out)}\n\n`));
-    };
-    // Visible text goes through here. With limits it stops at the first stop sequence (holding
-    // back a tail that may be the start of one) or at the max_tokens estimate.
-    const writeText = (controller: Sink, text: string, final = false) => {
-      if (!gated) {
-        emitText(controller, text);
-        return;
-      }
-      if (cut) return;
-      const buf = heldText + text;
-      heldText = "";
-      let stopIdx = -1;
-      let stopSeq = "";
-      for (const seq of stopList) {
-        const i = buf.indexOf(seq);
-        if (i !== -1 && (stopIdx === -1 || i < stopIdx)) {
-          stopIdx = i;
-          stopSeq = seq;
-        }
-      }
-      let out = stopIdx !== -1 ? buf.slice(0, stopIdx) : buf;
-      if (stopIdx === -1 && !final) {
-        let hold = 0;
-        for (const seq of stopList) {
-          for (let k = Math.min(seq.length - 1, buf.length); k > hold; k--) {
-            if (buf.endsWith(seq.slice(0, k))) {
-              hold = k;
-              break;
-            }
-          }
-        }
-        if (hold > 0) {
-          heldText = buf.slice(buf.length - hold);
-          out = buf.slice(0, buf.length - hold);
-        }
-      }
-      let hitMax = false;
-      if (maxChars > 0 && emittedChars + out.length > maxChars) {
-        out = out.slice(0, Math.max(0, maxChars - emittedChars));
-        hitMax = true;
-      }
-      if (out) {
-        emittedChars += out.length;
-        state.totalContentLength = (state.totalContentLength || 0) + out.length;
-        emitText(controller, out);
-      }
-      if (hitMax) state.stopReason = "MAX_TOKENS";
-      else if (stopIdx !== -1) state.stopSequence = stopSeq;
-      if (hitMax || stopIdx !== -1) {
-        cut = true;
-        cutAt = Date.now();
-        heldText = "";
-      }
-    };
-    // After a cut the rest of Kiro's answer is not needed: finish now and stop reading it.
-    const finishEarly = (controller: TransformStreamDefaultController<Uint8Array>) => {
-      if (!state.finishEmitted) {
-        state.finishEmitted = true;
-        ensureKiroUsage(state, model);
-        const finishChunk = buildKiroFinishChunk(state, responseId, created, model, true);
-        controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(finishChunk)}\n\n`));
-        controller.enqueue(TEXT_ENCODER.encode("data: [DONE]\n\n"));
-      }
-      controller.terminate();
-    };
-
-    const transformStream = new TransformStream(
-      {
-        async transform(chunk, controller) {
-          if (state.finishEmitted) return;
-          buffer.push(chunk);
-
-          // Parse events from buffer
-          let iterations = 0;
-          const maxIterations = 1000;
-          while (buffer.length >= 16 && iterations < maxIterations) {
-            iterations++;
-            const totalLength = buffer.peekUint32BE(0);
-
-            if (!totalLength || totalLength < 16 || totalLength > buffer.length) break;
-
-            const eventData = buffer.read(totalLength);
-            if (!eventData) break;
-
-            const event = parseEventFrame(eventData);
-            if (!event) continue;
-
-            // Emit a role-only start chunk on the FIRST successfully-parsed AWS
-            // EventStream frame. CodeWhisperer sends framing/metadata events before
-            // the first content token, and on large/agentic contexts the gap before
-            // that first `assistantResponseEvent` can be many seconds. The backend
-            // stream-readiness gate (ensureStreamReadiness) holds the ENTIRE response
-            // from the client until it observes a useful SSE frame, so without an
-            // early frame the client sees a frozen connection for that whole window
-            // (up to STREAM_READINESS_TIMEOUT_MS — 180s as configured by VibeProxy),
-            // then a burst — the "minutes instead of seconds, not streaming" symptom.
-            // A role-only `chat.completion.chunk` is a non-ping structured payload, so
-            // it satisfies hasStreamReadinessSignal and hands the stream off
-            // immediately. Mirrors the early lifecycle frame other executors already
-            // emit (Claude message_start / OpenAI response.created). The downstream
-            // idle timeout still guards genuine post-start stalls.
-            if (!state.startEmitted) {
-              state.startEmitted = true;
-              const startChunk: JsonRecord = {
-                id: responseId,
-                object: "chat.completion.chunk",
-                created,
-                model,
-                choices: [
-                  {
-                    index: 0,
-                    delta: { role: "assistant" },
-                    finish_reason: null,
-                  },
-                ],
-              };
-              chunkIndex++;
-              controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(startChunk)}\n\n`));
-            }
-
-            const eventType = event.headers[":event-type"] || "";
-
-            // Every normal Kiro answer ends with metadataEvent + contextUsageEvent +
-            // meteringEvent (40+ real answers, 2026-11-10). Count what arrives, and keep an
-            // EventStream exception (`:message-type` exception/error), so an answer that ends
-            // without a stop reason can be explained in the log.
-            {
-              const messageType = event.headers[":message-type"] || "";
-              const key =
-                messageType === "exception" || messageType === "error"
-                  ? `${messageType}:${event.headers[":exception-type"] || event.headers[":error-code"] || "-"}`
-                  : eventType || "-";
-              state.frameCounts = state.frameCounts || {};
-              state.frameCounts[key] = (state.frameCounts[key] || 0) + 1;
-              if (messageType === "exception" || messageType === "error") {
-                const p = event.payload as JsonRecord | undefined;
-                const text =
-                  typeof p?.message === "string"
-                    ? p.message
-                    : event.headers[":error-message"] || "";
-                state.exception = `${key} ${String(text).slice(0, 200)}`.trim();
-                // An exception before Kiro's stop reason ends an unfinished answer: send it to
-                // the client as an error (Claude Code retries one) instead of a normal finish
-                // with a cut-off answer, and stop reading.
-                if (!state.stopReason && !cut && !state.finishEmitted) {
-                  const exceptionType =
-                    event.headers[":exception-type"] || event.headers[":error-code"] || "";
-                  console.warn(
-                    `[Kiro] ${model} answer stopped by ${state.exception}: frames ${JSON.stringify(state.frameCounts)}; sent to the client as an error`
-                  );
-                  state.finishEmitted = true;
-                  controller.enqueue(
-                    kiroErrorChunk(kiroStreamErrorOf(exceptionType, text, p?.reason))
-                  );
-                  controller.terminate();
-                  return;
-                }
-              }
-            }
-
-            // Track total content length for token estimation
-            if (!state.totalContentLength) state.totalContentLength = 0;
-            if (!state.contextUsagePercentage) state.contextUsagePercentage = 0;
-
-            // After a stop sequence / max_tokens cut only the closing usage frames matter;
-            // they normally follow at once. Do not wait long for a model that keeps writing.
-            if (cut && KIRO_CONTENT_EVENTS.has(eventType)) {
-              if (Date.now() - cutAt > 2500) {
-                finishEarly(controller);
-                return;
-              }
-              continue;
-            }
-
-            // Native reasoning frames. Verified against the live CodeWhisperer
-            // stream (2026-07): with adaptive thinking enabled (via
-            // additionalModelRequestFields), Kiro streams reasoning as a dedicated
-            // `reasoningContentEvent` frame carrying `{ text, signature }` — NOT
-            // inline `<thinking>` tags and NOT `assistantResponseEvent`. Some
-            // models/variants instead use a `reasoningText` object or a flat
-            // `{ text }` (cf. javargasm/pi-kiro `src/event-parser.ts`). TRouteAI
-            // had no handler for this event, so the reasoning was silently dropped;
-            // route it to the OpenAI `reasoning_content` channel.
-            {
-              const rp = event.payload as Record<string, unknown> | undefined;
-              const rt = rp?.reasoningText;
-              if (eventType === "reasoningContentEvent" || rt !== undefined) {
-                let nativeReasoning = "";
-                if (rt && typeof rt === "object") {
-                  const rto = rt as { text?: unknown; Text?: unknown };
-                  nativeReasoning =
-                    typeof rto.text === "string"
-                      ? rto.text
-                      : typeof rto.Text === "string"
-                        ? rto.Text
-                        : "";
-                } else if (typeof rt === "string") {
-                  nativeReasoning = rt;
-                } else if (typeof rp?.text === "string") {
-                  nativeReasoning = rp.text as string;
-                }
-                if (nativeReasoning) {
-                  state.hasReasoningContent = true;
-                  state.totalContentLength += nativeReasoning.length;
-                  const reasoningDelta: JsonRecord =
-                    (state.reasoningChunkCount ?? 0) === 0 && chunkIndex === 0
-                      ? { role: "assistant", reasoning_content: nativeReasoning }
-                      : { reasoning_content: nativeReasoning };
-                  const chunk: JsonRecord = {
-                    id: responseId,
-                    object: "chat.completion.chunk",
-                    created,
-                    model,
-                    choices: [{ index: 0, delta: reasoningDelta, finish_reason: null }],
-                  };
-                  chunkIndex++;
-                  state.reasoningChunkCount = (state.reasoningChunkCount ?? 0) + 1;
-                  controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-                }
-                // The reasoning block ends with one `{signature}` frame (measured 2026-11-10:
-                // 740-1408 characters). It is passed on as `reasoning_signature` so a Claude
-                // client gets `signature_delta` and can send the block back; Kiro checks it then
-                // (a changed one gets 400 THINKING_SIGNATURE_INVALID). Only after reasoning text:
-                // with thinking switched off (display "omitted") the client gets no thinking block.
-                const signature =
-                  typeof rp?.signature === "string"
-                    ? rp.signature
-                    : rt &&
-                        typeof rt === "object" &&
-                        typeof (rt as JsonRecord).signature === "string"
-                      ? ((rt as JsonRecord).signature as string)
-                      : "";
-                if (signature && (state.reasoningChunkCount ?? 0) > 0) {
-                  state.hasReasoningContent = true;
-                  const chunk: JsonRecord = {
-                    id: responseId,
-                    object: "chat.completion.chunk",
-                    created,
-                    model,
-                    choices: [
-                      { index: 0, delta: { reasoning_signature: signature }, finish_reason: null },
-                    ],
-                  };
-                  chunkIndex++;
-                  controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-                }
-                // Encrypted reasoning (`{redactedContent}`, the SDK's ReasoningContentEvent
-                // shape): passed on as `reasoning_redacted` so a Claude client gets a
-                // `redacted_thinking` block and sends it back; Kiro reads it from
-                // `reasoningContent.redactedContent` in the history.
-                const redacted =
-                  typeof rp?.redactedContent === "string" ? (rp.redactedContent as string) : "";
-                if (redacted) {
-                  state.hasReasoningContent = true;
-                  const chunk: JsonRecord = {
-                    id: responseId,
-                    object: "chat.completion.chunk",
-                    created,
-                    model,
-                    choices: [
-                      { index: 0, delta: { reasoning_redacted: redacted }, finish_reason: null },
-                    ],
-                  };
-                  chunkIndex++;
-                  controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-                }
-                // Consume the reasoning frame (incl. signature-only) so it never
-                // falls through to the content handlers below.
-                continue;
-              }
-            }
-
-            // Handle assistantResponseEvent
-            if (eventType === "assistantResponseEvent") {
-              const content =
-                typeof event.payload?.content === "string" ? event.payload.content : "";
-              if (!content) {
-                continue;
-              }
-              // Raw length before the inline <thinking> split, so text and reasoning count once.
-              // With client limits the text is counted as it is written (writeText).
-              if (!gated) state.totalContentLength += content.length;
-
-              if (thinkingExpected && state.thinking) {
-                // Claude on Kiro emits reasoning inline as `<thinking>…</thinking>`
-                // when `<thinking_mode>enabled</thinking_mode>` is in the system prompt.
-                // Split it into the OpenAI `reasoning_content` channel so downstream
-                // consumers see the same shape they would get from a native reasoning model.
-                const thinkingState = state.thinking;
-                splitInlineThinking(
-                  thinkingState,
-                  content,
-                  (text) => writeText(controller, text),
-                  (reasoning) => {
-                    if (!reasoning) return;
-                    if (gated)
-                      state.totalContentLength = (state.totalContentLength || 0) + reasoning.length;
-                    state.hasReasoningContent = true;
-                    const reasoningDelta: JsonRecord =
-                      (state.reasoningChunkCount ?? 0) === 0 && chunkIndex === 0
-                        ? { role: "assistant", reasoning_content: reasoning }
-                        : { reasoning_content: reasoning };
-                    const chunk: JsonRecord = {
-                      id: responseId,
-                      object: "chat.completion.chunk",
-                      created,
-                      model,
-                      choices: [
-                        {
-                          index: 0,
-                          delta: reasoningDelta,
-                          finish_reason: null,
-                        },
-                      ],
-                    };
-                    chunkIndex++;
-                    state.reasoningChunkCount = (state.reasoningChunkCount ?? 0) + 1;
-                    controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-                  }
-                );
-              } else {
-                writeText(controller, content);
-              }
-            }
-
-            // Handle codeEvent
-            if (eventType === "codeEvent" && event.payload?.content) {
-              if (!gated) state.totalContentLength += String(event.payload.content).length;
-              writeText(controller, String(event.payload.content));
-            }
-
-            // Handle toolUseEvent
-            if (eventType === "toolUseEvent" && event.payload) {
-              state.hasToolCalls = true;
-              const toolUse = event.payload;
-              const toolUses = Array.isArray(toolUse) ? toolUse : [toolUse];
-
-              for (const singleToolUse of toolUses) {
-                const toolCallId = singleToolUse.toolUseId || `call_${Date.now()}`;
-                const toolName = singleToolUse.name || "";
-                const toolInput = singleToolUse.input;
-
-                let toolIndex;
-                const isNewTool = !state.seenToolIds.has(toolCallId);
-
-                if (isNewTool) {
-                  toolIndex = state.toolCallIndex++;
-                  state.seenToolIds.set(toolCallId, toolIndex);
-                  state.totalContentLength += String(toolName).length;
-
-                  const startChunk = {
-                    id: responseId,
-                    object: "chat.completion.chunk",
-                    created,
-                    model,
-                    choices: [
-                      {
-                        index: 0,
-                        delta: {
-                          ...(chunkIndex === 0 ? { role: "assistant" } : {}),
-                          tool_calls: [
-                            {
-                              index: toolIndex,
-                              id: toolCallId,
-                              type: "function",
-                              function: {
-                                name: toolName,
-                                arguments: "",
-                              },
-                            },
-                          ],
-                        },
-                        finish_reason: null,
-                      },
-                    ],
-                  };
-                  chunkIndex++;
-                  controller.enqueue(
-                    TEXT_ENCODER.encode(`data: ${JSON.stringify(startChunk)}\n\n`)
-                  );
-                } else {
-                  toolIndex = state.seenToolIds.get(toolCallId);
-                }
-
-                if (toolInput !== undefined) {
-                  if (typeof toolInput === "string") {
-                    // String-form payloads are already concatenable incremental deltas —
-                    // emit immediately and track what we've sent.
-                    state.totalContentLength += toolInput.length;
-                    state.toolArgsEmitted.set(
-                      toolCallId,
-                      (state.toolArgsEmitted.get(toolCallId) || "") + toolInput
-                    );
-
-                    const argsChunk = {
-                      id: responseId,
-                      object: "chat.completion.chunk",
-                      created,
-                      model,
-                      choices: [
-                        {
-                          index: 0,
-                          delta: {
-                            tool_calls: [
-                              {
-                                index: toolIndex,
-                                function: {
-                                  arguments: toolInput,
-                                },
-                              },
-                            ],
-                          },
-                          finish_reason: null,
-                        },
-                      ],
-                    };
-                    chunkIndex++;
-                    controller.enqueue(
-                      TEXT_ENCODER.encode(`data: ${JSON.stringify(argsChunk)}\n\n`)
-                    );
-                  } else if (typeof toolInput === "object" && toolInput !== null) {
-                    // Object-form payloads are PARTIAL OBJECTS that grow over time. Buffer
-                    // the latest canonical and flush once at a finish boundary, otherwise the
-                    // overlapping JSON prefixes concatenate into unparseable garbage.
-                    state.toolArgsBuffered.set(toolCallId, {
-                      toolIndex,
-                      canonical: JSON.stringify(toolInput),
-                    });
-                  }
-                }
-              }
-            }
-
-            // Kiro's stop reason (END_TURN, MAX_TOKENS, CONTENT_FILTERED + refusal details).
-            if (eventType === "metadataEvent") {
-              const meta = readKiroStopMetadata(event.payload);
-              // After our own cut (stop sequence / max_tokens) that cut is the stop reason.
-              if (meta && !cut) {
-                state.stopReason = meta.stopReason;
-                if (meta.refused) {
-                  state.refusalDetails = kiroRefusalStopDetails(meta.category, meta.explanation);
-                }
-              }
-            }
-
-            // Handle messageStopEvent
-            if (eventType === "messageStopEvent") {
-              flushBufferedToolArgs(state, controller, { responseId, created, model });
-              state.stopSeen = true;
-            }
-
-            // Handle contextUsageEvent to extract contextUsagePercentage
-            if (eventType === "contextUsageEvent") {
-              const contextUsage =
-                typeof event.payload?.contextUsagePercentage === "number"
-                  ? event.payload.contextUsagePercentage
-                  : 0;
-              if (contextUsage <= 0) {
-                continue;
-              }
-              state.contextUsagePercentage = contextUsage;
-              // Mark that we received context usage event
-              state.hasContextUsage = true;
-              if (cut) {
-                finishEarly(controller);
-                return;
-              }
-            }
-
-            // Handle meteringEvent - mark that we received it
-            if (eventType === "meteringEvent") {
-              state.hasMeteringEvent = true;
-            }
-
-            // Handle metricsEvent for token usage
-            if (eventType === "metricsEvent") {
-              // Extract usage data from metricsEvent payload
-              const metrics = event.payload?.metricsEvent || event.payload;
-              if (metrics && typeof metrics === "object") {
-                const inputTokens =
-                  typeof (metrics as JsonRecord).inputTokens === "number"
-                    ? ((metrics as JsonRecord).inputTokens as number)
-                    : 0;
-                const outputTokens =
-                  typeof (metrics as JsonRecord).outputTokens === "number"
-                    ? ((metrics as JsonRecord).outputTokens as number)
-                    : 0;
-
-                const cacheReadTokens =
-                  typeof (metrics as JsonRecord).cacheReadTokens === "number"
-                    ? ((metrics as JsonRecord).cacheReadTokens as number)
-                    : 0;
-
-                const cacheCreationTokens =
-                  typeof (metrics as JsonRecord).cacheCreationTokens === "number"
-                    ? ((metrics as JsonRecord).cacheCreationTokens as number)
-                    : 0;
-
-                if (inputTokens > 0 || outputTokens > 0) {
-                  state.usage = {
-                    prompt_tokens: inputTokens,
-                    completion_tokens: outputTokens,
-                    total_tokens: inputTokens + outputTokens,
-                    ...(cacheReadTokens > 0 && { cache_read_input_tokens: cacheReadTokens }),
-                    ...(cacheCreationTokens > 0 && {
-                      cache_creation_input_tokens: cacheCreationTokens,
-                    }),
-                  };
-                }
-              }
-            }
-
-            // `metadataEvent.usage` (cache counts named cacheReadInputTokens /
-            // cacheWriteInputTokens): kept apart, used only as a fallback at the end.
-            if (eventType === "metadataEvent") {
-              const p = event.payload as JsonRecord | undefined;
-              const u = (p?.usage || (p?.metadataEvent as JsonRecord | undefined)?.usage) as
-                JsonRecord | undefined;
-              if (u && typeof u === "object") {
-                const firstNumber = (...values: unknown[]) =>
-                  (values.find((v) => typeof v === "number" && v > 0) as number | undefined) || 0;
-                state.metadataUsage = {
-                  inputTokens: firstNumber(u.inputTokens, u.prompt_tokens),
-                  outputTokens: firstNumber(u.outputTokens, u.completion_tokens),
-                  cacheReadTokens: firstNumber(
-                    u.cacheReadInputTokens,
-                    u.cacheReadTokens,
-                    u.cache_read_input_tokens
-                  ),
-                  cacheCreationTokens: firstNumber(
-                    u.cacheWriteInputTokens,
-                    u.cacheCreationTokens,
-                    u.cache_creation_input_tokens
-                  ),
-                };
-              }
-            }
-          }
-
-          if (iterations >= maxIterations) {
-            console.warn("[Kiro] Max iterations reached in event parsing");
-          }
-        },
-
-        flush(controller) {
-          // Flush any buffered tool arguments (partial-object payloads) before finishing —
-          // idempotent against toolArgsEmitted if messageStopEvent already flushed them.
-          flushBufferedToolArgs(state, controller, { responseId, created, model });
-          // A tool call that never received input still has `arguments: ""`; send "{}".
-          flushEmptyToolCallArgs(state, controller, { responseId, created, model });
-
-          // Drain any pending inline-thinking tag fragment so we don't drop
-          // trailing characters when the stream ends mid-tag (e.g. `<thi`).
-          if (thinkingExpected && state.thinking) {
-            const thinkingState = state.thinking;
-            flushPendingThinking(
-              thinkingState,
-              (text) => writeText(controller, text),
-              (reasoning) => {
-                if (!reasoning) return;
-                const chunk: JsonRecord = {
-                  id: responseId,
-                  object: "chat.completion.chunk",
-                  created,
-                  model,
-                  choices: [
-                    { index: 0, delta: { reasoning_content: reasoning }, finish_reason: null },
-                  ],
-                };
-                chunkIndex++;
-                controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-              }
-            );
-          }
-
-          // Text held back as a possible start of a stop sequence that never completed.
-          if (gated && !cut) writeText(controller, "", true);
-
-          // Already finished early (stop sequence / max_tokens): nothing more to send.
-          if (state.finishEmitted) return;
-
-          // No stop reason and none of Kiro's closing frames: the answer was cut off (seen on
-          // long Opus 5.5 answers, 6 in 7,800 on 2026-11-10). A normal finish would hand the
-          // client half an answer as complete (Claude Code then ends its turn); an error makes
-          // it retry.
-          if (!cut && !kiroAnswerClosed(state)) {
-            console.warn(
-              `[Kiro] ${model} answer ended without a stop reason: frames ${JSON.stringify(state.frameCounts || {})}` +
-                `, reasoning ${state.reasoningChunkCount || 0} chunks, tool calls ${state.hasToolCalls ? "yes" : "no"}` +
-                (state.exception ? `, exception ${state.exception}` : "") +
-                "; sent to the client as an error"
-            );
-            state.finishEmitted = true;
-            controller.enqueue(kiroErrorChunk(KIRO_INCOMPLETE_ANSWER));
-            return;
-          }
-
-          if (!state.stopReason) {
-            console.warn(
-              `[Kiro] ${model} answer ended without a stop reason: frames ${JSON.stringify(state.frameCounts || {})}` +
-                `, reasoning ${state.reasoningChunkCount || 0} chunks, tool calls ${state.hasToolCalls ? "yes" : "no"}` +
-                (state.exception ? `, exception ${state.exception}` : "")
-            );
-          }
-
-          // Emit the finish chunk
-          state.finishEmitted = true;
-          ensureKiroUsage(state, model);
-          const finishChunk = buildKiroFinishChunk(state, responseId, created, model, true);
-          controller.enqueue(TEXT_ENCODER.encode(`data: ${JSON.stringify(finishChunk)}\n\n`));
-
-          // Send final done message
-          controller.enqueue(TEXT_ENCODER.encode("data: [DONE]\n\n"));
-        },
-      },
-      { highWaterMark: 16384 },
-      { highWaterMark: 16384 }
-    );
-
-    // Pipe response body through transform stream
-    const transformedStream = response.body.pipeThrough(transformStream);
+    const writer =
+      opts.answerFormat === FORMATS.CLAUDE ? createClaudeAnswerWriter : createOpenAIAnswerWriter;
+    const transformedStream = kiroAnswerStream(response, model, opts, writer);
 
     return new Response(transformedStream, {
       status: response.status,

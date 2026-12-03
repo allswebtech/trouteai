@@ -1,4 +1,5 @@
 import { FORMATS } from "../../translator/formats.ts";
+import { assembleKiroClaudeMessage } from "../../translator/response/kiro-to-claude.ts";
 import {
   parseSSEToResponsesOutput,
   parseSSEToClaudeResponse,
@@ -12,6 +13,14 @@ export function parseNonStreamingSSEPayload(
   preferredFormat: string,
   fallbackModel: string
 ): { body: Record<string, unknown>; format: string } | null {
+  // Kiro's answer to a request of the Claude translator is Anthropic events (it starts with
+  // message_start): the Message they build, already in the client's format.
+  // A failed answer (an error event) builds no Message: the caller reports the error.
+  if (preferredFormat === FORMATS.KIRO && rawBody.trimStart().startsWith("event: message_start")) {
+    const message = assembleKiroClaudeMessage(rawBody);
+    return message ? { body: message, format: FORMATS.CLAUDE } : null;
+  }
+
   const formatsToTry: string[] = [];
   const seen = new Set<string>();
   const queueFormat = (format: string) => {

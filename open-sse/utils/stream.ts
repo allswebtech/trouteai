@@ -66,6 +66,7 @@ import {
 } from "./reasoningFields.ts";
 import { applyThinkTag, flushThink, initThinkState } from "./thinkTagParser.ts";
 import { flushTruncatedClaudeStream } from "../translator/response/openai-to-claude.ts";
+import { kiroAnthropicActivity } from "../translator/response/kiro-to-claude.ts";
 
 /**
  * Race a response body read against a timeout.
@@ -2016,10 +2017,13 @@ export function createSSEStream(options: StreamOptions = {}) {
             continue;
           }
 
-          if (parsed.choices?.[0]?.delta?.tool_calls) {
+          // Kiro answers a Claude client in Anthropic events (kiro-to-claude.ts): its tool calls
+          // count for the tool-latency figures as the OpenAI chunks of the other path did.
+          const kiroEvent = targetFormat === FORMATS.KIRO ? kiroAnthropicActivity(parsed) : null;
+          if (parsed.choices?.[0]?.delta?.tool_calls || kiroEvent === "tool") {
             lastToolCallChunkTime = now;
           }
-          if (parsed.choices?.[0]?.finish_reason === "tool_calls") {
+          if (parsed.choices?.[0]?.finish_reason === "tool_calls" || kiroEvent === "tool_finish") {
             toolFinishTime = now;
             try {
               markToolFinish(sessionId);
@@ -2125,7 +2129,8 @@ export function createSSEStream(options: StreamOptions = {}) {
           const translateHasContent =
             typeof parsed.delta?.text === "string" ||
             typeof parsed.choices?.[0]?.delta?.content === "string" ||
-            Boolean(getAnyReasoningValue(parsed.choices?.[0]?.delta));
+            Boolean(getAnyReasoningValue(parsed.choices?.[0]?.delta)) ||
+            kiroEvent === "reasoning";
           if (translateHasContent && !contentAfterToolSeen) {
             const toolTs = toolFinishTime || pendingToolFinishTime;
             const lastChunkTs = lastToolCallChunkTime;

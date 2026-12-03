@@ -35,9 +35,22 @@ import {
 } from "../services/reasoningCache.ts";
 import { normalizeResponsesReasoningEffort } from "./request/openai-responses/helpers.ts";
 import { newResponseId } from "../utils/responseId.ts";
+import { kiroClaudeDirectEnabled } from "../config/kiroClaudeDirect.ts";
+import { isKiroAnthropicAnswer } from "./response/kiro-to-claude.ts";
 
 bootstrapTranslatorRegistry();
 export { register } from "./registry.ts";
+
+/**
+ * A direct translator is used when one is registered for the pair. Claude -> Kiro has a switch:
+ * TROUTEAI_KIRO_CLAUDE_DIRECT=0 sends Claude requests through the OpenAI format as before.
+ */
+function useDirectTranslator(sourceFormat: string, targetFormat: string): boolean {
+  if (sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.KIRO) {
+    return kiroClaudeDirectEnabled();
+  }
+  return true;
+}
 
 function normalizeResponsesInputItem(item) {
   if (typeof item === "string") {
@@ -253,16 +266,25 @@ export function translateRequest(
 
   // If same format, skip translation steps
   if (sourceFormat !== targetFormat) {
-    // Check for direct translation path first (e.g., Claude → Gemini)
+    // Check for direct translation path first (e.g., Claude → Gemini, Claude → Kiro)
     const directTranslator = getRequestTranslator(sourceFormat, targetFormat);
-    if (directTranslator && sourceFormat !== FORMATS.OPENAI && targetFormat !== FORMATS.OPENAI) {
+    if (
+      directTranslator &&
+      sourceFormat !== FORMATS.OPENAI &&
+      targetFormat !== FORMATS.OPENAI &&
+      useDirectTranslator(sourceFormat, targetFormat)
+    ) {
       // Thread the routed provider id so target translators can apply provider-specific
-      // quirks (e.g. Vertex rejects function_call.id).
+      // quirks (e.g. Vertex rejects function_call.id). Kiro also takes the client's body
+      // from before compression: its first user message seeds the conversation id.
+      const kiroPreCompression =
+        targetFormat === FORMATS.KIRO && options?.preCompressionBody != null;
       const directCredentials =
-        provider != null
+        provider != null || kiroPreCompression
           ? {
               ...(credentials && typeof credentials === "object" ? credentials : {}),
-              _provider: provider,
+              ...(provider != null ? { _provider: provider } : {}),
+              ...(kiroPreCompression ? { _preCompressionBody: options.preCompressionBody } : {}),
             }
           : credentials;
       result = directTranslator(model, result, stream, directCredentials);
@@ -587,9 +609,14 @@ export function translateResponse(targetFormat, sourceFormat, chunk, state) {
   let results = [chunk];
   let openaiResults = null; // Store OpenAI intermediate results
 
-  // Check for direct translation path first (e.g., Gemini → Claude)
+  // Check for direct translation path first (e.g., Gemini → Claude, Kiro → Claude)
   const directTranslator = getResponseTranslator(targetFormat, sourceFormat);
-  if (directTranslator && targetFormat !== FORMATS.OPENAI && sourceFormat !== FORMATS.OPENAI) {
+  if (
+    directTranslator &&
+    targetFormat !== FORMATS.OPENAI &&
+    sourceFormat !== FORMATS.OPENAI &&
+    (targetFormat !== FORMATS.KIRO || isKiroAnthropicAnswer(chunk, state))
+  ) {
     const converted = directTranslator(chunk, state);
     if (converted) {
       results = Array.isArray(converted) ? converted : [converted];
