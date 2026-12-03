@@ -382,6 +382,7 @@ import {
 
 import { isSmallEnoughForSemanticCache } from "../utils/estimateSize.ts";
 import { kiroRefusalFallbackModel } from "../executors/kiro.ts";
+import { kiroLoggedUsage } from "../translator/response/kiro-to-claude.ts";
 import {
   ImageInputError,
   inlineRemoteImages,
@@ -4356,7 +4357,10 @@ export async function handleChatCore({
       (finalBody as Record<string, unknown> | null | undefined) ?? null
     );
 
-    if (sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.CLAUDE) {
+    // Kiro's answer to the Claude translator is an Anthropic Message already (kiro-to-claude.ts).
+    const kiroClaudeAnswer =
+      targetFormat === FORMATS.KIRO && responsePayloadFormat === FORMATS.CLAUDE;
+    if (sourceFormat === FORMATS.CLAUDE && (targetFormat === FORMATS.CLAUDE || kiroClaudeAnswer)) {
       responseBody = restoreClaudePassthroughToolNames(responseBody, responseToolNameMap);
     }
     reqLogger.logProviderResponse(
@@ -4385,8 +4389,12 @@ export async function handleChatCore({
       log,
     });
 
-    // Log usage for non-streaming responses
-    const usage = extractUsageFromResponse(responseBody, provider);
+    // Log usage for non-streaming responses (a Kiro Message's usage as Kiro counts it: the
+    // prompt with its cached part, kiroLoggedUsage).
+    const usage = extractUsageFromResponse(
+      kiroClaudeAnswer ? kiroLoggedUsage(responseBody) : responseBody,
+      provider
+    );
     if (usage && typeof usage === "object") {
       attachCompressionUsageReceiptAfterAnalytics(usage as Record<string, unknown>, "provider");
       // Track Gemini token consumption for TPM rate-limit pre-check

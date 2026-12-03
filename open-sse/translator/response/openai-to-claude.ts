@@ -12,14 +12,59 @@ import {
 } from "../../utils/reasoningPlaceholder.ts";
 import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
 
-function normalizeToolName(name: string): string {
+/** The client's name of a tool an `<invoke>` block names (Claude Code's tool remap undone). */
+export function normalizeToolName(name: string): string {
   return REVERSE_MAP[name] ?? name;
 }
 
-interface XmlToolCall {
+export interface XmlToolCall {
   id: string;
   name: string;
   args: Record<string, string>;
+}
+
+/**
+ * An OpenAI usage object as the Messages API's: `input_tokens` without the cached part, and the
+ * cache figures in whatever shape the upstream reported them (null when it reported none).
+ */
+export function claudeUsageFromOpenAI(usage: Record<string, unknown>): Record<string, unknown> {
+  const promptTokens = typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0;
+  const outputTokens = typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0;
+  const cacheFields = claudeCacheFields(usage);
+  const cacheReadTokens = cacheFields.cache_read_input_tokens ?? 0;
+  const cacheCreateTokens = cacheFields.cache_creation_input_tokens ?? 0;
+  // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens
+  // Because OpenAI's prompt_tokens includes all prompt-side tokens
+  const inputTokens = Math.max(0, promptTokens - cacheReadTokens - cacheCreateTokens);
+  return {
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    ...cacheFields,
+  };
+}
+
+/**
+ * Whitespace that comes before a text block has begun (the blank line after the reasoning, or
+ * before a tool call) waits for real text: a text block of only whitespace is refused by the
+ * Claude API when the client sends it back, and it would end the thinking block early. Returns
+ * the text to write now ("" while it waits); `held._leadingWhitespace` keeps what waits.
+ */
+export function takeTextAfterLeadingWhitespace(
+  held: { _leadingWhitespace?: string },
+  text: string,
+  textBlockOpen: boolean,
+  invokeHeld: boolean
+): string {
+  if (text && !textBlockOpen && !invokeHeld && text.trim() === "") {
+    held._leadingWhitespace = (held._leadingWhitespace || "") + text;
+    return "";
+  }
+  if (text && held._leadingWhitespace) {
+    const out = held._leadingWhitespace + text;
+    held._leadingWhitespace = "";
+    return out;
+  }
+  return text;
 }
 
 /**
@@ -30,7 +75,7 @@ interface XmlToolCall {
  * blocks, converts them to tool calls, and returns the cleaned text.
  * Incomplete XML is buffered in state for the next chunk.
  */
-function extractXmlInvokeBlocks(
+export function extractXmlInvokeBlocks(
   text: string,
   state
 ): { cleaned: string; toolCalls: XmlToolCall[] } {
@@ -175,25 +220,7 @@ export function openaiToClaudeResponse(chunk, state) {
 
   // Track usage from OpenAI chunk if available
   if (chunk.usage && typeof chunk.usage === "object") {
-    const promptTokens =
-      typeof chunk.usage.prompt_tokens === "number" ? chunk.usage.prompt_tokens : 0;
-    const outputTokens =
-      typeof chunk.usage.completion_tokens === "number" ? chunk.usage.completion_tokens : 0;
-
-    // The cache figures, in whatever shape the upstream reported them; null when it reported none.
-    const cacheFields = claudeCacheFields(chunk.usage);
-    const cacheReadTokens = cacheFields.cache_read_input_tokens ?? 0;
-    const cacheCreateTokens = cacheFields.cache_creation_input_tokens ?? 0;
-
-    // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens
-    // Because OpenAI's prompt_tokens includes all prompt-side tokens
-    const inputTokens = Math.max(0, promptTokens - cacheReadTokens - cacheCreateTokens);
-
-    state.usage = {
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      ...cacheFields,
-    };
+    state.usage = claudeUsageFromOpenAI(chunk.usage);
 
     // Note: completion_tokens_details.reasoning_tokens is already included in output_tokens
     // No need to add separately as Claude expects total output_tokens
@@ -332,22 +359,12 @@ export function openaiToClaudeResponse(chunk, state) {
   // block emission is skipped when nothing meaningful remains; the chunk
   // may still carry tool_calls / finish_reason below, which must still run.
   if (delta?.content) {
-    let strippedContent = stripInternalReasoningPlaceholder(delta.content);
-    // Whitespace that comes before a text block has begun (the blank line after the reasoning,
-    // or before a tool call) waits for real text: a text block of only whitespace is refused by
-    // the Claude API when the client sends it back, and it would end the thinking block early.
-    if (
-      strippedContent &&
-      !state.textBlockStarted &&
-      !state._xmlInvokeBuffer &&
-      strippedContent.trim() === ""
-    ) {
-      state._leadingWhitespace = (state._leadingWhitespace || "") + strippedContent;
-      strippedContent = "";
-    } else if (strippedContent && state._leadingWhitespace) {
-      strippedContent = state._leadingWhitespace + strippedContent;
-      state._leadingWhitespace = "";
-    }
+    const strippedContent = takeTextAfterLeadingWhitespace(
+      state,
+      stripInternalReasoningPlaceholder(delta.content),
+      !!state.textBlockStarted,
+      !!state._xmlInvokeBuffer
+    );
     if (strippedContent) {
       stopThinkingBlock(state, results);
 
@@ -610,31 +627,54 @@ export function openaiToClaudeResponse(chunk, state) {
   return results.length > 0 ? results : null;
 }
 
+/**
+ * The answer's `message_delta` and `message_stop`: the stop reason of an OpenAI finish reason
+ * (a stop sequence when one ended it), Anthropic's `stop_details` on a refusal, and the usage
+ * (zeros when none came; stream.ts fills in an estimate then).
+ */
+export function claudeFinalEvents(final: {
+  finishReason: unknown;
+  stopSequence?: unknown;
+  stopDetails?: unknown;
+  usage?: unknown;
+}): Array<Record<string, unknown>> {
+  const stopReason =
+    typeof final.stopSequence === "string"
+      ? "stop_sequence"
+      : convertFinishReason(final.finishReason);
+  // Anthropic: `stop_details` is an object on a refusal (its category and explanation may be
+  // null) and null for every other stop reason.
+  const stopDetails =
+    stopReason === "refusal"
+      ? final.stopDetails || { type: "refusal", category: null, explanation: null }
+      : null;
+  return [
+    {
+      type: "message_delta",
+      delta:
+        typeof final.stopSequence === "string"
+          ? { stop_reason: "stop_sequence", stop_sequence: final.stopSequence, stop_details: null }
+          : { stop_reason: stopReason, stop_sequence: null, stop_details: stopDetails },
+      usage: final.usage || { input_tokens: 0, output_tokens: 0 },
+    },
+    { type: "message_stop" },
+  ];
+}
+
 // Emit message_delta + message_stop exactly once.
 // Usage falls back to zeros; stream.ts fills in estimated usage when invalid.
 function emitClaudeFinal(state, results) {
   if (state.claudeFinalSent) return;
   state.claudeFinalSent = true;
   state.awaitingClaudeFinish = false;
-  const stopReason =
-    typeof state.stopSequence === "string"
-      ? "stop_sequence"
-      : convertFinishReason(state.finishReason);
-  // Anthropic: `stop_details` is an object on a refusal (its category and explanation may be
-  // null) and null for every other stop reason.
-  const stopDetails =
-    stopReason === "refusal"
-      ? state.stopDetails || { type: "refusal", category: null, explanation: null }
-      : null;
-  results.push({
-    type: "message_delta",
-    delta:
-      typeof state.stopSequence === "string"
-        ? { stop_reason: "stop_sequence", stop_sequence: state.stopSequence, stop_details: null }
-        : { stop_reason: stopReason, stop_sequence: null, stop_details: stopDetails },
-    usage: state.usage || { input_tokens: 0, output_tokens: 0 },
-  });
-  results.push({ type: "message_stop" });
+  results.push(
+    ...claudeFinalEvents({
+      finishReason: state.finishReason,
+      stopSequence: state.stopSequence,
+      stopDetails: state.stopDetails,
+      usage: state.usage,
+    })
+  );
 }
 
 // Register
