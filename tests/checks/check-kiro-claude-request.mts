@@ -19,10 +19,11 @@
 //      additionalModelRequestFields.max_tokens) stay equal.
 //   R3 a tool_result with `is_error: true` reaches Kiro with status "error" on the direct path and
 //      "success" on the old one (only those results).
-//   R4 adaptive thinking that names no effort the translators know (none, or an unknown value),
-//      on a model id that names no effort: the direct path asks for "high", so it is compared with
-//      the old path given the same body plus output_config.effort "high" (what Claude Code
-//      sends). With an effort suffix in the model id nothing may differ.
+//   R4 adaptive thinking whose output_config.effort is missing (or empty, or not a string), on a
+//      model id that names no effort: the direct path asks for "high", so it is compared with the
+//      old path given the same body plus output_config.effort "high" (what Claude Code sends).
+//      An unknown effort value gets no thinking on both paths. With an effort suffix in the model
+//      id nothing may differ.
 //   R5 a history tool-use name longer than 64 characters goes as kiroToolName(name) on the direct
 //      path and in full on the old one.
 //   R6 on a connection that asks for the OpenAI-format cache_control passthrough, the direct
@@ -1086,7 +1087,7 @@ const S5 = "claude-sonnet-5";
   check(
     "earlier server tool blocks: query, result and fetched page reach Kiro as text",
     said.includes("[Searched the web for: guide 7.3]") &&
-      said.includes("https://example.org/guide") &&
+      /(^|\s)https:\/\/example\.org\/guide(\s|$)/.test(said) &&
       said.includes("The guide covers version 7.3.") &&
       said.includes("It covers 7.3."),
     show(said, 120)
