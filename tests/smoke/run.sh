@@ -82,7 +82,8 @@ if [ "$1" = "node" ] && [ "${SMOKE_SKIP_KIRO:-0}" != "1" ]; then
   echo "Claude Code -> Kiro checks (no network):"
   KIRO_FAILED=0
   sh "$APP_DIR/tests/checks/run.sh" check-kiro-refusal.mts check-count-tokens.mts \
-    check-kiro-usage.mts check-claude-display.mts check-web-search.mts check-stream-spaces.mts || KIRO_FAILED=1
+    check-kiro-usage.mts check-claude-display.mts check-web-search.mts check-stream-spaces.mts \
+    check-kiro-claude-request.mts check-kiro-claude-answer.mts check-kiro-claude-errors.mts || KIRO_FAILED=1
   OUT=$(sh "$HERE/kiro-mock.sh" 2>&1)
   KIRO_MOCK_CODE=$?
   PASSES=$(printf "%s\n" "$OUT" | grep -c "^PASS")
