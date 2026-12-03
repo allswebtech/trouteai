@@ -198,6 +198,10 @@ type Fixture = {
   // The Claude client's request (the stream pipeline estimates the input tokens from it).
   request: Json;
   want?: Want;
+  // The old path is known to get this answer wrong (why): the two paths are not compared.
+  oldDiffers?: string;
+  // The exact text of each tool input Kiro sends in text pieces (Kiro's pieces are deltas).
+  kiroJson?: string[];
 };
 
 const claudeRequest = (model: string, prompt: string, limits?: Limits, extra: Json = {}) => ({
@@ -393,14 +397,19 @@ function validate(sse: string, model: string): string[] {
   let messageDeltas = 0;
   let messageStops = 0;
   let errored = false;
+  // Input that is not JSON is allowed only in the last block of an answer that stopped at
+  // max_tokens: a tool call the limit cut, as the Messages API sends it.
+  let finalStop: unknown = null;
+  const badJson: Array<{ index: number; problem: string }> = [];
   const checkToolInput = (b: OpenBlock) => {
     if (b.jsonDeltas > 0) {
       try {
         JSON.parse(b.json);
       } catch {
-        v.push(
-          `tool_use block ${b.index}: its input_json_delta pieces are not JSON ${short(b.json)}`
-        );
+        badJson.push({
+          index: b.index,
+          problem: `tool_use block ${b.index}: its input_json_delta pieces are not JSON ${short(b.json)}`,
+        });
       }
       if (!isEmptyObject(b.startInput))
         v.push(`tool_use block ${b.index}: start input ${short(b.startInput)} besides its pieces`);
@@ -518,6 +527,7 @@ function validate(sse: string, model: string): string[] {
         if (open.size > 0)
           v.push(`message_delta while block ${[...open.keys()].join(",")} is open`);
         const reason = d.delta?.stop_reason;
+        finalStop = reason;
         const sequence = d.delta?.stop_sequence;
         if (!STOP_REASONS.has(reason)) v.push(`stop_reason ${short(reason)}`);
         if (reason === "stop_sequence" ? typeof sequence !== "string" : sequence != null)
@@ -547,6 +557,8 @@ function validate(sse: string, model: string): string[] {
     if (messageDeltas !== 1) v.push(`${messageDeltas} message_delta events`);
     if (messageStops !== 1) v.push(`${messageStops} message_stop events`);
   }
+  for (const bad of badJson)
+    if (!(finalStop === "max_tokens" && bad.index === next - 1)) v.push(bad.problem);
   return v;
 }
 
@@ -673,7 +685,16 @@ function normalize(outcome: Outcome, old: boolean, cutAfter: number): Json {
 //    input that came after the cut (object-form input, sent only at Kiro's message stop, and
 //    pieces Kiro sent while the reader finished the answer), the direct writer has it. Taken over
 //    only where the old path's input JSON is the start of the direct writer's.
-type Streams = { limited: boolean; newTools: ToolBlock[]; oldTools: ToolBlock[] };
+// 10. an answer that holds tool calls and was cut by a token limit (Kiro's stop reason, or the
+//     client's max_tokens) or refused by Kiro: the old path said tool_use, so a cut-off tool call
+//     ran; the direct writer says max_tokens or refusal, as the Messages API does.
+type Streams = {
+  limited: boolean;
+  maxTokens: boolean;
+  kiroStops: string[];
+  newTools: ToolBlock[];
+  oldTools: ToolBlock[];
+};
 function reconcile(a: Json, b: Json, streams: Streams): void {
   const nm = a.message ?? a.partial;
   const om = b.message ?? b.partial;
@@ -681,6 +702,17 @@ function reconcile(a: Json, b: Json, streams: Streams): void {
   const signatureOnly = (x: Json) => x?.type === "thinking" && !x.thinking;
   if (!nm.content.some(signatureOnly))
     om.content = om.content.filter((x: Json) => !signatureOnly(x));
+  const hasTool = nm.content.some((x: Json) => x?.type === "tool_use");
+  const kiroSaid = (...reasons: string[]) => streams.kiroStops.some((r) => reasons.includes(r));
+  const cut =
+    nm.stop_reason === "max_tokens" &&
+    (streams.maxTokens || kiroSaid("MAX_TOKENS", "MAX_OUTPUT_TOKENS", "LENGTH"));
+  const refused =
+    nm.stop_reason === "refusal" && kiroSaid("CONTENT_FILTERED", "GUARDRAIL_INTERVENED");
+  if (hasTool && om.stop_reason === "tool_use" && (cut || refused)) {
+    om.stop_reason = nm.stop_reason;
+    om.stop_details = nm.stop_details;
+  }
   const jsonOf = (tools: ToolBlock[], id: string, old: boolean) => {
     const block = tools.find((t) => (old ? claudeToolUseId(String(t.id)) : String(t.id)) === id);
     return block ? block.pieces.join("") : null;
@@ -692,7 +724,10 @@ function reconcile(a: Json, b: Json, streams: Streams): void {
     if (!streams.limited) return;
     const newJson = jsonOf(streams.newTools, String(nb.id), false);
     const oldJson = jsonOf(streams.oldTools, String(ob.id), true);
-    if (newJson !== null && oldJson !== null && newJson.startsWith(oldJson)) ob.input = nb.input;
+    // (The Read tool's shim turns the old path's missing input into "{}".)
+    const lost = oldJson !== null && (oldJson.trim() === "" || oldJson === "{}");
+    if (newJson !== null && oldJson !== null && (newJson.startsWith(oldJson) || lost))
+      ob.input = nb.input;
   });
 }
 
@@ -1007,7 +1042,13 @@ async function mockFixtures(): Promise<{ fixtures: Fixture[]; problem: string }>
 const EDGE_MODEL = "claude-sonnet-5";
 const SIG = `EDGESIG${"s".repeat(600)}`;
 const edge: Fixture[] = [];
-type EdgeOptions = { limits?: Limits; thinkingExpected?: boolean; want?: Want; model?: string };
+type EdgeOptions = {
+  limits?: Limits;
+  thinkingExpected?: boolean;
+  want?: Want;
+  model?: string;
+  oldDiffers?: string;
+};
 function addEdge(name: string, frames: Uint8Array[], o: EdgeOptions = {}) {
   const model = o.model || EDGE_MODEL;
   edge.push({
@@ -1019,6 +1060,7 @@ function addEdge(name: string, frames: Uint8Array[], o: EdgeOptions = {}) {
     thinkingExpected: o.thinkingExpected,
     request: claudeRequest(model, `edge case: ${name}`, o.limits),
     want: o.want,
+    oldDiffers: o.oldDiffers,
   });
 }
 // A Kiro tool call id: "tooluse_" and 22 letters and digits.
@@ -1665,6 +1707,60 @@ addEdge("a long text answer in small frames", [
   // last read is not read at the end: such an answer fails as cut off, on both paths, as before
   // this path existed (the pull request names it). Both paths must at least agree.
   const lines = Array.from({ length: 1001 }, (_, i) => `${i % 10}`);
+  // Kiro's text pieces are deltas, also one that repeats the start of the input so far.
+  const rep = kiroId("repeatstart");
+  addEdge(
+    "a tool input piece that repeats the start of the input so far",
+    [
+      K.tool(rep, "Bash", '{"a":'),
+      K.tool(rep, "Bash", '{"a":1}}'),
+      K.stop(rep, "Bash"),
+      ...end("TOOL_USE"),
+    ],
+    {
+      want: { inputs: [{ a: { a: 1 } }], json: ['{"a":{"a":1}}'] },
+      oldDiffers: "it took the piece for the whole input, so the client got invalid JSON",
+    }
+  );
+  const late = kiroId("lateempty");
+  addEdge(
+    "an empty object after the tool input",
+    [
+      K.tool(late, "Bash", { command: "ls -la" }),
+      K.tool(late, "Bash", {}),
+      K.stop(late, "Bash"),
+      ...end("TOOL_USE"),
+    ],
+    {
+      want: { inputs: [{ command: "ls -la" }] },
+      oldDiffers: "the empty object replaced the input, so the tool got {}",
+    }
+  );
+  const cutTool = kiroId("kirocut");
+  addEdge(
+    "Kiro's MAX_TOKENS inside a tool call",
+    [K.tool(cutTool, "Write", '{"file_path":"/a.txt","content":"hel'), ...end("MAX_TOKENS")],
+    { want: { stopReason: "max_tokens" } }
+  );
+  const refusedTool = kiroId("refusedtool");
+  addEdge(
+    "a refusal after a finished tool call",
+    [
+      K.tool(refusedTool, "Bash", '{"command":"ls"}', true),
+      ...refusalEnd("HARMFUL_CONTENT", "Blocked by the content filter."),
+    ],
+    {
+      want: {
+        inputs: [{ command: "ls" }],
+        stopReason: "refusal",
+        stopDetails: {
+          type: "refusal",
+          category: "harmful_content",
+          explanation: "Blocked by the content filter.",
+        },
+      },
+    }
+  );
   addEdge("more than 1000 frames in one network read", [...lines.map(K.text), ...end("END_TURN")]);
 }
 
@@ -1757,7 +1853,8 @@ function grown(value: unknown, share: number): unknown {
   return value;
 }
 
-type Part = { frames: Uint8Array[]; tool: boolean };
+// `json`: the exact text of a tool input Kiro sent in text pieces.
+type Part = { frames: Uint8Array[]; tool: boolean; json?: string };
 function textPart(limits: Limits | undefined): Part {
   let text = sentence();
   if (limits?.stop && chance(0.5)) text += pick(limits.stop) + sentence();
@@ -1791,7 +1888,7 @@ function toolPart(): Part {
   const last = pick(["stop", "stop", "stop", "empty", "space", "none"]);
   if (last === "stop" || (last !== "none" && form !== "object")) frames.push(K.stop(id, name));
   else if (last !== "none") frames.push(K.tool(id, name, last === "empty" ? "" : " ", true));
-  return { frames, tool: true };
+  return { frames, tool: true, ...(form === "string" ? { json } : {}) };
 }
 
 function corpusAnswer(n: number): Fixture {
@@ -1884,6 +1981,7 @@ function corpusAnswer(n: number): Fixture {
     thinkingExpected,
     limits,
     chunks,
+    kiroJson: parts.flatMap((p) => (p.json ? [p.json] : [])),
     request: claudeRequest(model, `corpus answer ${n}: ${sentence()}`, limits, {
       ...(tools ? { tools } : {}),
     }),
@@ -1938,6 +2036,11 @@ async function nonStreamProblem(r: Result): Promise<string> {
     delete out.id;
     delete out.parsed_output;
     if (estimated) delete out.usage;
+    // A tool call max_tokens cut has no whole input: the SDK reads what it can of the cut JSON,
+    // the non-stream Message has {} (as the old path's had).
+    const last = Array.isArray(out.content) ? out.content.at(-1) : null;
+    if (out.stop_reason === "max_tokens" && last?.type === "tool_use")
+      out.content = [...out.content.slice(0, -1), { ...last, input: {} }];
     return out;
   };
   const found = differences(strip(parsed.body), strip(reference.message));
@@ -1991,9 +2094,70 @@ async function evaluate(fx: Fixture): Promise<Result> {
   const unfinished = toolBlocksOf(newEvents).find((b) => !b.done);
   const cutAfter = unfinished ? unfinished.index : -1;
   const a = normalize(newOutcome, false, cutAfter);
-  const b = normalize(oldOutcome, true, cutAfter);
+  let b = normalize(oldOutcome, true, cutAfter);
+  const limited = !!(fx.limits?.maxTokens || fx.limits?.stop?.length);
+  // 9b. The input the old path lost at a cut (rule 9) can leave it only Kiro's closing
+  //     whitespace, which the SDK cannot read: the old answer fails where the direct one is
+  //     whole. Taken over only when every old tool input is such a lost one, and the rest of
+  //     the content is the same.
+  if (
+    limited &&
+    oldOutcome.kind === "error" &&
+    /JSON/.test(String(oldOutcome.error?.message)) &&
+    newOutcome.kind === "message"
+  ) {
+    const newTools = toolBlocksOf(newEvents);
+    const lostOnly = toolBlocksOf(oldEvents).every((t) => {
+      const json = t.pieces.join("");
+      const mine = newTools.find((n) => n.id === claudeToolUseId(String(t.id)));
+      return json.trim() === "" || json === "{}" || !!mine?.pieces.join("").startsWith(json);
+    });
+    const rest = (m: Json) =>
+      JSON.stringify((m?.content || []).filter((x: Json) => x?.type !== "tool_use"));
+    if (lostOnly && rest(a.message) === rest(b.partial)) b = { message: a.message };
+  }
+  // 9c. A text piece that repeats the start of the input so far: the old path took it for the
+  //     whole input (appendToolCallArgumentDelta) and the SDK cannot read what it made; the
+  //     direct writer appends it, giving exactly the text Kiro sent (kiroJson).
+  if (
+    fx.kiroJson?.length &&
+    oldOutcome.kind === "error" &&
+    /JSON/.test(String(oldOutcome.error?.message)) &&
+    newOutcome.kind === "message"
+  ) {
+    const newTools = toolBlocksOf(newEvents);
+    const parsed = (text: string | undefined) => {
+      try {
+        return JSON.parse(text ?? "");
+      } catch {
+        return undefined;
+      }
+    };
+    const explained = toolBlocksOf(oldEvents).every((t) => {
+      const mine = newTools.find((n) => n.id === claudeToolUseId(String(t.id)))?.pieces.join("");
+      const theirs = t.pieces.join("");
+      return (
+        mine === theirs ||
+        (mine !== undefined && parsed(mine) !== undefined && same(parsed(mine), parsed(theirs))) ||
+        (!!mine && !!fx.kiroJson?.includes(mine))
+      );
+    });
+    // The SDK stopped at the unreadable input: the old content is a start of the direct one.
+    const rest = (m: Json) =>
+      (m?.content || [])
+        .filter((x: Json) => x?.type !== "tool_use")
+        .map((x: Json) => JSON.stringify(x));
+    const mineRest = rest(a.message);
+    const oldRest = rest(b.partial);
+    if (explained && oldRest.every((x: string, i: number) => x === mineRest[i]))
+      b = { message: a.message };
+  }
   reconcile(a, b, {
-    limited: !!(fx.limits?.maxTokens || fx.limits?.stop?.length),
+    limited,
+    maxTokens: !!fx.limits?.maxTokens,
+    kiroStops: [...new TextDecoder().decode(fx.bytes).matchAll(/"stopReason":"([A-Z_]+)"/g)].map(
+      (m) => m[1]
+    ),
     newTools: toolBlocksOf(newEvents),
     oldTools: toolBlocksOf(oldEvents),
   });
@@ -2045,10 +2209,18 @@ check(
 // One line per named answer: what it got, or each rule it breaks.
 for (const r of [...mockResults, ...edgeResults]) {
   const label = `${r.fx.group} ${r.fx.name}`;
+  if (r.fx.oldDiffers) {
+    // A known fault of the old path: it must still be there for the note to stay true.
+    check(
+      `${label}: the old path differs, as known (${r.fx.oldDiffers})`,
+      r.differences.length > 0,
+      r.differences.join("; ") || "the old path now gives the same Message"
+    );
+  }
   const broken: Array<[string, string]> = [];
   if (r.newViolations.length)
     broken.push(["the direct stream breaks the Messages rules", r.newViolations.join("; ")]);
-  if (r.differences.length)
+  if (r.differences.length && !r.fx.oldDiffers)
     broken.push(["the SDK builds a different Message on the two paths", r.differences.join("; ")]);
   // A failed answer's non-stream result is checked once for all of them, further below.
   if (r.nonStream && !failedAnswers.includes(r))
@@ -2220,23 +2392,32 @@ const names = (rs: Array<Result | undefined>) => rs.map((r) => r?.fx.name).join(
   for (const r of all) {
     if (r.newOutcome.kind !== "message") continue;
     const final = r.newOutcome.message.content.filter((c: Json) => c.type === "tool_use");
-    toolBlocksOf(r.newEvents).forEach((t, i) => {
+    const cutLast = r.newOutcome.message.stop_reason === "max_tokens";
+    const tools = toolBlocksOf(r.newEvents);
+    tools.forEach((t, i) => {
       blocks++;
       const joined = t.pieces.join("");
+      const wantJson = r.fx.want?.json?.[i];
       let parsed: unknown;
       try {
         parsed = t.pieces.length ? JSON.parse(joined) : t.startInput;
       } catch {
+        // The tool call max_tokens cut (see the validator).
+        if (cutLast && i === tools.length - 1) return;
         problems.push(`${r.fx.name}: block ${t.index} pieces are not JSON ${short(joined, 60)}`);
         return;
       }
       if (!same(parsed, final[i]?.input))
         problems.push(`${r.fx.name}: block ${t.index} pieces make ${short(joined, 60)}`);
       // A true delta never restates the text before it (a writer that resends a snapshot does).
+      // (Unless the fixture names the exact JSON: Kiro's own deltas can repeat the start.)
       for (let k = 1; k < t.pieces.length; k++)
-        if (!t.pieces[k] || t.pieces[k].startsWith(t.pieces.slice(0, k).join("")))
+        if (
+          (!t.pieces[k] || t.pieces[k].startsWith(t.pieces.slice(0, k).join(""))) &&
+          joined !== wantJson &&
+          !r.fx.kiroJson?.includes(joined)
+        )
           problems.push(`${r.fx.name}: block ${t.index} piece ${k} repeats the text before it`);
-      const wantJson = r.fx.want?.json?.[i];
       if (wantJson !== undefined && joined !== wantJson)
         problems.push(`${r.fx.name}: block ${t.index} pieces ${short(joined, 60)}`);
       if (r.fx.want?.growing) {
@@ -2382,6 +2563,43 @@ check("no unhandled promise rejection", unhandled.length === 0, unhandled.slice(
 check("no request left 127.0.0.1", offHost.length === 0, [...new Set(offHost)].join(", "));
 
 const newViolations = all.reduce((n, r) => n + r.newViolations.length, 0);
+// A long tool input in small pieces (a Write of a large file): the writer's work per piece must
+// not grow with the input already sent. Before, 200 KB in 10-character pieces took about 13 s.
+{
+  const content = "line of a long file\n".repeat(10_000);
+  const json = JSON.stringify({ file_path: "/repo/big.txt", content });
+  const id = kiroId("bigwrite");
+  const pieces = json.match(/[\s\S]{1,10}/g) as string[];
+  const fx: Fixture = {
+    name: "a 200 KB tool input in 10-character pieces",
+    group: "edge",
+    bytes: concat([
+      ...pieces.map((p) => K.tool(id, "Write", p)),
+      K.stop(id, "Write"),
+      ...end("TOOL_USE"),
+    ]),
+    model: EDGE_MODEL,
+    // Network-sized reads (the reader takes at most 1000 frames from one).
+    chunks: [16384],
+    request: claudeRequest(EDGE_MODEL, "write a big file"),
+  };
+  // Timed against the old path on the same machine, so a slow runner does not matter.
+  let started = Date.now();
+  await runPath(fx, false);
+  const oldMs = Date.now() - started;
+  started = Date.now();
+  const run = await runPath(fx, true);
+  const ms = Date.now() - started;
+  const block = toolBlocksOf(eventsOf(run.clientSse))[0];
+  check(
+    "a 200 KB tool input in 10-character pieces streams about as fast as on the old path and adds up to the input",
+    ms < 3 * oldMs + 1000 &&
+      block?.pieces.join("") === json &&
+      block.pieces.length === pieces.length,
+    `${ms} ms (old path ${oldMs} ms), ${block?.pieces.length ?? 0} pieces of ${pieces.length}`
+  );
+}
+
 const oldViolations = all.reduce((n, r) => n + r.oldViolations.length, 0);
 const oldKinds = new Map<string, number>();
 for (const r of all)
