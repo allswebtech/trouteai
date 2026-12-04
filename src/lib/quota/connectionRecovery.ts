@@ -49,6 +49,15 @@ export interface RecoverableConnectionInput {
   id: string;
   testStatus?: string | null;
   rateLimitedUntil?: string | null;
+  lastErrorType?: string | null;
+  lastErrorSource?: string | null;
+}
+
+/** A guessed quota hold that ended: the usage sync is asked for it, it is not simply cleared. */
+function isGuessedQuotaHold(connection: RecoverableConnectionInput): boolean {
+  return (
+    connection.lastErrorType === "quota_exhausted" && connection.lastErrorSource === "quota_guess"
+  );
 }
 
 function normalizeStatus(value: string | null | undefined): string {
@@ -85,6 +94,7 @@ export function isRecoverableCooldownConnection(
   const status = normalizeStatus(connection.testStatus);
   if (status !== RECOVERABLE_COOLDOWN_STATUS) return false;
   if (TERMINAL_CONNECTION_STATUSES.has(status)) return false; // defensive; 'unavailable' is never terminal
+  if (isGuessedQuotaHold(connection)) return false;
   return hasElapsedCooldown(connection.rateLimitedUntil, nowMs);
 }
 
@@ -145,11 +155,16 @@ export async function runConnectionRecoveryTick(
           id?: unknown;
           testStatus?: unknown;
           rateLimitedUntil?: unknown;
+          lastErrorType?: unknown;
+          lastErrorSource?: unknown;
         }>;
+        const str = (v: unknown) => (typeof v === "string" ? v : null);
         return (Array.isArray(rows) ? rows : []).map((row) => ({
-          id: typeof row.id === "string" ? row.id : "",
-          testStatus: typeof row.testStatus === "string" ? row.testStatus : null,
-          rateLimitedUntil: typeof row.rateLimitedUntil === "string" ? row.rateLimitedUntil : null,
+          id: str(row.id) ?? "",
+          testStatus: str(row.testStatus),
+          rateLimitedUntil: str(row.rateLimitedUntil),
+          lastErrorType: str(row.lastErrorType),
+          lastErrorSource: str(row.lastErrorSource),
         }));
       });
     connections = await load();
@@ -161,6 +176,17 @@ export async function runConnectionRecoveryTick(
   }
 
   result.scanned = connections.length;
+  // Guessed quota holds that ended are asked about with the usage sync, also while no request
+  // comes (the default loader only; injected loaders in tests leave them alone).
+  if (!deps.loadConnections) {
+    const due = connections.filter(
+      (c) => isGuessedQuotaHold(c) && hasElapsedCooldown(c.rateLimitedUntil, nowMs)
+    );
+    if (due.length > 0) {
+      const { startQuotaHoldRecheck } = await import("@/lib/usage/quotaHoldRecheck");
+      await Promise.all(due.map((c) => startQuotaHoldRecheck(c.id)));
+    }
+  }
   const recoverable = selectRecoverableConnections(connections, nowMs);
   if (recoverable.length === 0) return result;
 

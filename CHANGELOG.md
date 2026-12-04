@@ -3,6 +3,59 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.1.6 (2026-12-04): agent steps think as much as they need, used-up accounts come back by themselves
+
+Updating from 1.1.5 keeps your accounts, keys and combos. One combo behaviour changes: read
+**Before you update** first.
+
+### Before you update
+
+- **A round-robin step that names no account now uses every account of its provider.** Such a
+  step becomes one target per switched-on account on each request: new conversations spread over
+  the accounts and each keeps its account. Before, the provider's own account choice picked one
+  account for it. Combos with one pinned step per account work as before.
+
+### New
+
+- **A round-robin combo over all accounts of a provider needs no step per account.** Add one step
+  with the model and no account: an account you add later is used by the combo without a step of
+  its own, and a conversation stays on its account as with pinned steps.
+- **The accounts page and the combos page say which account has quota.** Each account says "Has
+  quota", or "Out of quota · back in 28 days" when its quota is used up, and each combo says how
+  many of its accounts can answer now ("2 of 3 accounts can answer now").
+- **A conversation that moves to another account says so in the log,** in one line, because its
+  prompt prefix is paid once more on the new account.
+
+### Fixed in this release
+
+- **A step between tool calls no longer thinks as long as the first one.** Every request to a
+  Claude model on Kiro tells the model how long it may think: 8 000 tokens at effort low, 16 000 at
+  medium, 32 000 at high, 64 000 at xhigh and 120 000 at max. A request whose last message holds
+  only tool results (each step of Claude Code between two tool calls) got the same length as the
+  person's own message, and in a long conversation the model used much of it again before each
+  small command: up to 34 000 output tokens and ten minutes for one step at xhigh. Such a step now
+  asks for a quarter of its effort's length, at least 4 000 and at most 16 000 tokens (xhigh
+  16 000, high 8 000). The first request after your message keeps the full length, and the effort
+  itself is sent unchanged. `TROUTEAI_KIRO_SHORT_TOOL_TURN=0` gives every step the full length
+  again.
+- **The thinking length fits the room of the request.** As on Anthropic's own service, thinking
+  now counts toward the client's `max_tokens`: the length asked is never more than `max_tokens`
+  less 1 024 tokens for the answer. Before, a request with `max_tokens` 1 200 at xhigh could think
+  through all of it and end with an empty answer.
+- **An account without quota comes back by itself at its reset.** Kiro's "You have reached the
+  limit." (402 `MONTHLY_REQUEST_COUNT`) marked the account "out of credits", a mark nothing
+  cleared, so it stayed out after its quota came back. Now the account gets no request, wait or
+  retry until its reset: until the reset date Kiro's usage answer gave, or, when that date is not
+  known, for 24 hours, after which Kiro's usage answer is asked for that account before any
+  request may go to it. The hold lasts across a restart, and the account is used again after it
+  without a restart. Accounts that 1.1.5 marked this way are asked about at the next start.
+- **All accounts used up is said at once, with when one comes back.** When every account of a
+  combo was out of quota the client got 503 "overloaded", and Claude Code retried it for minutes.
+  It now gets at once a 429 that says the accounts have reached their usage limit and when the
+  next one is usable, with `Retry-After` and, for a wait over a minute, `x-should-retry: false`,
+  so Claude Code stops with that sentence, as for a refused key.
+
+
 ## 1.1.5 (2026-12-04): thinking shows as it comes, Claude Code goes straight to Kiro
 
 Updating from 1.1.4 keeps your accounts, keys and combos. A few defaults change: read **Before

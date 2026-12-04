@@ -152,15 +152,36 @@ export function clearStaleCrashCooldowns(): { cleared: number } {
   // canonical `TERMINAL_STATUSES` set rather than duplicating the list in SQL.
   const TERMINAL_STATUSES = new Set(["banned", "expired", "credits_exhausted"]);
 
+  releaseOldMonthlyQuotaMarks(db);
+
   const rows = db
     .prepare(
-      `SELECT id, test_status FROM provider_connections WHERE rate_limited_until IS NOT NULL`
+      `SELECT id, test_status, last_error_type, last_error_source, rate_limited_until
+       FROM provider_connections WHERE rate_limited_until IS NOT NULL`
     )
-    .all() as Array<{ id: string; test_status: string | null }>;
+    .all() as Array<{
+    id: string;
+    test_status: string | null;
+    last_error_type: string | null;
+    last_error_source: string | null;
+    rate_limited_until: string | number | null;
+  }>;
 
+  const nowMs = Date.now();
   const toReset = rows.filter((r) => {
     const status = (r.test_status || "").trim().toLowerCase();
-    return !TERMINAL_STATUSES.has(status);
+    if (TERMINAL_STATUSES.has(status)) return false;
+    // A used-up quota held back until it comes back (a month, a week) is not a crash leftover:
+    // a restart must not send it requests again before then.
+    const untilMs = new Date(
+      typeof r.rate_limited_until === "string" && /^\d+$/.test(r.rate_limited_until)
+        ? Number(r.rate_limited_until)
+        : (r.rate_limited_until as string | number)
+    ).getTime();
+    if (r.last_error_type !== "quota_exhausted") return true;
+    // A guessed hold that has ended is kept too: the usage sync is asked before any request.
+    if (r.last_error_source === "quota_guess") return false;
+    return !(Number.isFinite(untilMs) && untilMs > nowMs);
   });
 
   if (toReset.length === 0) return { cleared: 0 };
@@ -186,6 +207,26 @@ export function clearStaleCrashCooldowns(): { cleared: number } {
   invalidateDbCache("connections");
 
   return { cleared: toReset.length };
+}
+
+/**
+ * A Kiro account refused with its monthly limit (402 MONTHLY_REQUEST_COUNT) was marked
+ * "credits exhausted", which nothing clears. Its reset date is not known here: it becomes a
+ * guessed hold that has ended, so the usage sync is asked for it first (and holds it until the
+ * date it gives) before any request may go to it. Only Kiro rows with that refusal's words.
+ */
+function releaseOldMonthlyQuotaMarks(db: DbLike): void {
+  const now = new Date().toISOString();
+  const res = db
+    .prepare(
+      `UPDATE provider_connections SET
+         test_status = 'unavailable', rate_limited_until = ?, last_error_type = 'quota_exhausted',
+         last_error_source = 'quota_guess', last_error = 'Monthly quota used up', updated_at = ?
+       WHERE provider = 'kiro' AND test_status = 'credits_exhausted'
+         AND (last_error LIKE '%MONTHLY_REQUEST_COUNT%' OR last_error LIKE '%reached the limit%')`
+    )
+    .run(now, now);
+  if (res.changes) invalidateDbCache("connections");
 }
 
 // Format a reset countdown as a human-readable string ("2h 35m" / "4m 30s").

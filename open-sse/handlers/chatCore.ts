@@ -1,4 +1,5 @@
 import { kiroOpenAIBodyWithOriginalToolNames } from "../translator/response/kiro-to-openai.ts";
+import { isMonthlyQuotaRefusal } from "../services/monthlyQuota.ts";
 import { resolveChatCoreRequestSetup } from "./chatCore/requestSetup.ts";
 import { buildFailureUsageRecord } from "./chatCore/failureUsage.ts";
 import {
@@ -3862,6 +3863,10 @@ export async function handleChatCore({
             console.warn(
               `[provider] Node ${errorConnectionId} ${quotaScope}-only quota exhausted (${statusCode}) for ${model} - ${Math.ceil(quotaCooldownMs / 1000)}s (cooldown_scope=${quotaScope}, ttl_source=${retryAfterMs ? "upstream" : "inferred"}, connection stays active)`
             );
+          } else if (isMonthlyQuotaRefusal(provider, statusCode, message)) {
+            // A used-up monthly quota comes back when the month turns: the account marking
+            // after this answer holds it back until then (never "credits exhausted").
+            console.warn(`[provider] Node ${errorConnectionId} monthly quota used up (${statusCode})`);
           } else {
             await updateProviderConnection(errorConnectionId, {
               testStatus: "credits_exhausted",

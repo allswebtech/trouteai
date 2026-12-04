@@ -5,6 +5,12 @@
 
 import { useState, useEffect } from "react";
 import { useTranslations } from "next-intl";
+import {
+  backInWords,
+  canAnswerNow,
+  isOutOfQuota,
+  quotaBackAt,
+} from "@/shared/utils/accountQuota";
 import { Badge } from "@/shared/components";
 import { pickDisplayValue } from "@/shared/utils/maskEmail";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
@@ -578,8 +584,18 @@ export default function ConnectionRow({
                   {`~${tokenMinsLeft}m`}
                 </span>
               ) : null)}
-            {isCooldown && connection.isActive !== false && (
-              <CooldownTimer until={connection.rateLimitedUntil!} />
+            {connection.isActive !== false &&
+              (isOutOfQuota(connection) ? (
+                <Badge variant="warning" size="sm">
+                  {t("quotaOutBack", {
+                    when: backInWords(quotaBackAt(connection)) ?? "",
+                  })}
+                </Badge>
+              ) : (
+                isCooldown && <CooldownTimer until={connection.rateLimitedUntil!} />
+              ))}
+            {connection.isActive !== false && canAnswerNow(connection) && (
+              <span className="text-xs text-text-muted">{t("quotaHas")}</span>
             )}
             {statusPresentation.errorBadge && connection.isActive !== false && (
               <Badge variant={statusPresentation.errorBadge.variant} size="sm">

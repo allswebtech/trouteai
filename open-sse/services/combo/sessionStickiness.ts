@@ -363,11 +363,23 @@ function evict(): void {
 }
 
 /** Record (or refresh) a sticky binding after a successful request. */
-export function recordStickyBinding(messageHash: string, connectionId: string): void {
+// The account a conversation's pin pointed at when it was dropped because that account could
+// not answer (used up, cooling, switched off): read once when the conversation is pinned anew.
+const droppedPins = new Map<string, string>();
+
+/**
+ * Pin a conversation to an account. Returns the account it was pinned to before when that was
+ * another one (the conversation moved), else null.
+ */
+export function recordStickyBinding(messageHash: string, connectionId: string): string | null {
   const existing = stickyMap.get(messageHash);
+  const dropped = droppedPins.get(messageHash) ?? null;
+  droppedPins.delete(messageHash);
   if (existing) {
+    const before = existing.connectionId;
     existing.connectionId = connectionId;
     existing.lastUsedAt = Date.now();
+    return before !== connectionId ? before : null;
   } else {
     evict();
     stickyMap.set(messageHash, {
@@ -376,6 +388,7 @@ export function recordStickyBinding(messageHash: string, connectionId: string): 
       lastUsedAt: Date.now(),
     });
   }
+  return dropped && dropped !== connectionId ? dropped : null;
 }
 
 /** Remove a binding (e.g. after the connection is confirmed unhealthy). */
@@ -397,6 +410,7 @@ export function peekStickyConnectionId(messageHash: string): string | null {
 /** Reset the entire store (for testing). */
 export function clearAllStickyBindings(): void {
   stickyMap.clear();
+  droppedPins.clear();
 }
 
 /**
@@ -503,6 +517,8 @@ export async function applySessionStickiness(
     ) {
       // Connection saturated or durably unhealthy — rebind on next success
       clearStickyBinding(messageHash);
+      droppedPins.set(messageHash, connectionId);
+      if (droppedPins.size > 1000) droppedPins.delete(droppedPins.keys().next().value as string);
       return { targets: orderedTargets, messageHash, stuck: false };
     }
 

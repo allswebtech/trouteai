@@ -23,6 +23,7 @@ import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { useNotificationStore } from "@/store/notificationStore";
 import { ROUTING_STRATEGIES } from "@/shared/constants/routingStrategies";
 import { formatResetCountdown } from "@/shared/utils/formatting";
+import { comboAccountsReady } from "@/shared/utils/accountQuota";
 import {
   COMBO_BUILDER_AUTO_CONNECTION,
   COMBO_BUILDER_STAGES,
@@ -763,6 +764,7 @@ export default function CombosPage() {
   const [providerNodes, setProviderNodes] = useState([]);
   // connection id → when its usage limit / cooldown ends (ISO); shown on combo steps
   const [connectionLimits, setConnectionLimits] = useState({});
+  const [allConnections, setAllConnections] = useState([]);
   // Re-render the "resets in" badges once a minute while any account is limited; a passed
   // reset then drops its badge (the timer stops when nothing is limited).
   const [limitClock, setLimitClock] = useState(0);
@@ -855,6 +857,7 @@ export default function CombosPage() {
         const active = (providersData.connections || []).filter(isEligibleActiveConnection);
         setActiveProviders(active);
         const limits = {};
+        setAllConnections(providersData.connections || []);
         for (const connection of providersData.connections || []) {
           const until = connection?.rateLimitedUntil;
           if (until && new Date(until).getTime() > Date.now()) limits[connection.id] = until;
@@ -1355,6 +1358,7 @@ export default function CombosPage() {
                 compressionEnabled={promptCompressionEnabled}
                 providerNodes={providerNodes}
                 connectionLimits={connectionLimits}
+                connections={allConnections}
                 limitClock={limitClock}
                 copied={copied}
                 onCopy={copy}
@@ -1610,6 +1614,7 @@ function ComboCardInner({
   onToggle,
   providerNodes,
   connectionLimits = {},
+  connections = [],
   // changes once a minute while a limit is shown, so the memoized card re-renders
   limitClock: _limitClock = 0,
   dragDisabled,
@@ -1751,6 +1756,18 @@ function ComboCardInner({
                 </span>
               )}
             </div>
+
+            {models.length > 0 &&
+              (() => {
+                const { ready, total } = comboAccountsReady(models, connections);
+                return total > 0 ? (
+                  <p
+                    className={`mt-1 text-[10px] ${ready === 0 ? "text-warning" : "text-text-muted"}`}
+                  >
+                    {t("accountsReady", { ready, total })}
+                  </p>
+                ) : null;
+              })()}
 
             {metrics && (
               <div className="flex items-center gap-3 mt-1">
