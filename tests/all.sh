@@ -42,7 +42,8 @@ for s in "$@"; do
     speed) suite speed env SPEED_ASSERT=1 SPEED_SEQ=10 sh "$HERE/smoke/speed.sh" ;;
     # the checks the smoke test does not run already
     checks) suite checks sh "$HERE/checks/run.sh" check-context-overflow.mts \
-      check-quota-windows.mts check-kiro-identity.mts check-kiro-effort.mts \
+      check-quota-windows.mts check-quota-skip.mts check-combo-all-accounts.mts \
+      check-account-quota-words.mts check-kiro-identity.mts check-kiro-effort.mts \
       check-stream-flag.mts check-kiro-wire.mts check-kiro-openai-golden.mts \
       check-status-mapping.mts check-claude-upstream.mts check-claude-fixes.mts \
       check-claude-reference.mts check-vision.mts check-answer-model.mts \

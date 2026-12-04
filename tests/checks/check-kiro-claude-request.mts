@@ -2212,7 +2212,11 @@ function claudeCodeRequest(count: number): Json {
     [
       "the thinking directive",
       small.pair,
-      (p) => (current(p).content = current(p).content.replace("32000", "16000")),
+      (p) =>
+        (current(p).content = current(p).content.replace(
+          /<max_thinking_length>\d+/,
+          "<max_thinking_length>999"
+        )),
     ],
   ];
   const missed: string[] = [];

@@ -158,6 +158,44 @@ function thinkingLengthForEffort(effort: string): number {
   }
 }
 
+/** Room kept for the answer when thinking is bounded by max_tokens (Anthropic's 1024 floor). */
+const KIRO_ANSWER_ROOM = 1024;
+
+/**
+ * The thinking length within the max_tokens Kiro is given: on Anthropic's own service thinking
+ * counts toward max_tokens (budget_tokens must stay below it), so a length above what max_tokens
+ * leaves after room for the answer asks for thinking the request has no room for. Never below
+ * 1024; with no max_tokens the effort's length stands.
+ */
+function thinkingLengthWithin(length: number, maxTokens: number): number {
+  if (!(maxTokens > 0)) return length;
+  return Math.max(KIRO_ANSWER_ROOM, Math.min(length, maxTokens - KIRO_ANSWER_ROOM));
+}
+
+/**
+ * The thinking length of a turn that carries only tool results: a step in the middle of an agent's
+ * turn, after the long thought that followed the person's message. A quarter of the effort's
+ * length, at least 4000 and at most 16000 (xhigh 64000 becomes 16000). On the real service one
+ * conversation of about 190 000 tokens at xhigh thought 76 000 to 152 000 characters before each
+ * of its six longest steps, each a single small command; with the full length every step took
+ * eight to ten minutes. Measured on made-up agent turns, a step thought at most 1 600 characters
+ * at any effort, well below 16000 tokens.
+ */
+function toolTurnThinkingLength(effortLength: number): number {
+  return Math.min(effortLength, Math.max(4000, Math.min(16000, Math.floor(effortLength / 4))));
+}
+
+/**
+ * `TROUTEAI_KIRO_SHORT_TOOL_TURN=0` (or `false`, `off`, `no`) gives a tool-result turn the full
+ * thinking length of its effort again, as in 1.1.5. Read on every request.
+ */
+export function kiroShortToolTurnEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = String(env.TROUTEAI_KIRO_SHORT_TOOL_TURN ?? "")
+    .trim()
+    .toLowerCase();
+  return !["0", "false", "off", "no"].includes(value);
+}
+
 const NAMESPACE_KIRO = "34f7193f-561d-4050-bc84-9547d953d6bf";
 
 /**
@@ -382,7 +420,17 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
     // `<thinking_mode>` / `<max_thinking_length>` are Kiro/CodeWhisperer prompt
     // conventions (NOT Anthropic API params); the length is a soft hint (the hard
     // enable signal is `<thinking_mode>`), clamped to the model's thinking cap.
-    const thinkingLength = capThinkingBudget(normalizedModel, thinkingLengthForEffort(kiroEffort));
+    // Forward max_tokens only when the client set one, clamped to the model's
+    // output window (floor 1024) — matches pi-kiro and avoids an over-budget reject.
+    const forwardedMaxTokens =
+      maxTokens > 0
+        ? Math.max(Math.floor(capMaxOutputTokens(normalizedModel, maxTokens) ?? maxTokens), 1024)
+        : 0;
+    const effortLength = capThinkingBudget(normalizedModel, thinkingLengthForEffort(kiroEffort));
+    const thinkingLength = thinkingLengthWithin(
+      toolResultsOnly && kiroShortToolTurnEnabled() ? toolTurnThinkingLength(effortLength) : effortLength,
+      forwardedMaxTokens
+    );
     const directive =
       `<thinking_mode>enabled</thinking_mode>` +
       `<max_thinking_length>${thinkingLength}</max_thinking_length>`;
@@ -401,12 +449,7 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
       output_config: { effort: kiroEffort },
       thinking: { type: "adaptive", display: "summarized" },
     };
-    // Forward max_tokens only when the client set one, clamped to the model's
-    // output window (floor 1024) — matches pi-kiro and avoids an over-budget reject.
-    if (maxTokens > 0) {
-      const capped = capMaxOutputTokens(normalizedModel, maxTokens) ?? maxTokens;
-      fields.max_tokens = Math.max(Math.floor(capped), 1024);
-    }
+    if (forwardedMaxTokens > 0) fields.max_tokens = forwardedMaxTokens;
     payload.additionalModelRequestFields = fields;
 
     // Adaptive-only Claude models (Opus 4.7/4.8, Sonnet 5, Fable 5) reject a

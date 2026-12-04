@@ -81,6 +81,12 @@ import {
 import { resolveAccountProxiesFromRegistry } from "./noAuthProxyResolution";
 import { getNoAuthHydrationProviderIds } from "./noAuthProviderSiblings";
 import { getResource404Bypass } from "./requestResourceHealth";
+import {
+  heldUntil,
+  isGuessedHoldDue,
+  isMonthlyQuotaRefusal,
+  monthlyQuotaHold,
+} from "@trouteai/open-sse/services/monthlyQuota.ts";
 import * as log from "../utils/logger";
 import { fisherYatesShuffle, getNextFromDeckSync } from "@/shared/utils/shuffleDeck";
 
@@ -1107,6 +1113,17 @@ export async function getProviderCredentials(
       connections = connections.filter((conn) => allowedConnections.includes(conn.id));
     }
 
+    // A guessed quota hold that has ended: the usage sync is asked for the account first (in the
+    // background); it stays held for that short time, so no request goes to it before the answer.
+    for (const c of connections) {
+      if (!isGuessedHoldDue(c)) continue;
+      c.rateLimitedUntil = heldUntil(c);
+      const id = c.id;
+      void import("@/lib/usage/quotaHoldRecheck")
+        .then((m) => m.startQuotaHoldRecheck(id))
+        .catch(() => {});
+    }
+
     // An active session-affinity pin outranks a per-request reset-aware
     // forcedConnectionId (see sessionAffinityPin leaf for the full rationale).
     forcedConnectionId =
@@ -1423,7 +1440,9 @@ export async function getProviderCredentials(
           : `all ${connections.length} active accounts`;
         const what = allBlockedByModelCooldown
           ? `cooling down for model ${requestedModel}`
-          : "rate limited";
+          : earliestConn?.lastErrorType === "quota_exhausted"
+            ? "out of quota"
+            : "rate limited";
         const errorPart =
           earliestConn?.errorCode != null
             ? ` | last error ${formatErrorCodeForLog(earliestConn.errorCode)}: ${String(earliestConn.lastError ?? "").slice(0, 50)}`
@@ -2036,6 +2055,28 @@ export async function markAccountUnavailable(
         `${connectionId.slice(0, 8)} terminal status=${conn.testStatus}, skipping cooldown overwrite`
       );
       return { shouldFallback: true, cooldownMs: 0 };
+    }
+
+    // A used-up monthly quota (Kiro's 402 MONTHLY_REQUEST_COUNT): held back until it comes back,
+    // then used again by itself. It is not "credits exhausted", which nothing ever clears.
+    if (conn && isMonthlyQuotaRefusal(provider, status, errorText)) {
+      // Until the reset Kiro's usage answer gave; without one for 24 hours, and then the usage
+      // sync is asked first (see quotaHoldRecheck).
+      const hold = monthlyQuotaHold(getCachedQuotaResetAt(connectionId));
+      await updateProviderConnection(connectionId, {
+        rateLimitedUntil: hold.until,
+        testStatus: "unavailable",
+        lastError: "Monthly quota used up",
+        lastErrorType: "quota_exhausted",
+        lastErrorSource: hold.source,
+        lastErrorAt: new Date().toISOString(),
+        errorCode: status,
+      });
+      log.info(
+        "AUTH",
+        `${connectionId.slice(0, 8)} monthly quota used up, held back until ${hold.until} (${hold.source === "quota_guess" ? "reset date not known: 24 h, then the usage sync is asked" : "reset date from the usage sync"})`
+      );
+      return { shouldFallback: true, cooldownMs: new Date(hold.until).getTime() - Date.now() };
     }
 
     // ─── Used-up usage window (5h / weekly / per-model weekly) ───────

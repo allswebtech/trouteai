@@ -2549,7 +2549,10 @@ async function handleRoundRobinCombo({
     settings as Record<string, unknown> | null | undefined
   );
   const rrAffinityEnabled = settings?.promptCacheAffinityEnabled !== false;
-  if (rrAffinityEnabled && resolvePromptCacheAffinityKey(body)) {
+  // A step that names no account stands for every active account of its provider: it becomes
+  // one target per account on each request, so an account added later is used without a step
+  // of its own, and a conversation is pinned to its account as with hand-made pinned steps.
+  if (filteredTargets.some((t) => !t.connectionId)) {
     filteredTargets = await expandPromptCacheAffinityTargets(filteredTargets);
     modelCount = filteredTargets.length;
   }
@@ -3210,7 +3213,13 @@ async function handleRoundRobinCombo({
                 // over below, so the old one is dropped and a conversation holds one pin.
                 clearStickyBinding(_rrSessionSticky.messageHash);
               } else if (stickyConn) {
-                recordStickyBinding(_rrSessionSticky.messageHash, stickyConn);
+                const movedFrom = recordStickyBinding(_rrSessionSticky.messageHash, stickyConn);
+                if (movedFrom) {
+                  log.info(
+                    "COMBO-RR",
+                    `Conversation moved from account ${movedFrom.slice(0, 8)} to ${stickyConn.slice(0, 8)} (its account could not answer); its prompt prefix is paid once more on the new account`
+                  );
+                }
               }
             }
 

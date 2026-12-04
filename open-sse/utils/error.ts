@@ -674,6 +674,9 @@ export function planUsageHeaders(
  * @param {string} retryAfterHuman - Human-readable retry info e.g. "reset after 30s"
  * @returns {Response}
  */
+// Past this wait (seconds) a used-up quota is not worth a client's retry.
+const USAGE_LIMIT_RETRY_SEC = 60;
+
 export function unavailableResponse(
   statusCode: number,
   message: string,
@@ -689,6 +692,11 @@ export function unavailableResponse(
       "Content-Type": "application/json",
       "Retry-After": String(retryAfterSec),
       ...(opts.usageLimit && statusCode === 429 ? usageLimitHeaders(retryAfterSec) : {}),
+      // A used-up quota that comes back later than a client's retries reach: Claude Code stops
+      // and shows the sentence instead of retrying for minutes (as for a refused key).
+      ...(opts.usageLimit && statusCode === 429 && retryAfterSec > USAGE_LIMIT_RETRY_SEC
+        ? { "x-should-retry": "false" }
+        : {}),
     },
   });
 }
