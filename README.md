@@ -408,20 +408,43 @@ The source code is on GitHub: [allswebtech/trouteai](https://github.com/allswebt
 
 Found a security problem? Please report it privately: see [SECURITY.md](https://github.com/allswebtech/trouteai/blob/main/SECURITY.md).
 
-## FAQ
+<a id="faq"></a>
 
-**What is TRouteAI?** An open-source, self-hosted AI router (an LLM gateway): one OpenAI- and
-Anthropic-compatible API in front of many AI providers, with API keys, combos (fallback and load
-balancing) and usage-limit routing, managed in a web dashboard.
+## Questions
 
-**Is it free?** Yes, MIT licensed. You pay only your AI providers, under your own accounts.
+**What is TRouteAI?** TRouteAI is a free, open-source, self-hosted AI gateway (an LLM router).
+It puts one OpenAI- and Anthropic-compatible API in front of many AI providers, with API keys,
+combos (fallback and load balancing) and usage-limit routing, all managed in a web dashboard.
 
-**Where do my keys and prompts go?** Only to the providers you add. TRouteAI runs on your own
-machine or server, stores provider credentials encrypted in a local SQLite database, and sends
-no telemetry.
+**Who is TRouteAI for?** TRouteAI is for people who use Claude Code, Codex CLI or their own apps
+with more than one AI account or API key. It lets every app use one address and one key, and it
+moves to another model or account when one fails or reaches its usage limit.
 
-**What happens when a provider hits its limit?** In a combo, TRouteAI moves to the next model.
-An account whose usage window is used up is skipped without sending it a request until the
+**What do I need to run TRouteAI?** TRouteAI needs Node.js 26 (recommended), 24, or 22.22.2 and
+newer, on Windows, macOS or Linux. It runs on your own computer or on a server; on a server,
+[SixPanel](#sixpanel-recommended) installs it with HTTPS, backups and deploys you can roll back.
+You also need at least one AI provider account or API key.
+
+**How do I install TRouteAI?** Run `npm install -g trouteai`, then `trouteai`, and open
+<http://localhost:20017>. The first dashboard password is random and saved in
+`initial-admin-password.txt` in the data folder (`~/.trouteai` on macOS and Linux).
+
+**Which apps and coding tools work with TRouteAI?** Claude Code, Codex CLI, the OpenAI and
+Anthropic SDKs (Python, JavaScript and others), curl, and any tool that lets you set an OpenAI or
+Anthropic base URL. Claude Code uses `ANTHROPIC_BASE_URL=http://localhost:20017`; OpenAI clients
+use `http://localhost:20017/v1`.
+
+**Which AI providers can I use with TRouteAI?** TRouteAI has 290+ built-in providers, added by
+API key or by account sign-in: among them OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek,
+Groq, Mistral, xAI (Grok), Kiro, Claude Code, OpenAI Codex, GitHub Copilot and Ollama on your own
+computer. Any OpenAI- or Anthropic-compatible server can be added as a custom provider.
+
+**Can I use Claude Code with a Kiro account?** Yes. Add the Kiro account on the Accounts page
+(sign-in with a code) and point Claude Code at TRouteAI. Since 1.1.5, Claude Code requests go
+straight between the Anthropic Messages API and Kiro, and long thinking is shown as it comes.
+
+**What happens when a provider hits its usage limit?** In a combo, TRouteAI moves to the next
+model. An account whose usage window is used up is skipped without sending it a request until the
 window resets. When every account is limited, the client gets `429` with `Retry-After`.
 
 **Does TRouteAI change my conversation?** A provider that speaks your client's format gets your
@@ -432,14 +455,41 @@ other coding tools with an invisible character. Prompt compression exists, but i
 you turn it on in Settings. A request that is too long for the model gets the error your agent
 knows how to handle (Claude Code compacts the conversation by itself).
 
-**Where should I host it?** On your own computer, install it with npm. On a server,
-[SixPanel](#sixpanel-recommended) is the easiest way: HTTPS, backups and deploys you can roll
-back, with nothing built on the server.
+**What does TRouteAI cost?** TRouteAI is free and MIT licensed. You pay only your AI providers,
+under your own accounts.
 
-**Which Node.js version do I need?** Node.js 26 is recommended; 24, and 22.22.2 or newer also
-work.
+**Is my data sent anywhere?** Your keys and prompts go only to the providers you add. TRouteAI
+stores provider credentials encrypted in a local SQLite database in its data folder and sends no
+telemetry. By default it makes no other call: the check for a newer version is off unless you set
+`TROUTEAI_UPDATE_CHECK=true`.
 
-**How do I reset the dashboard password?** Run `trouteai reset-password`.
+**How do I update, remove or reset TRouteAI?** Stop TRouteAI, then run `trouteai update` to
+install the latest version. `trouteai uninstall` removes it and keeps your data folder unless you
+answer yes. `trouteai reset-password` sets a new dashboard password.
+
+## Facts
+
+- **Name:** TRouteAI. The npm package and the command are both `trouteai`.
+- **Install:** `npm install -g trouteai`, then `trouteai`.
+- **Node.js:** 26 recommended; 24 and newer, or 22.22.2 and newer 22.
+- **Systems:** Windows, macOS and Linux.
+- **Address:** <http://localhost:20017> for the dashboard and the API, on one port.
+- **API:** OpenAI format (`/v1/chat/completions`, `/v1/responses`, `/v1/models`,
+  `/v1/embeddings`) and Anthropic format (`/v1/messages`).
+- **Providers:** 290+ built in, by API key or account sign-in, plus any OpenAI- or
+  Anthropic-compatible server.
+- **Account sign-in:** Kiro, Claude Code, OpenAI Codex and GitHub Copilot, among others.
+- **Routing strategies:** 19, among them in order (`priority`), `round-robin`, `weighted` and
+  `cost-optimized`.
+- **API keys:** required by default (`REQUIRE_API_KEY=true`).
+- **Data folder:** `~/.trouteai` when it exists; otherwise `%APPDATA%\trouteai` on Windows and
+  `$XDG_CONFIG_HOME/trouteai` when that is set. `DATA_DIR` chooses another. The database is
+  `storage.sqlite` in it.
+- **Network:** by default only the providers you add; the update check is off unless
+  `TROUTEAI_UPDATE_CHECK` is on.
+- **Licence:** MIT.
+- **What it does not do:** it does not run models itself (use Ollama for local models), it has no
+  hosted TRouteAI service or account, no telemetry, no cloud sync and no desktop app.
 
 ## License
 
