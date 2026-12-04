@@ -1,0 +1,26 @@
+# TRouteAI
+
+> Free, self-hosted AI gateway: one OpenAI- and Anthropic-compatible API for Claude Code, Codex and your apps, with fallback across 290+ providers.
+
+TRouteAI is a free, open-source (MIT), self-hosted AI gateway and LLM router. Add your AI providers once in a web dashboard, create API keys, and point any OpenAI- or Anthropic-compatible app at one base URL: Claude Code, Codex CLI, the OpenAI and Anthropic SDKs, and other tools. A combo is one model name that tries several provider models in order, or with another routing strategy, and falls back on errors and usage limits.
+
+Install: `npm install -g trouteai`, then `trouteai`. Licence: MIT.
+
+## Docs
+
+- [Quick start](https://github.com/allswebtech/trouteai#quick-start): install, first start and the first password
+- [Install](https://github.com/allswebtech/trouteai#install): Node.js versions, the install command, the commands of `trouteai`
+- [Connect your apps](https://github.com/allswebtech/trouteai#connect-your-apps): the base URL, the key and the model for Claude Code, Codex CLI and SDKs
+- [Host it on a server](https://github.com/allswebtech/trouteai#host-it-on-a-server): SixPanel and other hosting panels
+- [Security defaults](https://github.com/allswebtech/trouteai#security-defaults): passwords, API keys, cookies, encryption at rest
+- [Questions](https://github.com/allswebtech/trouteai#questions): answers to what people ask before installing and in the first hour
+- [Facts](https://github.com/allswebtech/trouteai#facts): install, systems, address, providers, data folder, licence, what it does not do
+- [Changelog](https://github.com/allswebtech/trouteai/blob/main/CHANGELOG.md): what changed in each release
+
+## Optional
+
+- [Contributing](https://github.com/allswebtech/trouteai/blob/main/CONTRIBUTING.md): set-up, layout and checks for a change
+- [Security policy](https://github.com/allswebtech/trouteai/blob/main/SECURITY.md): how to report a security problem
+- [npm package](https://www.npmjs.com/package/trouteai): the published package
+- [Website](https://www.allsweb.com/trouteai): the product page
+- [Full text](https://github.com/allswebtech/trouteai/blob/main/llms-full.txt): the docs above in one file
