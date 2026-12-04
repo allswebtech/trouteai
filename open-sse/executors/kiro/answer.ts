@@ -43,6 +43,8 @@ export type KiroStreamState = {
   contextWindowTokens?: number;
   hasContextUsage?: boolean;
   hasMeteringEvent?: boolean;
+  // Kiro's credits for this answer (every attempt of it), from meteringEvent. Log only.
+  credits?: number;
   usage?: UsageSummary;
   // Counts from `metadataEvent.usage`. What the real service puts there has not been seen yet,
   // so they stay apart and are used only when neither metricsEvent nor the context-usage
@@ -320,12 +322,43 @@ export interface KiroAnswerWriter {
   finish(): void;
   /** The answer failed after it started; no finish follows. */
   error(error: KiroStreamError): void;
+  /**
+   * The attempt so far (thinking only, its signature never sent) was refused and is asked
+   * again: what follows is the next attempt's answer, in the same message.
+   */
+  dropAttempt(): void;
 }
+
+/**
+ * The next attempt after a refusal: Kiro's answer to it, how its thinking comes, and the model
+ * it asked (when another one: the fallback model).
+ */
+export type KiroNextAttempt = { response: Response; thinkingExpected: boolean; model?: string };
+
+/**
+ * Called when an attempt that has written no answer part yet (only thinking, or nothing) ends
+ * without an answer: Kiro refused it (`kind` refusal, Kiro's category), or it failed (`kind`
+ * failure: an exception, a stream cut without Kiro's closing frames, a read that broke; the
+ * exception type as `category`). Returns the next attempt to read in the same client message, or
+ * null to pass the refusal or the error on. `signal` is aborted when the client goes away.
+ */
+export type KiroRefusalHook = (refusal: {
+  kind: "refusal" | "failure";
+  category: string;
+  explanation: string;
+  shownThinking: boolean;
+  signal: AbortSignal;
+  /** Stops reading the refused attempt; called before another ask is made. */
+  abandon: () => void;
+}) => Promise<KiroNextAttempt | null>;
 
 export type KiroAnswerWriterFactory = (
   sink: KiroAnswerSink,
   state: KiroStreamState,
-  model: string
+  model: string,
+  // The client's own format: "claude" for a Claude client also on the path through OpenAI chunks;
+  // the request's input-token estimate, for an answer whose input Kiro does not report.
+  options?: { clientFormat?: string; inputEstimate?: () => number }
 ) => KiroAnswerWriter;
 
 /**
@@ -339,14 +372,26 @@ export type KiroAnswerWriterFactory = (
  *   Kiro when `<thinking_mode>enabled</thinking_mode>` is in the prompt, because Kiro streams
  *   reasoning inline rather than as separate `reasoningContentEvent` frames.
  * @param opts.limits     The client's stop sequences and max_tokens (Kiro applies neither).
+ * @param opts.onRefusal  Asked when Kiro refuses before any answer part (see KiroRefusalHook).
+ *   Thinking goes to the client as it comes; the one signature that closes it is held while
+ *   the attempt has shown only thinking, so a refused attempt asked again leaves an unsigned
+ *   thinking block, never a signed one.
+ * @param opts.signal     The request's signal: also stops a next attempt being asked.
  */
 export function kiroAnswerStream(
   response: Response,
   model: string,
-  opts: { thinkingExpected?: boolean; limits?: KiroClientLimits | null },
+  opts: {
+    thinkingExpected?: boolean;
+    limits?: KiroClientLimits | null;
+    onRefusal?: KiroRefusalHook | null;
+    signal?: AbortSignal | null;
+    clientFormat?: string;
+    inputEstimate?: () => number;
+  },
   createWriter: KiroAnswerWriterFactory
 ): ReadableStream<Uint8Array> {
-  const thinkingExpected = !!opts.thinkingExpected;
+  let thinkingExpected = !!opts.thinkingExpected;
   // The client's stop sequences and max_tokens, applied to the visible text (Kiro applies
   // neither).
   const stopList = (opts.limits?.stop || []).filter((x) => typeof x === "string" && x.length > 0);
@@ -360,7 +405,7 @@ export function kiroAnswerStream(
   let emittedChars = 0;
   let cut = false;
   let cutAt = 0;
-  const buffer = new ByteQueue();
+  let buffer = new ByteQueue();
   const state: KiroStreamState = {
     endDetected: false,
     finishEmitted: false,
@@ -379,8 +424,30 @@ export function kiroAnswerStream(
   let writer: KiroAnswerWriter | null = null;
   const out = (): KiroAnswerWriter => writer as KiroAnswerWriter;
 
+  // The signature that closes this attempt's thinking, held while the attempt has shown only
+  // thinking: Kiro can refuse after it (REASONING_EXTRACTION), and an attempt asked again must
+  // not leave a signed block. It goes out just before anything else is written, at the end, or
+  // with a refusal that is passed on: in Kiro's own order, so a client sees the same events.
+  let heldSignature = "";
+  // An answer part (visible text or a tool call) was written in this attempt: a refusal after it
+  // is passed on, never asked again.
+  let answerPart = false;
+  const releaseSignature = () => {
+    if (!heldSignature) return;
+    const signature = heldSignature;
+    heldSignature = "";
+    out().signature(signature);
+  };
+
   const emitText = (text: string) => {
     if (!text) return;
+    // Whitespace before the first answer part is not one: it neither releases the held
+    // signature nor stops a re-ask (a signed block must not stand before a dropped attempt). It
+    // is still written; the writers keep spaces before the first text block (rule of 1.1.3).
+    if (answerPart || text.trim() !== "") {
+      releaseSignature();
+      answerPart = true;
+    }
     out().text(text);
   };
   // Visible text goes through here. With limits it stops at the first stop sequence (holding
@@ -420,7 +487,11 @@ export function kiroAnswerStream(
     }
     let hitMax = false;
     if (maxChars > 0 && emittedChars + piece.length > maxChars) {
-      piece = piece.slice(0, Math.max(0, maxChars - emittedChars));
+      let keep = Math.max(0, maxChars - emittedChars);
+      // Never half of a surrogate pair (an emoji, for example): the cut goes before it.
+      const last = keep > 0 ? piece.charCodeAt(keep - 1) : 0;
+      if (last >= 0xd800 && last <= 0xdbff) keep--;
+      piece = piece.slice(0, keep);
       hitMax = true;
     }
     if (piece) {
@@ -438,6 +509,7 @@ export function kiroAnswerStream(
   };
   // Reasoning (native frames and the inline split) is counted once per piece written.
   const writeReasoning = (text: string) => {
+    releaseSignature();
     out().reasoning(text, false);
     state.reasoningChunkCount = (state.reasoningChunkCount ?? 0) + 1;
   };
@@ -477,417 +549,587 @@ export function kiroAnswerStream(
     }
   };
   // After a cut the rest of Kiro's answer is not needed: finish now and stop reading it.
-  const finishEarly = (controller: TransformStreamDefaultController<Uint8Array>) => {
+  // One line per answer with Kiro's credits (an attempt that was asked again counts too).
+  // The models the attempts of this answer asked, in order (one name when it was one model): the
+  // credits line names the model that did the work, after the ones that were refused.
+  const attemptModels = [model];
+  const logCredits = () => {
+    if (state.credits === undefined) return;
+    console.log(
+      `[Kiro] ${attemptModels.join(" > ")} credits=${Math.round(state.credits * 10000) / 10000}`
+    );
+  };
+  const finishEarly = (): true => {
     if (!state.finishEmitted) {
       state.finishEmitted = true;
+      logCredits();
+      releaseSignature();
       ensureKiroUsage(state, model);
       out().finish();
     }
-    controller.terminate();
+    return true;
   };
 
-  const transformStream = new TransformStream<Uint8Array, Uint8Array>(
+  // The upstream being read: Kiro's answer, or the next attempt after a refusal.
+  let reader = (response.body as ReadableStream<Uint8Array>).getReader();
+  // Aborted when the client stops reading: it also stops a next attempt being asked.
+  const stopped = new AbortController();
+  const hookSignal = opts.signal ? AbortSignal.any([opts.signal, stopped.signal]) : stopped.signal;
+  let closed = false;
+  // A damaged frame was read: the attempt is read as cut at that point.
+  let brokenFrame = false;
+
+  /**
+   * Kiro refused an attempt that wrote no answer part: the executor may ask again. The next
+   * attempt is read in place of this one, in the same client message: the thinking block that
+   * is open is closed without its signature, and what the attempt left is dropped.
+   */
+  const askAgain = async (meta: {
+    kind: "refusal" | "failure";
+    category: string;
+    explanation: string;
+  }): Promise<boolean> => {
+    if (!opts.onRefusal || answerPart || cut || state.finishEmitted || hookSignal.aborted) {
+      return false;
+    }
+    const next = await opts.onRefusal({
+      kind: meta.kind,
+      category: meta.category,
+      explanation: meta.explanation,
+      shownThinking: (state.reasoningChunkCount ?? 0) > 0,
+      signal: hookSignal,
+      abandon: () => void reader.cancel().catch(() => {}),
+    });
+    if (!next) return false;
+    if (closed) {
+      await next.response.body?.cancel().catch(() => {});
+      return true;
+    }
+    const previous = reader;
+    previous.cancel().catch(() => {});
+    reader = (next.response.body ?? new ReadableStream<Uint8Array>()).getReader();
+    buffer = new ByteQueue();
+    heldSignature = "";
+    heldText = "";
+    out().dropAttempt();
+    thinkingExpected = next.thinkingExpected;
+    if (next.model && next.model !== attemptModels[attemptModels.length - 1]) {
+      attemptModels.push(next.model);
+    }
+    state.thinking = thinkingExpected ? { thinkingMode: false, pendingTag: "" } : undefined;
+    // What tells whether the answer finished, and its counts, are the next attempt's own.
+    state.stopReason = undefined;
+    state.refusalDetails = undefined;
+    state.stopSeen = false;
+    state.hasContextUsage = false;
+    state.hasMeteringEvent = false;
+    state.contextUsagePercentage = 0;
+    state.usage = undefined;
+    state.metadataUsage = undefined;
+    state.exception = undefined;
+    state.totalContentLength = 0;
+    state.reasoningChunkCount = 0;
+    return true;
+  };
+
+  /** Read one chunk of Kiro's answer. True when nothing more is to be read. */
+  const readChunk = async (chunk: Uint8Array): Promise<boolean> => {
+    if (state.finishEmitted) return true;
     {
-      start(controller) {
-        writer = createWriter(controller, state, model);
-      },
+      buffer.push(chunk);
 
-      async transform(chunk, controller) {
-        if (state.finishEmitted) return;
-        buffer.push(chunk);
+      // Parse events from buffer
+      let iterations = 0;
+      const maxIterations = 1000;
+      while (buffer.length >= 16 && iterations < maxIterations) {
+        iterations++;
+        const totalLength = buffer.peekUint32BE(0);
 
-        // Parse events from buffer
-        let iterations = 0;
-        const maxIterations = 1000;
-        while (buffer.length >= 16 && iterations < maxIterations) {
-          iterations++;
-          const totalLength = buffer.peekUint32BE(0);
+        if (!totalLength || totalLength < 16 || totalLength > buffer.length) break;
 
-          if (!totalLength || totalLength < 16 || totalLength > buffer.length) break;
+        const eventData = buffer.read(totalLength);
+        if (!eventData) break;
 
-          const eventData = buffer.read(totalLength);
-          if (!eventData) break;
+        const event = parseEventFrame(eventData);
+        if (!event) {
+          // A frame whose checksum (or framing) is wrong: what follows cannot be trusted. The attempt
+          // ends here as if cut (asked again while only thinking was shown, else an error unless Kiro
+          // had closed the answer already), never with the frame silently left out.
+          console.warn(`[Kiro] ${model} answer has a damaged frame; read as cut there`);
+          state.exception = "damaged frame";
+          brokenFrame = true;
+          return false;
+        }
 
-          const event = parseEventFrame(eventData);
-          if (!event) continue;
+        // Start the answer on the FIRST successfully-parsed AWS EventStream frame.
+        // CodeWhisperer sends framing/metadata events before the first content token, and on
+        // large/agentic contexts the gap before that first `assistantResponseEvent` can be
+        // many seconds. The stream-readiness gate (ensureStreamReadiness) holds the ENTIRE
+        // response from the client until it observes a useful SSE frame, so without an early
+        // frame the client sees a frozen connection for that whole window, then a burst. The
+        // first frame of the client's format (an OpenAI role-only chunk, an Anthropic
+        // message_start) satisfies the gate and hands the stream off immediately. The
+        // downstream idle timeout still guards genuine post-start stalls.
+        if (!state.startEmitted) {
+          state.startEmitted = true;
+          out().start();
+        }
 
-          // Start the answer on the FIRST successfully-parsed AWS EventStream frame.
-          // CodeWhisperer sends framing/metadata events before the first content token, and on
-          // large/agentic contexts the gap before that first `assistantResponseEvent` can be
-          // many seconds. The stream-readiness gate (ensureStreamReadiness) holds the ENTIRE
-          // response from the client until it observes a useful SSE frame, so without an early
-          // frame the client sees a frozen connection for that whole window, then a burst. The
-          // first frame of the client's format (an OpenAI role-only chunk, an Anthropic
-          // message_start) satisfies the gate and hands the stream off immediately. The
-          // downstream idle timeout still guards genuine post-start stalls.
-          if (!state.startEmitted) {
-            state.startEmitted = true;
-            out().start();
+        const eventType = event.headers[":event-type"] || "";
+
+        // Every normal Kiro answer ends with metadataEvent + contextUsageEvent +
+        // meteringEvent (40+ real answers, 2026-11-10). Count what arrives, and keep an
+        // EventStream exception (`:message-type` exception/error), so an answer that ends
+        // without a stop reason can be explained in the log.
+        {
+          const messageType = event.headers[":message-type"] || "";
+          const key =
+            messageType === "exception" || messageType === "error"
+              ? `${messageType}:${event.headers[":exception-type"] || event.headers[":error-code"] || "-"}`
+              : eventType || "-";
+          state.frameCounts = state.frameCounts || {};
+          state.frameCounts[key] = (state.frameCounts[key] || 0) + 1;
+          if (messageType === "exception" || messageType === "error") {
+            const p = event.payload as JsonRecord | undefined;
+            const text =
+              typeof p?.message === "string" ? p.message : event.headers[":error-message"] || "";
+            state.exception = `${key} ${String(text).slice(0, 200)}`.trim();
+            // An exception before Kiro's stop reason ends an unfinished answer: send it to
+            // the client as an error (Claude Code retries one) instead of a normal finish
+            // with a cut-off answer, and stop reading.
+            if (!state.stopReason && !cut && !state.finishEmitted) {
+              const exceptionType =
+                event.headers[":exception-type"] || event.headers[":error-code"] || "";
+              // While the attempt has shown only thinking, it is asked again in the same
+              // message (1.1.4 held thinking, so this was a failure before content then).
+              if (await askAgain({ kind: "failure", category: exceptionType, explanation: text })) {
+                return closed;
+              }
+              console.warn(
+                `[Kiro] ${model} answer stopped by ${state.exception}: frames ${JSON.stringify(state.frameCounts)}; sent to the client as an error`
+              );
+              state.finishEmitted = true;
+              releaseSignature();
+              out().error(kiroStreamErrorOf(exceptionType, text, p?.reason));
+              return true;
+            }
           }
+        }
 
-          const eventType = event.headers[":event-type"] || "";
+        // Track total content length for token estimation
+        if (!state.totalContentLength) state.totalContentLength = 0;
+        if (!state.contextUsagePercentage) state.contextUsagePercentage = 0;
 
-          // Every normal Kiro answer ends with metadataEvent + contextUsageEvent +
-          // meteringEvent (40+ real answers, 2026-11-10). Count what arrives, and keep an
-          // EventStream exception (`:message-type` exception/error), so an answer that ends
-          // without a stop reason can be explained in the log.
-          {
-            const messageType = event.headers[":message-type"] || "";
-            const key =
-              messageType === "exception" || messageType === "error"
-                ? `${messageType}:${event.headers[":exception-type"] || event.headers[":error-code"] || "-"}`
-                : eventType || "-";
-            state.frameCounts = state.frameCounts || {};
-            state.frameCounts[key] = (state.frameCounts[key] || 0) + 1;
-            if (messageType === "exception" || messageType === "error") {
-              const p = event.payload as JsonRecord | undefined;
-              const text =
-                typeof p?.message === "string" ? p.message : event.headers[":error-message"] || "";
-              state.exception = `${key} ${String(text).slice(0, 200)}`.trim();
-              // An exception before Kiro's stop reason ends an unfinished answer: send it to
-              // the client as an error (Claude Code retries one) instead of a normal finish
-              // with a cut-off answer, and stop reading.
-              if (!state.stopReason && !cut && !state.finishEmitted) {
-                const exceptionType =
-                  event.headers[":exception-type"] || event.headers[":error-code"] || "";
-                console.warn(
-                  `[Kiro] ${model} answer stopped by ${state.exception}: frames ${JSON.stringify(state.frameCounts)}; sent to the client as an error`
-                );
-                state.finishEmitted = true;
-                out().error(kiroStreamErrorOf(exceptionType, text, p?.reason));
-                controller.terminate();
-                return;
+        // After a stop sequence / max_tokens cut only the closing usage frames matter;
+        // they normally follow at once. Do not wait long for a model that keeps writing.
+        if (cut && KIRO_CONTENT_EVENTS.has(eventType)) {
+          if (Date.now() - cutAt > 2500) return finishEarly();
+          continue;
+        }
+
+        // Native reasoning frames. Verified against the live CodeWhisperer
+        // stream (2026-07): with adaptive thinking enabled (via
+        // additionalModelRequestFields), Kiro streams reasoning as a dedicated
+        // `reasoningContentEvent` frame carrying `{ text, signature }` — NOT
+        // inline `<thinking>` tags and NOT `assistantResponseEvent`. Some
+        // models/variants instead use a `reasoningText` object or a flat
+        // `{ text }` (cf. javargasm/pi-kiro `src/event-parser.ts`).
+        {
+          const rp = event.payload as Record<string, unknown> | undefined;
+          const rt = rp?.reasoningText;
+          if (eventType === "reasoningContentEvent" || rt !== undefined) {
+            let nativeReasoning = "";
+            if (rt && typeof rt === "object") {
+              const rto = rt as { text?: unknown; Text?: unknown };
+              nativeReasoning =
+                typeof rto.text === "string"
+                  ? rto.text
+                  : typeof rto.Text === "string"
+                    ? rto.Text
+                    : "";
+            } else if (typeof rt === "string") {
+              nativeReasoning = rt;
+            } else if (typeof rp?.text === "string") {
+              nativeReasoning = rp.text as string;
+            }
+            if (nativeReasoning) {
+              state.hasReasoningContent = true;
+              state.totalContentLength += nativeReasoning.length;
+              writeReasoning(nativeReasoning);
+            }
+            // The reasoning block ends with one `{signature}` frame (measured 2026-11-10:
+            // 740-1408 characters). It is passed on so a Claude client gets `signature_delta`
+            // and can send the block back; Kiro checks it then (a changed one gets 400
+            // THINKING_SIGNATURE_INVALID). Only after reasoning text: with thinking switched
+            // off (display "omitted") the client gets no thinking block.
+            const signature =
+              typeof rp?.signature === "string"
+                ? rp.signature
+                : rt && typeof rt === "object" && typeof (rt as JsonRecord).signature === "string"
+                  ? ((rt as JsonRecord).signature as string)
+                  : "";
+            if (signature && (state.reasoningChunkCount ?? 0) > 0) {
+              state.hasReasoningContent = true;
+              if (answerPart) {
+                out().signature(signature);
+              } else {
+                releaseSignature();
+                heldSignature = signature;
               }
             }
-          }
-
-          // Track total content length for token estimation
-          if (!state.totalContentLength) state.totalContentLength = 0;
-          if (!state.contextUsagePercentage) state.contextUsagePercentage = 0;
-
-          // After a stop sequence / max_tokens cut only the closing usage frames matter;
-          // they normally follow at once. Do not wait long for a model that keeps writing.
-          if (cut && KIRO_CONTENT_EVENTS.has(eventType)) {
-            if (Date.now() - cutAt > 2500) {
-              finishEarly(controller);
-              return;
+            // Encrypted reasoning (`{redactedContent}`, the SDK's ReasoningContentEvent
+            // shape): passed on so a Claude client gets a `redacted_thinking` block and sends
+            // it back; Kiro reads it from `reasoningContent.redactedContent` in the history.
+            const redacted =
+              typeof rp?.redactedContent === "string" ? (rp.redactedContent as string) : "";
+            if (redacted) {
+              state.hasReasoningContent = true;
+              releaseSignature();
+              out().redacted(redacted);
             }
+            // Consume the reasoning frame (incl. signature-only) so it never
+            // falls through to the content handlers below.
             continue;
           }
+        }
 
-          // Native reasoning frames. Verified against the live CodeWhisperer
-          // stream (2026-07): with adaptive thinking enabled (via
-          // additionalModelRequestFields), Kiro streams reasoning as a dedicated
-          // `reasoningContentEvent` frame carrying `{ text, signature }` — NOT
-          // inline `<thinking>` tags and NOT `assistantResponseEvent`. Some
-          // models/variants instead use a `reasoningText` object or a flat
-          // `{ text }` (cf. javargasm/pi-kiro `src/event-parser.ts`).
-          {
-            const rp = event.payload as Record<string, unknown> | undefined;
-            const rt = rp?.reasoningText;
-            if (eventType === "reasoningContentEvent" || rt !== undefined) {
-              let nativeReasoning = "";
-              if (rt && typeof rt === "object") {
-                const rto = rt as { text?: unknown; Text?: unknown };
-                nativeReasoning =
-                  typeof rto.text === "string"
-                    ? rto.text
-                    : typeof rto.Text === "string"
-                      ? rto.Text
-                      : "";
-              } else if (typeof rt === "string") {
-                nativeReasoning = rt;
-              } else if (typeof rp?.text === "string") {
-                nativeReasoning = rp.text as string;
-              }
-              if (nativeReasoning) {
-                state.hasReasoningContent = true;
-                state.totalContentLength += nativeReasoning.length;
-                writeReasoning(nativeReasoning);
-              }
-              // The reasoning block ends with one `{signature}` frame (measured 2026-11-10:
-              // 740-1408 characters). It is passed on so a Claude client gets `signature_delta`
-              // and can send the block back; Kiro checks it then (a changed one gets 400
-              // THINKING_SIGNATURE_INVALID). Only after reasoning text: with thinking switched
-              // off (display "omitted") the client gets no thinking block.
-              const signature =
-                typeof rp?.signature === "string"
-                  ? rp.signature
-                  : rt && typeof rt === "object" && typeof (rt as JsonRecord).signature === "string"
-                    ? ((rt as JsonRecord).signature as string)
-                    : "";
-              if (signature && (state.reasoningChunkCount ?? 0) > 0) {
-                state.hasReasoningContent = true;
-                out().signature(signature);
-              }
-              // Encrypted reasoning (`{redactedContent}`, the SDK's ReasoningContentEvent
-              // shape): passed on so a Claude client gets a `redacted_thinking` block and sends
-              // it back; Kiro reads it from `reasoningContent.redactedContent` in the history.
-              const redacted =
-                typeof rp?.redactedContent === "string" ? (rp.redactedContent as string) : "";
-              if (redacted) {
-                state.hasReasoningContent = true;
-                out().redacted(redacted);
-              }
-              // Consume the reasoning frame (incl. signature-only) so it never
-              // falls through to the content handlers below.
-              continue;
-            }
+        // Handle assistantResponseEvent
+        if (eventType === "assistantResponseEvent") {
+          const content = typeof event.payload?.content === "string" ? event.payload.content : "";
+          if (!content) {
+            continue;
           }
+          // Raw length before the inline <thinking> split, so text and reasoning count once.
+          // With client limits the text is counted as it is written (writeText).
+          if (!gated) state.totalContentLength += content.length;
 
-          // Handle assistantResponseEvent
-          if (eventType === "assistantResponseEvent") {
-            const content = typeof event.payload?.content === "string" ? event.payload.content : "";
-            if (!content) {
-              continue;
-            }
-            // Raw length before the inline <thinking> split, so text and reasoning count once.
-            // With client limits the text is counted as it is written (writeText).
-            if (!gated) state.totalContentLength += content.length;
+          if (thinkingExpected && state.thinking) {
+            // Claude on Kiro emits reasoning inline as `<thinking>…</thinking>`
+            // when `<thinking_mode>enabled</thinking_mode>` is in the prompt.
+            // Split it into reasoning so every client sees the same shape it would get
+            // from a native reasoning model.
+            splitInlineThinking(
+              state.thinking,
+              content,
+              (text) => writeText(text),
+              (reasoning) => {
+                if (!reasoning) return;
+                if (gated)
+                  state.totalContentLength = (state.totalContentLength || 0) + reasoning.length;
+                state.hasReasoningContent = true;
+                writeReasoning(reasoning);
+              }
+            );
+          } else {
+            writeText(content);
+          }
+        }
 
-            if (thinkingExpected && state.thinking) {
-              // Claude on Kiro emits reasoning inline as `<thinking>…</thinking>`
-              // when `<thinking_mode>enabled</thinking_mode>` is in the prompt.
-              // Split it into reasoning so every client sees the same shape it would get
-              // from a native reasoning model.
-              splitInlineThinking(
-                state.thinking,
-                content,
-                (text) => writeText(text),
-                (reasoning) => {
-                  if (!reasoning) return;
-                  if (gated)
-                    state.totalContentLength = (state.totalContentLength || 0) + reasoning.length;
-                  state.hasReasoningContent = true;
-                  writeReasoning(reasoning);
-                }
-              );
+        // Handle codeEvent
+        if (eventType === "codeEvent" && event.payload?.content) {
+          if (!gated) state.totalContentLength += String(event.payload.content).length;
+          writeText(String(event.payload.content));
+        }
+
+        // Handle toolUseEvent
+        if (eventType === "toolUseEvent" && event.payload) {
+          state.hasToolCalls = true;
+          const toolUse = event.payload;
+          const toolUses = Array.isArray(toolUse) ? toolUse : [toolUse];
+
+          for (const singleToolUse of toolUses) {
+            const toolCallId = singleToolUse.toolUseId || `call_${Date.now()}`;
+            const toolName = singleToolUse.name || "";
+            const toolInput = singleToolUse.input;
+
+            let toolIndex;
+            const isNewTool = !state.seenToolIds.has(toolCallId);
+
+            if (isNewTool) {
+              // Text held back as a possible start of a stop sequence goes out before the tool call: a
+              // stop sequence cannot run across it, and it must not follow the tool block.
+              if (gated && !cut && heldText) writeText("", true);
+              releaseSignature();
+              answerPart = true;
+              toolIndex = state.toolCallIndex++;
+              state.seenToolIds.set(toolCallId, toolIndex);
+              state.totalContentLength += String(toolName).length;
+              out().toolStart(toolIndex, toolCallId, toolName);
             } else {
-              writeText(content);
+              toolIndex = state.seenToolIds.get(toolCallId);
             }
-          }
 
-          // Handle codeEvent
-          if (eventType === "codeEvent" && event.payload?.content) {
-            if (!gated) state.totalContentLength += String(event.payload.content).length;
-            writeText(String(event.payload.content));
-          }
-
-          // Handle toolUseEvent
-          if (eventType === "toolUseEvent" && event.payload) {
-            state.hasToolCalls = true;
-            const toolUse = event.payload;
-            const toolUses = Array.isArray(toolUse) ? toolUse : [toolUse];
-
-            for (const singleToolUse of toolUses) {
-              const toolCallId = singleToolUse.toolUseId || `call_${Date.now()}`;
-              const toolName = singleToolUse.name || "";
-              const toolInput = singleToolUse.input;
-
-              let toolIndex;
-              const isNewTool = !state.seenToolIds.has(toolCallId);
-
-              if (isNewTool) {
-                toolIndex = state.toolCallIndex++;
-                state.seenToolIds.set(toolCallId, toolIndex);
-                state.totalContentLength += String(toolName).length;
-                out().toolStart(toolIndex, toolCallId, toolName);
-              } else {
-                toolIndex = state.seenToolIds.get(toolCallId);
-              }
-
-              if (toolInput !== undefined) {
-                if (typeof toolInput === "string") {
-                  // String-form payloads are already concatenable incremental deltas —
-                  // hand them on immediately and track what was sent.
-                  state.totalContentLength += toolInput.length;
-                  state.toolArgsEmitted.set(
-                    toolCallId,
-                    (state.toolArgsEmitted.get(toolCallId) || "") + toolInput
-                  );
-                  out().toolArgs(toolIndex, toolCallId, toolInput);
-                } else if (typeof toolInput === "object" && toolInput !== null) {
-                  // Object-form payloads are PARTIAL OBJECTS that grow over time: the latest
-                  // one replaces the last (see flushBufferedToolArgs).
-                  const canonical = JSON.stringify(toolInput);
-                  state.toolArgsBuffered.set(toolCallId, { toolIndex, canonical });
-                  out().toolSnapshot(toolIndex, toolCallId, canonical);
-                }
-              }
-              if (singleToolUse.stop === true) out().toolStop(toolIndex, toolCallId);
-            }
-          }
-
-          // Kiro's stop reason (END_TURN, MAX_TOKENS, CONTENT_FILTERED + refusal details).
-          if (eventType === "metadataEvent") {
-            const meta = readKiroStopMetadata(event.payload);
-            // After our own cut (stop sequence / max_tokens) that cut is the stop reason.
-            if (meta && !cut) {
-              state.stopReason = meta.stopReason;
-              if (meta.refused) {
-                state.refusalDetails = kiroRefusalStopDetails(meta.category, meta.explanation);
+            if (toolInput !== undefined) {
+              if (typeof toolInput === "string") {
+                // String-form payloads are already concatenable incremental deltas —
+                // hand them on immediately and track what was sent.
+                state.totalContentLength += toolInput.length;
+                state.toolArgsEmitted.set(
+                  toolCallId,
+                  (state.toolArgsEmitted.get(toolCallId) || "") + toolInput
+                );
+                out().toolArgs(toolIndex, toolCallId, toolInput);
+              } else if (typeof toolInput === "object" && toolInput !== null) {
+                // Object-form payloads are PARTIAL OBJECTS that grow over time: the latest
+                // one replaces the last (see flushBufferedToolArgs).
+                const canonical = JSON.stringify(toolInput);
+                state.toolArgsBuffered.set(toolCallId, { toolIndex, canonical });
+                out().toolSnapshot(toolIndex, toolCallId, canonical);
               }
             }
+            if (singleToolUse.stop === true) out().toolStop(toolIndex, toolCallId);
           }
+        }
 
-          // Handle messageStopEvent
-          if (eventType === "messageStopEvent") {
-            flushBufferedToolArgs();
-            state.stopSeen = true;
+        // Kiro's stop reason (END_TURN, MAX_TOKENS, CONTENT_FILTERED + refusal details).
+        if (eventType === "metadataEvent") {
+          const meta = readKiroStopMetadata(event.payload);
+          // After our own cut (stop sequence / max_tokens) that cut is the stop reason.
+          if (meta && !cut) {
+            // A refusal before any answer part: the executor may ask again, and the next
+            // attempt is read in this one's place.
+            if (meta.refused && (await askAgain({ kind: "refusal", ...meta }))) return closed;
+            releaseSignature();
+            state.stopReason = meta.stopReason;
+            if (meta.refused) {
+              state.refusalDetails = kiroRefusalStopDetails(meta.category, meta.explanation);
+            }
           }
+        }
 
-          // Handle contextUsageEvent to extract contextUsagePercentage
-          if (eventType === "contextUsageEvent") {
-            const contextUsage =
-              typeof event.payload?.contextUsagePercentage === "number"
-                ? event.payload.contextUsagePercentage
+        // Handle messageStopEvent
+        if (eventType === "messageStopEvent") {
+          flushBufferedToolArgs();
+          state.stopSeen = true;
+        }
+
+        // Handle contextUsageEvent to extract contextUsagePercentage
+        if (eventType === "contextUsageEvent") {
+          const contextUsage =
+            typeof event.payload?.contextUsagePercentage === "number"
+              ? event.payload.contextUsagePercentage
+              : 0;
+          if (contextUsage <= 0) {
+            continue;
+          }
+          state.contextUsagePercentage = contextUsage;
+          // Mark that we received context usage event
+          state.hasContextUsage = true;
+          if (cut) return finishEarly();
+        }
+
+        // meteringEvent: Kiro's closing frame with the credits the answer cost
+        // ({unit: "credit", usage: 0.12}). Kept for the log (never sent to the client): the only
+        // sign of how much of the prompt Kiro reused (an equal history cost 27 % of a cold send).
+        if (eventType === "meteringEvent") {
+          state.hasMeteringEvent = true;
+          const credits = Number(event.payload?.usage);
+          if (Number.isFinite(credits) && credits >= 0) {
+            state.credits = (state.credits ?? 0) + credits;
+          }
+        }
+
+        // Handle metricsEvent for token usage
+        if (eventType === "metricsEvent") {
+          // Extract usage data from metricsEvent payload
+          const metrics = event.payload?.metricsEvent || event.payload;
+          if (metrics && typeof metrics === "object") {
+            const inputTokens =
+              typeof (metrics as JsonRecord).inputTokens === "number"
+                ? ((metrics as JsonRecord).inputTokens as number)
                 : 0;
-            if (contextUsage <= 0) {
-              continue;
-            }
-            state.contextUsagePercentage = contextUsage;
-            // Mark that we received context usage event
-            state.hasContextUsage = true;
-            if (cut) {
-              finishEarly(controller);
-              return;
-            }
-          }
+            const outputTokens =
+              typeof (metrics as JsonRecord).outputTokens === "number"
+                ? ((metrics as JsonRecord).outputTokens as number)
+                : 0;
 
-          // Handle meteringEvent - mark that we received it
-          if (eventType === "meteringEvent") {
-            state.hasMeteringEvent = true;
-          }
+            const cacheReadTokens =
+              typeof (metrics as JsonRecord).cacheReadTokens === "number"
+                ? ((metrics as JsonRecord).cacheReadTokens as number)
+                : 0;
 
-          // Handle metricsEvent for token usage
-          if (eventType === "metricsEvent") {
-            // Extract usage data from metricsEvent payload
-            const metrics = event.payload?.metricsEvent || event.payload;
-            if (metrics && typeof metrics === "object") {
-              const inputTokens =
-                typeof (metrics as JsonRecord).inputTokens === "number"
-                  ? ((metrics as JsonRecord).inputTokens as number)
-                  : 0;
-              const outputTokens =
-                typeof (metrics as JsonRecord).outputTokens === "number"
-                  ? ((metrics as JsonRecord).outputTokens as number)
-                  : 0;
+            const cacheCreationTokens =
+              typeof (metrics as JsonRecord).cacheCreationTokens === "number"
+                ? ((metrics as JsonRecord).cacheCreationTokens as number)
+                : 0;
 
-              const cacheReadTokens =
-                typeof (metrics as JsonRecord).cacheReadTokens === "number"
-                  ? ((metrics as JsonRecord).cacheReadTokens as number)
-                  : 0;
-
-              const cacheCreationTokens =
-                typeof (metrics as JsonRecord).cacheCreationTokens === "number"
-                  ? ((metrics as JsonRecord).cacheCreationTokens as number)
-                  : 0;
-
-              if (inputTokens > 0 || outputTokens > 0) {
-                state.usage = {
-                  prompt_tokens: inputTokens,
-                  completion_tokens: outputTokens,
-                  total_tokens: inputTokens + outputTokens,
-                  ...(cacheReadTokens > 0 && { cache_read_input_tokens: cacheReadTokens }),
-                  ...(cacheCreationTokens > 0 && {
-                    cache_creation_input_tokens: cacheCreationTokens,
-                  }),
-                };
-              }
-            }
-          }
-
-          // `metadataEvent.usage` (cache counts named cacheReadInputTokens /
-          // cacheWriteInputTokens): kept apart, used only as a fallback at the end.
-          if (eventType === "metadataEvent") {
-            const p = event.payload as JsonRecord | undefined;
-            const u = (p?.usage || (p?.metadataEvent as JsonRecord | undefined)?.usage) as
-              JsonRecord | undefined;
-            if (u && typeof u === "object") {
-              const firstNumber = (...values: unknown[]) =>
-                (values.find((v) => typeof v === "number" && v > 0) as number | undefined) || 0;
-              state.metadataUsage = {
-                inputTokens: firstNumber(u.inputTokens, u.prompt_tokens),
-                outputTokens: firstNumber(u.outputTokens, u.completion_tokens),
-                cacheReadTokens: firstNumber(
-                  u.cacheReadInputTokens,
-                  u.cacheReadTokens,
-                  u.cache_read_input_tokens
-                ),
-                cacheCreationTokens: firstNumber(
-                  u.cacheWriteInputTokens,
-                  u.cacheCreationTokens,
-                  u.cache_creation_input_tokens
-                ),
+            if (inputTokens > 0 || outputTokens > 0) {
+              state.usage = {
+                prompt_tokens: inputTokens,
+                completion_tokens: outputTokens,
+                total_tokens: inputTokens + outputTokens,
+                ...(cacheReadTokens > 0 && { cache_read_input_tokens: cacheReadTokens }),
+                ...(cacheCreationTokens > 0 && {
+                  cache_creation_input_tokens: cacheCreationTokens,
+                }),
               };
             }
           }
         }
 
-        if (iterations >= maxIterations) {
-          console.warn("[Kiro] Max iterations reached in event parsing");
+        // `metadataEvent.usage` (cache counts named cacheReadInputTokens /
+        // cacheWriteInputTokens): kept apart, used only as a fallback at the end.
+        if (eventType === "metadataEvent") {
+          const p = event.payload as JsonRecord | undefined;
+          const u = (p?.usage || (p?.metadataEvent as JsonRecord | undefined)?.usage) as
+            JsonRecord | undefined;
+          if (u && typeof u === "object") {
+            const firstNumber = (...values: unknown[]) =>
+              (values.find((v) => typeof v === "number" && v > 0) as number | undefined) || 0;
+            state.metadataUsage = {
+              inputTokens: firstNumber(u.inputTokens, u.prompt_tokens),
+              outputTokens: firstNumber(u.outputTokens, u.completion_tokens),
+              cacheReadTokens: firstNumber(
+                u.cacheReadInputTokens,
+                u.cacheReadTokens,
+                u.cache_read_input_tokens
+              ),
+              cacheCreationTokens: firstNumber(
+                u.cacheWriteInputTokens,
+                u.cacheCreationTokens,
+                u.cache_creation_input_tokens
+              ),
+            };
+          }
+        }
+      }
+
+      if (iterations >= maxIterations) {
+        console.warn("[Kiro] Max iterations reached in event parsing");
+      }
+    }
+    return false;
+  };
+
+  /** Kiro's answer ended: what is still held goes out, then the finish or the error. */
+  const finishAtEnd = () => {
+    // Flush any buffered tool arguments (partial-object payloads) before finishing —
+    // idempotent against toolArgsEmitted if messageStopEvent already flushed them.
+    flushBufferedToolArgs();
+    // A tool call that never received input still has no arguments; give it "{}".
+    flushEmptyToolCallArgs();
+
+    // Drain any pending inline-thinking tag fragment so we don't drop
+    // trailing characters when the stream ends mid-tag (e.g. `<thi`).
+    if (thinkingExpected && state.thinking) {
+      flushPendingThinking(
+        state.thinking,
+        (text) => writeText(text),
+        (reasoning) => {
+          if (!reasoning) return;
+          out().reasoning(reasoning, true);
+        }
+      );
+    }
+
+    // Text held back as a possible start of a stop sequence that never completed.
+    if (gated && !cut) writeText("", true);
+
+    // Already finished early (stop sequence / max_tokens): nothing more to send.
+    if (state.finishEmitted) return;
+
+    // No stop reason and none of Kiro's closing frames: the answer was cut off (seen on
+    // long Opus 5.5 answers, 6 in 7,800 on 2026-11-10). A normal finish would hand the
+    // client half an answer as complete (Claude Code then ends its turn); an error makes
+    // it retry.
+    if (!cut && !kiroAnswerClosed(state)) {
+      console.warn(
+        `[Kiro] ${model} answer ended without a stop reason: frames ${JSON.stringify(state.frameCounts || {})}` +
+          `, reasoning ${state.reasoningChunkCount || 0} chunks, tool calls ${state.hasToolCalls ? "yes" : "no"}` +
+          (state.exception ? `, exception ${state.exception}` : "") +
+          "; sent to the client as an error"
+      );
+      state.finishEmitted = true;
+      releaseSignature();
+      out().error(KIRO_INCOMPLETE_ANSWER);
+      return;
+    }
+
+    if (!state.stopReason) {
+      console.warn(
+        `[Kiro] ${model} answer ended without a stop reason: frames ${JSON.stringify(state.frameCounts || {})}` +
+          `, reasoning ${state.reasoningChunkCount || 0} chunks, tool calls ${state.hasToolCalls ? "yes" : "no"}` +
+          (state.exception ? `, exception ${state.exception}` : "")
+      );
+    }
+
+    // The answer finished.
+    state.finishEmitted = true;
+    logCredits();
+    releaseSignature();
+    ensureKiroUsage(state, model);
+    out().finish();
+  };
+
+  return new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        writer = createWriter(controller, state, model, {
+          clientFormat: opts.clientFormat || "",
+          inputEstimate: opts.inputEstimate,
+        });
+      },
+      async pull(controller) {
+        // Reads on while there is room in the queue: a chunk that writes nothing (a frame cut in
+        // two, a usage frame) is followed by the next read at once.
+        try {
+          for (;;) {
+            if (closed) return;
+            let read: ReadableStreamReadResult<Uint8Array>;
+            try {
+              if (brokenFrame) {
+                brokenFrame = false;
+                reader.cancel().catch(() => {});
+                read = { done: true, value: undefined };
+              } else {
+                read = await reader.read();
+              }
+            } catch (error) {
+              // Kiro's connection broke: like a cut, asked again while only thinking was shown.
+              if (closed) return;
+              const failure = { kind: "failure" as const, category: "read", explanation: "" };
+              if (await askAgain(failure)) continue;
+              throw error;
+            }
+            const { done, value } = read;
+            if (closed) return;
+            if (done) {
+              // Cut without Kiro's closing frames while only thinking was shown: asked again.
+              if (
+                !kiroAnswerClosed(state) &&
+                (await askAgain({ kind: "failure", category: "cut", explanation: "" }))
+              ) {
+                continue;
+              }
+              finishAtEnd();
+              closed = true;
+              controller.close();
+              return;
+            }
+            if (!value) continue;
+            if (await readChunk(value)) {
+              if (closed) return;
+              closed = true;
+              reader.cancel().catch(() => {});
+              controller.close();
+              return;
+            }
+            // Kiro is read ahead of the client up to the queue's limit, as through a pipe.
+            if (closed || (controller.desiredSize ?? 1) <= 0) return;
+          }
+        } catch (error) {
+          if (closed) return;
+          closed = true;
+          reader.cancel().catch(() => {});
+          controller.error(error);
         }
       },
-
-      flush() {
-        // Flush any buffered tool arguments (partial-object payloads) before finishing —
-        // idempotent against toolArgsEmitted if messageStopEvent already flushed them.
-        flushBufferedToolArgs();
-        // A tool call that never received input still has no arguments; give it "{}".
-        flushEmptyToolCallArgs();
-
-        // Drain any pending inline-thinking tag fragment so we don't drop
-        // trailing characters when the stream ends mid-tag (e.g. `<thi`).
-        if (thinkingExpected && state.thinking) {
-          flushPendingThinking(
-            state.thinking,
-            (text) => writeText(text),
-            (reasoning) => {
-              if (!reasoning) return;
-              out().reasoning(reasoning, true);
-            }
-          );
-        }
-
-        // Text held back as a possible start of a stop sequence that never completed.
-        if (gated && !cut) writeText("", true);
-
-        // Already finished early (stop sequence / max_tokens): nothing more to send.
-        if (state.finishEmitted) return;
-
-        // No stop reason and none of Kiro's closing frames: the answer was cut off (seen on
-        // long Opus 5.5 answers, 6 in 7,800 on 2026-11-10). A normal finish would hand the
-        // client half an answer as complete (Claude Code then ends its turn); an error makes
-        // it retry.
-        if (!cut && !kiroAnswerClosed(state)) {
-          console.warn(
-            `[Kiro] ${model} answer ended without a stop reason: frames ${JSON.stringify(state.frameCounts || {})}` +
-              `, reasoning ${state.reasoningChunkCount || 0} chunks, tool calls ${state.hasToolCalls ? "yes" : "no"}` +
-              (state.exception ? `, exception ${state.exception}` : "") +
-              "; sent to the client as an error"
-          );
-          state.finishEmitted = true;
-          out().error(KIRO_INCOMPLETE_ANSWER);
-          return;
-        }
-
-        if (!state.stopReason) {
-          console.warn(
-            `[Kiro] ${model} answer ended without a stop reason: frames ${JSON.stringify(state.frameCounts || {})}` +
-              `, reasoning ${state.reasoningChunkCount || 0} chunks, tool calls ${state.hasToolCalls ? "yes" : "no"}` +
-              (state.exception ? `, exception ${state.exception}` : "")
-          );
-        }
-
-        // The answer finished.
-        state.finishEmitted = true;
-        ensureKiroUsage(state, model);
-        out().finish();
+      cancel(reason) {
+        closed = true;
+        stopped.abort(reason);
+        return reader.cancel(reason).catch(() => {});
       },
     },
-    { highWaterMark: 16384 },
     { highWaterMark: 16384 }
   );
-
-  return (response.body as ReadableStream<Uint8Array>).pipeThrough(transformStream);
 }

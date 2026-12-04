@@ -172,6 +172,55 @@ export function isBearerTokenInvalid(errorText: string): boolean {
   return BEARER_TOKEN_INVALID_REGEX.test(String(errorText || ""));
 }
 
+// An Anthropic 403 whose message says the organization or the account itself is disabled
+// ("This organization has been disabled."). Bounded quantifier keeps it ReDoS-safe.
+const CLAUDE_ACCOUNT_DISABLED_REGEX =
+  /\b(?:organization|account)\b[^\n]{0,40}?\b(?:has been|is|was)\s+(?:disabled|deactivated|suspended|banned)\b/i;
+
+export function isClaudeAccountDisabled(errorText: string): boolean {
+  return CLAUDE_ACCOUNT_DISABLED_REGEX.test(String(errorText || ""));
+}
+
+/** The Claude providers: a Claude subscription (claude) and an Anthropic API key (anthropic). */
+export function isClaudeUpstreamProvider(provider?: string | null): boolean {
+  const p = (provider || "").toLowerCase();
+  return p === "claude" || p === "anthropic";
+}
+
+/**
+ * The message of a 401 from a Claude provider: the provider refused the gateway's own account
+ * for it, so the place to mend it is the gateway, not the client's sign-in or its gateway key.
+ */
+export function claudeAccountRefusedMessage(
+  provider: string | null | undefined,
+  upstreamMessage: string
+): string {
+  const account =
+    String(provider || "").toLowerCase() === "claude" ? "Claude subscription" : "Anthropic API key";
+  const said = String(upstreamMessage || "").trim();
+  return (
+    `The ${account} account connected in this gateway was refused by the provider (401` +
+    `${said ? `: ${said}` : ""}). Connect that account again in the gateway's dashboard; ` +
+    "the key you use for the gateway is fine."
+  );
+}
+
+/**
+ * An error of a Claude provider that belongs to the request, not to the account: a 413 (the
+ * request is too large) or a 403 that does not say the account is disabled (a model outside
+ * the plan, a request not permitted). The client gets it at once; it is not sent again, and the
+ * account keeps its state.
+ */
+export function isClaudeRequestScopedError(
+  provider: string | null | undefined,
+  statusCode: number,
+  errorText: string
+): boolean {
+  if (!isClaudeUpstreamProvider(provider)) return false;
+  if (statusCode === 413) return true;
+  return statusCode === 403 && !isClaudeAccountDisabled(errorText) && !isAccountDeactivated(errorText);
+}
+
 function isKiroFamilyProvider(provider?: string | null): boolean {
   const p = (provider || "").toLowerCase();
   return p === "kiro" || p === "amazon-q";
@@ -243,6 +292,12 @@ export function classifyProviderError(
     return PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED;
   }
   if (statusCode === 403) {
+    // A Claude account is switched off only when the answer says the organization or the
+    // account itself is disabled; any other 403 is about the request (when in doubt, the
+    // account stays on).
+    if (isClaudeUpstreamProvider(provider)) {
+      return isClaudeAccountDisabled(bodyStr) ? PROVIDER_ERROR_TYPES.FORBIDDEN : null;
+    }
     // Kiro / Amazon Q only (other providers keep their old 403 handling):
     // - "This version of Kiro is no longer supported" refuses TRouteAI's client identity, not
     //   the account: no terminal state, the accounts work again once the identity is updated.

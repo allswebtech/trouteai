@@ -26,6 +26,7 @@ import {
   claudeUsageFromOpenAI,
   extractXmlInvokeBlocks,
   normalizeToolName,
+  structuredToolCallsOnly,
   takeTextAfterLeadingWhitespace,
   type XmlToolCall,
 } from "./openai-to-claude.ts";
@@ -166,13 +167,20 @@ type ToolCall = {
   lateLogged: boolean;
 };
 
-type OpenBlock = { kind: "thinking" | "text" | "tool"; index: number; tool?: ToolCall };
+type OpenBlock = {
+  kind: "thinking" | "text" | "tool";
+  index: number;
+  tool?: ToolCall;
+  // A thinking block got its signature: thinking after it is a block of its own.
+  signed?: boolean;
+};
 type Pending = { toolIndex: number | null; run: () => void };
 
 export function createClaudeAnswerWriter(
   sink: KiroAnswerSink,
   state: KiroStreamState,
-  model: string
+  model: string,
+  options: { inputEstimate?: () => number } = {}
 ): KiroAnswerWriter {
   const send = (event: JsonRecord) =>
     sink.enqueue(ENCODER.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
@@ -187,6 +195,8 @@ export function createClaudeAnswerWriter(
   const held: { _leadingWhitespace?: string } = {};
   const invoke: { _xmlInvokeBuffer?: string } = { _xmlInvokeBuffer: "" };
   const xmlToolCalls: XmlToolCall[] = [];
+  // A Claude model: tool calls come only as Kiro's tool frames (structuredToolCallsOnly).
+  const structuredOnly = structuredToolCallsOnly("kiro", model);
 
   const openBlock = (kind: OpenBlock["kind"], contentBlock: JsonRecord, tool?: ToolCall) => {
     const index = nextIndex++;
@@ -302,8 +312,11 @@ export function createClaudeAnswerWriter(
     );
     if (!text) return;
     if (open && open.kind !== "text") closeOpen();
-    // A tool call some models write as an `<invoke>` block in the text becomes a tool call.
-    const { cleaned, toolCalls } = extractXmlInvokeBlocks(text, invoke);
+    // A tool call some models write as an `<invoke>` block in the text becomes a tool call (not
+    // for a Claude model, whose `<invoke>` text is prose).
+    const { cleaned, toolCalls } = structuredOnly
+      ? { cleaned: text, toolCalls: [] as XmlToolCall[] }
+      : extractXmlInvokeBlocks(text, invoke);
     if (toolCalls.length > 0) {
       if (open?.kind === "text") closeOpen();
       xmlToolCalls.push(...toolCalls);
@@ -324,8 +337,21 @@ export function createClaudeAnswerWriter(
       open?.kind === "text" ? open.index : openBlock("text", { type: "text", text: "" });
     delta(index, { type: "text_delta", text });
   };
+  // Kiro reported no context share (no input count): the final usage gets the request's input
+  // estimate instead of input 0, marked for the stream pipeline, which writes its own estimate
+  // there (the one of message_start) and drops the mark (kiroToClaudeResponse).
+  let inputEstimated = false;
+  const withInputEstimate = (usage: JsonRecord): JsonRecord => {
+    if ((usage.input_tokens as number) > 0 || (usage.cache_read_input_tokens as number) > 0) {
+      return usage;
+    }
+    const estimate = Math.floor(options.inputEstimate?.() || 0);
+    if (estimate <= 0) return usage;
+    inputEstimated = true;
+    return { ...usage, input_tokens: estimate };
+  };
   const thinkingIndex = () =>
-    open?.kind === "thinking"
+    open?.kind === "thinking" && !open.signed
       ? open.index
       : (closeOpen(), openBlock("thinking", { type: "thinking", thinking: "", signature: "" }));
 
@@ -363,6 +389,7 @@ export function createClaudeAnswerWriter(
       // for it to sign, and a block holding only a signature is left out.
       schedule(null, () => {
         if (open?.kind !== "thinking") return;
+        open.signed = true;
         delta(open.index, { type: "signature_delta", signature });
       });
     },
@@ -512,10 +539,22 @@ export function createClaudeAnswerWriter(
             ? state.stopSequence
             : undefined,
         stopDetails: finishReason === "content_filter" ? state.refusalDetails : undefined,
-        usage: state.usage ? claudeUsageFromOpenAI(state.usage) : undefined,
+        usage: state.usage ? withInputEstimate(claudeUsageFromOpenAI(state.usage)) : undefined,
       })) {
-        send(event);
+        send(
+          event.type === "message_delta" && inputEstimated
+            ? { ...event, _inputEstimated: true }
+            : event
+        );
       }
+    },
+    dropAttempt() {
+      // The refused attempt showed only thinking: its block ends here without a signature (the
+      // reader never sent it), and the next attempt's blocks follow in the same message. A
+      // block without a signature is not sent back to Kiro (kiroTurns.ts).
+      closeOpen();
+      delete held._leadingWhitespace;
+      invoke._xmlInvokeBuffer = "";
     },
     error(error: KiroStreamError) {
       // Anthropic's error event; `status` and `code` are for kiroToClaudeResponse (the client
@@ -617,6 +656,7 @@ export function kiroToClaudeResponse(chunk, state) {
     case "message_start": {
       const message = (chunk.message || {}) as JsonRecord;
       state.messageStartSent = true;
+
       state.messageId = message.id;
       state.model = message.model;
       const estimated =
@@ -649,8 +689,16 @@ export function kiroToClaudeResponse(chunk, state) {
       state.finishReason = FINISH_REASON_OF_STOP[String(stopReason)] || "stop";
       // The answer's usage as the logs keep it (none when Kiro reported none: stream.ts then
       // estimates it from the length, as before).
-      state.usage = hasValidUsage(chunk.usage) ? { ...chunk.usage } : null;
-      return [{ ...chunk }];
+      // An input the writer estimated (Kiro reported none): this pipeline's own estimate, the one
+      // message_start carries, so the end says the same; the mark never reaches the client.
+      const { _inputEstimated, ...event } = chunk;
+      const pipelineEstimate = Number(state.estimatedInputTokens) || 0;
+      const out =
+        _inputEstimated === true && pipelineEstimate > 0
+          ? { ...event, usage: { ...event.usage, input_tokens: pipelineEstimate } }
+          : event;
+      state.usage = hasValidUsage(out.usage) ? { ...out.usage } : null;
+      return [out];
     }
     case "error": {
       const error = (chunk.error || {}) as JsonRecord;

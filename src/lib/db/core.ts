@@ -15,6 +15,7 @@ import {
 import path from "path";
 import fs from "fs";
 import { resolveWritableDataDir, getLegacyDotDataDir } from "../dataPaths";
+import { secureDataDir } from "../dataDirPermissions";
 import { runMigrations } from "./migrationRunner";
 import { runDbHealthCheck } from "./healthCheck";
 import { resetAllDbModuleState } from "./stateReset";
@@ -204,6 +205,9 @@ function openSqliteDatabase(sqliteFile: string, options?: Record<string, unknown
       "sql.js WASM ainda não foi pré-inicializado."
   );
 }
+
+// The data folder is for this user only (0700, files 0600): it holds the accounts' tokens.
+if (!isCloud) secureDataDir(DATA_DIR);
 
 // Ensure data directory exists — with fallback for restricted home directories
 if (!isCloud && !fs.existsSync(DATA_DIR)) {

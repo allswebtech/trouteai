@@ -48,6 +48,20 @@ http
         parsed = JSON.parse(body || "{}");
       } catch {}
       const model = String(parsed.model || "fast");
+      if (model === "gone") {
+        // a model the service does not have
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: "The model `gone` does not exist",
+              type: "invalid_request_error",
+              code: "model_not_found",
+            },
+          })
+        );
+        return;
+      }
       if (model === "slow-first") await sleep(SLOW_FIRST_MS);
       if (res.destroyed) return;
 

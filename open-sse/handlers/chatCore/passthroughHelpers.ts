@@ -89,8 +89,11 @@ export function isAnthropicThinkingSignatureError({
   status,
   message,
 }: ThinkingSignatureError): boolean {
+  // Both Claude providers (the subscription and the API key) answer the same 400 for a
+  // signature they did not issue; the API key way had no recovery at all.
   const isAnthropicTarget =
     provider === "claude" ||
+    provider === "anthropic" ||
     (typeof provider === "string" && provider.startsWith("anthropic-compatible-"));
   if (!isAnthropicTarget || status !== 400 || typeof message !== "string") return false;
 

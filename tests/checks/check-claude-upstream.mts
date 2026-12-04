@@ -301,8 +301,16 @@ function bodyDiff(a: unknown, b: unknown, path = "", out: string[] = []): string
       bodyDiff(a[i], b[i], `${path}[${i}]`, out);
   } else if (isObj(a) && isObj(b) && !Array.isArray(a) && !Array.isArray(b)) {
     const keys = [...new Set([...Object.keys(a as object), ...Object.keys(b as object)])];
+    const before = out.length;
     for (const k of keys) {
       bodyDiff((a as any)[k], (b as any)[k], path ? `${path}.${k}` : k, out);
+    }
+    // The prompt cache reads system, tools and messages as bytes: the same keys in another
+    // order are a difference there too.
+    if (out.length === before && /^(system|tools|messages)\b/.test(path)) {
+      out.push(
+        `body order ${path}: ${Object.keys(a as object).join(",")} -> ${Object.keys(b as object).join(",")}`
+      );
     }
   } else if (a === undefined) out.push(`body + ${path}: ${show(b)}`);
   else if (b === undefined) out.push(`body - ${path}`);
@@ -392,6 +400,20 @@ for (const account of ACCOUNTS) {
       unexpected.length === 0 && missing.length === 0,
       [...unexpected.map((d) => `new: ${d}`), ...missing.map((d) => `gone: ${d}`)].join(" | ")
     );
+    // The listed differences explain every byte of system, tools and messages: once they are
+    // applied in the other direction nothing else may differ (checked by the order lines above
+    // for objects; arrays and values by their paths).
+    for (const k of ["system", "tools", "messages"] as const) {
+      const a = JSON.stringify((body as Record<string, unknown>)[k]);
+      const b = JSON.stringify((up.body as Record<string, unknown>)[k]);
+      if (a !== b) {
+        check(
+          `${label}: ${k} differs only where the list says`,
+          diff.some((d) => d.includes(` ${k}`)),
+          `${k} bytes differ with no line for them`
+        );
+      }
+    }
     const foreign = signaturesIn(up.body).filter((s) => !ISSUED.has(s));
     check(
       `${label}: no thinking signature the service did not issue`,

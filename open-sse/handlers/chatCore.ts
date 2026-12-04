@@ -1,3 +1,4 @@
+import { kiroOpenAIBodyWithOriginalToolNames } from "../translator/response/kiro-to-openai.ts";
 import { resolveChatCoreRequestSetup } from "./chatCore/requestSetup.ts";
 import { buildFailureUsageRecord } from "./chatCore/failureUsage.ts";
 import {
@@ -12,6 +13,7 @@ import {
   buildDefaultAllowClaudeMessage,
 } from "./chatCore/claudeClassifierCompat.ts";
 import { applyClientUsageBuffer } from "./chatCore/clientUsageBuffer.ts";
+import { noteMissingModel } from "../services/missingModel.ts";
 import { buildPostCallGuardrailContext } from "./chatCore/postCallGuardrailContext.ts";
 import { storeSemanticCacheResponse } from "./chatCore/semanticCacheStore.ts";
 import { buildNonStreamingResponseHeaders } from "./chatCore/nonStreamingResponseHeaders.ts";
@@ -139,7 +141,7 @@ import {
   stripGpt5SamplingWhenReasoning,
   stripGpt5ReasoningWhenTools,
 } from "../services/gpt5SamplingGuard.ts";
-import { getUnsupportedParams, REGISTRY } from "../config/providerRegistry.ts";
+import { getRegistryEntry, getUnsupportedParams, REGISTRY } from "../config/providerRegistry.ts";
 import { stripUnsupportedParams } from "./chatCore/unsupportedParamsStrip.ts";
 import { checkToolCallingRequiredButUnsupported } from "./chatCore/toolCallingRequiredCheck.ts";
 import {
@@ -162,7 +164,10 @@ import {
   detectMalformedNonStream,
   describeMalformedNonStream,
 } from "../utils/diagnostics.ts";
-import { checkTokenLimits, recordTokenUsage } from "@trouteai/open-sse/services/tokenLimitCounter.ts";
+import {
+  checkTokenLimits,
+  recordTokenUsage,
+} from "@trouteai/open-sse/services/tokenLimitCounter.ts";
 import {
   COOLDOWN_MS,
   HTTP_STATUS,
@@ -182,6 +187,8 @@ import {
 } from "@/lib/resilience/settings";
 import {
   classifyProviderError,
+  claudeAccountRefusedMessage,
+  isClaudeUpstreamProvider,
   PROVIDER_ERROR_TYPES,
   isEmptyContentResponse,
 } from "../services/errorClassifier.ts";
@@ -931,8 +938,10 @@ export async function handleChatCore({
   const explicitSessionIdHeader =
     (clientRawRequest?.headers && typeof clientRawRequest.headers.get === "function"
       ? clientRawRequest.headers.get("x-trouteai-session-id")
-      : getHeaderValueCaseInsensitive(clientRawRequest?.headers ?? null, "x-trouteai-session-id")) ||
-    null;
+      : getHeaderValueCaseInsensitive(
+          clientRawRequest?.headers ?? null,
+          "x-trouteai-session-id"
+        )) || null;
   const pipelineSessionId = explicitSessionIdHeader || skillRequestId;
   // persistAttemptLogs extracted to chatCore/attemptLogging.ts; bind the per-request context
   // once so the 16 call sites keep passing only the per-attempt args (byte-identical).
@@ -2300,42 +2309,45 @@ export async function handleChatCore({
       );
     }
 
+    // Nothing has been sent upstream: the fault is the request's (a model name the translator
+    // does not take, a body it cannot read), never the account's. The client gets a 400 with
+    // the reason, and `requestFault` tells the caller not to mark, cool or lock the account and
+    // not to try the request on another one.
     const parsedStatus = Number(error?.statusCode);
     const statusCode =
-      Number.isInteger(parsedStatus) && parsedStatus >= 400 && parsedStatus <= 599
+      Number.isInteger(parsedStatus) && parsedStatus >= 400 && parsedStatus <= 499
         ? parsedStatus
-        : HTTP_STATUS.SERVER_ERROR;
-    const message = error?.message || "Invalid request";
-    const errorType = typeof error?.errorType === "string" ? error.errorType : null;
+        : HTTP_STATUS.BAD_REQUEST;
+    const typed = typeof error?.errorType === "string";
+    const message = typed
+      ? error?.message || "Invalid request"
+      : `TRouteAI could not prepare this request for ${provider || "the provider"}: ${error?.message || String(error)}`;
+    const errorType = typed ? error.errorType : "invalid_request_error";
 
-    log?.warn?.("TRANSLATE", `Request translation failed: ${message}`);
-
-    if (errorType) {
-      trackPendingRequest(model, provider, connectionId, false);
-      return {
-        success: false,
-        status: statusCode,
-        error: message,
-        response: new Response(
-          JSON.stringify({
-            error: {
-              message,
-              type: errorType,
-              code: errorType,
-            },
-          }),
-          {
-            status: statusCode,
-            headers: {
-              "Content-Type": "application/json",
-            },
-          }
-        ),
-      };
-    }
+    log?.warn?.("TRANSLATE", `Request translation failed: ${error?.message || String(error)}`);
 
     trackPendingRequest(model, provider, connectionId, false);
-    return createErrorResult(statusCode, message);
+    return {
+      success: false,
+      requestFault: true,
+      status: statusCode,
+      error: message,
+      response: new Response(
+        JSON.stringify({
+          error: {
+            message,
+            type: errorType,
+            code: errorType,
+          },
+        }),
+        {
+          status: statusCode,
+          headers: {
+            "Content-Type": "application/json",
+          },
+        }
+      ),
+    };
   }
 
   trace("post_translation");
@@ -2600,7 +2612,12 @@ export async function handleChatCore({
   // Provider-specific max_tokens caps
   // Some providers reject requests when max_tokens exceeds their API limit.
   // Cap before sending to avoid upstream HTTP 400 errors.
-  const providerCap = PROVIDER_MAX_TOKENS[provider];
+  // An Anthropic API key: the model catalog's own output limit for that model, or no cap (the
+  // service judges); a fixed number made 128000 into 65536 while a subscription kept 128000.
+  const providerCap =
+    provider === "anthropic"
+      ? catalogMaxOutputTokens(provider, String(translatedBody.model ?? model ?? ""))
+      : PROVIDER_MAX_TOKENS[provider];
   if (providerCap) {
     for (const field of ["max_tokens", "max_completion_tokens"] as const) {
       if (typeof translatedBody[field] === "number" && translatedBody[field] > providerCap) {
@@ -3887,6 +3904,7 @@ export async function handleChatCore({
           // otherwise degenerate into a 429 rate-limit storm). Connection stays
           // active since only the specific model is unavailable.
           const notFoundCooldownMs = COOLDOWN_MS.notFound;
+          noteMissingModel(provider, currentModel, message, notFoundCooldownMs);
           lockModel(
             provider,
             errorConnectionId,
@@ -3910,7 +3928,12 @@ export async function handleChatCore({
       status: `FAILED ${statusCode}`,
     }).catch(() => {});
 
-    const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
+    // A 401 from a Claude provider refuses the gateway's own account, not the client's key for
+    // the gateway: the message says where to mend it (the status stays an authentication error).
+    const errMsg =
+      statusCode === 401 && isClaudeUpstreamProvider(provider)
+        ? claudeAccountRefusedMessage(provider, message)
+        : formatProviderError(new Error(message), provider, model, statusCode);
     console.log(`${COLORS.red}[ERROR] ${errMsg}${COLORS.reset}`);
 
     // Log Antigravity retry time if available
@@ -4363,6 +4386,12 @@ export async function handleChatCore({
     if (sourceFormat === FORMATS.CLAUDE && (targetFormat === FORMATS.CLAUDE || kiroClaudeAnswer)) {
       responseBody = restoreClaudePassthroughToolNames(responseBody, responseToolNameMap);
     }
+    // Kiro's answer in OpenAI form (an OpenAI-format client, or a Claude client with the direct
+    // path off): a tool name shortened for Kiro goes back as the client sent it, before any
+    // translation to the client's format.
+    if (targetFormat === FORMATS.KIRO && !kiroClaudeAnswer) {
+      responseBody = kiroOpenAIBodyWithOriginalToolNames(responseBody, responseToolNameMap);
+    }
     reqLogger.logProviderResponse(
       providerResponse.status,
       providerResponse.statusText,
@@ -4524,6 +4553,8 @@ export async function handleChatCore({
     // clientUsageBuffer.ts module docstring.
     applyClientUsageBuffer(translatedResponse, body, clientResponseFormat, {
       preserveContextBudgetInVisibleUsage: isClaudeCodeCompatible,
+      keepUpstreamUsageFields:
+        targetFormat === FORMATS.CLAUDE && clientResponseFormat === FORMATS.CLAUDE,
     });
 
     const builtinToolNames = [webSearchFallbackPlan.toolName, webFetchFallbackPlan.toolName].filter(
@@ -4915,6 +4946,7 @@ export async function handleChatCore({
     error: streamError,
     errorCode: streamErrorCode,
     ttft,
+    firstOutputAt,
   }) => {
     const normalizedStreamStatus = streamStatus || 200;
     if (streamCompletionRecorded) return;
@@ -4996,6 +5028,7 @@ export async function handleChatCore({
       streamStatus: normalizedStreamStatus,
       startTime,
       ttft,
+      firstOutputAt,
       streamErrorCode,
       connectionId: streamConnectionId,
       apiKeyInfo,
@@ -5193,4 +5226,15 @@ export function isTokenExpiringSoon(expiresAt, bufferMs = 5 * 60 * 1000) {
   if (!expiresAt) return false;
   const expiresAtMs = new Date(expiresAt).getTime();
   return expiresAtMs - Date.now() < bufferMs;
+}
+
+/** The catalog's output-token limit of one model of a provider (ids with dots match dashes). */
+function catalogMaxOutputTokens(provider: string, modelId: string): number | undefined {
+  const wanted = modelId.replace(/\[1m\]$/i, "").replace(/\./g, "-");
+  const found = (getRegistryEntry(provider)?.models ?? []).find(
+    (m) => m.id.replace(/\./g, "-") === wanted
+  ) as { maxOutputTokens?: unknown } | undefined;
+  return typeof found?.maxOutputTokens === "number" && found.maxOutputTokens > 0
+    ? found.maxOutputTokens
+    : undefined;
 }

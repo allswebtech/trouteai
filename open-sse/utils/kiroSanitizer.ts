@@ -77,6 +77,61 @@ function stripKeys(value: unknown): unknown {
   return cleaned;
 }
 
+/** How deep a `$ref` is followed (a recursive schema stops there, as an untyped value). */
+const MAX_REF_DEPTH = 8;
+
+/** The local definition a `$ref` such as "#/$defs/Item" or "#/definitions/Item" points to. */
+function localDefinition(root: SchemaObject, ref: string): SchemaObject | null {
+  const match = /^#\/(\$defs|definitions)\/(.+)$/.exec(ref);
+  if (!match) return null;
+  const defs = root[match[1]];
+  const name = match[2].replace(/~1/g, "/").replace(/~0/g, "~");
+  return isPlainObject(defs) && isPlainObject(defs[name]) ? (defs[name] as SchemaObject) : null;
+}
+
+/**
+ * Before the keywords Kiro refuses are stripped, keep what they mean where that is sure: a local
+ * `$ref` becomes the definition it points to (followed MAX_REF_DEPTH deep), and an optional value
+ * (`anyOf` / `oneOf` of one schema and `{type: "null"}`, what pydantic and zod write for an
+ * optional field) becomes that one schema. Without this the model saw `{}` for a `$ref` and a
+ * property without a type for an optional one, and could send any shape for them.
+ */
+function inlineSchema(value: unknown, root: SchemaObject, depth = 0): unknown {
+  if (Array.isArray(value)) return value.map((v) => inlineSchema(v, root, depth));
+  if (!isPlainObject(value)) return value;
+  if (typeof value.$ref === "string") {
+    const { $ref, ...rest } = value;
+    const target = depth < MAX_REF_DEPTH ? localDefinition(root, $ref as string) : null;
+    const siblings = inlineSchema(rest, root, depth) as SchemaObject;
+    return target ? { ...(inlineSchema(target, root, depth + 1) as SchemaObject), ...siblings } : siblings;
+  }
+  for (const keyword of ["anyOf", "oneOf"] as const) {
+    const branches = value[keyword];
+    if (!Array.isArray(branches) || branches.length !== 2) continue;
+    const others = branches.filter((b) => !(isPlainObject(b) && b.type === "null"));
+    if (others.length !== 1 || !isPlainObject(others[0])) continue;
+    const rest = { ...value };
+    delete rest[keyword];
+    return {
+      ...(inlineSchema(others[0], root, depth) as SchemaObject),
+      ...(inlineSchema(rest, root, depth) as SchemaObject),
+    };
+  }
+  const out: SchemaObject = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (NAME_MAP_KEYS.has(key) && isPlainObject(val)) {
+      const entries: SchemaObject = {};
+      for (const [name, sub] of Object.entries(val)) entries[name] = inlineSchema(sub, root, depth);
+      out[key] = entries;
+    } else if (key === "$defs" || key === "definitions") {
+      out[key] = val; // stripped later; inlined where used
+    } else {
+      out[key] = inlineSchema(val, root, depth);
+    }
+  }
+  return out;
+}
+
 /**
  * Merge root unions (and unions inside their branches) into one object schema. Properties are
  * merged, the first definition wins; `allOf` adds every branch's `required`, `oneOf` / `anyOf`
@@ -130,7 +185,7 @@ function flattenRootSchema(schema: SchemaObject): SchemaObject {
  * needs the key, `[]` when empty) that names only declared properties, each once.
  */
 function normalizeRootSchema(schema: SchemaObject): SchemaObject {
-  const cleaned = flattenRootSchema(schema);
+  const cleaned = flattenRootSchema(inlineSchema(schema, schema) as SchemaObject);
   const properties = cleaned.properties as SchemaObject;
   cleaned.required = [...new Set(cleaned.required as unknown[])].filter(
     (name): name is string => typeof name === "string" && Object.hasOwn(properties, name)

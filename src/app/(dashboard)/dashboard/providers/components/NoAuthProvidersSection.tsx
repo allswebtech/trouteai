@@ -72,7 +72,8 @@ export default function NoAuthProvidersSection({
       const response = await fetch("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ blockedProviders: next }),
+        // Enable names the provider: the list alone never switches a keyless provider on.
+        body: JSON.stringify({ blockedProviders: next, enableNoAuthProvider: providerId }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {

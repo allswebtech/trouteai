@@ -122,6 +122,10 @@ export const updateSettingsSchema = z.object({
   baseUrl: z.string().max(500).optional(),
   setupComplete: z.boolean().optional(),
   blockedProviders: z.array(z.string().max(100)).optional(),
+  // keyless providers the owner switched on (off until then)
+  enabledNoAuthProviders: z.array(z.string().max(100)).optional(),
+  // the Enable act of the dashboard: switches exactly this keyless provider on
+  enableNoAuthProvider: z.string().max(100).optional(),
   hideHealthCheckLogs: z.boolean().optional(),
   preferClaudeCodeForUnprefixedClaudeModels: z.boolean().optional(),
   // Opt-in (default "off"): short-circuits Claude Code's `--permission-mode auto`

@@ -60,6 +60,9 @@ export function toAnthropicErrorBody(
     outStatus = 404;
     type = "not_found_error";
   }
+  // A 404 is "not found" on the Messages API (a missing model above all); the gateway's own
+  // status table calls it invalid_request_error, which Claude Code does not read as a missing model.
+  if (outStatus === 404 && type === "invalid_request_error") type = "not_found_error";
   if (!ANTHROPIC_ERROR_TYPES.has(type)) type = anthropicErrorTypeForStatus(outStatus);
 
   const { error: _error, message: _message, ...rest } = src;

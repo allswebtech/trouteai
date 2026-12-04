@@ -274,7 +274,7 @@ export async function resolveModelOrError(
         const message = (modelInfo as any).noConnectedCandidate
           ? noServeSentence(modelStr, await listComboNames())
           : (modelInfo as any).errorMessage ||
-          `Ambiguous model '${modelStr}'. Use provider/model prefix (ex: gh/${modelStr} or cc/${modelStr}).`;
+            `Ambiguous model '${modelStr}'. Use provider/model prefix (ex: gh/${modelStr} or cc/${modelStr}).`;
         log.warn("CHAT", message, {
           model: modelStr,
           candidates:
@@ -282,7 +282,9 @@ export async function resolveModelOrError(
         });
         return {
           error: errorResponse(
-            (modelInfo as any).noConnectedCandidate ? HTTP_STATUS.NOT_FOUND : HTTP_STATUS.BAD_REQUEST,
+            (modelInfo as any).noConnectedCandidate
+              ? HTTP_STATUS.NOT_FOUND
+              : HTTP_STATUS.BAD_REQUEST,
             message
           ),
         };
@@ -620,8 +622,15 @@ export function handleNoCredentials(
   model: string,
   lastError: string | null,
   lastStatus: number | null,
-  unservedMessage: string | null = null
+  unservedMessage: string | null = null,
+  // Accounts this request tried and that refused it (each one answered with an error).
+  triedAccounts = 0
 ) {
+  // Said in the answer, so a person sees that every account was tried, not one.
+  const tried =
+    triedAccounts > 0
+      ? `; ${triedAccounts} account${triedAccounts === 1 ? "" : "s"} tried for this request`
+      : "";
   if (credentials?.allRateLimited) {
     const told = waitToTell(provider, credentials.retryAfter, credentials.retryAfterHuman);
     credentials = { ...credentials, ...told };
@@ -661,7 +670,7 @@ export function handleNoCredentials(
     log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
     return unavailableResponse(
       status,
-      `[${provider}/${model}] ${errorMsg}`,
+      `[${provider}/${model}] ${tried ? String(errorMsg).replace(/\.$/, "") : errorMsg}${tried}`,
       credentials.retryAfter,
       credentials.retryAfterHuman,
       { usageLimit }
@@ -705,10 +714,17 @@ export function handleNoCredentials(
     // all disabled. log level is `warn` rather than `error` because zero active
     // credentials is an expected operator-driven state, not a server fault.
     log.warn("AUTH", `No active credentials for provider: ${provider}`);
-    return errorResponse(
-      HTTP_STATUS.NOT_FOUND,
-      unservedMessage || `No active credentials for provider: ${provider}`
-    );
+    if (unservedMessage) {
+      // Nothing of the owner's serves the name: a missing model, as Anthropic's API answers one
+      // (404 not_found_error, "Model not found: ...").
+      return new Response(
+        JSON.stringify({
+          error: { type: "not_found_error", code: "model_not_found", message: unservedMessage },
+        }),
+        { status: HTTP_STATUS.NOT_FOUND, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
   }
   log.warn("CHAT", "No more accounts available", { provider });
   return errorResponse(

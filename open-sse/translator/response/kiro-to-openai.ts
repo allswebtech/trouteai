@@ -7,6 +7,52 @@ import { FORMATS } from "../formats.ts";
 import { fallbackToolCallId } from "../helpers/toolCallHelper.ts";
 
 /**
+ * The executor's chunk with each tool call's name mapped back through `state.toolNameMap`
+ * (truncated -> original); the same chunk when no name changes.
+ */
+function withOriginalToolNames(chunk, state) {
+  const map = state?.toolNameMap;
+  if (!(map instanceof Map) || map.size === 0) return chunk;
+  let changed = false;
+  const choices = chunk.choices.map((choice) => {
+    const calls = choice?.delta?.tool_calls;
+    if (!Array.isArray(calls)) return choice;
+    const mapped = calls.map((call) => {
+      const name = call?.function?.name;
+      const original = typeof name === "string" ? map.get(name) : undefined;
+      if (typeof original !== "string" || original === name) return call;
+      changed = true;
+      return { ...call, function: { ...call.function, name: original } };
+    });
+    return { ...choice, delta: { ...choice.delta, tool_calls: mapped } };
+  });
+  return changed ? { ...chunk, choices } : chunk;
+}
+
+/**
+ * A non-streamed OpenAI body of a Kiro answer with each tool call's name mapped back through
+ * `toolNameMap` (truncated -> original): the name a client sent, not the one shortened for Kiro.
+ */
+export function kiroOpenAIBodyWithOriginalToolNames(body, toolNameMap) {
+  if (!(toolNameMap instanceof Map) || toolNameMap.size === 0) return body;
+  if (!body || !Array.isArray(body.choices)) return body;
+  let changed = false;
+  const choices = body.choices.map((choice) => {
+    const calls = choice?.message?.tool_calls;
+    if (!Array.isArray(calls)) return choice;
+    const mapped = calls.map((call) => {
+      const name = call?.function?.name;
+      const original = typeof name === "string" ? toolNameMap.get(name) : undefined;
+      if (typeof original !== "string" || original === name) return call;
+      changed = true;
+      return { ...call, function: { ...call.function, name: original } };
+    });
+    return { ...choice, message: { ...choice.message, tool_calls: mapped } };
+  });
+  return changed ? { ...body, choices } : body;
+}
+
+/**
  * Parse Kiro SSE event and convert to OpenAI format
  * Kiro events: assistantResponseEvent, codeEvent, supplementaryWebLinksEvent, etc.
  */
@@ -29,9 +75,10 @@ export function convertKiroToOpenAI(chunk, state) {
     return null;
   }
 
-  // If chunk is already in OpenAI format (from executor transform), return as-is
+  // If chunk is already in OpenAI format (from executor transform), return as-is, with a tool
+  // name that was hash-truncated for Kiro (sanitizeKiroTools) given back as the client sent it.
   if (chunk.object === "chat.completion.chunk" && chunk.choices) {
-    return chunk;
+    return withOriginalToolNames(chunk, state);
   }
 
   // Handle string chunk (raw SSE data)

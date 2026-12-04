@@ -163,8 +163,23 @@ export function addBufferToUsage(usage) {
   return result;
 }
 
-export function filterUsageForFormat(usage, targetFormat) {
+export function filterUsageForFormat(
+  usage,
+  targetFormat,
+  opts: { keepUpstreamFields?: boolean } = {}
+) {
   if (!usage || typeof usage !== "object") return usage;
+
+  // A Claude answer for a Claude client: every field the service sent stays, in its order
+  // (cache_creation with its 5m/1h parts, server_tool_use, service_tier, fields not known
+  // here), as the streamed answer keeps them. Only the gateway's own context_budget_* go.
+  if (opts.keepUpstreamFields && targetFormat === FORMATS.CLAUDE) {
+    const kept = {};
+    for (const [field, value] of Object.entries(usage)) {
+      if (!field.startsWith("context_budget_")) kept[field] = value;
+    }
+    return kept;
+  }
 
   // Cross-map between Claude-style and OpenAI-style field names before filtering.
   // Some providers return input_tokens/output_tokens even when using OpenAI format.

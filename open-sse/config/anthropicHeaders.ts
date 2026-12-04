@@ -180,6 +180,40 @@ export function mergeClientAnthropicBeta(
   return baseList.join(",");
 }
 
+const MCP_CLIENT_BETA_RE = /^mcp-client-\d{4}-\d{2}-\d{2}$/i;
+
+/**
+ * A request that carries `mcp_servers` needs its MCP connector beta (`mcp-client-...`); without it
+ * the service refuses the field. The client's own mcp-client beta joins the outgoing header then,
+ * and only then. Mutates `headers`.
+ */
+export function addMcpClientBeta(
+  headers: Record<string, string>,
+  clientBeta: string | null | undefined,
+  body: unknown
+): void {
+  const servers = (body as { mcp_servers?: unknown } | null | undefined)?.mcp_servers;
+  if (!Array.isArray(servers) || servers.length === 0) return;
+  const wanted = String(clientBeta || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => MCP_CLIENT_BETA_RE.test(s));
+  if (wanted.length === 0) return;
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === "anthropic-beta");
+  const list = (key ? headers[key] : "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const seen = new Set(list.map((s) => s.toLowerCase()));
+  for (const token of wanted) {
+    if (!seen.has(token.toLowerCase())) {
+      list.push(token);
+      seen.add(token.toLowerCase());
+    }
+  }
+  headers[key ?? "anthropic-beta"] = list.join(",");
+}
+
 /**
  * Collapse a list of comma-list header values into a deduped, trimmed token
  * array. Empty/undefined/null entries are dropped. Used to reconcile the

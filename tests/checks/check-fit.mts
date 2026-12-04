@@ -217,5 +217,85 @@ check(
   JSON.stringify({ start: deploy.start, health: deploy.health })
 );
 
+// ── The command, the first password, flags over the settings file ──────────
+{
+  const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+  check(
+    "the command: package.json bin trouteai is bin/trouteai.mjs and the file is there",
+    pkg.bin?.trouteai === "bin/trouteai.mjs" && fs.existsSync("bin/trouteai.mjs"),
+    JSON.stringify(pkg.bin)
+  );
+
+  const path = await import("node:path");
+  const dataDir = process.env.DATA_DIR || "";
+  const savedInitial = process.env.INITIAL_PASSWORD;
+  delete process.env.INITIAL_PASSWORD;
+  const { ensureInitialAdminPassword } = await import("../../src/instrumentation-node.ts");
+  await ensureInitialAdminPassword();
+  const generated = process.env.INITIAL_PASSWORD || "";
+  if (savedInitial !== undefined) process.env.INITIAL_PASSWORD = savedInitial;
+  const file = path.join(dataDir, "initial-admin-password.txt");
+  const lines = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n") : [];
+  check(
+    "the first password is saved as initial-admin-password.txt, alone on its own line",
+    generated.length >= 16 && lines.includes(generated),
+    fs.existsSync(file) ? `${lines.length} lines` : "no file"
+  );
+
+  // A flag outranks the settings file: --port wins over PORT in DATA_DIR/.env.
+  const net = await import("node:net");
+  const { spawn } = await import("node:child_process");
+  const freePort = () =>
+    new Promise<number>((resolve) => {
+      const srv = net.createServer();
+      srv.listen(0, "127.0.0.1", () => {
+        const port = (srv.address() as { port: number }).port;
+        srv.close(() => resolve(port));
+      });
+    });
+  const flagPort = await freePort();
+  const filePort = await freePort();
+  const flagDir = fs.mkdtempSync(path.join(dataDir || "/tmp", "flags-"));
+  fs.writeFileSync(path.join(flagDir, ".env"), `PORT=${filePort}\nINITIAL_PASSWORD=fit-check-password\n`);
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === "string" && !["PORT", "DASHBOARD_PORT", "API_PORT", "HOST"].includes(k)) env[k] = v;
+  }
+  env.DATA_DIR = flagDir;
+  env.TROUTEAI_UPDATE_CHECK = "false";
+  const child = spawn(process.execPath, ["bin/trouteai.mjs", "--port", String(flagPort)], {
+    env,
+    stdio: "ignore",
+    detached: true,
+  });
+  const listens = (port: number) =>
+    new Promise<boolean>((resolve) => {
+      const socket = net.connect({ host: "127.0.0.1", port });
+      socket.setTimeout(1000, () => {
+        socket.destroy();
+        resolve(false);
+      });
+      socket.once("connect", () => {
+        socket.destroy();
+        resolve(true);
+      });
+      socket.once("error", () => resolve(false));
+    });
+  let onFlag = false;
+  for (let waited = 0; waited < 90_000 && !onFlag; waited += 500) {
+    onFlag = await listens(flagPort);
+    if (!onFlag) await new Promise((r) => setTimeout(r, 500));
+  }
+  const onFile = await listens(filePort);
+  try {
+    process.kill(-child.pid!, "SIGKILL");
+  } catch {}
+  check(
+    "a flag outranks the settings file: --port is listened on, the file's PORT is not",
+    onFlag && !onFile,
+    `flag port ${onFlag ? "listens" : "silent"}, file port ${onFile ? "listens" : "silent"}${fs.existsSync(".build/next/BUILD_ID") ? "" : " (no build: run npm run build first)"}`
+  );
+}
+
 console.log(failed ? `\n${failed} failed` : "\nall passed");
 process.exit(failed ? 1 : 0);

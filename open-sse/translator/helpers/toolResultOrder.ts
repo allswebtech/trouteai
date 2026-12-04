@@ -5,6 +5,13 @@
  * the upstreams reject a result that does not follow its call. Shared by the Claude -> OpenAI and
  * Claude -> Kiro translators, which hold the turns in their own shapes.
  */
+/**
+ * The result a tool call gets when the client sent none (the person pressed Stop, or the
+ * conversation ends on the call): a failed result, for an upstream that takes a failure mark
+ * (Kiro's status "error", accepted and understood by the real service).
+ */
+export const INTERRUPTED_TOOL_RESULT = "The tool call was interrupted before it returned a result.";
+
 export type ToolTurnShape<T> = {
   /** The tool-call ids of an assistant turn with tool calls, else null. */
   callIds: (item: T) => unknown[] | null;

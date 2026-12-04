@@ -47,6 +47,65 @@ export function normalizeToolSchema(schema: unknown): Record<string, unknown> {
   return s;
 }
 
+/**
+ * The input schema of Anthropic's own client tools sent by their type, as the SDK
+ * (@anthropic-ai/sdk) types them: an upstream that takes only custom tools (Kiro) would
+ * otherwise get them without parameters, and the model could not call them. bash: the SDK's
+ * bash tool (tools/agent-toolset); memory: BetaMemoryTool20250818Command; web search as a client
+ * tool: its `query`. The text editor and computer tools have no input type in the SDK and stay
+ * as they are.
+ */
+const MEMORY_SCHEMA = {
+  type: "object",
+  properties: {
+    command: {
+      type: "string",
+      enum: ["view", "create", "str_replace", "insert", "delete", "rename"],
+      description: "Command type identifier",
+    },
+    path: { type: "string", description: "Path to the file or directory" },
+    view_range: {
+      type: "array",
+      items: { type: "integer" },
+      description: "Optional line range for viewing specific lines (view)",
+    },
+    file_text: { type: "string", description: "Content to write to the file (create)" },
+    old_str: { type: "string", description: "Text to search for and replace (str_replace)" },
+    new_str: { type: "string", description: "Text to replace with (str_replace)" },
+    insert_line: {
+      type: "integer",
+      description: "Line number where text should be inserted (insert)",
+    },
+    insert_text: { type: "string", description: "Text to insert at the specified line (insert)" },
+    old_path: { type: "string", description: "Current path of the file or directory (rename)" },
+    new_path: { type: "string", description: "New path for the file or directory (rename)" },
+  },
+  required: ["command"],
+};
+const BASH_SCHEMA = {
+  type: "object",
+  properties: {
+    command: { type: "string", description: "The command to run" },
+    restart: { type: "boolean", description: "Restart the persistent shell before running" },
+  },
+};
+const WEB_SEARCH_SCHEMA = {
+  type: "object",
+  properties: { query: { type: "string", description: "The search query" } },
+  required: ["query"],
+};
+
+export function anthropicClientToolSchema(tool: unknown): Record<string, unknown> | null {
+  if (!tool || typeof tool !== "object") return null;
+  const record = tool as Record<string, unknown>;
+  if (record.input_schema !== undefined) return null;
+  const type = typeof record.type === "string" ? record.type : "";
+  if (/^bash_\d{8}$/.test(type)) return structuredClone(BASH_SCHEMA);
+  if (/^memory_\d{8}$/.test(type)) return structuredClone(MEMORY_SCHEMA);
+  if (/^web_search_\d{8}$/.test(type)) return structuredClone(WEB_SEARCH_SCHEMA);
+  return null;
+}
+
 export function normalizeOpenAIReasoningEffort(
   effort: unknown,
   keepMax = false
@@ -61,11 +120,16 @@ export function normalizeOpenAIReasoningEffort(
 /**
  * The reasoning effort a Claude request asks for, as a level name (low ... max), "none" for
  * thinking switched off (only with `keepMax`: Kiro's newest models think on their own unless
- * told otherwise), or undefined. Priority: output_config.effort (Claude Code) >
+ * told otherwise), or undefined. Priority: thinking disabled (with `keepMax`) >
+ * output_config.effort (Claude Code) >
  * thinking.budget_tokens (Claude native). Budget buckets match the reverse mapping in
  * thinkingBudget.ts::setCustomBudget. "max" stays "max" only with `keepMax` (Kiro).
  */
 export function claudeReasoningEffort(body, keepMax: boolean): string | undefined {
+  // Thinking switched off wins over any effort: Claude Code sends `thinking: {type:
+  // "disabled"}` together with `output_config.effort` (thinking off in a session, and every
+  // session-title call), and the Messages API then answers without thinking.
+  if (keepMax && body.thinking?.type === "disabled") return "none";
   const outputEffort = normalizeOpenAIReasoningEffort(body.output_config?.effort, keepMax) || "";
   if (outputEffort) return outputEffort;
   if (body.thinking?.type === "enabled" && typeof body.thinking.budget_tokens === "number") {
@@ -76,6 +140,9 @@ export function claudeReasoningEffort(body, keepMax: boolean): string | undefine
     if (budget < 131072) return "high";
     return "xhigh";
   }
+  // Thinking between tool calls with no effort named: Anthropic's default effort, as for
+  // adaptive thinking (Kiro only, whose newest models take the effort field).
+  if (keepMax && body.thinking?.type === "between_tools") return "high";
   // Claude Code's helper calls, such as the auto-mode safety check, send "thinking off" and
   // expect a fast answer.
   if (keepMax && body.thinking?.type === "disabled") return "none";
@@ -112,6 +179,13 @@ export function documentBlockParts(block): DocumentParts {
     `<document>\n<source>${name ? `${name} (${kind})` : kind}</source>\n${notes.map((n) => `<note>${n}</note>\n`).join("")}<document_content>\n${content}\n</document_content>\n</document>`;
   if (source.type === "text" && typeof source.data === "string") {
     return { text: wrap("text document", source.data), images: [] };
+  }
+  // A document given as content blocks: its text, and its images.
+  if (source.type === "content" && (typeof source.content === "string" || Array.isArray(source.content))) {
+    const images = (Array.isArray(source.content) ? source.content : [])
+      .filter((c) => c?.type === "image" && c.source?.type === "base64")
+      .map((c) => ({ mediaType: String(c.source.media_type), data: String(c.source.data) }));
+    return { text: wrap("text document", textOfBlocks(source.content)), images };
   }
   if (
     source.type === "base64" &&
@@ -160,6 +234,95 @@ export function documentBlockParts(block): DocumentParts {
   };
 }
 
+/** The text blocks of a block list (or a string) joined by line. */
+function textOfBlocks(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((c) => c && typeof c === "object" && (c as JsonRecord).type === "text")
+    .map((c) => String((c as JsonRecord).text ?? ""))
+    .join("\n");
+}
+
+/** A value as compact JSON for the model, or "" when it cannot be written. */
+function jsonText(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** A `search_result` block as text: its title and source, then its text. */
+function searchResultText(block: JsonRecord): string {
+  const title = typeof block.title === "string" ? block.title : "";
+  const source = typeof block.source === "string" ? block.source : "";
+  const head = [title, source && `(${source})`].filter(Boolean).join(" ");
+  return `[Search result${head ? `: ${head}` : ""}]\n${textOfBlocks(block.content)}`;
+}
+
+/**
+ * A block an upstream without that block type (Kiro) cannot take, as text in the form the
+ * earlier web search turns use, so what the client sent stays in the conversation: search
+ * results, MCP connector calls and results, code execution and other server tool results, a
+ * compaction summary, a tool reference. A block with nothing readable becomes one line that
+ * says what it was. Returns null for the block types read elsewhere.
+ */
+function otherBlockText(block: JsonRecord): string | null {
+  const type = typeof block.type === "string" ? block.type : "";
+  switch (type) {
+    case "search_result":
+      return searchResultText(block);
+    case "tool_reference":
+      return `[Tool made available: ${String(block.tool_name ?? "")}]`;
+    case "mcp_tool_use": {
+      const server = typeof block.server_name === "string" ? `${block.server_name}/` : "";
+      return `[Called the MCP tool ${server}${String(block.name ?? "")} with input: ${jsonText(block.input ?? {})}]`;
+    }
+    case "mcp_tool_result":
+      return `[Result of the MCP tool call ${String(block.tool_use_id ?? "")}${block.is_error ? " (it failed)" : ""}]\n${textOfBlocks(block.content)}`;
+    case "compaction":
+      return typeof block.content === "string" && block.content
+        ? `[Summary of the earlier conversation]\n${block.content}`
+        : "[A summary of the earlier conversation was here, in a form this model cannot read]";
+    case "container_upload":
+      return `[A file was uploaded to the code execution container: ${String(block.file_id ?? "")}]`;
+    case "text":
+    case "image":
+    case "document":
+    case "thinking":
+    case "redacted_thinking":
+    case "tool_use":
+    case "tool_result":
+    case "server_tool_use":
+    case "web_search_tool_result":
+    case "web_fetch_tool_result":
+      return null;
+  }
+  // Code execution, bash and text editor code execution, tool search and the other server tool
+  // results: what they returned.
+  if (type.endsWith("_tool_result")) {
+    const content = block.content as JsonRecord | null | undefined;
+    const name = type.slice(0, -"_tool_result".length).replace(/_/g, " ");
+    let body = "";
+    if (content && typeof content === "object" && !Array.isArray(content)) {
+      if (typeof content.error_code === "string") body = `failed: ${content.error_code}`;
+      else if (typeof content.stdout === "string" || typeof content.stderr === "string") {
+        body = [
+          content.stdout ? `stdout:\n${content.stdout}` : "",
+          content.stderr ? `stderr:\n${content.stderr}` : "",
+          typeof content.return_code === "number" ? `return code: ${content.return_code}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+      }
+    }
+    if (!body) body = jsonText(content);
+    return `[Result of the ${name} tool call ${String(block.tool_use_id ?? "")}]\n${body}`;
+  }
+  return `[A ${type || "content"} block was here; this model cannot read it]`;
+}
+
 /** A text part (with the client's cache breakpoint when kept) or an image given by URL. */
 export type ClaudeContentPart =
   { type: "text"; text: unknown; cache_control?: unknown } | { type: "image"; url: string };
@@ -183,8 +346,10 @@ export type ClaudeContentRead = {
  * - `preserveCacheControl`: keep the client's cache_control on text parts.
  * - `keepThinkingSignature`: keep thinking signatures and redacted thinking (for Kiro, which
  *   checks the signature; other upstreams never see it).
- * - `documentsAsText`: document blocks become text (and the images of scanned PDF pages), for
- *   an upstream without document input (Kiro); otherwise they are left out.
+ * - `documentsAsText`: for an upstream without document input or Anthropic's other block types
+ *   (Kiro): document blocks become text (and the images of scanned PDF pages), and so do search
+ *   results, MCP and server tool blocks, compaction summaries and tool references
+ *   (otherBlockText); otherwise they are left out.
  */
 export function readClaudeContent(
   blocks: unknown[],
@@ -259,6 +424,13 @@ export function readClaudeContent(
       case "web_search_tool_result": {
         const text = webSearchBlockToText(block);
         if (text) parts.push({ type: "text", text });
+        else if (opts.documentsAsText && block.type === "server_tool_use") {
+          // Another server tool (code execution, tool search): its call, so its result reads.
+          parts.push({
+            type: "text",
+            text: `[Called the server tool ${String(block.name ?? "")} with input: ${jsonText(block.input ?? {})}]`,
+          });
+        }
         break;
       }
 
@@ -312,9 +484,11 @@ export function readClaudeContent(
           // window" errors upstream.
           const textParts: string[] = [];
           let hasImage = false;
+          let hasText = false;
           for (const c of block.content as JsonRecord[]) {
             if (c.type === "text") {
               textParts.push(c.text as string);
+              hasText = true;
             } else if (c.type === "image" && (c.source as JsonRecord)?.type === "base64") {
               const source = c.source as JsonRecord;
               parts.push({ type: "image", url: `data:${source.media_type};base64,${source.data}` });
@@ -336,11 +510,20 @@ export function readClaudeContent(
                 parts.push({ type: "image", url: `data:${im.mediaType};base64,${im.data}` });
                 hasImage = true;
               }
+            } else if (opts.documentsAsText && (c.type === "search_result" || c.type === "tool_reference")) {
+              textParts.push(otherBlockText(c) as string);
+              hasText = true;
             }
           }
+          // A result whose text blocks are all empty is an empty result (Kiro: "(no output)"),
+          // not the JSON of its blocks.
           resultContent =
             textParts.join("\n") ||
-            (hasImage ? "[tool returned an image; see attached]" : JSON.stringify(block.content));
+            (hasImage
+              ? "[tool returned an image; see attached]"
+              : hasText && opts.documentsAsText
+                ? ""
+                : JSON.stringify(block.content));
         } else if (block.content) {
           resultContent = JSON.stringify(block.content);
         }
@@ -352,6 +535,12 @@ export function readClaudeContent(
         });
         break;
       }
+
+      default:
+        if (opts.documentsAsText) {
+          const text = otherBlockText(block);
+          if (text) parts.push({ type: "text", text });
+        }
     }
   }
 

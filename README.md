@@ -219,8 +219,10 @@ curl http://localhost:20017/v1/chat/completions \
 - Requests without `"stream"` are streamed by default; send `"stream": false` for a JSON reply
   (or switch the key to JSON mode in **API Keys**)
 - When every slot of a round-robin combo is in use, a request waits for the first slot that
-  frees, up to the combo's queue timeout (default 120 seconds); after that it gets a 429 that
-  says the gateway is busy, with a `Retry-After`. The header
+  frees, up to the combo's queue timeout (default 45 seconds); after that it gets a 429 that
+  says the gateway is busy, with a `Retry-After`. Inside the same time a turn of a known
+  conversation waits for its own account (full, or cooling down from a short rate limit), and a
+  request whose every account is cooling down waits for the first one that comes back. The header
   `x-trouteai-priority: interactive` or `background` puts a request ahead of or behind the
   others while it waits (`normal` too; any other value counts as no header); with free slots it
   changes nothing. A request without the header waits with its key's **Default priority**,
@@ -411,10 +413,13 @@ no telemetry.
 An account whose usage window is used up is skipped without sending it a request until the
 window resets. When every account is limited, the client gets `429` with `Retry-After`.
 
-**Does TRouteAI change my conversation?** No. Requests reach the provider as your client built
-them. Prompt compression exists, but it is off unless you turn it on in Settings. A request that
-is too long for the model gets the error your agent knows how to handle (Claude Code compacts
-the conversation by itself).
+**Does TRouteAI change my conversation?** A provider that speaks your client's format gets your
+messages as your client wrote them; any other gets them translated into its own format. On a
+Claude subscription account TRouteAI also adapts the system prompt, the metadata and the cache
+marks as that account requires, and for clients other than Claude Code it breaks up the names of
+other coding tools with an invisible character. Prompt compression exists, but it is off unless
+you turn it on in Settings. A request that is too long for the model gets the error your agent
+knows how to handle (Claude Code compacts the conversation by itself).
 
 **Where should I host it?** On your own computer, install it with npm. On a server,
 [SixPanel](#sixpanel-recommended) is the easiest way: HTTPS, backups and deploys you can roll

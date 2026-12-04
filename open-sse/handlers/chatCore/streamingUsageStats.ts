@@ -21,6 +21,8 @@ export type RecordStreamingUsageStatsContext = {
   streamStatus: number;
   startTime: number;
   ttft: number;
+  /** Date.now() when the first answer event went to the client (createSSEStream). */
+  firstOutputAt?: number | null;
   streamErrorCode: string | null | undefined;
   connectionId: string | null | undefined;
   apiKeyInfo: { id?: string | null; name?: string | null } | null | undefined;
@@ -33,7 +35,11 @@ export type RecordStreamingUsageStatsContext = {
 };
 
 function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsContext): void {
-  const { provider, model, streamStatus, startTime, ttft, streamErrorCode } = ctx;
+  const { provider, model, streamStatus, startTime, streamErrorCode } = ctx;
+  // The time from the request's arrival to the first answer event sent to the client (thinking
+  // counts); before, nothing was passed and the record kept the total time.
+  const firstOutputAt = Number(ctx.firstOutputAt) || 0;
+  const ttft = firstOutputAt >= startTime ? firstOutputAt - startTime : ctx.ttft;
   saveRequestUsage({
     provider: provider || "unknown",
     model: model || "unknown",

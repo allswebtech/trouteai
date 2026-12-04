@@ -6,8 +6,8 @@
  * into the top-level `system` parameter (Anthropic rejects those roles inside messages[]).
  * `normalizeClaudeUpstreamMessages` prepares a native Claude Messages payload: lifts system roles,
  * drops empty text blocks, inlines unsupported file/document parts as text, collapses tool_result
- * blocks to text (unless preserved), drops unsupported parts, and moves stray tool_result blocks out
- * of assistant messages. Both mutate the payload in place; behaviour is byte-identical to the
+ * blocks to text (unless preserved), passes every other block type unchanged, and moves stray
+ * tool_result blocks out of assistant messages. Both mutate the payload in place; behaviour is byte-identical to the
  * previous inline closures (normalize captured only `log`).
  */
 
@@ -56,7 +56,7 @@ export function extractSystemMessagesToBody(payload: Record<string, unknown>) {
 export function normalizeClaudeUpstreamMessages(
   payload: Record<string, unknown>,
   options?: { preserveToolResultBlocks?: boolean; keepMidConversationSystem?: boolean },
-  log?: LoggerLike
+  _log?: LoggerLike
 ) {
   const preserveToolResultBlocks = options?.preserveToolResultBlocks === true;
   if (!Array.isArray(payload.messages)) return;
@@ -132,8 +132,9 @@ export function normalizeClaudeUpstreamMessages(
         return [];
       }
 
-      log?.debug?.("CONTENT", `Dropped unsupported content part type="${block.type}"`);
-      return [];
+      // Every other block (search_result, container_upload, a type added to the Messages API
+      // later) goes as the client sent it: the service judges its own API.
+      return [block];
     });
   }
 

@@ -51,6 +51,7 @@ import {
   isNoAuthProviderKey,
   isNoAuthRawProviderPrefix,
   normalizeBlockedProviderSet,
+  effectiveBlockedProviders,
 } from "@/shared/utils/noAuthProviders";
 import { getTokenLimit } from "@trouteai/open-sse/services/contextManager";
 import { extractApiKey } from "@/sse/services/auth";
@@ -235,7 +236,26 @@ async function buildUnifiedModelsResponseCore(
       resolveCanonicalProviderIdFromMaps(aliasToProviderId, aliasOrProviderId, fallbackProviderId);
     const aliasMaps = { aliasToProviderId, providerIdToAlias };
     // Allow blocking specific providers from the models list
-    const blockedProviders = normalizeBlockedProviderSet(settings.blockedProviders);
+    // Keyless providers the owner has not switched on are listed as blocked: nothing of theirs
+    // is offered (see effectiveBlockedProviders).
+    let ownedForNoAuth = new Set<string>();
+    try {
+      ownedForNoAuth = new Set(
+        (await getCachedRawProviderConnections())
+          .map(createLazyConnectionView)
+          .filter((c) => c.isActive !== false && typeof c.provider === "string")
+          .map((c) => c.provider as string)
+      );
+    } catch {
+      // no connections read: every keyless provider not enabled stays off
+    }
+    const blockedProviders = normalizeBlockedProviderSet(
+      effectiveBlockedProviders(
+        settings.blockedProviders,
+        settings.enabledNoAuthProviders,
+        ownedForNoAuth
+      )
+    );
     // Opt-in filter — hide paid-only models via `isFreeModel()`. Only applied to
     // PROVIDER_MODELS + OpenRouter loops (where pricing metadata / :free suffix / catalog
     // membership is available). Modality registries (embedding/image/rerank/audio/

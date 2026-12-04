@@ -1,7 +1,10 @@
 // A fake Kiro runtime for tests: answers POST /generateAssistantResponse with AWS EventStream
-// frames shaped like the real ones (measured 2026-11-10: reasoning {text} chunks + one
-// {signature}, assistantResponseEvent / toolUseEvent, metadataEvent {stopReason},
-// contextUsageEvent, meteringEvent). The answer is scripted from the prompts of
+// frames shaped like the real ones (measured 2026-11-10 and 2026-12-04: reasoning {text} chunks +
+// one {signature} at the end; assistantResponseEvent; a tool call as a start frame WITHOUT input,
+// input pieces, then a stop frame (a tool with no input: start and stop only), ids
+// "toolu_bdrk_" + 24 letters and digits, several calls one after the other; metadataEvent
+// {stopReason}, contextUsageEvent, meteringEvent; a refusal ends with metadata and context usage
+// and no meteringEvent). The answer is scripted from the prompts of
 // anthropic-conformance.mjs, so that script can run against TRouteAI without Kiro.
 // A thinking signature other than the mock's own gets 400 THINKING_SIGNATURE_INVALID, like Kiro.
 // The real Claude Code runs of claude-code-e2e.mjs pick their answers with MOCK-<NAME>-<id>
@@ -63,14 +66,21 @@ const thinking = (text) => [
   ...chunksOf(text).map((t) => frame("reasoningContentEvent", { text: t })),
   frame("reasoningContentEvent", { signature: SIG }),
 ];
-const toolUse = (name, input) => [
-  frame("toolUseEvent", {
-    toolUseId: `toolu_bdrk_mock_${name}`,
-    name,
-    input: JSON.stringify(input),
-  }),
-  frame("toolUseEvent", { toolUseId: `toolu_bdrk_mock_${name}`, name, stop: true }),
-];
+// A tool call as Kiro sends it: a start frame without input, the input JSON in pieces, a stop
+// frame (a tool called with no input gets start and stop only). Ids as Kiro's (toolu_bdrk_...).
+const ID_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const toolUseId = () =>
+  "toolu_bdrk_" + Array.from(randomBytes(24), (b) => ID_CHARS[b % ID_CHARS.length]).join("");
+const toolCall = (name, input) => {
+  const id = toolUseId();
+  const out = [frame("toolUseEvent", { name, toolUseId: id })];
+  const json = input === undefined ? "" : JSON.stringify(input);
+  const step = Math.max(1, Math.ceil(json.length / 3));
+  for (let i = 0; i < json.length; i += step)
+    out.push(frame("toolUseEvent", { input: json.slice(i, i + step), name, toolUseId: id }));
+  return [...out, frame("toolUseEvent", { name, stop: true, toolUseId: id })];
+};
+const toolUse = toolCall;
 const end = (stopReason, pct = 0.2) => [
   frame("metadataEvent", { stopReason }),
   frame("contextUsageEvent", { contextUsagePercentage: pct }),
@@ -171,20 +181,8 @@ function echoScript(body) {
   return [...textFrames(`ECHO ${fields.join(" ")}`), ...end("END_TURN")];
 }
 
-// Real Claude Code scenarios (claude-code-e2e.mjs). Tool calls are shaped like Kiro's own: an id
-// "tooluse_" + 22 letters and digits, the input JSON in string fragments, then a stop frame.
-const ID_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-const toolUseId = () =>
-  "tooluse_" + Array.from(randomBytes(22), (b) => ID_CHARS[b % ID_CHARS.length]).join("");
-const toolCall = (name, input) => {
-  const id = toolUseId();
-  const json = JSON.stringify(input);
-  const step = Math.ceil(json.length / 3);
-  const out = [];
-  for (let i = 0; i < json.length; i += step)
-    out.push(frame("toolUseEvent", { toolUseId: id, name, input: json.slice(i, i + step) }));
-  return [...out, frame("toolUseEvent", { toolUseId: id, name, stop: true })];
-};
+// Real Claude Code scenarios (claude-code-e2e.mjs). Tool calls are shaped like Kiro's own
+// (toolCall above).
 // Claude Code's summary request (the /compact command and its automatic compaction) ends with
 // this instruction.
 const COMPACT_ASK = /Your task is to create a detailed summary of the conversation so far/;
@@ -332,7 +330,6 @@ function claudeCodeScenario(body) {
             },
           }),
           frame("contextUsageEvent", { contextUsagePercentage: 0.2 }),
-          frame("meteringEvent", { unit: "credit", unitPlural: "credits", usage: 0.01 }),
         ],
       };
     case "THROTTLE":
@@ -453,6 +450,12 @@ function answer(body) {
   if (failure) return failure;
   const echo = echoScript(body);
   if (echo) return echo;
+  // MOCK-LONGTOOL: a call of the request's first tool by the name Kiro got (a name over 64
+  // characters arrives shortened), so a check sees which name the client gets back.
+  if (/MOCK-LONGTOOL/.test(current.content || "")) {
+    const first = (current.userInputMessageContext?.tools || [])[0]?.toolSpecification?.name;
+    if (first) return [...toolCall(first, { path: "/a" }), ...end("TOOL_USE")];
+  }
   // MOCK-THINK-REFUSE: with TRouteAI's thinking directive in the message, about 9 000
   // characters of thinking and then a REASONING_EXTRACTION refusal with no answer; without the
   // directive a normal answer.
@@ -472,7 +475,6 @@ function answer(body) {
         },
       }),
       frame("contextUsageEvent", { contextUsagePercentage: 0.2 }),
-      frame("meteringEvent", { unit: "credit", unitPlural: "credits", usage: 0.01 }),
     ];
   }
   // Image requests (vision-e2e.mjs): say how many images arrived.

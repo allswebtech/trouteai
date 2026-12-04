@@ -14,7 +14,8 @@
 // - api-key count: the count call uses no client headers at all, so the user agent goes too.
 // - tools `type: "custom"`: a missing tool type is set to its documented default, because strict
 //   Anthropic-format relays reject tools without it (handlers/chatCore/claudeToolDefaults.ts).
-// - api-key `max_tokens` 128000 -> 65536: a fixed cap per provider (config/constants.ts).
+// - no `max_tokens` cap for these models: the API key caps at the model catalog's own output
+//   limit only (128000 for these), as the subscription does not cap at all.
 // - subscription user agent, billing line, betas, metadata.user_id, session id, request id,
 //   connection and accept-encoding: the subscription path presents one client identity per
 //   account, never the client's (executors/base.ts, claudeIdentity.ts). The identity is the
@@ -28,6 +29,8 @@
 //   but sampling parameters are removed for every model that refuses them
 //   (services/claudeCodeConstraints.ts stripRefusedSamplingParams).
 // - subscription count: the count call uses the registry header set, not the identity path.
+// - count `body order messages[0]`: the count route parses the body with its request schema
+//   (Zod), which writes each message's keys in the schema's order; a count is never cached.
 // - a `role: "system"` turn inside `messages` is not listed: these fixtures ask for Opus 5.5,
 //   which takes such a turn, so it stays where the client put it (handlers/chatCore/
 //   claudeSystemRole.ts). For a model that refuses it, it is still lifted into `system`.
@@ -60,7 +63,6 @@ export const EXPECTED: Record<string, string[]> = {
     'body + tools[0].type: "custom"',
     'body + tools[1].type: "custom"',
     'body + tools[2].type: "custom"',
-    "body ~ max_tokens: 128000 -> 65536",
   ],
   "api-key / tool-result turn": [
     "url /v1/messages?beta=true",
@@ -87,7 +89,6 @@ export const EXPECTED: Record<string, string[]> = {
     'body + tools[0].type: "custom"',
     'body + tools[1].type: "custom"',
     'body + tools[2].type: "custom"',
-    "body ~ max_tokens: 128000 -> 65536",
   ],
   "api-key / helper call": [
     "url /v1/messages?beta=true",
@@ -136,6 +137,7 @@ export const EXPECTED: Record<string, string[]> = {
     "header - x-stainless-runtime",
     "header - x-stainless-runtime-version",
     "header - x-stainless-timeout",
+    "body order messages[0]: role,content -> content,role",
   ],
   "subscription / main turn": [
     "url /v1/messages?beta=true",
@@ -214,5 +216,6 @@ export const EXPECTED: Record<string, string[]> = {
     "header ~ user-agent: claude-cli/2.1.330 (external, cli) -> claude-cli/2.1.319 (external, cli)",
     "header - x-claude-code-session-id",
     "header + x-stainless-helper-method: stream",
+    "body order messages[0]: role,content -> content,role",
   ],
 };

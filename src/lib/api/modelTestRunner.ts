@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { INTERNAL_CALL_HEADER, internalCallToken } from "@/lib/internalCall";
 import { POST as postChatCompletion } from "@/app/api/v1/chat/completions/route";
 import { handleValidatedEmbeddingRequestBody } from "@/app/api/v1/embeddings/route";
 import { POST as postRerank } from "@/app/api/v1/rerank/route";
@@ -135,6 +136,7 @@ export function buildInternalChatRequest(
       "Content-Type": "application/json",
       // Reuse the existing strict-mode internal bypass for live health checks.
       "X-Internal-Test": "combo-health-check",
+      [INTERNAL_CALL_HEADER]: internalCallToken(),
       "X-TRouteAI-No-Cache": "true",
       // A connection test must be clean — never let the operator's globally-enabled
       // Output Styles (e.g. "Ultra terse") leak a system prompt into a test-model call.
@@ -157,6 +159,7 @@ export function buildInternalRerankRequest(
     headers: {
       "Content-Type": "application/json",
       "X-Internal-Test": "combo-health-check",
+      [INTERNAL_CALL_HEADER]: internalCallToken(),
       "X-TRouteAI-No-Cache": "true",
       "X-TRouteAI-Compression": "off",
       "X-Request-Id": `model-test-${randomUUID()}`,

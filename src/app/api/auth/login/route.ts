@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAuditRequestContext, logAuditEvent } from "@/lib/compliance/index";
 import { classifyIpScope } from "@/lib/ipUtils";
-import { getCachedSettings } from "@/lib/localDb";
+import { getSettings } from "@/lib/localDb";
 import { SESSION_MAX_AGE_SECONDS, signDashboardSession } from "@/server/auth/dashboardSession";
 import { cookies } from "next/headers";
 import {
@@ -70,7 +70,9 @@ export async function POST(request) {
     if (!password) {
       return NextResponse.json({ error: "Invalid password payload" }, { status: 400 });
     }
-    const settings = await getCachedSettings();
+    // Read from the database, not the 5 s settings cache: a password set by
+    // `trouteai reset-password` (another process) works at the next sign-in.
+    const settings = await getSettings();
     const bruteForceEnabled = settings.bruteForceProtection !== false;
     const clientIp = auditContext.ipAddress || null;
 

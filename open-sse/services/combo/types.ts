@@ -109,6 +109,11 @@ export type HandleComboChatOptions = {
   nesting?: ComboNestingContext | null;
   /** x-trouteai-priority: interactive | background; anything else is normal. */
   priority?: string | null;
+  /**
+   * The conversation's own key from the client's session header (conversationKeyFromHeaders):
+   * a round-robin combo pins the conversation under it instead of its first message's hash.
+   */
+  conversationKey?: string | null;
 };
 
 export type HandleRoundRobinOptions = Omit<

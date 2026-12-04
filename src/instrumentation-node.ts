@@ -289,6 +289,20 @@ export async function scanComboModelNameCollisionsAtBoot(): Promise<void> {
 export async function registerNodejs(): Promise<void> {
   markServerStarting();
 
+  // Before anything writes a file: the data folder and every file in it for this user only.
+  try {
+    const [{ resolveDataDir }, { secureDataDir }] = await Promise.all([
+      import("@/lib/dataPaths"),
+      import("@/lib/dataDirPermissions"),
+    ]);
+    const secured = secureDataDir(resolveDataDir());
+    if (secured.skipped === "windows") {
+      console.log("[STARTUP] Data folder permissions: left to Windows");
+    }
+  } catch {
+    // never fails the start
+  }
+
   // Rename the process title so TRouteAI is identifiable in ps/htop instead
   // of the generic "next-server" standalone server name.
   process.title = renameProcessTitle(process.title);
@@ -312,6 +326,19 @@ export async function registerNodejs(): Promise<void> {
 
   await ensureSecrets();
   await ensureInitialAdminPassword();
+  // Keyless providers are off until the owner switches them on; an update keeps the ones an
+  // existing combo already uses (once).
+  try {
+    const { seedEnabledNoAuthProvidersFromCombos } = await import(
+      "@/sse/services/noAuthProviderSettings"
+    );
+    const seeded = await seedEnabledNoAuthProvidersFromCombos();
+    if (seeded && seeded.length > 0) {
+      console.log(`[STARTUP] Keyless providers kept on for existing combos: ${seeded.join(", ")}`);
+    }
+  } catch {
+    // never fails the start
+  }
   await Promise.all([
     import("@/lib/env/runtimeEnv").then(({ enforceWebRuntimeEnv }) => enforceWebRuntimeEnv()),
     import("@/lib/usage/migrations"),

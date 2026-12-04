@@ -427,7 +427,15 @@ const scenarios = [
         `Claude Code sent is_error ${result?.is_error === true} ` +
         `(${quote(contentText(result?.content), 50)}); the fake Kiro got status ` +
         `${statuses.map((x) => `"${x}"`).join(",") || "none"}; ${resultSays(r.result)}`;
-      const ok = result?.is_error === true && answered(r.result, /FAILTOOL-OK/);
+      // The failure must reach Kiro as a failed result: status "error" on the direct path. The
+      // path through the OpenAI format (TROUTEAI_KIRO_CLAUDE_DIRECT=0, the server's environment
+      // is this one) has no error mark and sends "success", as before the direct path.
+      const want = process.env.TROUTEAI_KIRO_CLAUDE_DIRECT === "0" ? "success" : "error";
+      const ok =
+        result?.is_error === true &&
+        statuses.length > 0 &&
+        statuses.every((s) => s === want) &&
+        answered(r.result, /FAILTOOL-OK/);
       return ok ? pass(detail) : fail(detail);
     },
   },

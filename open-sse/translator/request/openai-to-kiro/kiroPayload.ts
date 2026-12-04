@@ -8,11 +8,13 @@ import { v4 as uuidv4, v5 as uuidv5 } from "uuid";
 import { capMaxOutputTokens, capThinkingBudget } from "@/lib/modelCapabilities";
 import { modelRefusesSamplingParams } from "../../../services/claudeCodeConstraints.ts";
 import {
+  KiroModelError,
   kiroEffortForModel,
   resolveKiroModelAlias,
   supportsKiroAdaptiveThinking,
 } from "./adaptiveThinking.ts";
 import { KiroTurnBuilder } from "./kiroTurns.ts";
+import { kiroToolName } from "../../../utils/kiroSanitizer.ts";
 
 /**
  * Anthropic's direct-provider `[1m]` context-1m beta suffix. Kiro is AWS
@@ -52,6 +54,13 @@ export type KiroRequest = {
   topP: unknown;
   /** Words that stand in for a structured-output field (kiroJsonInstruction), or "". */
   jsonInstruction: string;
+  /**
+   * Which tool use the client asks for (Anthropic `tool_choice`, OpenAI `tool_choice`): "auto"
+   * (the default), "any" (some tool), "none" (no tool) or "tool" with the tool's name.
+   */
+  toolChoice?: KiroToolChoice;
+  /** At most one tool call in the answer (`disable_parallel_tool_use`, `parallel_tool_calls: false`). */
+  oneToolCall?: boolean;
   /** The reasoning effort the request asks for (kiroEffortLevel), or "". */
   effort: string;
   /**
@@ -67,6 +76,35 @@ export type KiroRequest = {
   /** Set by the Claude translator: the executor answers in Anthropic events, not OpenAI chunks. */
   answerFormat?: string;
 };
+
+export type KiroToolChoice = { kind: "auto" | "any" | "none" } | { kind: "tool"; name: string };
+
+/**
+ * The instruction that stands in for a tool choice (Kiro has no such field), or "" for the
+ * default (auto, any number of calls) and for a request without tools. The model sees a tool
+ * by its Kiro name (kiroToolName), so a forced tool is named that way.
+ */
+export function kiroToolChoiceInstruction(
+  choice: KiroToolChoice | undefined,
+  oneToolCall: boolean,
+  hasTools: boolean
+): string {
+  if (!hasTools) return "";
+  const kind = choice?.kind || "auto";
+  if (kind === "none") return "Do not call any tool in this reply; answer in text only.";
+  if (choice?.kind === "tool") {
+    const name = kiroToolName(choice.name);
+    return oneToolCall
+      ? `Reply with only one call to the tool ${name}, with no other tool call and no text before or after it.`
+      : `Reply with only a call to the tool ${name}, with no text before or after it.`;
+  }
+  if (kind === "any") {
+    return oneToolCall
+      ? "Reply with only one call to one of the available tools, with no text before or after it."
+      : "Reply with only a call to one or more of the available tools, with no text before or after it.";
+  }
+  return oneToolCall ? "Call at most one tool in this reply." : "";
+}
 
 /** Kiro's accepted reasoning-effort levels (`output_config.effort`). */
 const KIRO_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
@@ -131,7 +169,7 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
   // Reject the Anthropic-only `[1m]` context beta before it reaches Bedrock —
   // Kiro cannot honor it and a forwarded `kr/*[1m]` id is malformed upstream.
   if (hasUnsupportedKiroContextSuffix(model)) {
-    throw new Error(KIRO_UNSUPPORTED_CONTEXT_1M_MESSAGE);
+    throw new KiroModelError(String(model), KIRO_UNSUPPORTED_CONTEXT_1M_MESSAGE);
   }
   // Normalize model name: Claude Code sends dashes (claude-sonnet-4-6),
   // Kiro API expects dots (claude-sonnet-4.6). Convert trailing version segment.
@@ -185,13 +223,35 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
   const profileArn = credentials?.providerSpecificData?.profileArn || "";
 
   let finalContent = currentMessage?.userInputMessage?.content || "";
-  // Kiro has no structured-output field: a JSON answer is asked for in words (measured
-  // 2026-11-10: Sonnet 5, Haiku 5.5, Opus 5.5 answered valid schema JSON 6 of 6 times).
-  if (request.jsonInstruction) {
-    finalContent = `${finalContent}\n\n${request.jsonInstruction}`.trim();
+  // Kiro has no structured-output field and no tool-choice field: a JSON answer (measured
+  // 2026-11-10: Sonnet 5, Haiku 5.5, Opus 5.5 answered valid schema JSON 6 of 6 times) and a
+  // tool choice are asked for in words, after the message.
+  const instructions = [
+    kiroToolChoiceInstruction(
+      request.toolChoice,
+      request.oneToolCall === true,
+      request.tools.length > 0
+    ),
+    request.jsonInstruction,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  if (instructions) {
+    finalContent = finalContent ? `${finalContent}\n\n${instructions}` : instructions;
   }
-  const timestamp = new Date().toISOString();
-  finalContent = `[Context: Current time is ${timestamp}]\n\n${finalContent}`;
+  // A turn that carries only tool results (the most common turn of an agent session) has no
+  // words of the person and none of the gateway's: it gets no time line, which the model would
+  // read as the person's whole message (measured on the real service: its thinking called it
+  // "just a timestamp, not a new question"). The thinking line alone stays (below): without it
+  // the model thought on such a turn only 5 of 10 times; with it, 5 of 5, on task.
+  const toolResultsOnly =
+    finalContent === "" &&
+    Array.isArray(currentMessage?.userInputMessage?.userInputMessageContext?.toolResults) &&
+    currentMessage.userInputMessage.userInputMessageContext.toolResults.length > 0;
+  if (!toolResultsOnly) {
+    const timestamp = new Date().toISOString();
+    finalContent = `[Context: Current time is ${timestamp}]\n\n${finalContent}`;
+  }
 
   const payload: {
     conversationState: {
@@ -277,9 +337,12 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
     currentMessage?.userInputMessage?.content ||
     finalContent;
 
-  // Use uuidv5 with the hash of the system prompt / first message to maintain AWS Builder ID context cache
+  // Use uuidv5 with the hash of the system prompt / first message to maintain AWS Builder ID context cache.
+  // The seed is hashed as UTF-8 bytes: the 4000-unit cut can split a surrogate pair (an emoji),
+  // and uuid's string path throws "URI malformed" on half a pair. For a well-formed seed these
+  // are the bytes uuid hashed before, so a running session keeps its id.
   payload.conversationState.conversationId = uuidv5(
-    (firstContent || "").substring(0, 4000),
+    new TextEncoder().encode((firstContent || "").substring(0, 4000)),
     NAMESPACE_KIRO
   );
 
@@ -323,7 +386,12 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
     const directive =
       `<thinking_mode>enabled</thinking_mode>` +
       `<max_thinking_length>${thinkingLength}</max_thinking_length>`;
-    payload.conversationState.currentMessage.userInputMessage.content = `${directive}\n\n${payload.conversationState.currentMessage.userInputMessage.content}`;
+    // At the start of the content (the executor looks for it there); alone on a turn of tool
+    // results only.
+    const content = payload.conversationState.currentMessage.userInputMessage.content;
+    payload.conversationState.currentMessage.userInputMessage.content = content
+      ? `${directive}\n\n${content}`
+      : directive;
 
     const fields: {
       output_config: { effort: string };

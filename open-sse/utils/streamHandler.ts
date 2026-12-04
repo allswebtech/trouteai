@@ -189,8 +189,10 @@ function hasClientTerminalSseMarker(text: string, clientResponseFormat?: string 
   }
 
   if (clientResponseFormat === FORMATS.CLAUDE) {
+    // An `error` event ends a Messages stream as message_stop does: the SDK throws on it and
+    // reads no further, so nothing is added after it.
     return (
-      /(?:^|\r?\n)event:\s*message_stop\s*(?:\r?\n|$)/.test(text) ||
+      /(?:^|\r?\n)event:\s*(?:message_stop|error)\s*(?:\r?\n|$)/.test(text) ||
       /"type"\s*:\s*"message_stop"/.test(text)
     );
   }
@@ -416,13 +418,9 @@ export function buildStreamErrorChunks(
       },
     };
 
-    // Emit message_stop after event:error so Anthropic SDK / Claude Code
-    // see a proper terminal frame instead of a silent mid-response close.
-    // Without message_stop, clients report "Connection closed mid-response."
-    return [
-      ...encodeSseEvent(errorEvent, { event: "error" }),
-      ...encodeSseEvent({ type: "message_stop" }, { event: "message_stop" }),
-    ];
+    // The error event is the last one: the Messages API ends a stream there and the SDK
+    // throws on it without reading further, so no message_stop follows.
+    return [...encodeSseEvent(errorEvent, { event: "error" })];
   }
 
   const errorEvent = {
@@ -487,10 +485,13 @@ export function createNoopAbortWritable(): {
 function resolveSilentCloseReason(input: {
   bytesWereForwarded: boolean;
   clientTerminalSeen: boolean;
+  // The stream ended with an error event: it was reported; nothing may follow it.
+  clientErrorSeen?: boolean;
   clientResponseFormat?: string | null;
   contentWatcher: StreamContentWatcher;
 }): string | null {
   if (!input.bytesWereForwarded) return null;
+  if (input.clientErrorSeen) return null;
 
   if (!input.clientTerminalSeen && input.clientResponseFormat === FORMATS.CLAUDE) {
     return "Upstream stream ended without a terminal marker";
@@ -512,6 +513,7 @@ export function createDisconnectAwareStream(transformStream, streamController) {
   const contentWatcher = createStreamContentWatcher();
   let terminalTail = "";
   let clientTerminalSeen = false;
+  let clientErrorSeen = false;
   let bytesWereForwarded = false;
 
   const noteClientChunk = (chunk: unknown) => {
@@ -532,6 +534,9 @@ export function createDisconnectAwareStream(transformStream, streamController) {
     );
     if (clientTerminalSeen) {
       streamController.markClientTerminalSeen?.();
+      clientErrorSeen =
+        streamController.clientResponseFormat === FORMATS.CLAUDE &&
+        /(?:^|\r?\n)event:\s*error\s*(?:\r?\n|$)/.test(terminalTail);
     }
   };
 
@@ -550,6 +555,7 @@ export function createDisconnectAwareStream(transformStream, streamController) {
             const silentCloseReason = resolveSilentCloseReason({
               bytesWereForwarded,
               clientTerminalSeen,
+              clientErrorSeen,
               clientResponseFormat: streamController.clientResponseFormat,
               contentWatcher,
             });

@@ -385,9 +385,15 @@ function isObfuscateWordsOp(op: TransformOp): op is ObfuscateWordsOp {
  * This preserves declared order (e.g. drop paragraphs first → obfuscate
  * what survives) while reusing the existing executor.
  */
+export interface ApplyPipelineOptions {
+  /** Leave words as written: no `obfuscate_words` op runs (a request from Claude Code itself). */
+  skipObfuscation?: boolean;
+}
+
 export function applyTransformPipeline(
   body: RequestBody,
-  pipeline: TransformOp[]
+  pipeline: TransformOp[],
+  options: ApplyPipelineOptions = {}
 ): ApplyPipelineResult {
   if (!body || typeof body !== "object") return { body, appliedOpKinds: [] };
   if (!Array.isArray(pipeline) || pipeline.length === 0) {
@@ -412,6 +418,7 @@ export function applyTransformPipeline(
 
   for (const op of pipeline) {
     if (isObfuscateWordsOp(op)) {
+      if (options.skipObfuscation) continue;
       flushBaseRun();
       applyObfuscateWords(body, op);
       appliedOpKinds.push(op.kind);
@@ -436,7 +443,8 @@ export function applyTransformPipeline(
 export function applySystemTransformPipeline(
   providerId: string,
   body: RequestBody,
-  config: SystemTransformsConfig = getSystemTransformsConfig()
+  config: SystemTransformsConfig = getSystemTransformsConfig(),
+  options: ApplyPipelineOptions = {}
 ): ApplyPipelineResult {
   if (!body || typeof body !== "object") return { body, appliedOpKinds: [] };
   if (!config || !config.providers) return { body, appliedOpKinds: [] };
@@ -446,7 +454,7 @@ export function applySystemTransformPipeline(
     return { body, appliedOpKinds: [] };
   }
 
-  return applyTransformPipeline(body, providerConfig.pipeline);
+  return applyTransformPipeline(body, providerConfig.pipeline, options);
 }
 
 function resolveProviderConfig(

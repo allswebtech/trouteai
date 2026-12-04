@@ -116,6 +116,8 @@ type StreamCompletePayload = {
   error?: string | null;
   errorCode?: string | null;
   ttft?: number | null;
+  /** Date.now() when the first answer event went to the client; null when none did. */
+  firstOutputAt?: number | null;
 };
 
 type StreamFailurePayload = {
@@ -716,7 +718,7 @@ export function createSSEStream(options: StreamOptions = {}) {
     connectionId = null,
     apiKeyInfo = null,
     body = null,
-    onComplete = null,
+    onComplete: onCompleteOption = null,
     onFailure = null,
     dropResponsesCommentary,
     customToolNames = new Set<string>(),
@@ -724,6 +726,13 @@ export function createSSEStream(options: StreamOptions = {}) {
     routingFacts = null,
   } = options;
   const signatureNamespace = connectionId;
+  // When the first answer event went to the client (thinking counts): the usage record's time to
+  // the first token is measured to it (onComplete's firstOutputAt), not to the end.
+  let firstOutputAt = 0;
+  const onComplete = onCompleteOption
+    ? (payload: StreamCompletePayload) =>
+        onCompleteOption({ ...payload, firstOutputAt: firstOutputAt || null })
+    : null;
   // Drop internal commentary-phase Responses output before forwarding.
   // Explicit option wins; otherwise read the feature flag (default on). Resolved
   // once per stream — never on the hot per-chunk path.
@@ -1171,6 +1180,12 @@ export function createSSEStream(options: StreamOptions = {}) {
   return new TransformStream(
     {
       start(controller) {
+        // The first chunk this stream gives the client marks the time to the first token.
+        const enqueue = controller.enqueue.bind(controller);
+        controller.enqueue = (chunk) => {
+          if (!firstOutputAt) firstOutputAt = Date.now();
+          enqueue(chunk);
+        };
         // Start idle watchdog — checks every 10s if provider has stopped sending
         if (STREAM_IDLE_TIMEOUT_MS > 0) {
           idleTimer = setInterval(() => {
@@ -1360,13 +1375,16 @@ export function createSSEStream(options: StreamOptions = {}) {
                 // Detect Claude SSE payloads. Includes "ping" and "error" to ensure
                 // they bypass the Chat Completions sanitization path which would
                 // incorrectly process or drop them.
+                // An event of a type not listed here (one the Messages API adds later) is still a
+                // Claude event when its `event:` line names the same type: it passes with its data.
                 const isClaudeSSE =
                   parsed.type &&
                   typeof parsed.type === "string" &&
                   (parsed.type.startsWith("message") ||
                     parsed.type.startsWith("content_block") ||
                     parsed.type === "ping" ||
-                    parsed.type === "error");
+                    parsed.type === "error" ||
+                    passthroughEventPrefix.eventType() === parsed.type);
 
                 if (isResponsesSSE) {
                   // Statefully drop internal commentary-phase output (see

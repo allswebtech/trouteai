@@ -431,11 +431,14 @@ const loginRef = await request(`${base}/api/auth/login`, {
   body: { password: PASSWORD },
 });
 const loginCookie = String(loginRef.headers.get("set-cookie") ?? "");
+// The cookie's attributes without its value, and without the time in `expires`: the two cookies
+// are made at two moments, which can fall in two different seconds (max-age is compared).
 const flagsOf = (c) =>
   c
     .split(";")
     .slice(1)
     .map((p) => p.trim().toLowerCase())
+    .map((p) => (p.startsWith("expires=") ? "expires" : p))
     .sort()
     .join(";");
 const linkCode = linkUrl.split("code=")[1] ?? "";
@@ -528,6 +531,65 @@ const wrongKey = await request(`${base}/v1/models`, {
   headers: { "x-api-key": "sk-fake-not-a-key" },
 });
 check("a wrong key in x-api-key is refused", wrongKey.status === 401, `status ${wrongKey.status}`);
+
+// ── The gateway's own refusal is final; a missing model stays a missing model ─────
+const wrongKeyMessages = await request(`${base}/v1/messages`, {
+  method: "POST",
+  headers: { "x-api-key": "sk-fake-not-a-key" },
+  body: { model: "slow/fast", max_tokens: 16, messages: hello },
+});
+check(
+  "the gateway's own 401 for a wrong key says x-should-retry: false",
+  wrongKeyMessages.status === 401 && wrongKeyMessages.headers.get("x-should-retry") === "false",
+  `${wrongKeyMessages.status} x-should-retry=${wrongKeyMessages.headers.get("x-should-retry")}`
+);
+const goneAnswers = [];
+for (let i = 0; i < 2; i++) {
+  const r = await request(`${base}/v1/messages`, {
+    method: "POST",
+    headers: bearer,
+    body: { model: "slow/gone", max_tokens: 16, messages: hello },
+  });
+  goneAnswers.push(`${r.status} ${r.json?.error?.type} ${String(r.json?.error?.message ?? "").slice(0, 80)}`);
+  check(
+    `a model the upstream does not have answers 404 not_found_error with model words (request ${i + 1})`,
+    r.status === 404 &&
+      r.json?.error?.type === "not_found_error" &&
+      /model/i.test(String(r.json?.error?.message)) &&
+      !/usage limit/i.test(String(r.json?.error?.message)),
+    goneAnswers[i]
+  );
+}
+const nobody = await request(`${base}/v1/messages`, {
+  method: "POST",
+  headers: bearer,
+  body: { model: "claude-opus-4-1", max_tokens: 1, messages: [{ role: "user", content: "Hi" }] },
+});
+check(
+  "a name nothing of the owner's serves answers 404 not_found_error with model and not found (no keyless outside provider)",
+  nobody.status === 404 &&
+    nobody.json?.error?.type === "not_found_error" &&
+    /model/i.test(String(nobody.json?.error?.message)) &&
+    /not found/i.test(String(nobody.json?.error?.message)),
+  `${nobody.status} ${nobody.json?.error?.type} ${String(nobody.json?.error?.message ?? "").slice(0, 100)}`
+);
+// trouteai reset-password: the running gateway takes the new password at once
+const NEW_PASSWORD = "fit-new-password-0000";
+const reset = spawnSync(
+  process.execPath,
+  [path.join(APP_DIR, "bin/reset-password.mjs"), "--password-stdin"],
+  { env: { ...process.env, DATA_DIR: DATA }, input: `${NEW_PASSWORD}\n`, encoding: "utf8", timeout: 60_000 }
+);
+const loginAtOnce = await request(`${base}/api/auth/login`, {
+  method: "POST",
+  headers: { origin: base },
+  body: { password: NEW_PASSWORD },
+});
+check(
+  "after trouteai reset-password the new password signs in at once",
+  reset.status === 0 && loginAtOnce.status === 200,
+  `reset exit ${reset.status}, login ${loginAtOnce.status}`
+);
 
 // ── No redirect on an API path ──────────────────────────────────────────────
 const redirectFails = [];

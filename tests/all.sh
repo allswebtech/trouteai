@@ -52,7 +52,20 @@ for s in "$@"; do
       check-response-ids.mts check-externals.mts check-accounts-summary.mts \
       check-menu-places.mts check-home-connect.mts check-no-link-folds.mts check-theme-button.mts \
       check-easy-tokens.mts check-manage-routes.mts check-cache-truth.mts check-ready-route.mts check-cache-warm.mts check-db-reuse.mts check-db-reads.mts check-cluster-records.mts \
-      check-built-platform.mts check-counter-log.mts ;;
+      check-built-platform.mts check-counter-log.mts check-kiro-conversation-id.mts \
+      check-kiro-thinking-off.mts check-kiro-tool-choice.mts \
+      check-kiro-claude-blocks.mts check-kiro-tool-turn.mts \
+      check-kiro-tool-schemas.mts check-kiro-prefix.mts check-claude-wire.mts \
+      check-cache-subscription.mts check-own-caller-headers.mts check-data-permissions.mts \
+      check-pii-off.mts check-own-providers-only.mts check-missing-model.mts \
+      check-round-robin-waits.mts check-priority-day.mts check-session-pins.mts check-round-robin-slots.mts \
+      check-round-robin-cases.mts check-round-robin-refused-key.mts check-kiro-thinking-stream.mts \
+      check-kiro-thinking-refusal.mts check-kiro-thinking-back.mts check-kiro-refusal-direct.mts \
+      check-kiro-tool-names-back.mts check-kiro-answer-edges.mts check-kiro-tool-text.mts check-usage-ttft.mts \
+      check-combo-sentences.mts check-claude-stream-error-end.mts check-kiro-thinking-line.mts check-round-robin-all-limited.mts \
+      check-round-robin-all-limited-load.mts check-round-robin-kiro-limited.mts check-round-robin-kiro-limited-four.mts \
+      check-claude-signatures.mts check-real-run-faults.mts \
+      check-kiro-tool-name-history.mts ;;
     *) echo "unknown suite: $s (smoke, context, quota, status, answers, models, fit, restart, idle, load, speed, checks)"; exit 2 ;;
   esac
 done

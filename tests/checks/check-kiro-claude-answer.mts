@@ -1308,7 +1308,13 @@ addEdge(
     K.text('Calling <invoke name="X"><parameter name="y">1</parameter></invoke> now'),
     ...end("END_TURN"),
   ],
-  { want: { inputs: [{ y: "1" }], text: "Calling  now", stopReason: "tool_use" } }
+  // A Claude model on Kiro sends its tool calls as tool frames only: this is prose.
+  {
+    want: {
+      text: 'Calling <invoke name="X"><parameter name="y">1</parameter></invoke> now',
+      stopReason: "end_turn",
+    },
+  }
 );
 addEdge(
   "<invoke> written as text over three frames (closed)",
@@ -1319,7 +1325,12 @@ addEdge(
     K.text("</invoke>"),
     ...end("END_TURN"),
   ],
-  { want: { inputs: [{ y: "1" }], stopReason: "tool_use" } }
+  {
+    want: {
+      text: 'Let me look. <invoke name="X"><parameter name="y">1</parameter></invoke>',
+      stopReason: "end_turn",
+    },
+  }
 );
 addEdge(
   "<invoke> written as text (unclosed)",

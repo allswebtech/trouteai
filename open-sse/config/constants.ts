@@ -141,7 +141,7 @@ export const DEFAULT_MIN_TOKENS = 32000;
 export const PROVIDER_MAX_TOKENS: Record<string, number> = {
   groq: 16384, // Groq strict per-model enforcement
   openai: 16384, // GPT-4/4o standard
-  anthropic: 65536, // Claude models
+  // anthropic: the model catalog's own limit per model (chatCore), not one number
   gemini: 65536, // Gemini Studio
   sensenova: 65536, // SenseNova Token Plan rejects MaxTokens outside [1, 65536]
 };

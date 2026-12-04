@@ -102,14 +102,14 @@ async function claude(marker, stream = true, extra = {}) {
   const m = `MOCK-MIDSTREAM-EXCEPTION-s${run}`;
   const a = await claude(m);
   check(
-    "Claude stream, exception after content: text, then event: error (api_error), then message_stop; no stop_reason",
+    "Claude stream, exception after content: text, then event: error (api_error) as the last event (nothing after it, as the Messages API ends a failed stream); no stop_reason",
     a.status === 200 &&
       a.text === "Half an answer" &&
       a.errors.length === 1 &&
       a.errors[0]?.type === "api_error" &&
       /high load/.test(a.errors[0]?.message || "") &&
       a.stopReason === null &&
-      a.last === "message_stop",
+      a.last === "error",
     JSON.stringify({ text: a.text, errors: a.errors, stop: a.stopReason, last: a.last })
   );
   const b = await claude(m);
@@ -123,14 +123,14 @@ async function claude(marker, stream = true, extra = {}) {
 {
   const a = await claude(`MOCK-CUTOFF-s${run}`);
   check(
-    "Claude stream, cut off: thinking + text, then event: error 'before it was complete', no stop_reason",
+    "Claude stream, cut off: thinking + text, then event: error 'before it was complete' as the last event, no stop_reason",
     a.status === 200 &&
       a.text === "Half an answer" &&
       a.errors.length === 1 &&
       /before it was complete/.test(a.errors[0]?.message || "") &&
       a.stopReason === null &&
-      a.last === "message_stop",
-    JSON.stringify({ text: a.text, errors: a.errors, stop: a.stopReason })
+      a.last === "error",
+    JSON.stringify({ text: a.text, errors: a.errors, stop: a.stopReason, last: a.last })
   );
 }
 // 3. Exception before any content: TRouteAI itself asks again (the client sees one good answer)
@@ -189,7 +189,9 @@ async function claude(marker, stream = true, extra = {}) {
   );
 }
 // 6. A refusal after a long thinking block (REASONING_EXTRACTION): the server asks once more
-// without its thinking directive; the client gets that answer, never a refusal that ends it
+// without its thinking directive; the client gets that answer, never a refusal that ends it. The
+// thinking streams as it comes, so the refused attempt's thinking may be in the message, but
+// never its signature (the fake Kiro signs with MOCKSIG...).
 {
   const thinkingOn = { thinking: { type: "adaptive" }, output_config: { effort: "high" } };
   for (const stream of [true, false]) {
@@ -209,16 +211,100 @@ async function claude(marker, stream = true, extra = {}) {
       asked = all.filter((x) => x.marker === marker).map((x) => x.directive);
     }
     check(
-      `${stream ? "Claude stream" : "non-stream"}, refusal after thinking: the answer RETRY-OK (end_turn), no refusal, no refused thinking${mockUrl ? ", asked twice: with the directive, then without" : ""}`,
+      `${stream ? "Claude stream" : "non-stream"}, refusal after thinking: the answer RETRY-OK (end_turn), no refusal, never the refused attempt's signature${mockUrl ? ", asked twice: with the directive, then without" : ""}`,
       a.status === 200 &&
         text === "RETRY-OK" &&
         stop === "end_turn" &&
         !raw.includes("reasoning_extraction") &&
-        !raw.includes("I weigh the request") &&
+        !raw.includes("MOCKSIG") &&
         (asked === null || asked.join(",") === "true,false"),
       JSON.stringify({ status: a.status, text, stop, asked })
     );
   }
+}
+
+// 6b. A refusal with no output on a model without a fallback: the Messages API's own refusal,
+// stop_reason refusal with Kiro's category, no content, HTTP 200, streamed and not.
+for (const stream of [true, false]) {
+  const marker = `MOCK-REFUSAL-${stream ? "s" : "n"}${run}`;
+  const a = await claude(marker, stream);
+  const stop = stream ? a.stopReason : a.json?.stop_reason;
+  const details = stream
+    ? a.events.find((e) => e.data?.type === "message_delta")?.data?.delta?.stop_details
+    : a.json?.stop_details;
+  const blocks = stream
+    ? a.events.filter((e) => e.data?.type === "content_block_start").length
+    : (a.json?.content || []).length;
+  check(
+    `${stream ? "Claude stream" : "non-stream"}, refusal with no output: HTTP 200, stop_reason refusal with its category, no content block${stream ? ", ends with message_stop" : ""}`,
+    a.status === 200 &&
+      stop === "refusal" &&
+      details?.category === "harmful_content" &&
+      blocks === 0 &&
+      (!stream || a.events[a.events.length - 1]?.data?.type === "message_stop"),
+    JSON.stringify({ status: a.status, stop, details, blocks })
+  );
+}
+
+// 6c. A tool name of 80 characters (Kiro takes 64, so it is sent shortened): the client gets its
+// own name back in the tool call, Claude client and OpenAI client, streamed and not.
+{
+  const LONG = `mcp__long_server_name_for_the_check__${"x".repeat(80 - 37 - 4)}_now`;
+  const schema = { type: "object", properties: { path: { type: "string" } } };
+  const seen = [];
+  for (const stream of [true, false]) {
+    const marker = `MOCK-LONGTOOL-c${stream ? "s" : "n"}${run}`;
+    const a = await claude(marker, stream, {
+      tools: [{ name: LONG, description: "Read a path", input_schema: schema }],
+    });
+    const names = stream
+      ? a.events
+          .filter((e) => e.data?.content_block?.type === "tool_use")
+          .map((e) => e.data.content_block.name)
+      : (a.json?.content || []).filter((c) => c.type === "tool_use").map((c) => c.name);
+    seen.push({ client: "claude", stream, status: a.status, names });
+  }
+  for (const stream of [true, false]) {
+    const marker = `MOCK-LONGTOOL-o${stream ? "s" : "n"}${run}`;
+    const r = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        model,
+        stream,
+        messages: [{ role: "user", content: `Call the tool. ${marker}` }],
+        tools: [
+          {
+            type: "function",
+            function: { name: LONG, description: "Read a path", parameters: schema },
+          },
+        ],
+      }),
+    });
+    const raw = await r.text();
+    let names = [];
+    if (stream) {
+      names = raw
+        .split("\n")
+        .filter((l) => l.startsWith("data: {"))
+        .flatMap((l) => JSON.parse(l.slice(6)).choices?.[0]?.delta?.tool_calls || [])
+        .map((t) => t.function?.name)
+        .filter(Boolean);
+    } else {
+      try {
+        names = (JSON.parse(raw).choices?.[0]?.message?.tool_calls || []).map(
+          (t) => t.function?.name
+        );
+      } catch {}
+    }
+    seen.push({ client: "openai", stream, status: r.status, names });
+  }
+  check(
+    "a tool name of 80 characters comes back whole in the tool call: Claude and OpenAI clients, streamed and not",
+    LONG.length === 80 &&
+      seen.every((s) => s.status === 200 && s.names.length === 1 && s.names[0] === LONG),
+    JSON.stringify(seen)
+  );
 }
 
 const received = async () => (await fetch(`${mockUrl}/__received`)).json();
@@ -427,6 +513,70 @@ if (mockUrl) {
             sent.every((s) => s.marker.startsWith(`MOCK-HTTP-${c.kind}`)),
           `${a.status} ${error?.type ?? "-"} retry-after=${a.retryAfter ?? "-"} attempts=${sent.length} on ${accountsOf(sent)} accounts: ${String(error?.message ?? a.raw).slice(0, 100)}`
         );
+      }
+    }
+    // 9. A model name the gateway refuses itself (the translator does not take it): nothing goes
+    // upstream, so the request is at fault, not an account. The client gets a 404 not_found_error
+    // (as Anthropic answers an unknown model) that names the model, no upstream attempt is made, and every account
+    // stays as it was: no cooldown, no backoff, no error written, no model lockout.
+    {
+      const lockouts = async () => {
+        const r = await fetch(`${base}/api/rate-limits`, { headers: manage });
+        return r.ok ? ((await r.json()).lockouts || []).length : -1;
+      };
+      for (const name of ["kiro/auto-kiro", "kiro/claude-sonnet-5-agentic"]) {
+        for (const stream of [false, true]) {
+          const reset = await freshAccounts();
+          const lockBefore = await lockouts();
+          const state = (list) =>
+            list
+              .map((a) =>
+                [a.id, a.testStatus, a.isActive, a.backoffLevel ?? 0, a.rateLimitedUntil ?? "", a.errorCode ?? "", a.lastError ?? "", a.lastErrorAt ?? ""].join("|")
+              )
+              .sort()
+              .join("\n");
+          const stateBefore = state(await kiroAccounts());
+          const before = (await received()).length;
+          const r = await fetch(`${base}/v1/messages`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json",
+              "x-api-key": key,
+              "anthropic-version": "2023-06-01",
+            },
+            body: JSON.stringify({
+              model: name,
+              max_tokens: 200,
+              stream,
+              messages: [{ role: "user", content: "Answer please." }],
+            }),
+          });
+          const raw = await r.text();
+          let json = null;
+          try {
+            json = JSON.parse(raw);
+          } catch {}
+          const error = json?.error ?? null;
+          const sent = (await received()).slice(before).length;
+          const after = await kiroAccounts();
+          const clean = after.length > 0 && state(after) === stateBefore;
+          const lockAfter = await lockouts();
+          const bare = name.slice("kiro/".length);
+          check(
+            `model ${name} (${stream ? "stream" : "non-stream"}): 404 not_found_error naming the model, no upstream attempt, every account untouched, no model lockout`,
+            reset &&
+              r.status === 404 &&
+              error?.type === "not_found_error" &&
+              /\bmodel\b/.test(String(error?.message)) &&
+              String(error?.message).includes("not found") &&
+              String(error?.message).includes(bare) &&
+              sent === 0 &&
+              clean &&
+              lockAfter === lockBefore,
+            `${r.status} ${error?.type ?? "-"} attempts=${sent} lockouts ${lockBefore}->${lockAfter} ${after.map((a) => `${a.name}:${a.testStatus}/b${a.backoffLevel ?? 0}/${a.errorCode ?? "-"}`).join(" ")}: ${String(error?.message ?? raw).slice(0, 100)}`
+          );
+        }
       }
     }
     // Every account as it was before this part, and the model answering again.
