@@ -207,6 +207,21 @@ export function flushTruncatedClaudeStream(state) {
 }
 
 // Convert OpenAI stream chunk to Claude format
+/**
+ * Claude models on Kiro send every tool call as structured frames (toolUseEvent, also as the real
+ * service did in every measured answer), never as text, and their tool input is Claude's own. So
+ * for them an `<invoke>` block in the text is prose and stays text (it is neither turned into a
+ * tool call nor held back. Kiro's other models (DeepSeek, MiniMax, GLM, Qwen, GPT) keep that
+ * reading, as every other provider does. (The Read tool's input check, toolCallShim.ts, stays for
+ * every model: it holds only that tool's input and rewrites only values Claude Code refuses.)
+ */
+export function structuredToolCallsOnly(provider: unknown, model: unknown): boolean {
+  return (
+    (provider === "kiro" || provider === "amazon-q") &&
+    /(^|\/)claude-/i.test(typeof model === "string" ? model : "")
+  );
+}
+
 export function openaiToClaudeResponse(chunk, state) {
   // Flush: emit the deferred final events if a trailing usage chunk never came.
   if (!chunk) {
@@ -300,9 +315,14 @@ export function openaiToClaudeResponse(chunk, state) {
   ) {
     stopTextBlock(state, results);
 
+    // A signature closes its thinking block: thinking after it is a block of its own (a
+    // thinking_delta after the signature_delta would leave the signature on text it does not sign).
+    if (state.thinkingBlockStarted && state.thinkingBlockSigned) stopThinkingBlock(state, results);
+
     if (!state.thinkingBlockStarted) {
       state.thinkingBlockIndex = state.nextBlockIndex++;
       state.thinkingBlockStarted = true;
+      state.thinkingBlockSigned = false;
       results.push({
         type: "content_block_start",
         index: state.thinkingBlockIndex,
@@ -332,11 +352,20 @@ export function openaiToClaudeResponse(chunk, state) {
         content_block: { type: "thinking", thinking: "" },
       });
     }
+    state.thinkingBlockSigned = true;
     results.push({
       type: "content_block_delta",
       index: state.thinkingBlockIndex,
       delta: { type: "signature_delta", signature: reasoningSignature },
     });
+  }
+
+  // Kiro asked again after an attempt that showed only thinking (a refusal or a failure): that
+  // attempt's thinking block ends here without a signature (executors/kiro/openaiAnswer.ts).
+  // Whitespace that attempt left waiting for text goes with it.
+  if (delta?.reasoning_block_end === true) {
+    stopThinkingBlock(state, results);
+    state._leadingWhitespace = "";
   }
 
   // Redacted thinking (Kiro's reasoningContentEvent {redactedContent}): a block of its own,
@@ -369,7 +398,12 @@ export function openaiToClaudeResponse(chunk, state) {
       stopThinkingBlock(state, results);
 
       // Check for XML <invoke> blocks that some models emit instead of JSON tool_calls
-      const { cleaned, toolCalls: xmlToolCalls } = extractXmlInvokeBlocks(strippedContent, state);
+      const { cleaned, toolCalls: xmlToolCalls } = structuredToolCallsOnly(
+        state.provider,
+        chunk.model || state.model
+      )
+        ? { cleaned: strippedContent, toolCalls: [] as XmlToolCall[] }
+        : extractXmlInvokeBlocks(strippedContent, state);
 
       // Accumulate extracted tool calls for emission at finish
       if (xmlToolCalls.length > 0) {

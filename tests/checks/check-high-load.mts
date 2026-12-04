@@ -150,7 +150,8 @@ const firstModel = () => calls[0]?.model;
 {
   calls = [];
   highLoad = new Set([B]);
-  hold[A] = 1500;
+  // Longer than the budget: the pinned turn waits for its own account up to the budget first.
+  hold[A] = 2600;
   const one = { concurrencyPerModel: 1, queueTimeoutMs: 2000, maxRetries: 1, retryDelayMs: 10 };
   const holdTurn = [{ role: "user", content: "hold-q" }];
   const turn = [

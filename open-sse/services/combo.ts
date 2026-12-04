@@ -92,11 +92,23 @@ import {
   waitingCount,
 } from "./combo/fairQueue.ts";
 import {
-  isFirstTurn,
   rankStartCandidates,
   readLimitedConnectionIds,
   recordSlotUse,
 } from "./combo/leastBusy.ts";
+import { isClaudeRequestScopedError } from "./errorClassifier.ts";
+import {
+  learnFromRateRefusal,
+  maskAccount,
+  noteStart,
+  paceWaitMs,
+  retryAtFromAnswer,
+  seconds,
+  shortLockEndsAt,
+  targetUsableAt,
+  waitUnlessLeft,
+  withoutResetNote,
+} from "./combo/roundRobinWaits.ts";
 import {
   isResponsesRequest,
   noteResponseId,
@@ -113,10 +125,17 @@ import {
 import type { CompressionMode } from "./compression/types.ts";
 import { getCachedProviderConnections } from "../../src/lib/db/readCache";
 import {
+  getRemainingCooldownMs,
   isProviderInCooldown,
   recordProviderCooldown,
   recordProviderSuccess,
 } from "./providerCooldownTracker.ts";
+import {
+  newComboSkipTally,
+  noFreeAccountMessage,
+  noteCoolingSkip,
+  noteOtherSkip,
+} from "./combo/skipTally.ts";
 import {
   resolveResilienceSettings,
   type ResilienceSettings,
@@ -148,6 +167,7 @@ import {
   resolveComboStickyRoundRobinLimit,
 } from "./combo/rrState.ts";
 import {
+  comboStepHoldsReasoning,
   validateResponseQuality,
   releaseQualityClone,
   releaseRejectedQualityResponse,
@@ -311,9 +331,26 @@ const DEFAULT_MODEL_P95_MS: Record<string, number> = {
 };
 const MIN_HISTORY_SAMPLES = 10;
 const OUTPUT_TOKEN_RATIO = 0.4;
-// The longest a turn of a known conversation waits for its own full account before it goes on
-// to the other accounts (a quarter of the wait budget when that is shorter).
-const PINNED_WAIT_MAX_MS = 5_000;
+// The longest a turn of a known conversation waits for a slot of its own full account before it
+// goes on to the other accounts: a slot frees within one first frame, and a move costs the
+// conversation its prompt cache (a cold send on the other account). Bounded by the wait budget.
+const PINNED_WAIT_MAX_MS = 30_000;
+// The longest a turn of a known conversation waits for its own account to come back from a
+// short rate limit (a 429, or the lock one left) before it goes on to the other accounts.
+// Bounded by the wait budget; a longer reset moves the turn as before.
+const PINNED_STAY_MAX_MS = 20_000;
+// The wait budget of a round-robin request when its combo sets none: every wait inside the
+// gateway (a slot, its own account, every account cooling) ends inside it, so a refusal of the
+// gateway's own is still a real 429 before a streamed client's keep-alive stream opens (60 s).
+const RR_WAIT_BUDGET_MS = 45_000;
+// How often one request asks an account again after it refused for a rate: at most twice more,
+// each wait twice the one before (or the answer's own Retry-After when that is longer). A request
+// that waits must not hammer a throttled account: per request an account is asked at most
+// 1 + RR_RATE_REASKS times, so a request causes at most (1 + RR_RATE_REASKS) x accounts calls.
+const RR_RATE_REASKS = 2;
+// The shortest wait before asking an account again after a rate limit, whatever its Retry-After
+// says (0, negative or not a number included).
+const RR_RATE_WAIT_FLOOR_MS = 1_000;
 // The longest a failed answer pauses one account's slots in a round-robin combo. The account's
 // own limit and reset time are kept on the account; a longer pause here outlived that reset and
 // kept a usable account out of the rotation.
@@ -625,6 +662,7 @@ export async function handleComboChat({
   apiKeyAllowedConnections = null,
   nesting = null,
   priority = null,
+  conversationKey = null,
 }: HandleComboChatOptions): Promise<Response> {
   const comboCtx = createComboContext({ body, combo, settings, relayOptions, log });
   const {
@@ -742,6 +780,7 @@ export async function handleComboChat({
       allCombos,
       signal,
       priority,
+      conversationKey,
     });
   }
 
@@ -889,7 +928,10 @@ export async function handleComboChat({
     const stepStatuses: number[] = [];
     let limitsAreUsageLimits = true;
 
+    // Why targets were skipped without a request, for the answer when none could be asked.
+    let skipTally = newComboSkipTally();
     for (let setTry = 0; setTry <= maxSetRetries; setTry++) {
+      skipTally = newComboSkipTally();
       // Per-set-iteration set of providers whose quota is fully exhausted.
       // Reset each retry so providers excluded in a previous attempt get another chance.
       const exhaustedProviders = new Set<string>();
@@ -965,7 +1007,9 @@ export async function handleComboChat({
         const provider = target.provider;
 
         const cb = getCircuitBreaker(provider);
-        if (cb.getStatus().state === "OPEN") {
+        const breakerStatus = cb.getStatus();
+        if (breakerStatus.state === "OPEN") {
+          noteCoolingSkip(skipTally, breakerStatus.retryAfterMs);
           log.info("COMBO", `Skipping ${modelStr} — circuit breaker OPEN for ${provider}`);
           if (i > 0) fallbackCount++;
           return null;
@@ -976,6 +1020,10 @@ export async function handleComboChat({
           Boolean(provider && provider !== "unknown") &&
           isProviderInCooldown(provider, target.connectionId ?? undefined, resilienceSettings)
         ) {
+          noteCoolingSkip(
+            skipTally,
+            getRemainingCooldownMs(provider, target.connectionId ?? undefined, resilienceSettings)
+          );
           log.info("COMBO", `Skipping ${modelStr} — provider ${provider} in global cooldown`);
           if (i > 0) fallbackCount++;
           return null;
@@ -1003,6 +1051,7 @@ export async function handleComboChat({
           exhaustedConnections
         );
         if (exhaustedSkip) {
+          noteOtherSkip(skipTally);
           log.info("COMBO", exhaustedSkip);
           if (i > 0) fallbackCount++;
           return null;
@@ -1010,6 +1059,10 @@ export async function handleComboChat({
 
         // Pre-check: skip models locked by the resilience system (model-level lockout)
         if (provider && rawModel && isModelLocked(provider, target.connectionId || "", rawModel)) {
+          noteCoolingSkip(
+            skipTally,
+            getModelLockoutInfo(provider, target.connectionId || "", rawModel)?.remainingMs
+          );
           log.info("COMBO", `Skipping ${modelStr} — model locked by resilience (cooldown active)`);
           if (i > 0) fallbackCount++;
           return null;
@@ -1033,6 +1086,7 @@ export async function handleComboChat({
             log
           );
           if (quotaCutoff.blocked) {
+            noteOtherSkip(skipTally);
             log.info(
               "COMBO",
               `Skipping ${modelStr} — quota exhaustion cutoff (${quotaCutoff.reason || "quota_exhausted"})`
@@ -1050,6 +1104,7 @@ export async function handleComboChat({
         if (isModelAvailable) {
           const available = await isModelAvailable(modelStr, targetForAttempt);
           if (!available) {
+            noteOtherSkip(skipTally);
             log.debug?.(
               "COMBO",
               `Skipping ${modelStr} — no credentials available or model excluded`
@@ -1271,7 +1326,12 @@ export async function handleComboChat({
               clientRequestedStream,
               log,
               config.responseValidation,
-              { holdReasoning: i < orderedTargets.length - 1 }
+              {
+                holdReasoning: comboStepHoldsReasoning(
+                  target.provider,
+                  i < orderedTargets.length - 1
+                ),
+              }
             );
             releaseQualityClone(qualityClone, result, quality);
             if (!quality.valid) {
@@ -2130,7 +2190,7 @@ export async function handleComboChat({
         recordComboFailure(effectiveSessionId, combo.name);
         return errorResponseWithComboDiagnostics(
           503,
-          "Service temporarily unavailable: all upstream accounts are inactive",
+          noFreeAccountMessage(skipTally),
           buildComboDiag("all_accounts_inactive"),
           { code: "ALL_ACCOUNTS_INACTIVE", type: "service_unavailable" }
         );
@@ -2296,6 +2356,7 @@ async function handleRoundRobinCombo({
   allCombos,
   signal,
   priority = null,
+  conversationKey = null,
 }: HandleRoundRobinOptions): Promise<Response> {
   const config = settings
     ? resolveComboConfig(combo, settings)
@@ -2306,7 +2367,7 @@ async function handleRoundRobinCombo({
   // combo-level concurrency when the connection has no positive cap.
   const resolveTargetConcurrency = makeConnectionConcurrencyResolver(concurrency);
   // The wait budget: how long a request may wait in the combo's fair queue in all.
-  const queueTimeout = config.queueTimeoutMs ?? 120000;
+  const queueTimeout = config.queueTimeoutMs ?? RR_WAIT_BUDGET_MS;
   const maxRetries = config.maxRetries ?? 1;
   const retryDelayMs = resolveDelayMs(config.retryDelayMs, 2000);
   const fallbackDelayMs = resolveDelayMs(config.fallbackDelayMs, 0);
@@ -2501,7 +2562,8 @@ async function handleRoundRobinCombo({
         normalizeStickinessMessages(body as { messages?: unknown; input?: unknown }),
         // A Responses turn that sends only its new input belongs to the answer it names: it
         // follows that answer's account, and is placed anew only when the answer is not known.
-        previousResponseKey(body)
+        // Otherwise a session the client names itself (its session header) is the key.
+        previousResponseKey(body) ?? conversationKey
       );
   const rrAffinity = applyPromptCacheAffinity(filteredTargets, body, rrAffinityEnabled);
   if (rrAffinity.applied) {
@@ -2526,17 +2588,17 @@ async function handleRoundRobinCombo({
     if (stickyIdx >= 0) rrStartIndex = stickyIdx;
   }
 
-  // A new conversation (a first turn, no account pinned to it, no cache key of the client's own)
-  // starts on the least busy usable account, and among equally busy ones on the one used least
-  // recently. Its later turns stay pinned to that account by the session stickiness above.
+  // A turn without a pinned account (a new conversation, or one whose pin ran out; no cache key
+  // of the client's own) starts on the least busy usable account, and among equally busy ones on
+  // the one used least recently. Its later turns stay pinned to that account by the session
+  // stickiness above. A conversation whose pin ran out has no prompt cache left anywhere either.
   let newConversationOrder: number[] | null = null;
   if (
     modelCount > 1 &&
     !_rrSessionSticky.stuck &&
     // Without a conversation key no pin is recorded, and the next turn would land elsewhere.
     !!_rrSessionSticky.messageHash &&
-    rrAffinity.source !== "explicit" &&
-    isFirstTurn(normalizeStickinessMessages(body as { messages?: unknown; input?: unknown }))
+    rrAffinity.source !== "explicit"
   ) {
     const limited = await readLimitedConnectionIds(filteredTargets.map((t) => t.provider));
     newConversationOrder = rankStartCandidates(
@@ -2545,6 +2607,8 @@ async function handleRoundRobinCombo({
         const usable =
           !semaphore.isPaused(key) &&
           !(t.connectionId && limited.has(t.connectionId)) &&
+          shortLockEndsAt(t.provider, t.connectionId, parseModel(t.modelStr).model || "") ===
+            null &&
           !(
             resilienceSettings.providerCooldown.enabled &&
             Boolean(t.provider && t.provider !== "unknown") &&
@@ -2566,6 +2630,8 @@ async function handleRoundRobinCombo({
   // The first step answer that was a refusal with no output: sent when no step answers.
   let refusedAnswer: Response | null = null;
   let earliestRetryAfter: ComboRetryAfter | null = null;
+  // Why targets were skipped without a request, for the answer when none could be asked.
+  let rrSkipTally = newComboSkipTally();
   const stepStatuses: number[] = [];
   let limitsAreUsageLimits = true;
   let globalAttempts = 0;
@@ -2587,9 +2653,39 @@ async function handleRoundRobinCombo({
   const visitOrder: number[] =
     newConversationOrder ??
     Array.from({ length: modelCount }, (_, i) => (rrStartIndex + i) % modelCount);
+  const firstVisitOrder = [...visitOrder];
   const busyTargets = new Map<number, { key: string; max: number }>();
   let grantedSlot: SlotGrant | null = null;
+  // The one wait budget of this request: every wait below ends inside it.
   const waitDeadlineMs = startTime + queueTimeout;
+  // The pinned account's index, while this turn may still wait for it.
+  const pinnedIndex = _rrSessionSticky.stuck
+    ? filteredTargets.findIndex(
+        (t) => !!t.connectionId && t.connectionId === _rrSessionSticky.targets[0]?.connectionId
+      )
+    : -1;
+  const pinnedAccount = maskAccount(filteredTargets[pinnedIndex]?.connectionId);
+  // This round: when each target that was refused or skipped for a short limit can be asked
+  // again; anything else that ended a target (an error, a used-up quota) makes it "other".
+  const usableAgainAt: number[] = [];
+  let roundEndedOtherwise = false;
+  // Per account (target index) of this request: how often it refused for a rate, the wait
+  // before it may be asked again (doubling), when that is, and when its own reset is.
+  const rateRefusals = new Map<
+    number,
+    { asks: number; waitMs: number; nextAt: number; resetAt: number }
+  >();
+  // The attempt cap was reached while every answer was a rate limit: the 429 is the answer.
+  let capReached = false;
+  // Every time an account of this request was refused or skipped for a rate (a 429, a short
+  // lock, a paused slot, the pace learned from its refusals): when it can be asked again. Any
+  // one of them makes the answer a 429 when no account answered, never the 503 for accounts
+  // switched off or used up.
+  const rateEnds: number[] = [];
+  const cooldownForWaits = {
+    enabled: resilienceSettings.providerCooldown.enabled,
+    settings: resilienceSettings,
+  };
   let offset = -1;
   try {
     while (true) {
@@ -2599,7 +2695,38 @@ async function handleRoundRobinCombo({
         grantedSlot = null;
       }
       if (visitOrder.length === 0) {
-        if (busyTargets.size === 0) break;
+        if (busyTargets.size === 0) {
+          // Every account was refused or skipped for a short limit: wait for the first one that
+          // comes back when that is inside the budget, holding no slot, then run the round again.
+          const nextAt =
+            !roundEndedOtherwise && usableAgainAt.length > 0 ? Math.min(...usableAgainAt) : null;
+          if (nextAt === null || capReached) break;
+          // The round is run again only while another whole round fits under the attempt cap.
+          if (globalAttempts + modelCount * (maxRetries + 1) > MAX_GLOBAL_ATTEMPTS) break;
+          const waitMs = Math.max(250, nextAt - Date.now() + 50);
+          if (Date.now() + waitMs > waitDeadlineMs) break;
+          log.info(
+            "COMBO-RR",
+            `Every account of ${combo.name} is cooling down: waiting ${seconds(waitMs)}s for the first one`
+          );
+          const waitedAt = Date.now();
+          if (!(await waitUnlessLeft(waitMs, signal))) {
+            log.info("COMBO-RR", "Client disconnected while every account was cooling down");
+            return errorResponse(499, "Client disconnected");
+          }
+          log.info(
+            "COMBO-RR",
+            `Waited ${seconds(Date.now() - waitedAt)}s for the accounts of ${combo.name} to cool down; asking again`
+          );
+          // A new round: its own skips and resets (the last answer stays until a new one comes).
+          usableAgainAt.length = 0;
+          roundEndedOtherwise = false;
+          earliestRetryAfter = null;
+          rrSkipTally = newComboSkipTally();
+          visitOrder.push(...firstVisitOrder);
+          offset = -1;
+          continue;
+        }
         const keys = [...busyTargets.values()];
         const waited = await waitForSlot(combo.name, keys, {
           priority: parseRequestPriority(priority),
@@ -2626,7 +2753,28 @@ async function handleRoundRobinCombo({
               strategy: "round-robin",
             });
           }
-          return busyResponse(combo.name, totalSlots, waiting, retryAfterSec);
+          // What holds the slots now: requests in flight, or a pause after a rate limit.
+          const nowMs = Date.now();
+          let inUse = 0;
+          let paused = 0;
+          let pausedForMs: number | null = null;
+          for (const k of keys) {
+            const until = semaphore.pausedUntil(k.key);
+            const running = Math.min(k.max, semaphore.runningCount(k.key));
+            inUse += running;
+            if (until !== null && until > nowMs) {
+              paused += k.max - running;
+              pausedForMs = Math.max(pausedForMs ?? 0, until - nowMs);
+            }
+          }
+          return busyResponse(
+            combo.name,
+            totalSlots,
+            waiting,
+            retryAfterSec,
+            nowMs - startTime,
+            { inUse, paused, pausedForMs }
+          );
         }
         const grantedKey = waited.granted.key;
         const grantedIndex = [...busyTargets.entries()].find(([, k]) => k.key === grantedKey)?.[0];
@@ -2651,10 +2799,68 @@ async function handleRoundRobinCombo({
         ? { ...target, allowRateLimitedConnection: true }
         : target;
 
+      // An account that refused this request for a rate is not asked again before its wait
+      // ends, and not at all after its last allowed ask.
+      const refusedBefore = rateRefusals.get(modelIndex);
+      if (refusedBefore && refusedBefore.nextAt > Date.now()) {
+        if (Number.isFinite(refusedBefore.nextAt)) usableAgainAt.push(refusedBefore.nextAt);
+        rateEnds.push(refusedBefore.resetAt);
+        noteCoolingSkip(rrSkipTally, refusedBefore.resetAt - Date.now());
+        if (offset > 0) fallbackCount++;
+        continue;
+      }
+
       // Pre-check availability
       if (isModelAvailable) {
         const available = await isModelAvailable(modelStr, targetForAttempt);
         if (!available) {
+          const rawModel = parseModel(modelStr).model || modelStr;
+          // A turn of a known conversation that arrives while its own account cools down from a
+          // short rate limit waits for it (the prompt cache is there), then checks again.
+          const lockEndsAt =
+            modelIndex === pinnedIndex
+              ? shortLockEndsAt(provider, target.connectionId, rawModel)
+              : null;
+          const now = Date.now();
+          if (
+            lockEndsAt !== null &&
+            lockEndsAt - now <= PINNED_STAY_MAX_MS &&
+            lockEndsAt + 50 <= waitDeadlineMs
+          ) {
+            const waitMs = Math.max(100, lockEndsAt - now + 50);
+            log.info(
+              "COMBO-RR",
+              `Waiting ${seconds(waitMs)}s for account ${pinnedAccount} of the conversation: cooling down after a rate limit`
+            );
+            if (!(await waitUnlessLeft(waitMs, signal))) {
+              log.info("COMBO-RR", "Client disconnected while waiting for its account");
+              return errorResponse(499, "Client disconnected");
+            }
+            log.info(
+              "COMBO-RR",
+              `Waited ${seconds(Date.now() - now)}s for account ${pinnedAccount}; checking it again`
+            );
+            visitOrder.unshift(modelIndex);
+            offset--;
+            continue;
+          }
+          const againAt = targetUsableAt({
+            provider,
+            connectionId: target.connectionId,
+            rawModel,
+            slotKey: semaphoreKey,
+            providerCooldown: cooldownForWaits,
+          });
+          // A skip with a known end is a cooling skip (a short rate-limit lock): the answer
+          // must not call such an account used up or switched off.
+          if (againAt !== null && againAt > now) {
+            usableAgainAt.push(againAt);
+            rateEnds.push(againAt);
+            noteCoolingSkip(rrSkipTally, againAt - now);
+          } else {
+            roundEndedOtherwise = true;
+            noteOtherSkip(rrSkipTally);
+          }
           log.debug?.(
             "COMBO-RR",
             `Skipping ${modelStr} — no credentials available or model excluded`
@@ -2673,7 +2879,24 @@ async function handleRoundRobinCombo({
           resilienceSettings
         )
       ) {
+        noteCoolingSkip(
+          rrSkipTally,
+          getRemainingCooldownMs(
+            provider,
+            target.connectionId as string | undefined,
+            resilienceSettings
+          )
+        );
         log.info("COMBO-RR", `Skipping ${modelStr} — provider ${provider} in global cooldown`);
+        const againAt = targetUsableAt({
+          provider,
+          connectionId: target.connectionId,
+          rawModel: parseModel(modelStr).model || modelStr,
+          slotKey: semaphoreKey,
+          providerCooldown: cooldownForWaits,
+        });
+        if (againAt !== null && againAt > Date.now()) usableAgainAt.push(againAt);
+        else roundEndedOtherwise = true;
         if (offset > 0) fallbackCount++;
         continue;
       }
@@ -2685,7 +2908,9 @@ async function handleRoundRobinCombo({
         exhaustedConnections
       );
       if (exhaustedSkip) {
+        noteOtherSkip(rrSkipTally);
         log.info("COMBO-RR", exhaustedSkip);
+        roundEndedOtherwise = true;
         if (offset > 0) fallbackCount++;
         continue;
       }
@@ -2699,14 +2924,16 @@ async function handleRoundRobinCombo({
         grantedSlot = null;
       } else {
         let taken = semaphore.tryAcquire(semaphoreKey, targetConcurrency);
-        // A turn of a known conversation first waits a short while for its own account, so
-        // the prompt cache that account holds is used. When that account stays full, the
-        // turn goes on to the other accounts and the combo's fair queue like any request,
-        // instead of waiting out the whole budget while other accounts are free.
-        if (!taken && _rrSessionSticky.stuck && offset === 0 && modelIndex === rrStartIndex) {
-          const pinnedDeadlineMs = Math.min(
-            waitDeadlineMs,
-            Date.now() + Math.min(PINNED_WAIT_MAX_MS, queueTimeout / 4)
+        // A turn of a known conversation first waits for a slot of its own account, so the
+        // prompt cache that account holds is used: a slot frees within one first frame, and a
+        // move costs a cold send. When that account stays full past PINNED_WAIT_MAX_MS (or the
+        // budget), the turn goes on to the other accounts and the combo's fair queue.
+        if (!taken && modelIndex === pinnedIndex && offset === 0) {
+          const pinnedDeadlineMs = Math.min(waitDeadlineMs, Date.now() + PINNED_WAIT_MAX_MS);
+          const waitedFrom = Date.now();
+          log.info(
+            "COMBO-RR",
+            `Waiting up to ${seconds(pinnedDeadlineMs - waitedFrom)}s for a slot of account ${pinnedAccount} of the conversation: all ${targetConcurrency} in use`
           );
           const waitedPinned = await waitForSlot(
             combo.name,
@@ -2719,6 +2946,10 @@ async function handleRoundRobinCombo({
             log.info("COMBO-RR", "Client disconnected while waiting for a slot — not sent");
             return errorResponse(499, "Client disconnected");
           }
+          log.info(
+            "COMBO-RR",
+            `Waited ${seconds(Date.now() - waitedFrom)}s for a slot of account ${pinnedAccount}: ${taken ? "got one" : "still full, trying the others"}`
+          );
         }
         if (!taken) {
           log.debug?.("COMBO-RR", `All slots of ${modelStr} are in use; trying the others first`);
@@ -2730,8 +2961,28 @@ async function handleRoundRobinCombo({
       }
       const slotTakenAt = Date.now();
       recordSlotUse(semaphoreKey);
+      // A slot of this account again after this request gave its own back for a wait: ahead of
+      // the requests that came later. "aborted" when the client left, null when none came free
+      // inside the budget.
+      const takeSlotAgain = async (): Promise<(() => void) | "aborted" | null> => {
+        const again = semaphore.tryAcquire(semaphoreKey, targetConcurrency);
+        if (again) return again;
+        const waitedSlot = await waitForSlot(
+          combo.name,
+          [{ key: semaphoreKey, max: targetConcurrency }],
+          {
+            priority: parseRequestPriority(priority),
+            deadlineMs: waitDeadlineMs,
+            signal,
+            resume: true,
+          }
+        );
+        if (waitedSlot.reason === "aborted") return "aborted";
+        return waitedSlot.granted?.release ?? null;
+      };
 
       // Retry loop within this model
+      let waitedForReset = false;
       try {
         for (let retry = 0; retry <= maxRetries; retry++) {
           globalAttempts++;
@@ -2740,15 +2991,65 @@ async function handleRoundRobinCombo({
               "COMBO-RR",
               `Maximum combo attempts (${MAX_GLOBAL_ATTEMPTS}) exceeded. Terminating loop to prevent runaway requests.`
             );
+            // Every account refused for a rate: the client hears that 429, not a 503.
+            if (rateRefusals.size > 0 && !roundEndedOtherwise) {
+              capReached = true;
+              visitOrder.length = 0;
+              busyTargets.clear();
+              break;
+            }
             return errorResponse(503, "Maximum combo retry limit reached");
           }
-          if (retry > 0) {
+          if (retry > 0 && !waitedForReset) {
             log.info(
               "COMBO-RR",
               `Retrying ${modelStr} in ${retryDelayMs}ms (attempt ${retry + 1}/${maxRetries + 1})`
             );
             await new Promise((r) => setTimeout(r, retryDelayMs));
           }
+          waitedForReset = false;
+
+          // What this account took before its last rate refusal is not passed: a request that
+          // would go over it waits for the window to move on (a pinned turn in place, when that is
+          // near; any other is asked elsewhere first, or when the round is run again).
+          const paceMs = paceWaitMs(semaphoreKey);
+          if (paceMs > 0) {
+            globalAttempts--;
+            const now = Date.now();
+            if (
+              modelIndex === pinnedIndex &&
+              paceMs <= PINNED_STAY_MAX_MS &&
+              now + paceMs <= waitDeadlineMs
+            ) {
+              log.info(
+                "COMBO-RR",
+                `Waiting ${seconds(paceMs)}s for account ${pinnedAccount} of the conversation: it takes no more requests in this window`
+              );
+              release();
+              release = () => {};
+              if (!(await waitUnlessLeft(paceMs, signal))) {
+                log.info("COMBO-RR", "Client disconnected while waiting for its account");
+                return errorResponse(499, "Client disconnected");
+              }
+              const again = await takeSlotAgain();
+              if (again === "aborted") return errorResponse(499, "Client disconnected");
+              if (again) {
+                release = again;
+                retry--;
+                waitedForReset = true;
+                continue;
+              }
+              usableAgainAt.push(Date.now() + 250);
+              rateEnds.push(Date.now() + 250);
+              break;
+            }
+            usableAgainAt.push(now + paceMs);
+            rateEnds.push(now + paceMs);
+            noteCoolingSkip(rrSkipTally, paceMs);
+            if (offset > 0) fallbackCount++;
+            break;
+          }
+          noteStart(semaphoreKey);
 
           log.info(
             "COMBO-RR",
@@ -2806,7 +3107,7 @@ async function handleRoundRobinCombo({
               clientRequestedStream,
               log,
               config.responseValidation,
-              { holdReasoning: visitOrder.length > 0 }
+              { holdReasoning: comboStepHoldsReasoning(target.provider, visitOrder.length > 0) }
             );
             releaseQualityClone(rrClone, result, quality);
             if (!quality.valid) {
@@ -2847,6 +3148,7 @@ async function handleRoundRobinCombo({
               lastError = `Upstream response failed quality validation: ${quality.reason}`;
               lastStatus = 502;
               stepStatuses.push(502);
+              roundEndedOtherwise = true;
               if (offset > 0) fallbackCount++;
               break; // move to next model
             }
@@ -3096,8 +3398,87 @@ async function handleRoundRobinCombo({
             !!target.connectionId &&
             target.connectionId === _rrSessionSticky.targets[0]?.connectionId;
           const highLoad = onPinnedAccount && isHighLoadAnswer(result.status, errorText);
+          // A short rate limit on the conversation's own account: the turn waits for the reset
+          // there and asks again (its prompt cache is there), when the reset is near and inside
+          // the budget. Only an answer that ends the account for long (a used-up quota, a
+          // refused key) or a reset past that bound lets the turn and its pin move.
+          const rateLimitedOnly =
+            result.status === 429 &&
+            !isTokenLimitBreach &&
+            !providerExhausted &&
+            !isUsageLimitAnswer(result);
+          // A refusal for a rate: when this account may be asked again by this request (the
+          // wait doubles from one ask to the next, the answer's own Retry-After when longer,
+          // never under a second), and its own reset for the Retry-After the client hears.
+          let refusal: { asks: number; waitMs: number; nextAt: number; resetAt: number } | null =
+            null;
+          if (rateLimitedOnly) {
+            const now = Date.now();
+            const answerAt = retryAtFromAnswer(result);
+            const lockAt = shortLockEndsAt(
+              provider,
+              targetWithConnection.connectionId,
+              parseModel(modelStr).model || modelStr
+            );
+            const resetMs = Math.max(
+              RR_RATE_WAIT_FLOOR_MS,
+              (answerAt ?? 0) - now,
+              (lockAt ?? 0) - now
+            );
+            learnFromRateRefusal(semaphoreKey, resetMs);
+            const before = rateRefusals.get(modelIndex);
+            const asks = (before?.asks ?? 0) + 1;
+            const waitMs = before ? Math.max(before.waitMs * 2, resetMs) : resetMs;
+            refusal = {
+              asks,
+              waitMs,
+              resetAt: now + resetMs,
+              nextAt: asks > RR_RATE_REASKS ? Infinity : now + waitMs,
+            };
+            rateRefusals.set(modelIndex, refusal);
+            rateEnds.push(refusal.resetAt);
+          }
+          let stayForMs: number | null = null;
+          if (onPinnedAccount && refusal && Number.isFinite(refusal.nextAt)) {
+            const now = Date.now();
+            if (
+              refusal.nextAt - now <= PINNED_STAY_MAX_MS &&
+              refusal.nextAt + 50 <= waitDeadlineMs &&
+              globalAttempts < MAX_GLOBAL_ATTEMPTS
+            ) {
+              stayForMs = Math.max(100, refusal.nextAt - now + 50);
+            }
+          }
+          // An answer about the request itself (refused by the gateway before sending, or an
+          // upstream 400, 413 or 422 that is not about the model or its context, or a Claude 403
+          // that is not about the account) goes to the client at once: no other account would
+          // answer it differently, and the conversation keeps its account and its pin.
+          const aboutTheRequest =
+            result.headers?.get?.("x-trouteai-request-fault") === "1" ||
+            ([400, 413, 422].includes(result.status) &&
+              !isContextOverflow400(errorText) &&
+              !isParamValidation400(errorText) &&
+              !isModelScoped400(errorText)) ||
+            (result.status === 403 &&
+              !providerExhausted &&
+              isClaudeRequestScopedError(provider, 403, errorText));
+          if (aboutTheRequest) {
+            recordComboRequest(combo.name, modelStr, {
+              success: false,
+              latencyMs: Date.now() - startTime,
+              fallbackCount,
+              strategy: "round-robin",
+              target: toRecordedTarget(target),
+            });
+            recordedAttempts++;
+            log.warn(
+              "COMBO-RR",
+              `${modelStr} answered ${result.status} about the request itself; not tried on other accounts`
+            );
+            return result;
+          }
           // Mirrors handleComboChat's exhaustion-point release above.
-          if (!highLoad) {
+          if (!highLoad && stayForMs === null) {
             releaseStickyPinOnFailure(
               _rrSessionSticky.messageHash,
               targetWithConnection.connectionId
@@ -3112,6 +3493,8 @@ async function handleRoundRobinCombo({
             TRANSIENT_FOR_SEMAPHORE.includes(result.status) &&
             cooldownMs > 0
           ) {
+            // A rate limit pauses the account's slots until its own reset, not the longer generic
+            // cooldown: the slots are free again the moment the account takes requests again.
             const slotPauseMs = Math.min(cooldownMs, SLOT_PAUSE_MAX_MS);
             semaphore.markRateLimited(semaphoreKey, slotPauseMs);
             log.warn(
@@ -3127,6 +3510,49 @@ async function handleRoundRobinCombo({
             );
           }
 
+          if (stayForMs !== null) {
+            const waitedFrom = Date.now();
+            log.info(
+              "COMBO-RR",
+              `Waiting ${seconds(stayForMs)}s for account ${pinnedAccount} of the conversation: rate limited (429)`
+            );
+            // The slot is given back for the sleep and taken again after it.
+            release();
+            release = () => {};
+            if (!(await waitUnlessLeft(stayForMs, signal))) {
+              log.info("COMBO-RR", "Client disconnected while waiting for its account");
+              recordComboRequest(combo.name, modelStr, {
+                success: false,
+                latencyMs: Date.now() - startTime,
+                fallbackCount,
+                strategy: "round-robin",
+                target: toRecordedTarget(target),
+              });
+              recordedAttempts++;
+              return errorResponse(499, "Client disconnected");
+            }
+            const slotAgain = await takeSlotAgain();
+            if (slotAgain === "aborted") {
+              log.info("COMBO-RR", "Client disconnected while waiting for its account");
+              return errorResponse(499, "Client disconnected");
+            }
+            if (slotAgain) {
+              release = slotAgain;
+              log.info(
+                "COMBO-RR",
+                `Waited ${seconds(Date.now() - waitedFrom)}s for account ${pinnedAccount}; asking it again`
+              );
+              // The wait is its own: it does not use up one of the combo's retries.
+              retry--;
+              waitedForReset = true;
+              continue;
+            }
+            log.info(
+              "COMBO-RR",
+              `Waited ${seconds(Date.now() - waitedFrom)}s for account ${pinnedAccount}; no slot of it came free inside the budget`
+            );
+          }
+
           // Transient error → retry same model.
           // A token-limit 429 is terminal for the client — never retry it.
           const isTransient =
@@ -3136,6 +3562,7 @@ async function handleRoundRobinCombo({
           if (
             retry < maxRetries &&
             isTransient &&
+            !refusal &&
             !providerExhausted &&
             !retryAfterOutlastsRetry(result, retryDelayMs)
           ) {
@@ -3154,6 +3581,12 @@ async function handleRoundRobinCombo({
           lastError = errorText || String(result.status);
           lastStatus = result.status;
           stepStatuses.push(result.status);
+          if (refusal) {
+            // Asked for the last time by this request: no further wait for it, but no other ending.
+            if (Number.isFinite(refusal.nextAt)) usableAgainAt.push(refusal.nextAt);
+          } else {
+            roundEndedOtherwise = true;
+          }
           if (offset > 0) fallbackCount++;
           // A pinned turn never leaves its account for "high load": it had its retry there.
           if (highLoad) {
@@ -3265,11 +3698,30 @@ async function handleRoundRobinCombo({
   // No step answered, and one refused with no output: that refusal is the answer.
   if (refusedAnswer) return refusedAnswer;
 
+  // No account answered and at least one was refused or skipped for a rate (a 429 of its own,
+  // a short lock, a paused slot or the learned pace; the request may never have sent anything):
+  // a 429 with the first reset still ahead (at least a second), never a 503, whatever round,
+  // wait or cap ended the waiting. The 503 below is left for accounts that are switched off,
+  // used up for long, without credentials or not allowed for the key.
+  if (rateEnds.length > 0 && (lastStatus === null || lastStatus === 429)) {
+    const now = Date.now();
+    const resets = rateEnds.filter((t) => t > now);
+    const retryAt = new Date(
+      Math.max(now + RR_RATE_WAIT_FLOOR_MS, resets.length ? Math.min(...resets) : 0)
+    ).toISOString();
+    const retryHuman = formatRetryAfter(retryAt);
+    const told = withoutResetNote(
+      lastError || `Every account of combo '${combo.name}' is rate limited by the provider`
+    );
+    log.warn("COMBO-RR", `All accounts rate limited | ${told} (${retryHuman})`);
+    return unavailableResponse(429, told, retryAt, retryHuman, { usageLimit: false });
+  }
+
   if (!lastStatus) {
     return new Response(
       JSON.stringify({
         error: {
-          message: "Service temporarily unavailable: all upstream accounts are inactive",
+          message: noFreeAccountMessage(rrSkipTally),
           type: "service_unavailable",
           code: "ALL_ACCOUNTS_INACTIVE",
         },
@@ -3283,8 +3735,10 @@ async function handleRoundRobinCombo({
 
   if (earliestRetryAfter && isRetryAfterEligibleStatus(status)) {
     const retryHuman = formatRetryAfter(toRetryAfterDisplayValue(earliestRetryAfter));
-    log.warn("COMBO-RR", `All models failed | ${msg} (${retryHuman})`);
-    return unavailableResponse(status, msg, earliestRetryAfter, retryHuman, {
+    // The step's own text may end with its "(reset after ...)" already: one, the true one.
+    const told = withoutResetNote(msg);
+    log.warn("COMBO-RR", `All models failed | ${told} (${retryHuman})`);
+    return unavailableResponse(status, told, earliestRetryAfter, retryHuman, {
       usageLimit: limitsAreUsageLimits,
     });
   }

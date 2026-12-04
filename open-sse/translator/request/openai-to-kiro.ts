@@ -16,6 +16,7 @@ import {
   assembleKiroPayload,
   kiroEffortLevel,
   kiroJsonInstruction,
+  type KiroToolChoice,
 } from "./openai-to-kiro/kiroPayload.ts";
 
 export {
@@ -298,6 +299,15 @@ function historyToolNames(messages): string[] {
   return names;
 }
 
+/** OpenAI's `tool_choice` ("auto", "none", "required", a named function) for Kiro's instruction. */
+function openAIToolChoice(choice): KiroToolChoice | undefined {
+  if (choice === "none") return { kind: "none" };
+  if (choice === "required") return { kind: "any" };
+  const name = choice?.function?.name;
+  if (choice?.type === "function" && typeof name === "string" && name) return { kind: "tool", name };
+  return undefined;
+}
+
 /**
  * Build Kiro payload from OpenAI format
  */
@@ -320,6 +330,8 @@ export function buildKiroPayload(model, body, stream, credentials) {
       temperature: body.temperature,
       topP: body.top_p,
       jsonInstruction: kiroJsonOutputInstruction(body.response_format),
+      toolChoice: openAIToolChoice(body.tool_choice),
+      oneToolCall: body.parallel_tool_calls === false,
       effort: resolveKiroEffort(body),
       thinkingOff: isKiroThinkingSwitchedOff(body),
       clientStop,

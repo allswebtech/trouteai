@@ -938,5 +938,58 @@ async function sendSubscription(
   );
 }
 
+// ---- words: a request from Claude Code reaches the subscription as written ------------------------
+{
+  const words = () => ({
+    model: "claude-opus-5-5",
+    max_tokens: 1024,
+    system: [{ type: "text", text: "Rules about the cursor, the declined patch and copilot." }],
+    tools: [
+      {
+        name: "Bash",
+        description: "Runs a command; mention cursor and aider here.",
+        input_schema: { type: "object", properties: { command: { type: "string" } } },
+      },
+    ],
+    messages: [
+      { role: "user", content: [{ type: "text", text: "The patch was declined. Fix the cursor bug." }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Plan.", signature: "c2lnLXdvcmRzLTE=" },
+          { type: "text", text: "Looking at the cursor code." },
+          { type: "tool_use", id: "toolu_w1", name: "Bash", input: { command: "ls" } },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_w1", content: "cursor.ts" }] },
+      { role: "user", content: "and ask copilot" },
+    ],
+  });
+  const ZWJ = "\u200d";
+  const cc = await sendSubscription(words());
+  const sent = JSON.stringify({ tools: cc.body.tools, messages: cc.body.messages });
+  const sys = JSON.stringify(cc.body.system);
+  const want = words();
+  check(
+    "words: Claude Code's messages and tool descriptions reach the subscription as written",
+    !sent.includes(ZWJ) &&
+      JSON.stringify(cc.body.messages) === JSON.stringify(want.messages) &&
+      cc.body.tools[0].description === want.tools[0].description,
+    sent.slice(0, 300)
+  );
+  check(
+    "words: Claude Code's system text keeps its words",
+    !sys.includes(ZWJ) && sys.includes("Rules about the cursor, the declined patch and copilot."),
+    sys.slice(0, 300)
+  );
+  const other = await sendSubscription(words(), { "x-app": "", "user-agent": "some-agent/1.0" });
+  const otherSent = JSON.stringify(other.body.messages);
+  check(
+    "words: another client's words are still changed as before",
+    otherSent.includes(`c${ZWJ}ursor bug`) && other.body.tools[0].description.includes(ZWJ),
+    otherSent.slice(0, 300)
+  );
+}
+
 write(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

@@ -36,7 +36,31 @@ import { getImageModelEntry } from "@trouteai/open-sse/config/imageRegistry.ts";
 import { applyNoThinkingAlias } from "@trouteai/open-sse/utils/noThinkingAlias.ts";
 import { resolveCcDiscoveryAliasStrip } from "@/lib/ccDiscoveryAliasResolve";
 import { handleComboChat, shouldSkipConnDisable } from "@trouteai/open-sse/services/combo.ts";
+import { conversationKeyFromHeaders } from "@trouteai/open-sse/services/combo/sessionStickiness.ts";
 import { isHighLoadAnswer } from "@trouteai/open-sse/services/combo/comboPredicates.ts";
+import { isGatewayOwnCaller, isInternalCall } from "@/lib/internalCall";
+import {
+  missingModelMessage,
+  missingModelSentence,
+} from "@trouteai/open-sse/services/missingModel.ts";
+
+/** The answer for a model an upstream said does not exist: 404 not_found_error, its words. */
+function missingModelResponse(model: string, upstreamMessage: string | null): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        type: "not_found_error",
+        code: "model_not_found",
+        message: missingModelSentence(model, upstreamMessage),
+      },
+    }),
+    { status: 404, headers: { "content-type": "application/json", "x-should-retry": "false" } }
+  );
+}
+import {
+  isClaudeRequestScopedError,
+  isClaudeUpstreamProvider,
+} from "@trouteai/open-sse/services/errorClassifier.ts";
 import { withTRouteAIRoutingHeaders } from "@/domain/trouteaiResponseMeta";
 import { runAsAnswerFallback } from "@trouteai/open-sse/services/answerFallbackContext.ts";
 import { mergeAbortSignals } from "@trouteai/open-sse/executors/base.ts";
@@ -479,7 +503,10 @@ async function handleChatRequest(
     return internalUsageCommandResponse;
   }
 
-  const isComboLiveTest = request.headers?.get?.("x-internal-test") === "combo-health-check";
+  // The live test switches the breaker, cooldowns, quota policy and off switches out: only a
+  // request the gateway makes to itself may ask for it. A client's header is ignored.
+  const isComboLiveTest =
+    request.headers?.get?.("x-internal-test") === "combo-health-check" && isInternalCall(request);
 
   if (!modelStr) {
     log.warn("CHAT", "Missing model");
@@ -509,7 +536,11 @@ async function handleChatRequest(
   const externalSessionId = extractExternalSessionId(request.headers);
   const sessionId = externalSessionId || generateStableSessionId(body);
   const sessionAffinityKey = extractSessionAffinityKey(body, request.headers) || sessionId;
-  const requestedConnectionId = request.headers.get("x-trouteai-connection")?.trim() || null;
+  // Picking the account: the gateway's own callers only (its tests, the dashboard, the command
+  // token); on a client's request the header is ignored.
+  const requestedConnectionId = isGatewayOwnCaller(request)
+    ? request.headers.get("x-trouteai-connection")?.trim() || null
+    : null;
   if (sessionId) {
     touchSession(sessionId);
   }
@@ -724,6 +755,8 @@ async function handleChatRequest(
     // an outage stays the 5xx it was.
     let comboEarliestRetryAfterMs: number | null = null;
     const comboSkipStatuses: number[] = [];
+    // A target skipped because its model is locked as "does not exist" upstream.
+    let comboMissingModel: { model: string; message: string | null } | null = null;
     let comboSkipsAreUsageLimits = true;
     // Steps answered 401 because every account of the step has a key the provider refused (known
     // before any request), and steps answered 401 by the upstream itself. Only the first kind
@@ -741,7 +774,13 @@ async function handleChatRequest(
       const ms =
         typeof value === "string" || value instanceof Date ? new Date(value).getTime() : NaN;
       if (!Number.isFinite(ms) || ms <= Date.now()) return;
-      if (comboEarliestRetryAfterMs === null || ms < comboEarliestRetryAfterMs) {
+      // A time already past (a reset an earlier round of the same request waited out) is
+      // replaced: the answer must name a reset that is still ahead.
+      if (
+        comboEarliestRetryAfterMs === null ||
+        comboEarliestRetryAfterMs <= Date.now() ||
+        ms < comboEarliestRetryAfterMs
+      ) {
         comboEarliestRetryAfterMs = ms;
       }
     };
@@ -823,7 +862,15 @@ async function handleChatRequest(
         }
       );
       if (!creds || creds.allRateLimited) {
-        if (creds?.allRateLimited) noteComboRetryAfter(creds);
+        if (creds?.allRateLimited && creds.cooldownReason === "model_not_found") {
+          // locked because the upstream said the model does not exist: not a limit
+          comboMissingModel = {
+            model: resolvedModel,
+            message: missingModelMessage(provider, resolvedModel),
+          };
+        } else if (creds?.allRateLimited) {
+          noteComboRetryAfter(creds);
+        }
         return false;
       }
 
@@ -955,6 +1002,7 @@ async function handleChatRequest(
         request?.headers?.get?.("x-trouteai-priority") ?? null,
         apiKeyInfo?.defaultPriority
       ),
+      conversationKey: conversationKeyFromHeaders(request?.headers),
     });
 
     let response = comboResponse;
@@ -1024,19 +1072,16 @@ async function handleChatRequest(
     // Every target was skipped without a request (used-up limits / cooldowns) and the global
     // fallback (if any) did not answer: 429 with the earliest reset, so clients like Claude
     // Code wait instead of failing.
-    if (
-      !response.ok &&
-      response.status === 503 &&
-      comboEarliestRetryAfterMs !== null &&
-      comboEarliestRetryAfterMs > Date.now()
-    ) {
+    // A reset seen during the request that has passed by the time the combo answers (it waited)
+    // still means the accounts were only cooling: the client may ask again in a second.
+    if (!response.ok && response.status === 503 && comboEarliestRetryAfterMs !== null) {
       const code = await response
         .clone()
         .json()
         .then((j: any) => j?.error?.code ?? null)
         .catch(() => null);
       if (code === "ALL_ACCOUNTS_INACTIVE") {
-        const retryAt = new Date(comboEarliestRetryAfterMs).toISOString();
+        const retryAt = new Date(Math.max(comboEarliestRetryAfterMs, Date.now() + 1000)).toISOString();
         const skipStatus = comboFinalStatus(comboSkipStatuses, HTTP_STATUS.RATE_LIMITED);
         response =
           skipStatus === HTTP_STATUS.RATE_LIMITED
@@ -1053,6 +1098,24 @@ async function handleChatRequest(
                 retryAt,
                 formatRetryAfter(retryAt)
               );
+      }
+    }
+
+    // Every target was skipped and at least one only because its model does not exist upstream
+    // (no limit among the skips): the same 404 the upstream gave, never a usage limit.
+    if (
+      !response.ok &&
+      response.status === 503 &&
+      comboMissingModel &&
+      comboEarliestRetryAfterMs === null
+    ) {
+      const code = await response
+        .clone()
+        .json()
+        .then((j: any) => j?.error?.code ?? null)
+        .catch(() => null);
+      if (code === "ALL_ACCOUNTS_INACTIVE") {
+        response = missingModelResponse(comboMissingModel.model, comboMissingModel.message);
       }
     }
 
@@ -1421,6 +1484,10 @@ async function handleSingleModelChatInner(
   let requestRetryLastError = null;
   let requestRetryLastStatus = null;
   let requestRetryLastCooldownMs = 0;
+  // A Claude provider's own error answer of this request (status, type, message, request-id,
+  // x-should-retry, rate-limit headers): when no account is left, the client gets it as it
+  // was instead of an answer the gateway writes from the status and the text.
+  let requestRetryLastUpstream: { status: number; response: Response } | null = null;
   // Per-request counter bounding the early-close (STREAM_EARLY_EOF)
   // re-attempt to exactly one for the whole request. Declared outside both retry
   // loops so it can never reset and loop.
@@ -1465,7 +1532,8 @@ async function handleSingleModelChatInner(
       preselectedCredentials = null;
 
       if (!credentials || "allRateLimited" in credentials || !credentials.connectionId) {
-        if (credentials?.allRateLimited) {
+        // waiting does not make a missing model appear: no cooldown wait for that lock
+        if (credentials?.allRateLimited && credentials.cooldownReason !== "model_not_found") {
           const retryDecision = getCooldownAwareRetryDecision({
             retryAfter: credentials.retryAfter,
             settings: retrySettings,
@@ -1523,6 +1591,25 @@ async function handleSingleModelChatInner(
             unservedMessage = null;
           }
         }
+        if (
+          requestRetryLastUpstream &&
+          Number(lastStatus) === requestRetryLastUpstream.status &&
+          !requestRetryLastUpstream.response.bodyUsed
+        ) {
+          const lastFailed =
+            excludedConnectionIds.size > 0
+              ? Array.from(excludedConnectionIds)[excludedConnectionIds.size - 1]
+              : null;
+          return withSelectedConnectionHeader(requestRetryLastUpstream.response, lastFailed);
+        }
+        // The model is locked because the upstream said it does not exist: the same 404, its
+        // words, never a usage limit (the cause is the model name).
+        if (credentials?.allRateLimited && credentials.cooldownReason === "model_not_found") {
+          return withSelectedConnectionHeader(
+            missingModelResponse(model, missingModelMessage(provider, model)),
+            null
+          );
+        }
         const noCredsRes = handleNoCredentials(
           credentials,
           excludedConnectionIds.size > 0 ? Array.from(excludedConnectionIds)[0] : null,
@@ -1530,7 +1617,8 @@ async function handleSingleModelChatInner(
           model,
           lastError,
           lastStatus,
-          unservedMessage
+          unservedMessage,
+          excludedConnectionIds.size
         );
         const lastFailedConnectionId =
           excludedConnectionIds.size > 0
@@ -1694,6 +1782,20 @@ async function handleSingleModelChatInner(
         if (telemetry) telemetry.startPhase("finalize");
         if (telemetry) telemetry.endPhase();
         return result.response;
+      }
+
+      // The gateway refused the request itself before anything went upstream (chatCore's
+      // translation step): the request is at fault, not this account. No mark, no cooldown, no
+      // model lockout, and no other account would answer it differently.
+      if (result.requestFault) {
+        // Marked, so a combo hands it to the client at once instead of trying other accounts.
+        const marked = new Headers(result.response.headers);
+        marked.set("X-TRouteAI-Request-Fault", "1");
+        return new Response(result.response.body, {
+          status: result.response.status,
+          statusText: result.response.statusText,
+          headers: marked,
+        });
       }
 
       // Missing Cloud Code project assignment is an account configuration error, not a
@@ -2004,6 +2106,30 @@ async function handleSingleModelChatInner(
         }
       }
 
+      // The upstream said the model does not exist (chatCore locked the model on this account):
+      // the account itself is not cooled, it still serves its other models. Another account may
+      // have the model; with none left the client gets this 404.
+      if (result.status === 404 && missingModelMessage(provider, model) !== null) {
+        excludedConnectionIds.add(credentials.connectionId);
+        lastError = result.error;
+        lastStatus = result.status;
+        requestRetryLastError = result.error;
+        requestRetryLastStatus = result.status;
+        // A Claude provider's own 404 goes as it came (its type, words and request-id); any other
+        // provider's becomes the Messages API's missing model.
+        requestRetryLastUpstream =
+          isClaudeUpstreamProvider(provider) && result.response instanceof Response
+            ? { status: 404, response: result.response }
+            : { status: 404, response: missingModelResponse(model, missingModelMessage(provider, model)) };
+        continue;
+      }
+
+      // A Claude provider's 413 or a 403 that is not about the account belongs to the request:
+      // the client gets it at once, nothing is sent again and the account keeps its state.
+      if (isClaudeRequestScopedError(provider, result.status, errorStr)) {
+        return withSelectedConnectionHeader(result.response, credentials.connectionId);
+      }
+
       // 8. Fallback to next account
       // Guard: if 401 and connection has extra keys, skip connection-level disable
       // (key-level failure already recorded in chatCore.ts)
@@ -2071,6 +2197,10 @@ async function handleSingleModelChatInner(
         lastStatus = result.status;
         requestRetryLastError = result.error;
         requestRetryLastStatus = result.status;
+        requestRetryLastUpstream =
+          isClaudeUpstreamProvider(provider) && result.response instanceof Response
+            ? { status: result.status, response: result.response }
+            : null;
         continue;
       }
 

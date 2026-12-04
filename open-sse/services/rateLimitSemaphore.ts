@@ -169,6 +169,12 @@ export function isPaused(modelStr: string): boolean {
   return !!gate && isRateLimited(gate);
 }
 
+/** When a gate's pause ends (ms since the epoch), or null when it is not paused. */
+export function pausedUntil(modelStr: string): number | null {
+  const gate = gates.get(modelStr);
+  return gate && isRateLimited(gate) ? gate.rateLimitedUntil : null;
+}
+
 /** How many slots of a gate are in use, without creating it. */
 export function runningCount(modelStr: string): number {
   return gates.get(modelStr)?.running ?? 0;

@@ -8,6 +8,7 @@ import {
   getSettings,
 } from "@/lib/localDb";
 import { getAccountDisplayName, getProviderDisplayName } from "@/lib/display/names";
+import { effectiveBlockedProviders } from "@/shared/utils/noAuthProviders";
 import { getCompatibleFallbackModels } from "@/lib/providers/managedAvailableModels";
 import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
 import { getSyncedCapabilities } from "@/lib/modelsDevSync";
@@ -589,10 +590,19 @@ export async function getComboBuilderOptions(): Promise<ComboBuilderOptionsPaylo
       getCombos(),
       getSettings().catch(() => ({}) as Record<string, unknown>),
     ]);
+  // A keyless provider the owner has not switched on is not offered: a combo does not switch it
+  // on by itself (the owner presses Enable on the providers page first).
+  const ownedForNoAuth = new Set(
+    (connections as Array<{ provider?: unknown; isActive?: unknown }>)
+      .filter((c) => c.isActive !== false && typeof c.provider === "string")
+      .map((c) => c.provider as string)
+  );
   const blockedProviders = new Set(
-    Array.isArray((settings as Record<string, unknown>).blockedProviders)
-      ? ((settings as Record<string, unknown>).blockedProviders as string[])
-      : []
+    effectiveBlockedProviders(
+      (settings as Record<string, unknown>).blockedProviders,
+      (settings as Record<string, unknown>).enabledNoAuthProviders,
+      ownedForNoAuth
+    )
   );
 
   const providerNodeMap = new Map<string, ProviderNodeLike>();

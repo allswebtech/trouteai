@@ -127,7 +127,9 @@ export function hasToolResults(msg, toolCallIds) {
 // Fix missing tool responses - insert empty tool_result if assistant has tool_use but next message has no tool_result.
 // Inserts in the same shape as the opening assistant message: OpenAI tool_calls → role:"tool";
 // Claude tool_use blocks → role:"user" with tool_result content blocks.
-export function fixMissingToolResponses(body) {
+// With `interrupted` (Kiro), a Claude-format call gets a failed result that says it was
+// interrupted (the person pressed Stop) instead of an empty success.
+export function fixMissingToolResponses(body, opts: { interrupted?: string } = {}) {
   if (!body.messages || !Array.isArray(body.messages)) return body;
 
   const newMessages = [];
@@ -156,11 +158,11 @@ export function fixMissingToolResponses(body) {
       } else {
         newMessages.push({
           role: "user",
-          content: toolCallIds.map((id) => ({
-            type: "tool_result",
-            tool_use_id: id,
-            content: "",
-          })),
+          content: toolCallIds.map((id) =>
+            opts.interrupted
+              ? { type: "tool_result", tool_use_id: id, content: opts.interrupted, is_error: true }
+              : { type: "tool_result", tool_use_id: id, content: "" }
+          ),
         });
       }
     }
@@ -168,6 +170,20 @@ export function fixMissingToolResponses(body) {
 
   body.messages = newMessages;
   return body;
+}
+
+/** An orphan Claude tool_result as user content: a line that says what it is, then its content. */
+function orphanResultAsText(block) {
+  const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+  const head =
+    `[The result of an earlier tool call${id ? ` (${id})` : ""}` +
+    `${block.is_error ? ", which failed" : ""}; the call itself is no longer in this conversation]`;
+  const content = block.content;
+  if (Array.isArray(content) && content.length > 0) {
+    return [{ type: "text", text: head }, ...content.filter((c) => c && typeof c === "object")];
+  }
+  const text = typeof content === "string" ? content : "";
+  return [{ type: "text", text: text ? `${head}\n${text}` : head }];
 }
 
 // Strip tool-result carriers whose id has no matching tool call anywhere in the
@@ -179,7 +195,11 @@ export function fixMissingToolResponses(body) {
 // role:"tool" messages and Claude-format tool_result content blocks. Drops a
 // user message entirely if stripping empties its content array. Returns the
 // same body reference when nothing needs to change (no-op fast path).
-export function stripOrphanedToolResults(body) {
+// With `keepText` (an upstream that can take the result as text, Kiro), a Claude-format orphan
+// tool_result is not dropped but replaced by a text block that says it is the result of an
+// earlier tool call, followed by its own content (text, images, documents): after a compaction
+// the call is gone, but what the tool returned is still what the conversation was built on.
+export function stripOrphanedToolResults(body, opts: { keepText?: boolean } = {}) {
   if (!body.messages || !Array.isArray(body.messages)) return body;
 
   const knownCallIds = new Set<string>();
@@ -203,10 +223,18 @@ export function stripOrphanedToolResults(body) {
     }
 
     if (Array.isArray(msg.content)) {
-      const cleanedContent = msg.content.filter((block) => {
-        if (block?.type !== "tool_result") return true;
-        return typeof block.tool_use_id === "string" && knownCallIds.has(block.tool_use_id);
-      });
+      const isOrphan = (block) =>
+        block?.type === "tool_result" &&
+        !(typeof block.tool_use_id === "string" && knownCallIds.has(block.tool_use_id));
+      const cleanedContent = opts.keepText
+        ? msg.content.flatMap((block) => (isOrphan(block) ? orphanResultAsText(block) : [block]))
+        : msg.content.filter((block) => !isOrphan(block));
+      if (opts.keepText && msg.content.some(isOrphan)) {
+        changed = true;
+        msg.content = cleanedContent;
+        filteredMessages.push(msg);
+        continue;
+      }
 
       if (cleanedContent.length !== msg.content.length) {
         changed = true;

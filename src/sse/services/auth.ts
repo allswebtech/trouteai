@@ -74,7 +74,10 @@ import {
   resolveSessionAffinityTtlMs,
   selectSessionAffinityConnection,
 } from "./sessionAffinityPin";
-import { isNoAuthProviderBlockedBySettings } from "./noAuthProviderSettings";
+import {
+  isNoAuthProviderBlockedBySettings,
+  isNoAuthProviderSwitchedOn,
+} from "./noAuthProviderSettings";
 import { resolveAccountProxiesFromRegistry } from "./noAuthProxyResolution";
 import { getNoAuthHydrationProviderIds } from "./noAuthProviderSiblings";
 import { getResource404Bypass } from "./requestResourceHealth";
@@ -816,6 +819,9 @@ async function maybeSyntheticNoAuthFallback(
 ) {
   if (!providerCanUseSyntheticNoAuthFallback(providerId)) return null;
   if (excludedConnectionIds.has(SYNTHETIC_NOAUTH_CONNECTION_ID)) return null;
+  // A keyless call goes only to a provider the owner switched on (enabled in the dashboard or
+  // an account of theirs): never to a service they never chose.
+  if (!(await isNoAuthProviderSwitchedOn(providerId))) return null;
   // Hydrate per-account proxy/rotation config off the connection row so
   // no-auth executors (opencode, mimocode) actually honor configured proxies.
   const providerSpecificData = await loadNoAuthProviderSpecificData(providerId);

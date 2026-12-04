@@ -19,7 +19,6 @@ import {
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_HEADER,
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_VALUE,
 } from "../services/kiroExternalIdp.ts";
-import { splitInlineThinking, type KiroThinkingState } from "./kiroThinking.ts";
 import { ByteQueue, parseEventFrame } from "./kiro/eventstream.ts";
 import {
   KIRO_CAPACITY_REASON,
@@ -32,6 +31,8 @@ import {
   readKiroClientLimits,
   readKiroStopMetadata,
   type KiroClientLimits,
+  type KiroNextAttempt,
+  type KiroRefusalHook,
   type KiroStreamError,
 } from "./kiro/answer.ts";
 import { createOpenAIAnswerWriter } from "./kiro/openaiAnswer.ts";
@@ -252,22 +253,43 @@ function kiroCurrentUserMessage(body: Record<string, unknown> | undefined): Json
   return (current?.userInputMessage as JsonRecord | undefined) || {};
 }
 
+/**
+ * The user message that carries TRouteAI's thinking line (`<thinking_mode>enabled</thinking_mode>`,
+ * at the start of its content): the current message. The one place that knows where the line is;
+ * kiroThinkingDirectiveSent, kiroBodyWithoutThinkingDirective and kiroHelperPromptKey follow it.
+ */
+function kiroThinkingLineMessage(body: Record<string, unknown> | undefined): JsonRecord {
+  return kiroCurrentUserMessage(body);
+}
+
 function kiroThinkingDirectiveSent(body: Record<string, unknown> | undefined): boolean {
-  const content = kiroCurrentUserMessage(body).content;
+  const content = kiroThinkingLineMessage(body).content;
   return typeof content === "string" && content.includes("<thinking_mode>enabled</thinking_mode>");
 }
 
+// The line at the start of a message's content: followed by a blank line and the message's own
+// text, or alone (a turn of tool results only carries the line and nothing else).
 const KIRO_THINKING_DIRECTIVE_LINE =
-  /^<thinking_mode>enabled<\/thinking_mode>(?:<max_thinking_length>\d+<\/max_thinking_length>)?\n\n/;
+  /^<thinking_mode>enabled<\/thinking_mode>(?:<max_thinking_length>\d+<\/max_thinking_length>)?(?:\n\n|$)/;
 
-/** A copy of the request whose current message no longer starts with the thinking directive. */
+/** `text` without the request builder's time line at its start. */
+function withoutKiroTimeLine(text: string): string {
+  return text.replace(/^\[Context: Current time is [^\]\n]*\](?:\n\n|$)/, "");
+}
+
+/** `text` without TRouteAI's thinking line at its start (the same text when it has none). */
+function withoutKiroThinkingLine(text: string): string {
+  return text.replace(KIRO_THINKING_DIRECTIVE_LINE, "");
+}
+
+/** A copy of the request whose message with the thinking line no longer starts with it. */
 function kiroBodyWithoutThinkingDirective(
   body: Record<string, unknown> | undefined
 ): Record<string, unknown> {
   const copy = JSON.parse(JSON.stringify(body || {})) as Record<string, unknown>;
-  const user = kiroCurrentUserMessage(copy);
+  const user = kiroThinkingLineMessage(copy);
   if (typeof user.content === "string") {
-    user.content = user.content.replace(KIRO_THINKING_DIRECTIVE_LINE, "");
+    user.content = withoutKiroThinkingLine(user.content);
   }
   return copy;
 }
@@ -312,12 +334,15 @@ export function kiroHelperPromptKey(body: Record<string, unknown> | undefined): 
   const context = user.userInputMessageContext as JsonRecord | undefined;
   if (Array.isArray(context?.tools) && context.tools.length > 0) return "";
   if (Array.isArray(context?.toolResults) && context.toolResults.length > 0) return "";
-  // The request builder puts per-request lines first (the current time, a thinking directive).
+  // The request builder puts per-request lines first (the current time, a thinking directive);
+  // the key leaves the thinking line out wherever kiroThinkingLineMessage puts it.
   const content =
-    systemTurn ??
-    (typeof user.content === "string" ? user.content : "")
-      .replace(/^(?:\[Context: Current time is [^\]\n]*\]|<thinking_mode>[^\n]*)\n\n/, "")
-      .replace(/^(?:\[Context: Current time is [^\]\n]*\]|<thinking_mode>[^\n]*)\n\n/, "");
+    (systemTurn !== null ? withoutKiroThinkingLine(systemTurn) : null) ??
+    withoutKiroTimeLine(
+      withoutKiroThinkingLine(
+        withoutKiroTimeLine(typeof user.content === "string" ? user.content : "")
+      )
+    );
   const modelId = typeof user.modelId === "string" ? user.modelId : "";
   if (content.length < 4096 || !modelId) return "";
   return createHash("sha256")
@@ -348,21 +373,15 @@ function forgetKiroHelperRefusal(key: string): void {
 }
 
 const KIRO_PEEK_LIMIT_BYTES = 256 * 1024;
-// Thinking is held back until it is clear an answer follows (a refusal can come after it). A
-// thinking block of 60 000 characters in Kiro's small frames fits; a longer one streams on.
-const KIRO_THINKING_HOLD_LIMIT_BYTES = 1024 * 1024;
 
 /**
- * Read the start of a Kiro answer until it is clear whether the model refused before writing
- * anything. Returns the verdict and a Response that replays the bytes already read, so nothing
- * is lost. Thinking (reasoning frames, and with `inlineThinking` a leading `<thinking>` text) is
- * not an answer yet: it is held until text, a tool call or the stop follows, because Kiro can
- * refuse after the thinking. `afterThinking` says a refusal came after held thinking.
+ * Read the start of a Kiro answer until its first content frame (thinking counts), its stop
+ * reason or an exception, so a refusal or a failure before any output is known before the
+ * client is answered. Returns the verdict and a Response that replays the bytes already read, so
+ * nothing is lost. Thinking is not held: a refusal or a failure after it is handled inside the
+ * answer stream (kiroAnswerStream's onRefusal), so the client gets the thinking as it comes.
  */
-export async function peekKiroRefusal(
-  response: Response,
-  opts: { inlineThinking?: boolean } = {}
-): Promise<{
+export async function peekKiroRefusal(response: Response): Promise<{
   refused: boolean;
   category: string;
   explanation: string;
@@ -370,7 +389,6 @@ export async function peekKiroRefusal(
   // the request failed before the client saw anything, so it can go to another account.
   exception: KiroStreamError | null;
   empty: boolean;
-  afterThinking: boolean;
   response: Response;
 }> {
   if (!response.body) {
@@ -380,7 +398,6 @@ export async function peekKiroRefusal(
       explanation: "",
       exception: null,
       empty: false,
-      afterThinking: false,
       response,
     };
   }
@@ -394,15 +411,8 @@ export async function peekKiroRefusal(
   let exception: KiroStreamError | null = null;
   let decided = false;
   let ended = false;
-  let heldThinking = false;
-  const inline: KiroThinkingState | null = opts.inlineThinking
-    ? { thinkingMode: false, pendingTag: "" }
-    : null;
   try {
-    while (
-      !decided &&
-      total < (heldThinking ? KIRO_THINKING_HOLD_LIMIT_BYTES : KIRO_PEEK_LIMIT_BYTES)
-    ) {
+    while (!decided && total < KIRO_PEEK_LIMIT_BYTES) {
       const { done, value } = await reader.read();
       if (done) {
         ended = true;
@@ -418,16 +428,19 @@ export async function peekKiroRefusal(
         const frame = queue.read(len);
         if (!frame) break;
         const event = parseEventFrame(frame);
-        if (!event) continue;
+        if (!event) {
+          // A damaged frame (wrong checksum) before any content: the answer cannot be trusted, so
+          // it fails before content (another account or step), never with the frame left out.
+          exception = {
+            ...KIRO_INCOMPLETE_ANSWER,
+            message: "Kiro sent a damaged frame. Please retry.",
+          };
+          decided = true;
+          break;
+        }
         const type = event.headers[":event-type"] || "";
         const messageType = event.headers[":message-type"] || "";
         if (messageType === "exception" || messageType === "error") {
-          // After held thinking the stream goes on as it always did: the stream step logs the
-          // exception and sends it to the client as an error.
-          if (heldThinking) {
-            decided = true;
-            break;
-          }
           const p = event.payload as JsonRecord | undefined;
           const text =
             typeof p?.message === "string" ? p.message : event.headers[":error-message"] || "";
@@ -438,25 +451,6 @@ export async function peekKiroRefusal(
           );
           decided = true;
           break;
-        }
-        if (type === "reasoningContentEvent") {
-          heldThinking = true;
-          continue;
-        }
-        if (type === "assistantResponseEvent" && inline) {
-          const content = typeof event.payload?.content === "string" ? event.payload.content : "";
-          let answerText = false;
-          splitInlineThinking(
-            inline,
-            content,
-            (text) => {
-              if (text.trim() !== "") answerText = true;
-            },
-            (reasoning) => {
-              if (reasoning) heldThinking = true;
-            }
-          );
-          if (!answerText) continue;
         }
         if (KIRO_CONTENT_EVENTS.has(type)) {
           decided = true;
@@ -478,9 +472,7 @@ export async function peekKiroRefusal(
     await reader.cancel().catch(() => {});
     throw error;
   }
-  // A stream that ends after held thinking with no stop is a cut-off answer, which the stream
-  // step reports as one (not an empty answer).
-  const empty = ended && !decided && !heldThinking;
+  const empty = ended && !decided;
 
   // The caller cancels this replay when it asks another model or reports the failure.
   let index = 0;
@@ -512,7 +504,6 @@ export async function peekKiroRefusal(
     explanation,
     exception,
     empty,
-    afterThinking: refused && heldThinking,
     response: new Response(replay, {
       status: response.status,
       statusText: response.statusText,
@@ -769,81 +760,87 @@ export class KiroExecutor extends BaseExecutor {
       return { response, url, headers, transformedBody };
     }
 
-    // A refusal before any output ("The selected model cannot continue this conversation.
-    // Please select a different model"): ask the fallback model once, as Kiro suggests. Without
-    // a fallback (or when it cannot be asked) the refusal goes to the client as a refusal stop.
+    return this.answerAsItComes({
+      response,
+      url,
+      headers,
+      transformedBody: transformedBody as Record<string, unknown>,
+      limits: readKiroClientLimits(body),
+      model,
+      signal,
+      log,
+      answerFormat,
+      clientResponseFormat,
+      failure,
+      helperKey,
+    });
+  }
+
+  /**
+   * Kiro's answer as it comes: execute() returns at Kiro's first frame, thinking goes to the
+   * client as Kiro sends it, and a refusal after it is handled inside the stream
+   * (kiroAnswerStream's onRefusal). Before this, thinking was held until an answer part
+   * followed, so a long thinking phase reached the client as pings only and the gateway's start
+   * and combo limits cut a request that was alive.
+   *
+   * - A failure before any content (an exception first, an empty stream) is an HTTP error, so
+   *   another account or step is tried.
+   * - A refusal before any output asks the fallback model once (its answer is checked the same
+   *   way); without one, or when it cannot be asked, the refusal is the answer.
+   * - REASONING_EXTRACTION after thinking, with TRouteAI's thinking line in the request (it asks
+   *   the model to write its reasoning out): asked once more of the same model without the line;
+   *   if that is refused too or cannot be made, the fallback model once. The new answer follows
+   *   in the same client message, after the refused attempt's thinking block, which is closed
+   *   without a signature. Any other refusal after thinking reaches the client as it is.
+   * - A failure while the attempt has shown only thinking (an exception, a cut, a broken
+   *   connection) is asked once more as it was sent, then of the fallback model, in the same
+   *   message; the client gets the error only when those fail too.
+   */
+  private async answerAsItComes(ctx: {
+    response: Response;
+    url: string;
+    headers: Record<string, string>;
+    transformedBody: Record<string, unknown>;
+    limits: KiroClientLimits | null;
+    model: string;
+    signal?: AbortSignal | null;
+    log?: ExecutorLog | null;
+    answerFormat: string;
+    clientResponseFormat?: unknown;
+    failure: (failed: Response) => Promise<Response>;
+    helperKey: string;
+  }) {
+    const { url, headers, transformedBody, model, log, answerFormat, failure, helperKey } = ctx;
     const sentModelId = kiroCurrentModelId(transformedBody);
     const fallbackModelId = kiroRefusalFallbackModel(sentModelId);
-    // The model named in the answer: the fallback model when it answered (as the Messages API
-    // reports the model that produced the message), else the requested one.
+    const result = (response: Response, sent: Record<string, unknown> = transformedBody) => ({
+      response,
+      url,
+      headers,
+      transformedBody: sent,
+    });
+    const refusalAnswer = (category: string, explanation: string) =>
+      result(kiroRefusalSseResponse(model, category, explanation, answerFormat));
+    const ask = (payload: string, signal: AbortSignal | null | undefined) =>
+      fetch(url, { method: "POST", headers, body: payload, signal });
+
     let answeringModel = model;
     let sentBody = transformedBody;
-    let peeked = await peekKiroRefusal(response, {
-      inlineThinking: kiroThinkingDirectiveSent(transformedBody),
-    });
-    response = peeked.response;
-    const failedBeforeContent = kiroFailureBeforeContent(peeked, sentModelId, log);
-    if (failedBeforeContent) {
-      await response.body?.cancel().catch(() => {});
-      return { response: await failure(failedBeforeContent), url, headers, transformedBody };
+    // Which ask comes next after a refusal: the same model without the thinking line, then the
+    // fallback model; after the fallback, none.
+    let stage: "first" | "again" | "fallback" = "first";
+    let peeked = await peekKiroRefusal(ctx.response);
+    let failed = kiroFailureBeforeContent(peeked, sentModelId, log);
+    if (failed) {
+      await peeked.response.body?.cancel().catch(() => {});
+      return result(await failure(failed));
     }
-    // A refusal that came after the model's thinking. Only one kind is the gateway's own doing:
-    // REASONING_EXTRACTION of a request that carried TRouteAI's thinking directive (which asks
-    // the model to write its reasoning out). That one is asked once more of the same model
-    // without the directive; the refused attempt's thinking was held back and is dropped, so
-    // its signature never reaches the client. If that ask is refused too, the fallback model
-    // below is asked. Any other refusal after thinking goes to the client unchanged.
-    const refusedAfterThinking = peeked.refused && peeked.afterThinking;
-    let askedWithoutDirective = false;
-    if (
-      refusedAfterThinking &&
-      peeked.category === "REASONING_EXTRACTION" &&
-      kiroThinkingDirectiveSent(transformedBody)
-    ) {
-      await response.body?.cancel().catch(() => {});
-      log?.warn?.(
-        "KIRO",
-        `${sentModelId} refused this request after its thinking (REASONING_EXTRACTION); asking once more without the thinking directive`
-      );
-      const plainBody = kiroBodyWithoutThinkingDirective(transformedBody);
-      const again = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(plainBody),
-        signal,
-      });
-      sentBody = plainBody;
-      askedWithoutDirective = true;
-      if (!again.ok) {
-        // The ask could not be made (a limit, for example): go on to the fallback model as after
-        // a refused ask; without one the answer stays the refusal.
-        await again.body?.cancel().catch(() => {});
-        log?.warn?.("KIRO", `${sentModelId} could not be asked once more (${again.status})`);
-        if (!fallbackModelId) {
-          return {
-            response: kiroRefusalSseResponse(
-              model,
-              peeked.category,
-              peeked.explanation,
-              answerFormat
-            ),
-            url,
-            headers,
-            transformedBody,
-          };
-        }
-      } else {
-        peeked = await peekKiroRefusal(again);
-        response = peeked.response;
-        const failedAgain = kiroFailureBeforeContent(peeked, sentModelId, log);
-        if (failedAgain) {
-          await response.body?.cancel().catch(() => {});
-          return { response: await failure(failedAgain), url, headers, transformedBody: sentBody };
-        }
-      }
-    }
-    if (fallbackModelId && peeked.refused && (!refusedAfterThinking || askedWithoutDirective)) {
-      await response.body?.cancel().catch(() => {});
+    if (peeked.refused && !fallbackModelId) {
+      // Refused before any output and no model to ask instead: the refusal is the answer.
+      stage = "fallback";
+    } else if (peeked.refused) {
+      // Refused before any output: the fallback model once, as Kiro's message suggests.
+      await peeked.response.body?.cancel().catch(() => {});
       log?.warn?.(
         "KIRO",
         `${sentModelId} refused this request (${peeked.category || "content filtered"}); asking ${fallbackModelId} instead`
@@ -851,51 +848,123 @@ export class KiroExecutor extends BaseExecutor {
       if (helperKey && peeked.category === "REASONING_EXTRACTION") {
         rememberKiroHelperRefusal(helperKey);
       }
-      const retry = await fetch(url, {
-        method: "POST",
-        headers,
-        body: kiroBodyWithModel(sentBody, sentModelId, fallbackModelId),
-        signal,
-      });
-      if (retry.ok) {
-        response = retry;
-        answeringModel = fallbackModelId;
-      } else {
+      const retry = await ask(
+        kiroBodyWithModel(sentBody, sentModelId, fallbackModelId),
+        ctx.signal
+      );
+      if (!retry.ok) {
         // The fallback could not be asked (limit, model not on this plan, ...): the answer
         // stays what Kiro gave, a refusal. It must not become an error or a second charge.
         await retry.body?.cancel().catch(() => {});
-        return {
-          response: kiroRefusalSseResponse(
-            model,
-            peeked.category,
-            peeked.explanation,
-            answerFormat
-          ),
-          url,
-          headers,
-          transformedBody,
-        };
+        return refusalAnswer(peeked.category, peeked.explanation);
+      }
+      stage = "fallback";
+      answeringModel = fallbackModelId;
+      // The fallback's answer is looked at like the first: a failure before content is an
+      // HTTP error (another account or step), not an error inside a started answer.
+      peeked = await peekKiroRefusal(retry);
+      failed = kiroFailureBeforeContent(peeked, fallbackModelId, log);
+      if (failed) {
+        await peeked.response.body?.cancel().catch(() => {});
+        return result(await failure(failed));
       }
     }
 
-    // For Kiro, we need to transform the binary EventStream to SSE.
-    //
-    // When the user enabled thinking, Claude on Kiro streams its reasoning
-    // **inline** as `<thinking>…</thinking>` blocks inside
-    // `assistantResponseEvent.content` rather than as separate
-    // `reasoningContentEvent` frames. We pass a hint so the transform stream
-    // can split that inline reasoning out.
-    const thinkingExpected = kiroThinkingDirectiveSent(sentBody as Record<string, unknown>);
-    const transformedResponse = this.transformEventStreamToSSE(response, answeringModel, {
-      thinkingExpected,
-      limits: readKiroClientLimits(body),
-      answerFormat,
-    });
-    if (answeringModel !== model) {
-      transformedResponse.headers.set("x-trouteai-answering-model", answeringModel);
-    }
+    const askFallback = async (
+      category: string,
+      signal: AbortSignal,
+      why = `refused this request (${category || "content filtered"})`
+    ): Promise<KiroNextAttempt | null> => {
+      stage = "fallback";
+      if (!fallbackModelId) return null;
+      log?.warn?.("KIRO", `${sentModelId} ${why}; asking ${fallbackModelId} instead`);
+      if (helperKey && category === "REASONING_EXTRACTION") rememberKiroHelperRefusal(helperKey);
+      const retry = await askOrNull(
+        kiroBodyWithModel(sentBody, sentModelId, fallbackModelId),
+        signal
+      );
+      if (!retry) return null;
+      return {
+        response: retry,
+        thinkingExpected: kiroThinkingDirectiveSent(sentBody),
+        model: fallbackModelId,
+      };
+    };
+    // An ask inside the stream: null when it could not be made (a limit, a network fault); a
+    // stop of the client aborts it and ends the stream.
+    const askOrNull = async (payload: string, signal: AbortSignal): Promise<Response | null> => {
+      let response: Response;
+      try {
+        response = await ask(payload, signal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        log?.warn?.("KIRO", `${sentModelId} could not be asked once more (${String(error)})`);
+        return null;
+      }
+      if (response.ok) return response;
+      await response.body?.cancel().catch(() => {});
+      log?.warn?.("KIRO", `${sentModelId} could not be asked once more (${response.status})`);
+      return null;
+    };
+    // A failure after thinking began (an exception such as "unexpectedly high load", a cut) is
+    // asked once more as it was sent, then of the fallback model, in the same message: in 1.1.4
+    // held thinking made it a failure before content, which the person never saw.
+    let failureAskedAgain = false;
+    const onRefusal: KiroRefusalHook = async ({
+      kind,
+      category,
+      shownThinking,
+      signal,
+      abandon,
+    }) => {
+      if (stage === "fallback") return null;
+      if (kind === "failure") {
+        abandon();
+        if (!failureAskedAgain) {
+          failureAskedAgain = true;
+          log?.warn?.(
+            "KIRO",
+            `${sentModelId} answer failed after its thinking began (${category}); asking once more`
+          );
+          const again = await askOrNull(JSON.stringify(sentBody), signal);
+          if (again) {
+            return { response: again, thinkingExpected: kiroThinkingDirectiveSent(sentBody) };
+          }
+        }
+        return askFallback(category, signal, `failed again (${category})`);
+      }
+      if (stage === "again" || !shownThinking) {
+        if (fallbackModelId) abandon();
+        return askFallback(category, signal);
+      }
+      // After thinking only REASONING_EXTRACTION of a request with TRouteAI's thinking line is
+      // the gateway's own doing; any other refusal after thinking goes to the client.
+      if (category !== "REASONING_EXTRACTION" || !kiroThinkingDirectiveSent(sentBody)) return null;
+      stage = "again";
+      abandon();
+      log?.warn?.(
+        "KIRO",
+        `${sentModelId} refused this request after its thinking (REASONING_EXTRACTION); asking once more without the thinking directive`
+      );
+      sentBody = kiroBodyWithoutThinkingDirective(sentBody);
+      const again = await askOrNull(JSON.stringify(sentBody), signal);
+      if (again) return { response: again, thinkingExpected: false };
+      return askFallback(category, signal);
+    };
 
-    return { response: transformedResponse, url, headers, transformedBody: sentBody };
+    const response = this.transformEventStreamToSSE(peeked.response, answeringModel, {
+      thinkingExpected: kiroThinkingDirectiveSent(sentBody),
+      limits: ctx.limits,
+      answerFormat,
+      clientFormat: typeof ctx.clientResponseFormat === "string" ? ctx.clientResponseFormat : "",
+      // Only when Kiro reports no context share: the final usage then keeps this estimate.
+      inputEstimate: () => estimateRequestInputTokens(transformedBody, model, "kiro"),
+      onRefusal,
+      signal: ctx.signal,
+    });
+    if (answeringModel !== model)
+      response.headers.set("x-trouteai-answering-model", answeringModel);
+    return result(response, sentBody);
   }
 
   /**
@@ -921,6 +990,11 @@ export class KiroExecutor extends BaseExecutor {
       thinkingExpected?: boolean;
       limits?: KiroClientLimits | null;
       answerFormat?: string;
+      // The client's own format ("claude" for a Claude client on the path through OpenAI chunks).
+      clientFormat?: string;
+      inputEstimate?: () => number;
+      onRefusal?: KiroRefusalHook | null;
+      signal?: AbortSignal | null;
     } = {}
   ) {
     const writer =

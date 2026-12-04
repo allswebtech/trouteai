@@ -313,6 +313,34 @@ export function deriveMessageHash(
   return createHash("sha256").update(text).digest("hex").slice(0, 16);
 }
 
+function headerValue(headers: unknown, name: string): string {
+  if (!headers || typeof headers !== "object") return "";
+  const h = headers as { get?: (n: string) => string | null } & Record<string, unknown>;
+  const raw =
+    typeof h.get === "function"
+      ? h.get(name)
+      : (h[name] ??
+        Object.entries(h).find(([k]) => k.toLowerCase() === name)?.[1] ??
+        null);
+  const text = Array.isArray(raw) ? raw[0] : raw;
+  return typeof text === "string" ? text.trim().slice(0, 512) : "";
+}
+
+/**
+ * The conversation key a coding tool names itself: Claude Code sends its session id with every
+ * request (x-claude-code-session-id) and a sub-agent's own id beside it
+ * (x-claude-code-agent-id). With it a session keeps its pin through a compacted (changed) first
+ * message, two sessions that start with the same text get a pin each, and a sub-agent gets its
+ * own. Only a hash is kept; the header itself is never stored or logged. Null without the header:
+ * the hash of the first user message stays the key.
+ */
+export function conversationKeyFromHeaders(headers: unknown): string | null {
+  const sessionId = headerValue(headers, "x-claude-code-session-id");
+  if (!sessionId) return null;
+  const agentId = headerValue(headers, "x-claude-code-agent-id");
+  return `cc-${createHash("sha256").update(`${sessionId}\u0000${agentId}`).digest("hex").slice(0, 16)}`;
+}
+
 /** Evict expired entries and enforce the hard cap. */
 function evict(): void {
   const now = Date.now();

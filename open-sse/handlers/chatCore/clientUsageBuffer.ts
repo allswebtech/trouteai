@@ -93,6 +93,8 @@ function foldContextBudgetIntoVisibleUsage(usage: Record<string, unknown>): void
 export interface ApplyClientUsageBufferOptions {
   /** Claude-Code-compatible providers only — see module docstring. */
   preserveContextBudgetInVisibleUsage?: boolean;
+  /** A Claude upstream answering a Claude client: keep every usage field the service sent. */
+  keepUpstreamUsageFields?: boolean;
 }
 
 export function applyClientUsageBuffer(
@@ -102,14 +104,16 @@ export function applyClientUsageBuffer(
   options: ApplyClientUsageBufferOptions = {},
   deps: ClientUsageBufferDeps = DEFAULT_DEPS
 ): void {
-  const { preserveContextBudgetInVisibleUsage = false } = options;
+  const { preserveContextBudgetInVisibleUsage = false, keepUpstreamUsageFields = false } = options;
   // Add buffer and filter usage for client (to prevent CLI context errors)
   if (translatedResponse?.usage && !isEmptyUsage(translatedResponse.usage)) {
     const buffered = deps.addBufferToUsage(translatedResponse.usage) as Record<string, unknown>;
     if (preserveContextBudgetInVisibleUsage) {
       foldContextBudgetIntoVisibleUsage(buffered);
     }
-    translatedResponse.usage = deps.filterUsageForFormat(buffered, clientResponseFormat);
+    translatedResponse.usage = deps.filterUsageForFormat(buffered, clientResponseFormat, {
+      keepUpstreamFields: keepUpstreamUsageFields,
+    });
   } else {
     // Fallback: estimate usage when provider returned no usage block
     // (or an all-zero stub — common for cookie/web reverse-engineered providers).

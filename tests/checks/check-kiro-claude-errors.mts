@@ -737,9 +737,9 @@ await part("3. errors after content", async () => {
     ANTHROPIC_ERROR_TYPES.has(f.errorType) &&
     f.errorFields === "error,type/message,type" &&
     !f.stopReason &&
+    // Nothing after the error event: the Messages API ends a failed stream with it.
     !!f.after &&
-    f.after.length <= 1 &&
-    f.after.every((name) => name === "message_stop") &&
+    f.after.length === 0 &&
     f.named;
   const clientFailure = (path: Path, answer: Canned) =>
     withKiro([answer], async () => {
@@ -760,7 +760,7 @@ await part("3. errors after content", async () => {
     afterText(exceptionFrame("InternalServerException", SERVER_ERROR))
   );
   check(
-    "3. EventStream exception after text: the Claude client gets the text, then event: error (api_error, Kiro's message), no message_delta stop_reason, at most message_stop after it; as on the old path",
+    "3. EventStream exception after text: the Claude client gets the text, then event: error (api_error, Kiro's message), no message_delta stop_reason, nothing after it; as on the old path",
     endsAsError(direct, "Hello world") &&
       direct.errorType === "api_error" &&
       direct.errorMessage === SERVER_ERROR &&
@@ -828,13 +828,19 @@ await part("3. errors after content", async () => {
       d.errorType !== "api_error" ||
       !d.kinds.includes(block) ||
       d.kinds.indexOf(block) > d.kinds.indexOf("error") ||
+      // A failure while only thinking was shown is asked once more in the same message (the
+      // canned Kiro fails again): the first thinking block is closed unsigned and the second
+      // attempt's thinking and its error follow.
+      (label === "thinking" &&
+        d.kinds !==
+          "message_start,start:thinking,delta:thinking_delta,content_block_stop,start:thinking,delta:thinking_delta,error") ||
       !same(d, o)
     ) {
       openOk = false;
     }
   }
   check(
-    "3. exception while a thinking block or a tool call is open: the block, then event: error, no stop_reason (no tool_use stop either), at most message_stop; as on the old path",
+    "3. exception while a thinking block or a tool call is open: the block, then event: error, no stop_reason (no tool_use stop either), nothing after it; after only thinking it first asks once more in the same message; as on the old path",
     openOk,
     JSON.stringify(openSeen)
   );
@@ -842,7 +848,7 @@ await part("3. errors after content", async () => {
   const cutDirect = await clientFailure(P.direct, stream(textFrame("Hello "), textFrame("world")));
   const cutOld = await clientFailure(P.oldClaude, stream(textFrame("Hello "), textFrame("world")));
   check(
-    "3. answer cut off (no stop reason, none of Kiro's closing frames): text, then event: error api_error asking for a retry, no stop_reason, at most message_stop; as on the old path",
+    "3. answer cut off (no stop reason, none of Kiro's closing frames): text, then event: error api_error asking for a retry, no stop_reason, nothing after it; as on the old path",
     endsAsError(cutDirect, "Hello world") &&
       cutDirect.errorType === "api_error" &&
       cutDirect.errorMessage === "Kiro ended the answer before it was complete. Please retry." &&
@@ -1104,42 +1110,68 @@ await part("5. client goes away", async () => {
     },
   ];
 
-  // a. Kiro is still thinking: its thinking is held back until an answer follows, so nothing has
-  // reached the client and execute() has not returned yet.
+  // a. Kiro is still thinking: its thinking reaches the client as it comes (execute() returned at
+  // Kiro's first frame).
   const whileThinking = [];
   for (const path of [P.direct, P.oldClaude]) {
-    whileThinking.push(
-      await withKiro(
-        [
-          {
-            pieces: [
-              { bytes: thinkingFrame("Reading the build log first.") },
-              { bytes: textFrame("Never sent."), waitMs: LONG_PAUSE },
-            ],
-          },
-        ],
-        async (sent) => {
-          const client = new AbortController();
-          const { pending } = chatCoreRun(path, client);
-          await sleep(100);
-          const before = await settledWithin(pending, 0);
-          client.abort();
-          const after = await settledWithin(pending, 1000);
-          return {
-            path: path.name,
-            before,
-            after,
-            stopped: stopped(sent[0]),
-            requests: sent.length,
-          };
-        }
-      )
-    );
+    {
+      whileThinking.push(
+        await withKiro(
+          [
+            {
+              pieces: [
+                { bytes: thinkingFrame("Reading the build log first.") },
+                { bytes: textFrame("Never sent."), waitMs: LONG_PAUSE },
+              ],
+            },
+          ],
+          async (sent) => {
+            const client = new AbortController();
+            const { streamController, pending } = chatCoreRun(path, client);
+            const before = await settledWithin(pending, 1000);
+            const { response } = await pending;
+            const out = pipeWithDisconnect(
+              response,
+              createSSEStream({
+                targetFormat: "kiro",
+                sourceFormat: "claude",
+                provider: "kiro",
+                model: MODEL,
+                body: path.body,
+              }) as never,
+              streamController as never
+            ) as ReadableStream<Uint8Array>;
+            const reader = out.getReader();
+            const sawThinking = await readUntil(reader, "Reading the build log first.");
+            client.abort();
+            const after = await settledWithin(
+              (async () => {
+                for (;;) if ((await reader.read()).done) return;
+              })(),
+              1000
+            );
+            return {
+              path: path.name,
+              before,
+              sawThinking,
+              after,
+              stopped: stopped(sent[0]),
+              requests: sent.length,
+            };
+          }
+        )
+      );
+    }
   }
   check(
-    "5. Esc while Kiro is still thinking: the Kiro request's signal aborts, its body stops and execute() ends at once with an AbortError; as on the old path",
+    "5. Esc while Kiro is still thinking: the client has read the thinking (execute() returned at Kiro's first frame), the Kiro request's signal aborts, its body stops and the client's stream ends at once; as on the old path",
     whileThinking.every(
-      (r) => r.before === "pending" && r.after === "AbortError" && r.stopped && r.requests === 1
+      (r) =>
+        r.before === "resolved" &&
+        r.sawThinking === true &&
+        r.after === "resolved" &&
+        r.stopped &&
+        r.requests === 1
     ),
     JSON.stringify(whileThinking)
   );
@@ -1207,8 +1239,8 @@ await part("5. client goes away", async () => {
 // ---- 6. Pings while Kiro is silent --------------------------------------------------------------
 // Claude clients keep a stream alive on Anthropic's `event: ping` only. Two parts write them: the
 // /v1/messages route's early keepalive (withEarlyStreamKeepalive with ANTHROPIC_PING_FRAME) while
-// no answer has started, which covers long thinking, since the executor holds thinking back until
-// an answer follows; and chatCore's heartbeat (streamingPipeline.ts, after createSSEStream, shape
+// no answer has started (Kiro's silence before its first frame: thinking is sent as it comes); and
+// chatCore's heartbeat (streamingPipeline.ts, after createSSEStream, shape
 // from the client's format) once the answer runs. For Kiro the route starts the keepalive after
 // 2 s when the client asks for text/event-stream, else (the SDKs send Accept: application/json)
 // after TROUTEAI_STREAM_KEEPALIVE_AFTER_MS, 60 s unless set, and passes no interval (2.5 s, 250 ms
@@ -1283,11 +1315,11 @@ await part("6. pings", async () => {
     );
   }
   check(
-    "6. silence before the answer (thinking held back): the early keepalive pings until the answer starts and no more, every ping between whole events, then the whole answer; as on the old path",
+    "6. thinking, then a second of silence before the text: the thinking reaches the client at once (no early ping, nothing held back), never a ping after it, every ping between whole events, then the whole answer; as on the old path",
     earlyRuns.every(
       (r) =>
         r.status === 200 &&
-        r.pingsBeforeAnswer >= 3 &&
+        r.pingsBeforeAnswer === 0 &&
         r.pingsAfterAnswer === 0 &&
         r.firstEvent === "message_start" &&
         r.boundaries &&

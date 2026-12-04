@@ -12,6 +12,37 @@ import {
   getUpstreamProxyConfig,
 } from "@/lib/db/upstreamProxy";
 import { getProviderConnections } from "@/lib/db/providers";
+import {
+  effectiveBlockedProviders,
+  enabledNoAuthAfterSave,
+  noAuthKeysOf,
+} from "@/shared/utils/noAuthProviders";
+
+/** Provider ids the owner has an active account row for. */
+async function ownedProviderIds(): Promise<Set<string>> {
+  try {
+    const rows = (await getProviderConnections()) as Array<{ provider?: unknown; isActive?: unknown }>;
+    return new Set(
+      rows
+        .filter((r) => r.isActive !== false && typeof r.provider === "string")
+        .map((r) => r.provider as string)
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+/** The settings as the dashboard shows them: keyless providers not switched on read as blocked. */
+async function withShownBlockedProviders<T extends Record<string, unknown>>(settings: T) {
+  return {
+    ...settings,
+    blockedProviders: effectiveBlockedProviders(
+      settings.blockedProviders,
+      settings.enabledNoAuthProviders,
+      await ownedProviderIds()
+    ),
+  };
+}
 import { clearCliproxyapiUrlCache } from "@trouteai/open-sse/executors/cliproxyapi.ts";
 import {
   ensurePersistentManagementPasswordHash,
@@ -192,7 +223,8 @@ export async function GET(request: Request) {
   try {
     const settings = await getSettings();
     const settingsRevision = await getSettingsRevision();
-    const { password, ...safeSettings } = settings;
+    const { password, ...rawSafeSettings } = settings;
+    const safeSettings = await withShownBlockedProviders(rawSafeSettings);
 
     const runtimePorts = getRuntimePorts();
     const machineId = await getConsistentMachineId();
@@ -385,6 +417,39 @@ export async function PATCH(request: Request) {
 
     // Snapshot BEFORE the write so the success row can record a real diff.
     const beforeSnapshot = (await getSettings()) as Record<string, unknown>;
+    // Keyless providers: only an act that names one switches it on (the Enable button sends
+    // enableNoAuthProvider); a blocked list naming one switches it off; a list that lacks them
+    // changes nothing (an old tab or another program sends its own list).
+    if (!Array.isArray(body.enabledNoAuthProviders)) {
+      const enable =
+        typeof body.enableNoAuthProvider === "string" ? body.enableNoAuthProvider : undefined;
+      if (enable !== undefined || Array.isArray(body.blockedProviders)) {
+        const storedBlocked = Array.isArray(beforeSnapshot.blockedProviders)
+          ? (beforeSnapshot.blockedProviders as unknown[]).filter(
+              (p): p is string => typeof p === "string"
+            )
+          : [];
+        const shown = effectiveBlockedProviders(
+          storedBlocked,
+          beforeSnapshot.enabledNoAuthProviders,
+          await ownedProviderIds()
+        );
+        body.enabledNoAuthProviders = enabledNoAuthAfterSave(
+          body.blockedProviders,
+          beforeSnapshot.enabledNoAuthProviders,
+          enable
+        );
+        // What is stored as the owner's blocks: the list sent, without the keyless entries that
+        // were only shown as off by default (they stay off without it), and without the one enabled.
+        const base = Array.isArray(body.blockedProviders) ? body.blockedProviders : storedBlocked;
+        const enableKeys = new Set(enable ? noAuthKeysOf(enable) : []);
+        body.blockedProviders = base.filter(
+          (p: string) =>
+            !enableKeys.has(p) && (storedBlocked.includes(p) || !shown.includes(p))
+        );
+      }
+    }
+    delete body.enableNoAuthProvider;
     let settings: Awaited<ReturnType<typeof getSettings>>;
     try {
       settings = await updateSettings(body, { expectedRevision });
@@ -486,7 +551,8 @@ export async function PATCH(request: Request) {
       // Audit failure must never break the write — swallow.
     }
 
-    const { password, ...safeSettings } = settings;
+    const { password, ...rawSafeSettings } = settings;
+    const safeSettings = await withShownBlockedProviders(rawSafeSettings);
     const settingsRevision = await getSettingsRevision();
     const response = NextResponse.json(
       { ...safeSettings, settingsRevision },

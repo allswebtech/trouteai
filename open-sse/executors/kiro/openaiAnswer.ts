@@ -61,8 +61,14 @@ function buildKiroFinishChunk(
 export function createOpenAIAnswerWriter(
   sink: KiroAnswerSink,
   state: KiroStreamState,
-  model: string
+  model: string,
+  options: { clientFormat?: string } = {}
 ): KiroAnswerWriter {
+  const claudeClient = options.clientFormat === "claude";
+  // Reasoning of an attempt that was refused or failed was sent, and the answer of the next
+  // attempt follows in the same stream (KiroAnswerWriter.dropAttempt).
+  let reasoningSent = false;
+  let reasoningDropped = false;
   let chunkIndex = 0;
   const responseId = `chatcmpl-${Date.now()}`;
   const created = Math.floor(Date.now() / 1000);
@@ -89,9 +95,14 @@ export function createOpenAIAnswerWriter(
           ? { role: "assistant", reasoning_content: text }
           : { reasoning_content: text };
       chunkIndex++;
+      reasoningSent = true;
       send(chunkOf(delta));
     },
     signature(signature) {
+      // An OpenAI client keeps one reasoning text: after a dropped attempt it holds that
+      // attempt's thinking too, which this signature does not sign (Kiro would refuse the pair
+      // with 400 THINKING_SIGNATURE_INVALID on the next turn), so it is left out.
+      if (reasoningDropped && !claudeClient) return;
       chunkIndex++;
       send(chunkOf({ reasoning_signature: signature }));
     },
@@ -141,6 +152,16 @@ export function createOpenAIAnswerWriter(
     },
     error(error) {
       sink.enqueue(kiroErrorChunk(error));
+    },
+    dropAttempt() {
+      if (!reasoningSent) return;
+      reasoningDropped = true;
+      reasoningSent = false;
+      // A Claude client's answer goes on through openai-to-claude: this ends the open thinking
+      // block there without a signature, so the next attempt's thinking gets a block of its own.
+      if (!claudeClient) return;
+      chunkIndex++;
+      send(chunkOf({ reasoning_block_end: true }));
     },
   };
 }

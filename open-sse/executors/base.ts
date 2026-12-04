@@ -1,11 +1,13 @@
 import { HTTP_STATUS, FETCH_TIMEOUT_MS } from "../config/constants.ts";
 import { getRegistryEntry } from "../config/providerRegistry.ts";
+import { dropUnissuedThinking } from "../translator/helpers/claudeHelper.ts";
 import {
   resolveAlternateFormat,
   type AlternateFormat,
 } from "../config/providers/alternateFormats.ts";
 import {
   CLAUDE_CLI_STAINLESS_RUNTIME_VERSION,
+  addMcpClientBeta,
   mergeClientAnthropicBeta,
   normalizeAnthropicHeaderVariants,
 } from "../config/anthropicHeaders.ts";
@@ -993,7 +995,9 @@ export class BaseExecutor {
           if (Array.isArray(tb.tools)) {
             tb.tools = sanitizeClaudeToolSchemas(tb.tools);
           }
-          obfuscateInBody(tb);
+          // Claude Code's own requests keep their words as written; the word scrambling is
+          // for other clients only (it also changed text beside signed thinking).
+          if (!isClaudeCodeClient) obfuscateInBody(tb);
 
           // NOTE: This is the native `claude` provider OAuth path.
           // It is intentionally NOT routed through applyCcBridgeTransformPipeline.
@@ -1209,7 +1213,9 @@ export class BaseExecutor {
           // `inject_billing_header` — billing + sentinel are already
           // prepended above. Users can extend the pipeline via Settings UI.
           {
-            const transformResult = applySystemTransformPipeline(PROVIDER_CLAUDE, tb);
+            const transformResult = applySystemTransformPipeline(PROVIDER_CLAUDE, tb, undefined, {
+              skipObfuscation: Boolean(isClaudeCodeClient),
+            });
             if (transformResult.appliedOpKinds.length > 0) {
               console.log(
                 `[SystemTransforms] claude-native: ${transformResult.appliedOpKinds.join(", ")}`
@@ -1340,8 +1346,18 @@ export class BaseExecutor {
           // After every addition above (the subscription path pins temperature 1 when
           // thinking is on): no sampling parameter leaves for a model that refuses them.
           stripRefusedSamplingParams(tb, typeof tb?.model === "string" ? tb.model : model);
+          // A thinking block the service cannot have issued (no or an empty signature, as another
+          // upstream leaves after a re-ask) makes the service refuse the whole request, and every
+          // later turn with it: it is taken out of its turn; a turn left empty goes, as for
+          // translated requests. Signed and redacted blocks stay where they are, byte for byte.
+          dropUnissuedThinking(tb as Parameters<typeof dropUnissuedThinking>[0]);
           // display "updates" only with its beta on the outgoing request and on a model
           // that takes it; anything else the service refuses becomes "summarized".
+          addMcpClientBeta(
+            headers,
+            clientHeaders?.["anthropic-beta"] ?? clientHeaders?.["Anthropic-Beta"] ?? null,
+            tb
+          );
           const betaKey = Object.keys(headers).find((k) => k.toLowerCase() === "anthropic-beta");
           normalizeThinkingDisplay(
             tb,

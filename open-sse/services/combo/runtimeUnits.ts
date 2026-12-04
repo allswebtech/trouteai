@@ -5,7 +5,11 @@ import { runAsAnswerFallback } from "../answerFallbackContext.ts";
 import { recordComboRequest } from "../comboMetrics.ts";
 import { resolveDelayMs } from "./comboPredicates.ts";
 import { comboFailureResponse, type ComboFailedAttempt } from "./finalStatus.ts";
-import { validateResponseQuality, releaseQualityClone } from "./validateQuality.ts";
+import {
+  comboStepHoldsReasoning,
+  validateResponseQuality,
+  releaseQualityClone,
+} from "./validateQuality.ts";
 import type { ResponseValidationConfig } from "./responseValidation.ts";
 import type {
   ComboCollectionLike,
@@ -259,7 +263,12 @@ export async function executeRuntimeUnitCombo(args: {
           clientRequestedStream,
           args.log,
           args.config.responseValidation as ResponseValidationConfig | undefined,
-          { holdReasoning: orderedUnits.indexOf(unit) < orderedUnits.length - 1 }
+          {
+            holdReasoning: comboStepHoldsReasoning(
+              unit.provider,
+              orderedUnits.indexOf(unit) < orderedUnits.length - 1
+            ),
+          }
         );
         releaseQualityClone(unitClone, response, quality);
         if (quality.valid) {

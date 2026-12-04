@@ -48,8 +48,13 @@ below has a check in `tests/checks/`; run `npm test` after any change here.
 - **Finished or not.** `kiroAnswerClosed` decides whether an answer finished. A failure before
   content becomes an HTTP error so retries and other accounts run; after content it becomes an
   in-stream error. Never a normal "stop".
-- **Structured output.** Kiro has no format field; `kiroJsonOutputInstruction` turns the
-  client's schema into an instruction.
+- **Structured output and tool choice.** Kiro has no format field and no tool-choice field;
+  `kiroJsonInstruction` and `kiroToolChoiceInstruction` turn them into instruction lines after
+  the message.
+- **The current message.** The thinking line and the time line go on the current message only,
+  never into history. A turn of tool results only gets no time line: its content is the thinking
+  line alone, or empty. Earlier turns must stay byte-equal from request to request, or Kiro's
+  prompt cache is lost (`check-kiro-prefix.mts`).
 
 Tests never call `/api/oauth/kiro/auto-import` and never use a real account. The fake Kiro
 server is `tests/smoke/mock-kiro.mjs`.

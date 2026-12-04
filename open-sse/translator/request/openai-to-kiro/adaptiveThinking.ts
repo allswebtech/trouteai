@@ -43,12 +43,26 @@ export function kiroEffortForModel(normalizedModel: string, effort: string): str
   return "";
 }
 
+/**
+ * A model id Kiro cannot serve as asked: 404 `not_found_error`, as Anthropic's own API answers an
+ * unknown model (Claude Code reports it as a model problem), with the id in the message. Nothing
+ * has been sent upstream, so no account is at fault.
+ */
+export class KiroModelError extends Error {
+  statusCode = 404;
+  errorType = "not_found_error";
+  constructor(model: string, reason: string) {
+    super(`The model '${model}' was not found on Kiro: ${reason}`);
+    this.name = "KiroModelError";
+  }
+}
+
 const KIRO_UNSUPPORTED_AGENTIC_MESSAGE =
-  "Kiro agentic aliases are not supported. The '-agentic' suffix did not change the " +
-  "upstream request; select a real Kiro model instead.";
+  "Kiro agentic aliases are not supported. The '-agentic' suffix did not change the upstream " +
+  "request; select a real Kiro model instead.";
 const KIRO_UNSUPPORTED_THINKING_MESSAGE =
-  "This Kiro model does not support the '-thinking' alias. Use a model returned by Kiro's " +
-  "live catalog with Thinking capability.";
+  "this Kiro model does not support the '-thinking' alias. Use a model returned by Kiro's live " +
+  "catalog with Thinking capability.";
 const KIRO_REMOVED_AUTO_ALIAS_MESSAGE =
   "'auto-kiro' is not a real Kiro upstream model. Select a model returned by the live catalog.";
 
@@ -59,8 +73,8 @@ export function resolveKiroModelAlias(model: unknown): {
   effort: string;
 } {
   let upstream = String(model || "");
-  if (upstream.endsWith("-agentic")) throw new Error(KIRO_UNSUPPORTED_AGENTIC_MESSAGE);
-  if (upstream === "auto-kiro") throw new Error(KIRO_REMOVED_AUTO_ALIAS_MESSAGE);
+  if (upstream.endsWith("-agentic")) throw new KiroModelError(upstream, KIRO_UNSUPPORTED_AGENTIC_MESSAGE);
+  if (upstream === "auto-kiro") throw new KiroModelError(upstream, KIRO_REMOVED_AUTO_ALIAS_MESSAGE);
 
   // Catalog effort variants (e.g. claude-opus-5.5-high) are not real Kiro ids: strip the
   // suffix so Kiro gets the base model, and hand the level to the effort logic.
@@ -79,7 +93,7 @@ export function resolveKiroModelAlias(model: unknown): {
   upstream = upstream.replace(/^(claude-(?:opus|sonnet|haiku|3-\d+)-\d+)-(\d{1,2})$/, "$1.$2");
 
   if (thinking && !supportsKiroAdaptiveThinking(upstream)) {
-    throw new Error(KIRO_UNSUPPORTED_THINKING_MESSAGE);
+    throw new KiroModelError(String(model || ""), KIRO_UNSUPPORTED_THINKING_MESSAGE);
   }
   return { upstream, thinking, effort };
 }

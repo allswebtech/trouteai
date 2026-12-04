@@ -106,6 +106,11 @@ function rejectionResponse(
   );
   response.headers.set(AUTHZ_HEADER_REQUEST_ID, requestId);
   response.headers.set(AUTHZ_HEADER_ROUTE_CLASS, classification.routeClass);
+  // A refused or missing key for the gateway does not mend itself: tell the client not to try
+  // again (Claude Code otherwise retried the gateway's own 401 for minutes).
+  if (outcome.status === 401 || outcome.status === 403) {
+    response.headers.set("x-should-retry", "false");
+  }
   return response;
 }
 

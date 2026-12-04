@@ -110,7 +110,14 @@ export function tryTakeAny(keys: SlotKey[]): SlotGrant | null {
 export function waitForSlot(
   comboName: string,
   keys: SlotKey[],
-  opts: { priority: RequestPriority; deadlineMs: number; signal?: AbortSignal | null }
+  opts: {
+    priority: RequestPriority;
+    deadlineMs: number;
+    signal?: AbortSignal | null;
+    // A request that had a slot and gave it back for a short wait (its account cooling down)
+    // takes its turn again ahead of the waiters of its own priority.
+    resume?: boolean;
+  }
 ): Promise<WaitResult> {
   ensureListening();
   if (opts.signal?.aborted) {
@@ -124,7 +131,7 @@ export function waitForSlot(
     let onAbort: (() => void) | null = null;
     const waiter: Waiter = {
       rank: RANK[opts.priority],
-      seq: nextSeq++,
+      seq: opts.resume ? -nextSeq++ : nextSeq++,
       keys: new Map(keys.map((k) => [k.key, k.max])),
       settle: (result) => {
         if (timer) clearTimeout(timer);
@@ -179,16 +186,38 @@ export function estimateRetryAfterSeconds(
   return Math.max(1, Math.ceil(seconds));
 }
 
-/** The 429 a request gets when the wait budget ran out: the gateway is busy, no usage limit. */
+/**
+ * The 429 a request gets when the wait budget ran out: the gateway is busy, no usage limit.
+ * `waitedMs` is how long this request waited inside the gateway.
+ */
 export function busyResponse(
   comboName: string,
   totalSlots: number,
   waiting: number,
-  retryAfterSec: number
+  retryAfterSec: number,
+  waitedMs?: number,
+  // What holds the slots: how many are in use, and how many are paused after a rate limit (and
+  // for how long still). Without it every slot counts as in use.
+  slots?: { inUse: number; paused: number; pausedForMs: number | null }
 ): Response {
+  const waited =
+    typeof waitedMs === "number" && waitedMs >= 0
+      ? `waited ${Math.max(1, Math.round(waitedMs / 1000))} s; `
+      : "";
+  const pausedFor =
+    slots?.pausedForMs && slots.pausedForMs > 0
+      ? ` for ${Math.max(1, Math.ceil(slots.pausedForMs / 1000))} s more`
+      : "";
+  const held =
+    !slots || slots.paused === 0
+      ? `all ${totalSlots} slots of combo '${comboName}' are in use`
+      : slots.inUse === 0
+        ? `the ${totalSlots} slots of combo '${comboName}' it can use are paused after a rate limit${pausedFor}`
+        : `${slots.inUse} of the ${totalSlots} slots of combo '${comboName}' it can use are in use ` +
+          `and ${slots.paused} are paused after a rate limit${pausedFor}`;
   const message =
-    `The gateway is busy: all ${totalSlots} slots of combo '${comboName}' are in use and ` +
-    `${waiting} requests are waiting; try again in ${retryAfterSec} seconds`;
+    `The gateway is busy: ${held} and ` +
+    `${waiting} requests are waiting; ${waited}try again in ${retryAfterSec} seconds`;
   return new Response(
     JSON.stringify({ error: { message, type: "rate_limit_error", code: "gateway_busy" } }),
     {

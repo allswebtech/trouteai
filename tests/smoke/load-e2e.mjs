@@ -14,7 +14,9 @@ const [base, password, mockUrl, summaryFile, appLog] = process.argv.slice(2);
 const SECONDS = Math.max(0, Number(process.env.LOAD_SECONDS ?? 60));
 const BURST = 40;
 const PER_SECOND = 10;
-const BUDGET_MS = 120_000;
+// The default wait budget of a round-robin request (comboConfig queueTimeoutMs): past it the
+// answer is a busy 429 by design, so only refusals inside it count against the gateway.
+const BUDGET_MS = 45_000;
 const COMBO = "load-combo";
 const MODEL = "claude-opus-mock";
 
@@ -361,7 +363,7 @@ function check(name, ok, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 }
 check(
-  "no refusal while an account with quota had a free slot (within a 120 s wait)",
+  "no refusal while an account with quota had a free slot (within the 45 s wait)",
   refusedWhileSlotFree.length === 0,
   `${refusedWhileSlotFree.length} of ${refused.length}`
 );

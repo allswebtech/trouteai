@@ -10,8 +10,6 @@
  *   when the model id names none;
  * - the client's own `max_tokens` is the limit the executor applies to the answer (the OpenAI
  *   step raised it to 32000 when tools were present, a rule for upstreams that cut tool calls);
- * - a tool name longer than 64 characters in the history is shortened as in the tool list
- *   (the client now gets such names back in full, so its history carries them in full).
  * The request is marked (`_answerFormat`) so the executor answers in Anthropic events.
  * TROUTEAI_KIRO_CLAUDE_DIRECT=0 sends Claude requests through the OpenAI format again
  * (config/kiroClaudeDirect.ts).
@@ -20,14 +18,18 @@ import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import {
+  anthropicClientToolSchema,
   claudeReasoningEffort,
   claudeSystemText,
   normalizeToolSchema,
   readClaudeContent,
   type ClaudeContentPart,
 } from "../helpers/claudeRequestParts.ts";
-import { fillMissingToolResults, regroupToolResults } from "../helpers/toolResultOrder.ts";
-import { kiroToolName } from "../../utils/kiroSanitizer.ts";
+import {
+  INTERRUPTED_TOOL_RESULT,
+  fillMissingToolResults,
+  regroupToolResults,
+} from "../helpers/toolResultOrder.ts";
 import { serializeToolResultContent } from "./openai-to-kiro/messageHelpers.ts";
 import {
   kiroSystemTurnSplit,
@@ -39,6 +41,7 @@ import {
   assembleKiroPayload,
   kiroEffortLevel,
   kiroJsonInstruction,
+  type KiroToolChoice,
 } from "./openai-to-kiro/kiroPayload.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -176,11 +179,12 @@ function requestTurns(body): Turn[] {
     for (const msg of body.messages) turns.push(...messageTurns(msg));
   }
   turns = regroupToolResults(turns, TOOL_TURNS);
+  // A call without a result was interrupted: a failed result that says so.
   fillMissingToolResults(turns, TOOL_TURNS, (id): Turn => ({
     role: "tool",
     toolUseId: id,
-    text: "[No response received]",
-    isError: false,
+    text: INTERRUPTED_TOOL_RESULT,
+    isError: true,
   }));
   return turns;
 }
@@ -209,15 +213,8 @@ function feedTurns(turns: Turn[], builder: KiroTurnBuilder): number {
     } else if (turn.role === "assistant") {
       if (turn.thinking) builder.offerThinking(turn.thinking);
       if (turn.text) builder.addAssistantText(turn.text);
-      if (turn.toolUses.length > 0) {
-        // The client gets a long tool name back as it sent it (kiro-to-claude.ts), so its
-        // history carries that name: Kiro gets the shortened one its tool list has.
-        builder.addToolUses(
-          turn.toolUses.map((use) =>
-            typeof use.name === "string" ? { ...use, name: kiroToolName(use.name) } : use
-          )
-        );
-      }
+      // A long tool name is shortened by the builder, as in the tool list (kiroTurns.ts).
+      if (turn.toolUses.length > 0) builder.addToolUses(turn.toolUses);
     } else {
       for (const url of turn.images) builder.addImageUrl(url);
       // The system prompt in <system-reminder> tags, so the model can tell it from what the
@@ -241,7 +238,7 @@ function kiroTools(tools): JsonRecord[] {
       return {
         name,
         description: typeof tool.description === "string" ? tool.description : "",
-        input_schema: normalizeToolSchema(tool.input_schema),
+        input_schema: anthropicClientToolSchema(tool) ?? normalizeToolSchema(tool.input_schema),
       };
     })
     .filter((tool): tool is JsonRecord => Boolean(tool));
@@ -252,7 +249,8 @@ function kiroTools(tools): JsonRecord[] {
  * field (its request schema allows thinking / effort / max_tokens only).
  */
 function jsonInstruction(body): string {
-  const format = body.output_config?.format;
+  // `output_format` is the older (beta) name of the same field.
+  const format = body.output_config?.format ?? body.output_format;
   if (!format || typeof format !== "object") return "";
   if (format.type === "json_schema" && format.schema) {
     return kiroJsonInstruction("json_schema", format.schema);
@@ -261,6 +259,16 @@ function jsonInstruction(body): string {
     return kiroJsonInstruction("json_object");
   }
   return "";
+}
+
+/** Claude's `tool_choice` (auto, any, tool with a name, none) as Kiro's instruction takes it. */
+function claudeToolChoice(choice): KiroToolChoice | undefined {
+  if (!choice || typeof choice !== "object") return undefined;
+  if (choice.type === "any" || choice.type === "none") return { kind: choice.type };
+  if (choice.type === "tool" && typeof choice.name === "string" && choice.name) {
+    return { kind: "tool", name: choice.name };
+  }
+  return undefined;
 }
 
 export function claudeToKiroRequest(model, body, stream, credentials) {
@@ -285,6 +293,8 @@ export function claudeToKiroRequest(model, body, stream, credentials) {
       temperature: body.temperature,
       topP: body.top_p,
       jsonInstruction: jsonInstruction(body),
+      toolChoice: claudeToolChoice(body.tool_choice),
+      oneToolCall: body.tool_choice?.disable_parallel_tool_use === true,
       // Kiro's effort table decides what the model gets (kiroEffortForModel).
       effort: reasoningEffort !== undefined ? kiroEffortLevel(reasoningEffort) : "",
       // Adaptive thinking that names no effort at all is Anthropic's default, high, unless the

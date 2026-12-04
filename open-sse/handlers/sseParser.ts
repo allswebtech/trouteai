@@ -215,6 +215,13 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
     if (typeof delta.content === "string" && delta.content.length > 0) {
       contentParts.push(delta.content);
     }
+    // Kiro asked again after an attempt that showed only thinking: that attempt's thinking is
+    // not signed by the signature that follows, and one Message holds one reasoning text, so it
+    // is left out (as when the attempt was held back).
+    if (delta.reasoning_block_end === true) {
+      reasoningParts.length = 0;
+      reasoningSignature = "";
+    }
     if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
       reasoningParts.push(delta.reasoning_content);
     }

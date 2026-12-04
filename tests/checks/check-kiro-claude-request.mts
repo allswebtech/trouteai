@@ -18,14 +18,16 @@
 //      (32000 when tools are present). Kiro's own max-token fields (inferenceConfig.maxTokens,
 //      additionalModelRequestFields.max_tokens) stay equal.
 //   R3 a tool_result with `is_error: true` reaches Kiro with status "error" on the direct path and
-//      "success" on the old one (only those results).
+//      "success" on the old one (only those results); so does the result of a call the client sent
+//      no result for (INTERRUPTED_TOOL_RESULT), which both paths word the same.
 //   R4 adaptive thinking whose output_config.effort is missing (or empty, or not a string), on a
 //      model id that names no effort: the direct path asks for "high", so it is compared with the
 //      old path given the same body plus output_config.effort "high" (what Claude Code sends).
 //      An unknown effort value gets no thinking on both paths. With an effort suffix in the model
 //      id nothing may differ.
 //   R5 a history tool-use name longer than 64 characters goes as kiroToolName(name) on the direct
-//      path and in full on the old one.
+//      path and in full on the old one. (Kept for older trees: since 1.1.5 both paths shorten it in
+//      the shared turn builder, so it no longer applies.)
 //   R6 on a connection that asks for the OpenAI-format cache_control passthrough, the direct
 //      payload equals the old path's payload for the same body without that setting.
 //   R7 a text block of a message whose `text` is not a string (the Messages API refuses it) reads
@@ -49,6 +51,9 @@ const { resolveKiroModelAlias } =
 const { KIRO_UNSUPPORTED_CONTEXT_1M_MESSAGE } =
   await import("../../open-sse/translator/request/openai-to-kiro/kiroPayload.ts");
 const { kiroToolName, sanitizeKiroTools } = await import("../../open-sse/utils/kiroSanitizer.ts");
+const { INTERRUPTED_TOOL_RESULT } = await import(
+  "../../open-sse/translator/helpers/toolResultOrder.ts"
+);
 const { KiroExecutor, kiroHelperPromptKey } = await import("../../open-sse/executors/kiro.ts");
 
 type Json = Record<string, any>;
@@ -413,6 +418,13 @@ function comparePayloads(pair: Pair): Comparison {
   // later one with that id is a placeholder for another call that reused the id), so only that
   // result, or a copy of it, may say "error".
   const errorIds = errorResultIds(seen);
+  // A call the client sent no result for gets a failed result that says it was interrupted:
+  // status "error" on the direct path, the same words with "success" on the old one.
+  const interrupted = (entry: Json) => entry?.content?.[0]?.text === INTERRUPTED_TOOL_RESULT;
+  for (const [, list] of toolResultLists(d)) {
+    const wrong = list.find((entry) => interrupted(entry) && entry.status !== "error");
+    if (wrong) return fail(`the interrupted call ${wrong.toolUseId} reaches Kiro as ${show(wrong.status)}`);
+  }
   const keptContent = new Map<string, string>();
   for (const [, list] of toolResultLists(d)) {
     for (const entry of list) {
@@ -431,6 +443,17 @@ function comparePayloads(pair: Pair): Comparison {
     if (!other || other.length !== list.length) continue;
     list.forEach((entry, j) => {
       const id = String(entry?.toolUseId);
+      if (
+        interrupted(entry) &&
+        entry.status === "error" &&
+        other[j]?.status === "success" &&
+        entry.toolUseId === other[j].toolUseId &&
+        interrupted(other[j])
+      ) {
+        entry.status = "success";
+        rules.add("R3");
+        return;
+      }
       if (
         entry?.status === "error" &&
         other[j]?.status === "success" &&
@@ -961,10 +984,11 @@ const S5 = "claude-sonnet-5";
       )
     : [];
   check(
-    "long MCP names: history names are kiroToolName(name), as the sanitized tool list (R5)",
+    // Both paths shorten them now (the shared turn builder), so R5 no longer applies.
+    "long MCP names: history names are kiroToolName(name), as the sanitized tool list, on both paths",
     names.join() === [kiroToolName(LONG_MCP_1), kiroToolName(LONG_MCP_2)].join() &&
       names.every((n) => n.length <= 64 && specs.includes(n)) &&
-      res.used.includes("R5"),
+      !res.used.includes("R5"),
     `${names.join(" ")}; ${res.detail}`
   );
   const res2 = fixture(
@@ -995,20 +1019,34 @@ const S5 = "claude-sonnet-5";
     { tools: [BASH, READ] }
   );
   const reference = differential(S5, plain).direct.payload;
-  const choices: Array<[string, unknown]> = [
-    ["auto", { type: "auto" }],
-    ["any", { type: "any" }],
-    ["tool", { type: "tool", name: "Bash" }],
-    ["none", { type: "none" }],
-    ["auto + disable_parallel_tool_use", { type: "auto", disable_parallel_tool_use: true }],
-    ["any + disable_parallel_tool_use", { type: "any", disable_parallel_tool_use: true }],
+  // Kiro has no tool-choice field: the choice reaches the model as one instruction after the
+  // message (check-kiro-tool-choice.mts holds the words); auto adds nothing, nothing else differs.
+  const choices: Array<[string, unknown, boolean]> = [
+    ["auto", { type: "auto" }, false],
+    ["any", { type: "any" }, true],
+    ["tool", { type: "tool", name: "Bash" }, true],
+    ["none", { type: "none" }, true],
+    ["auto + disable_parallel_tool_use", { type: "auto", disable_parallel_tool_use: true }, true],
+    ["any + disable_parallel_tool_use", { type: "any", disable_parallel_tool_use: true }, true],
   ];
-  for (const [label, choice] of choices) {
+  for (const [label, choice, worded] of choices) {
     const res = fixture(`tool_choice ${label}`, S5, { ...plain, tool_choice: choice });
+    const payload = res.direct.payload ? structuredClone(res.direct.payload) : null;
+    // A turn of tool results only has no time line; with an instruction it has words, and the
+    // time line comes back with them (check-kiro-tool-turn.mts): compared without it.
+    const noTime = (text: string) => text.replace(/\[Context: Current time is [^\]]*\]\n\n/, "");
+    const content: string = payload ? noTime(current(payload).content) : "";
+    const refContent: string = noTime(current(reference).content);
+    const added = content.startsWith(refContent) ? content.slice(refContent.length) : "";
+    if (payload) current(payload).content = refContent;
+    const ref = structuredClone(reference);
+    current(ref).content = refContent;
     check(
-      `tool_choice ${label}: no Kiro field, the payload is the one without tool_choice`,
-      JSON.stringify(res.direct.payload) === JSON.stringify(reference),
-      res.direct.payload ? firstDifference(res.direct.payload, reference) || "" : res.error
+      `tool_choice ${label}: ${worded ? "one instruction after the message" : "nothing added"}, no Kiro field, nothing else differs`,
+      !!payload &&
+        (worded ? /^(\n\n)?[^\n]+$/.test(added) : content === refContent) &&
+        JSON.stringify(payload) === JSON.stringify(ref),
+      payload ? `${JSON.stringify(added)} ${firstDifference(payload, ref) || ""}` : res.error
     );
   }
 }
@@ -1388,10 +1426,21 @@ const S5 = "claude-sonnet-5";
     "citations",
     "search_result",
   ];
+  // No field or block type of them reaches Kiro as such (Kiro rejects unknown fields); what the
+  // blocks hold reaches the model as text (check-kiro-claude-blocks.mts).
   check(
-    "unknown fields: nothing of them reaches Kiro",
+    "unknown fields: nothing of them reaches Kiro as a field",
     !!res.direct.payload &&
-      !new RegExp(unknownNames.join("|")).test(JSON.stringify(res.direct.payload)),
+      !new RegExp(unknownNames.map((n) => `"${n}"`).join("|")).test(
+        JSON.stringify(res.direct.payload)
+      ),
+    res.error
+  );
+  check(
+    "unknown fields: the search result and the upload reach the model as text",
+    !!res.direct.payload &&
+      JSON.stringify(res.direct.payload).includes("[Search result: t (https://example.org)]") &&
+      JSON.stringify(res.direct.payload).includes("[A file was uploaded to the code execution container: file_022]"),
     res.error
   );
   // A text block's `text` must be a string; these hold blocks or a number (the Anthropic API
@@ -1554,8 +1603,8 @@ const S5 = "claude-sonnet-5";
         .find((r) => r.toolUseId === "toolu_15")
     : null;
   check(
-    "a call without a result: Kiro gets a placeholder result for it",
-    missing?.content?.[0]?.text === "[No response received]",
+    "a call without a result: Kiro gets a failed result that says it was interrupted",
+    missing?.content?.[0]?.text === INTERRUPTED_TOOL_RESULT && missing?.status === "error",
     show(missing)
   );
   const res4 = fixture(
@@ -1609,7 +1658,7 @@ const S5 = "claude-sonnet-5";
     "model claude-sonnet-4.5[1m]",
     "claude-sonnet-4.5[1m]",
     base("claude-sonnet-4.5[1m]", [user("hi")]),
-    KIRO_UNSUPPORTED_CONTEXT_1M_MESSAGE
+    `The model 'claude-sonnet-4.5[1m]' was not found on Kiro: ${KIRO_UNSUPPORTED_CONTEXT_1M_MESSAGE}`
   );
   sameError(
     "model claude-sonnet-4.5-thinking (no thinking on that model)",
@@ -1618,6 +1667,33 @@ const S5 = "claude-sonnet-5";
   );
   sameError("model auto-kiro", "auto-kiro", base("auto-kiro", [user("hi")]));
   sameError("model claude-sonnet-5-agentic", "claude-sonnet-5-agentic", base(S5, [user("hi")]));
+  // A model id Kiro cannot serve as asked: 404 not_found_error, as Anthropic's API answers an
+  // unknown model, with "model", "not found" and the id in the message (chatCore answers it so
+  // and marks no account).
+  for (const id of ["claude-sonnet-4.5[1m]", "claude-sonnet-4.5-thinking", "auto-kiro", "claude-sonnet-5-agentic"]) {
+    for (const direct of [true, false]) {
+      let error: { statusCode?: unknown; errorType?: unknown; message?: unknown } = {};
+      try {
+        if (direct) delete process.env[SWITCH];
+        else process.env[SWITCH] = "0";
+        translateRequest("claude", "kiro", id, base(S5, [user("hi")]), true, CREDS, "kiro");
+      } catch (e) {
+        error = e as typeof error;
+      } finally {
+        if (savedSwitch === undefined) delete process.env[SWITCH];
+        else process.env[SWITCH] = savedSwitch;
+      }
+      check(
+        `model ${id} (${direct ? "direct" : "switch off"}): a 404 not_found_error that names the model`,
+        error.statusCode === 404 &&
+          error.errorType === "not_found_error" &&
+          /\bmodel\b/.test(String(error.message)) &&
+          String(error.message).includes("not found") &&
+          String(error.message).includes(`'${id}'`),
+        `${String(error.statusCode)} ${String(error.errorType)} ${String(error.message).slice(0, 80)}`
+      );
+    }
+  }
   sameError("a null content block", S5, base(S5, [user([null])]));
 }
 {

@@ -207,8 +207,10 @@ const CLAUDE_ERROR_TYPES = new Set([
 /**
  * The end of a stream that failed after it started (Kiro: an EventStream exception, or an
  * answer cut off before its stop reason), in the client's own format, so the client sees an
- * error and retries instead of a cut-off answer marked complete. Claude: `event: error` and
- * `message_stop` (the Anthropic SDK throws on the error; Claude Code then retries); OpenAI chat:
+ * error and retries instead of a cut-off answer marked complete. Claude: `event: error` and nothing after it, as the
+ * Messages API ends a stream that fails (the Anthropic SDK throws on the error and reads no further;
+ * Claude Code then retries; a message_stop after it told other readers the message was whole);
+ * OpenAI chat:
  * a `finish_reason: "error"` chunk with `error` and `[DONE]`; Responses: `response.failed`.
  */
 export function inbandStreamErrorFrame(
@@ -229,10 +231,7 @@ export function inbandStreamErrorFrame(
             : status >= 400 && status < 500
               ? "invalid_request_error"
               : "api_error";
-    return (
-      `event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message } })}\n\n` +
-      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`
-    );
+    return `event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message } })}\n\n`;
   }
   const openaiType =
     status === 429

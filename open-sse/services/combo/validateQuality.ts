@@ -254,6 +254,23 @@ function parseJsonRecord(data: string): Record<string, unknown> | null {
   }
 }
 
+// Providers whose executor streams thinking as it comes and handles a refusal after it inside
+// the answer (Kiro: it asks again or asks its fallback model in the same message, see
+// executors/kiro.ts answerAsItComes). Holding their thinking here as well would keep a step that
+// is not the last one silent for the client during its whole thinking phase.
+const PROVIDERS_THAT_HANDLE_REFUSALS_AFTER_THINKING = new Set(["kiro", "amazon-q"]);
+
+/**
+ * Whether a combo holds a step's thinking until an answer part follows (validateResponseQuality's
+ * holdReasoning): only with another step left, and never for a provider that handles a refusal
+ * after thinking itself.
+ */
+export function comboStepHoldsReasoning(provider: unknown, moreSteps: boolean): boolean {
+  if (!moreSteps) return false;
+  const id = typeof provider === "string" ? provider.toLowerCase() : "";
+  return !PROVIDERS_THAT_HANDLE_REFUSALS_AFTER_THINKING.has(id);
+}
+
 export async function validateResponseQuality(
   response: Response,
   isStreaming: boolean,
@@ -470,6 +487,12 @@ export async function validateResponseQuality(
           } catch {
             controller.close();
           }
+        },
+        // A reader that leaves (the client, or the combo dropping this copy) cancels the
+        // upstream branch too; otherwise the tee behind Response.clone() never lets the upstream
+        // answer go, and the client's own cancel waits for ever.
+        cancel(reason) {
+          return readerToForward.cancel(reason).catch(() => {});
         },
       });
       return new Response(stream, {

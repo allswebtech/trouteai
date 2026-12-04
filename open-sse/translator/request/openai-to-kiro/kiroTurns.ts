@@ -17,6 +17,7 @@ import { v5 as uuidv5 } from "uuid";
 import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
 import { ImageInputError, modelCannotSeeMessage } from "../../../utils/imageInput.ts";
 import { normalizeKiroToolSchema, parseToolInput } from "./messageHelpers.ts";
+import { kiroToolName } from "../../../utils/kiroSanitizer.ts";
 
 export type KiroImage = { format: string; source: { bytes: string } };
 type KiroToolResult = { toolUseId: unknown; status: string; content: Array<{ text: string }> };
@@ -199,7 +200,9 @@ export class KiroTurnBuilder {
     if (lastMsg?.assistantResponseMessage) {
       lastMsg.assistantResponseMessage.toolUses = toolUses.map((use, idx) => ({
         toolUseId: use.id || uuidv5(`${use.name}:${idx}`, NAMESPACE_KIRO_TOOLUSE),
-        name: use.name,
+        // The name the tool list gives the tool (sanitizeKiroTools shortens one over 64
+        // characters, and the client gets it back whole): every client format, one rule.
+        name: typeof use.name === "string" ? kiroToolName(use.name) : use.name,
         input: parseToolInput(use.input),
       }));
     }
@@ -252,7 +255,11 @@ export class KiroTurnBuilder {
       // needed for a genuinely bare turn. Without this check, a trailing
       // tool-result-only turn (no follow-up user text) would get the literal
       // "(empty)" injected as if the user had typed it, which can confuse Kiro.
-      const text = this.pendingUserContent.join("\n\n").trim();
+      // The person's text goes as sent: its edges (the first line's indentation, a closing
+      // newline) are part of it. Only text that is all whitespace counts as no text, as Kiro
+      // needs a non-empty content on a turn that carries nothing else.
+      const joined = this.pendingUserContent.join("\n\n");
+      const text = joined.trim() ? joined : "";
       const hasContext = this.pendingToolResults.length > 0 || this.pendingImages.length > 0;
       const content = text || (hasContext ? "" : "(empty)");
       const userMsg: {

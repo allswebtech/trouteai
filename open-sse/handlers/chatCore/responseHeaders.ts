@@ -4,38 +4,14 @@ import {
 } from "@/domain/trouteaiResponseMeta";
 import { TROUTEAI_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { defaultLogger } from "@trouteai/open-sse/utils/logger";
-
-const STREAMING_RESPONSE_HEADER_DENYLIST = new Set([
-  "content-type",
-  "content-encoding",
-  "content-length",
-  "transfer-encoding",
-  "cache-control",
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "upgrade",
-  "authorization",
-  "authentication-info",
-  "cookie",
-  "set-cookie",
-  "set-cookie2",
-  "www-authenticate",
-  "x-api-key",
-  "x-amz-security-token",
-  "x-auth-token",
-  "x-accel-buffering",
-]);
+import { isClientUpstreamHeader } from "../../utils/error.ts";
 
 /**
  * Keep upstream-derived headers comfortably below common reverse-proxy response-header limits.
  * This budget includes each header name, separator, value, and trailing CRLF. TRouteAI's own
  * response metadata and framework/security headers are added separately.
  */
-export const MAX_FORWARDED_UPSTREAM_RESPONSE_HEADER_BYTES = 768;
+export const MAX_FORWARDED_UPSTREAM_RESPONSE_HEADER_BYTES = 2048;
 const MAX_LOGGED_DROPPED_RESPONSE_HEADERS = 20;
 const responseHeaderEncoder = new TextEncoder();
 
@@ -132,8 +108,10 @@ export function buildStreamingResponseHeaders(
 
   providerHeaders.forEach((value, key) => {
     const normalized = key.toLowerCase();
+    // An allowlist: request id, retry advice, rate-limit and plan-usage figures. Anything else
+    // of the provider's (an account's organization or workspace id, server, proxy) stays here.
     if (
-      STREAMING_RESPONSE_HEADER_DENYLIST.has(normalized) ||
+      !isClientUpstreamHeader(normalized) ||
       connectionScopedHeaders.has(normalized) ||
       isNextMiddlewareControlHeader(normalized) ||
       isTRouteAIInternalHeader(normalized)

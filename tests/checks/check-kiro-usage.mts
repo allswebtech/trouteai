@@ -68,5 +68,146 @@ for (const [model, percent, want] of [
     `${ok ? "PASS" : "FAIL"}  ${model} at ${percent}%: total ${total} (want ${want}) = prompt ${got} + output ${out}`
   );
 }
+// Kiro's credits (meteringEvent) go into the log line of the answer, never to the client.
+{
+  const logged: string[] = [];
+  const realLog = console.log;
+  console.log = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
+  const frames = [
+    frame("assistantResponseEvent", { content: "hello" }),
+    frame("metadataEvent", { stopReason: "END_TURN" }),
+    frame("contextUsageEvent", { contextUsagePercentage: 1 }),
+    frame("meteringEvent", { unit: "credit", unitPlural: "credits", usage: 0.1849 }),
+  ];
+  const upstream = () =>
+    new Response(
+      new ReadableStream({
+        start(c) {
+          for (const f of frames) c.enqueue(f);
+          c.close();
+        },
+      })
+    );
+  const openai = await new KiroExecutor()
+    .transformEventStreamToSSE(upstream(), "claude-opus-5.5")
+    .text();
+  const claude = await new KiroExecutor()
+    .transformEventStreamToSSE(upstream(), "claude-opus-5.5", { answerFormat: "claude" })
+    .text();
+  console.log = realLog;
+  const ok =
+    logged.filter((l) => l === "[Kiro] claude-opus-5.5 credits=0.1849").length === 2 &&
+    !/credit|0\.1849/.test(openai + claude);
+  if (!ok) failed++;
+  console.log(
+    `${ok ? "PASS" : "FAIL"}  Kiro's credits are logged once per answer (both writers) and never sent to the client: ${JSON.stringify(logged)}`
+  );
+}
+// An answer whose attempts asked two models (refused twice, then the fallback model answered):
+// the credits line names the models in order, the one that did the work last.
+{
+  const logged: string[] = [];
+  const realLog = console.log;
+  const realFetch = globalThis.fetch;
+  const LINE =
+    "<thinking_mode>enabled</thinking_mode><max_thinking_length>32000</max_thinking_length>";
+  const refused = [
+    frame("reasoningContentEvent", { text: "thinking" }),
+    frame("reasoningContentEvent", { signature: "SIG" }),
+    frame("metadataEvent", {
+      stopReason: "CONTENT_FILTERED",
+      stopDetails: { refusal: { category: "REASONING_EXTRACTION", explanation: "no" } },
+    }),
+    frame("contextUsageEvent", { contextUsagePercentage: 1 }),
+  ];
+  const answered = [
+    frame("assistantResponseEvent", { content: "hello" }),
+    frame("metadataEvent", { stopReason: "END_TURN" }),
+    frame("contextUsageEvent", { contextUsagePercentage: 1 }),
+    frame("meteringEvent", { unit: "credit", unitPlural: "credits", usage: 1.5 }),
+  ];
+  const answers = [refused, refused, answered];
+  let i = 0;
+  const sentFields: string[] = [];
+  const sentLines: boolean[] = [];
+  const { initTranslators, translateRequest } = await import("../../open-sse/translator/index.ts");
+  await initTranslators();
+  // The request as the Claude translator builds it for a client that allows 64 000 tokens at the
+  // highest effort (the shape of a real twelve-minute request), with the thinking line.
+  const built = translateRequest(
+    "claude",
+    "kiro",
+    "claude-opus-5.5",
+    {
+      model: "claude-opus-5.5",
+      max_tokens: 64000,
+      stream: true,
+      thinking: { type: "adaptive" },
+      output_config: { effort: "max" },
+      messages: [{ role: "user", content: "hi" }],
+    },
+    true,
+    { accessToken: "t", providerSpecificData: {} },
+    "kiro"
+  ) as any;
+  const user = built.conversationState.currentMessage.userInputMessage;
+  if (!String(user.content).includes("<thinking_mode>")) {
+    user.content = `${LINE}\n\n${user.content}`;
+  }
+  globalThis.fetch = (async (_u: unknown, init: { body?: string } = {}) => {
+    const sent = JSON.parse(String(init.body));
+    sentFields.push(JSON.stringify(sent.additionalModelRequestFields));
+    sentLines.push(
+      String(sent.conversationState.currentMessage.userInputMessage.content).includes(
+        "<thinking_mode>"
+      )
+    );
+    return new Response(
+      new ReadableStream({
+        start(c) {
+          for (const f of answers[i++]) c.enqueue(f);
+          c.close();
+        },
+      }),
+      { status: 200 }
+    );
+  }) as never;
+  console.log = (...args: unknown[]) => void logged.push(args.map(String).join(" "));
+  try {
+    const { response } = (await new KiroExecutor().execute({
+      model: "claude-opus-5.5",
+      body: built,
+      stream: true,
+      credentials: {
+        accessToken: "t",
+        providerSpecificData: { profileArn: "arn:aws:codewhisperer:us-east-1:1:profile/X" },
+      },
+      log: { warn() {}, info() {}, debug() {}, error() {} },
+      clientResponseFormat: "claude",
+    } as never)) as { response: Response };
+    await response.text();
+  } finally {
+    console.log = realLog;
+    globalThis.fetch = realFetch;
+  }
+  const sameLimits =
+    sentFields.length === 3 &&
+    sentFields.every((f) => f === sentFields[0]) &&
+    JSON.parse(sentFields[0] || "{}").max_tokens === 64000 &&
+    sentLines.join(",") === "true,false,false";
+  if (!sameLimits) failed++;
+  console.log(
+    `${sameLimits ? "PASS" : "FAIL"}  every attempt (the first, the ask without the thinking line, the fallback model) carries the first attempt's thinking and limits (max_tokens 64000 as the client allowed); the line only in the first: ${sentFields[0]} ${sentLines.join(",")}`
+  );
+  const lines = logged.filter((l) => l.startsWith("[Kiro]") && l.includes("credits="));
+  const ok =
+    i === 3 &&
+    lines.length === 1 &&
+    lines[0] === "[Kiro] claude-opus-5.5 > claude-opus-4.8 credits=1.5";
+  if (!ok) failed++;
+  console.log(
+    `${ok ? "PASS" : "FAIL"}  refused twice, then the fallback model answered: the credits line names the models in order, the one that answered last: ${JSON.stringify(lines)}`
+  );
+}
 console.log(failed ? `\n${failed} failed` : "\nall passed");
 process.exit(failed ? 1 : 0);

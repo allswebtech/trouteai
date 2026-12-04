@@ -2,13 +2,18 @@ import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import {
+  anthropicClientToolSchema,
   claudeReasoningEffort,
   claudeSystemText,
   normalizeToolSchema,
   readClaudeContent,
   stripAnthropicBillingHeader,
 } from "../helpers/claudeRequestParts.ts";
-import { fillMissingToolResults, regroupToolResults } from "../helpers/toolResultOrder.ts";
+import {
+  INTERRUPTED_TOOL_RESULT,
+  fillMissingToolResults,
+  regroupToolResults,
+} from "../helpers/toolResultOrder.ts";
 
 type JsonRecord = Record<string, unknown>;
 const TOOL_CHOICE_ANY = ["a", "n", "y"].join("");
@@ -170,10 +175,11 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
   // Fix missing tool responses - OpenAI requires every tool_call to have a response.
   // Runs after regrouping so real results are already adjacent and only a truly
   // unanswered tool_call receives a "[No response received]" placeholder.
+  // For Kiro the placeholder says the call was interrupted (the direct path also marks it failed).
   fillMissingToolResults(result.messages, OPENAI_TOOL_TURNS, (id) => ({
     role: "tool",
     tool_call_id: id,
-    content: "[No response received]",
+    content: keepThinkingSignature ? INTERRUPTED_TOOL_RESULT : "[No response received]",
   }));
 
   const useNativeResponsesWebSearch = shouldUseNativeResponsesWebSearch(credentials);
@@ -196,7 +202,10 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
           function: {
             name,
             description: typeof record.description === "string" ? record.description : "", // fix: never null
-            parameters: normalizeToolSchema(record.input_schema),
+            // Kiro gets Anthropic's own client tools with their parameters.
+            parameters:
+              (keepThinkingSignature ? anthropicClientToolSchema(record) : null) ??
+              normalizeToolSchema(record.input_schema),
           },
         };
       })
@@ -225,7 +234,7 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
   // Structured output (`output_config.format`, e.g. Claude Code's JSON helper calls). Kiro has no
   // such field (its request schema allows thinking / effort / max_tokens only), so for Kiro it
   // goes on as OpenAI's response_format and becomes an instruction (openai-to-kiro.ts).
-  const outputFormat = body.output_config?.format;
+  const outputFormat = body.output_config?.format ?? body.output_format;
   if (keepThinkingSignature && outputFormat && typeof outputFormat === "object") {
     if (outputFormat.type === "json_schema" && outputFormat.schema) {
       result.response_format = {

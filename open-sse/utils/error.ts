@@ -586,9 +586,10 @@ export function createErrorResult(
   // server-side classification (checkFallbackError, combo retry logic, etc.)
   // never sees a different value depending on this flag.
   if (opts?.passthrough) {
+    // The provider's own retry-after (in usageHeaders on a 429) wins; one header, not two.
     const passthroughResponse = buildPassthroughErrorResponse(statusCode, upstreamDetails, {
+      ...(retryAfterMs ? { "retry-after": String(Math.ceil(retryAfterMs / 1000)) } : {}),
       ...usageHeaders,
-      ...(retryAfterMs ? { "Retry-After": String(Math.ceil(retryAfterMs / 1000)) } : {}),
     });
     if (passthroughResponse) {
       result.response = passthroughResponse;
@@ -622,9 +623,27 @@ export function usageLimitHeaders(retryAfterSec: number): Record<string, string>
 }
 
 /**
- * The provider's own plan-usage headers (Claude: anthropic-ratelimit-unified-*) and, on a 429,
- * its retry-after, copied as they came. They are never made up here: an answer from a
- * provider that sends none carries none.
+ * The upstream answer headers a client of the gateway may see: the request id, the retry
+ * advice and the rate-limit and plan-usage figures. Nothing else of the provider's passes
+ * (an account's organization or workspace id, its server and proxy headers).
+ */
+export function isClientUpstreamHeader(name: string): boolean {
+  const n = name.toLowerCase();
+  return (
+    n === "request-id" ||
+    n === "x-request-id" ||
+    n === "retry-after" ||
+    n === "x-should-retry" ||
+    n.startsWith("anthropic-ratelimit-") ||
+    n.startsWith("x-ratelimit-")
+  );
+}
+
+/**
+ * The provider's own headers a client may see (isClientUpstreamHeader), copied as they came:
+ * its request id, x-should-retry, rate-limit and plan-usage figures (Claude:
+ * anthropic-ratelimit-*), and, on a 429 only, its retry-after. They are never made up here:
+ * an answer from a provider that sends none carries none.
  */
 export function planUsageHeaders(
   upstream: Headers | Record<string, string> | null | undefined,
@@ -640,8 +659,9 @@ export function planUsageHeaders(
   }
   for (const [key, value] of entries) {
     const name = key.toLowerCase();
-    if (name.startsWith("anthropic-ratelimit-unified-")) out[name] = value;
-    else if (name === "retry-after" && statusCode === 429) out[name] = value;
+    if (!isClientUpstreamHeader(name)) continue;
+    if (name === "retry-after" && statusCode !== 429) continue;
+    out[name] = value;
   }
   return out;
 }

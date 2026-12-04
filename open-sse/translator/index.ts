@@ -23,6 +23,7 @@ import {
 import { getRequestTranslator, getResponseTranslator } from "./registry.ts";
 import { bootstrapTranslatorRegistry } from "./bootstrap.ts";
 import { hasThinkingConfig, normalizeThinkingConfig } from "../services/provider.ts";
+import { INTERRUPTED_TOOL_RESULT } from "./helpers/toolResultOrder.ts";
 import { applyThinkingBudget } from "../services/thinkingBudget.ts";
 import { applyReasoningRuleDirective } from "@/lib/reasoningRouting/policy";
 import { getResolvedModelCapabilities, supportsReasoning } from "../services/modelCapabilities.ts";
@@ -234,11 +235,16 @@ export function translateRequest(
   // Ensure tool_calls have id; optionally normalize to 9-char for providers like Mistral
   ensureToolCallIds(result, { use9CharId });
 
-  // Fix missing tool responses (insert empty tool_result if needed)
-  fixMissingToolResponses(result);
+  // Fix missing tool responses (insert empty tool_result if needed; for Kiro a failed result
+  // that says the call was interrupted)
+  fixMissingToolResponses(
+    result,
+    targetFormat === FORMATS.KIRO ? { interrupted: INTERRUPTED_TOOL_RESULT } : {}
+  );
 
-  // Strip orphaned tool results (tool_result/role:tool with no matching tool_call)
-  stripOrphanedToolResults(result);
+  // Strip orphaned tool results (tool_result/role:tool with no matching tool_call). Kiro keeps
+  // a Claude-format orphan's content as text (its call was compacted away, its result was not).
+  stripOrphanedToolResults(result, { keepText: targetFormat === FORMATS.KIRO });
 
   // Normalize roles: developer→system unless preserved, system→user for incompatible models.
   // This handles (1) sourceFormat openai with messages containing developer → non-openai target

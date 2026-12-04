@@ -228,8 +228,8 @@ const B = "openai/fake-model-b";
   );
 }
 
-// 7. A conversation pinned to a full account waits for it only a short while, then takes the
-// other account's free slot instead of waiting out the budget and hearing "busy".
+// 7. A conversation pinned to a full account waits for a slot there (its prompt cache is there)
+// up to the budget, then takes the other account's free slot instead of hearing "busy".
 {
   sticky.__setStickinessHeadroomFetcherForTests(async () => undefined);
   sticky.__setStickinessConnectionFetcherForTests(async () => ({}));
@@ -266,8 +266,8 @@ const B = "openai/fake-model-b";
   await hold;
   const served = calls.find((c) => c.tag === "conv-x")?.model;
   check(
-    "a pinned turn whose account is full moves to a free account inside the budget",
-    answer.status === 200 && served === B && took < 900,
+    "a pinned turn whose account stays full past the budget then takes a free account, no busy",
+    answer.status === 200 && served === B && took >= 900 && took < 1400,
     `status ${answer.status}, served by ${served}, after ${took} ms`
   );
   sticky.clearAllStickyBindings();

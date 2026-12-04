@@ -1821,10 +1821,10 @@ const tools = { userInputMessageContext: { tools: [{ toolSpecification: { name: 
   const { inbandStreamErrorFrame } = await import("../../open-sse/utils/contextOverflowError.ts");
   const fc = inbandStreamErrorFrame("claude", { status: 500, type: "api_error", message: "m" });
   check(
-    "Claude client: event: error (api_error) then message_stop",
-    /^event: error\ndata: \{"type":"error","error":\{"type":"api_error","message":"m"\}\}/.test(
+    "Claude client: event: error (api_error) and nothing after it (no message_stop: the Messages API ends a failed stream with the error)",
+    /^event: error\ndata: \{"type":"error","error":\{"type":"api_error","message":"m"\}\}\n\n$/.test(
       fc
-    ) && fc.includes("event: message_stop")
+    ) && !fc.includes("message_stop")
   );
   check(
     "Claude client: 429 -> rate_limit_error",
@@ -2218,9 +2218,8 @@ const tools = { userInputMessageContext: { tools: [{ toolSpecification: { name: 
 }
 
 // 20. A refusal that comes after a long thinking block (REASONING_EXTRACTION, seen with Claude
-// Code on Opus 5.5): the thinking is held back until it is clear an answer follows; then the
-// request is sent once more without the thinking directive and the client gets that answer,
-// not a refusal that ends its session.
+// Code on Opus 5.5): the request is sent once more without the thinking directive and the client
+// gets that answer in the same stream, not a refusal that ends its session.
 {
   const DIRECTIVE =
     "<thinking_mode>enabled</thinking_mode><max_thinking_length>32000</max_thinking_length>";
@@ -2269,9 +2268,11 @@ const tools = { userInputMessageContext: { tools: [{ toolSpecification: { name: 
       second: r.sentContents[1]?.slice(0, 60),
     })
   );
+  // Thinking streams as it comes, so the refused attempt's thinking reached the client before
+  // the refusal; its signature never does.
   check(
-    "the refused attempt's thinking and signature never reach the client; the answer's own do",
-    r.reasoning === "thinking about it" && !r.sse.includes("SIGSIGSIG"),
+    "the refused attempt's signature never reaches the client; its thinking (shown as it came) and the answer's own do",
+    r.reasoning === longThought + "thinking about it" && !r.sse.includes("SIGSIGSIG"),
     `reasoning ${r.reasoning.length} chars`
   );
   check(

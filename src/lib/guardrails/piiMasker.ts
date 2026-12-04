@@ -193,6 +193,9 @@ export class PIIMaskerGuardrail extends BaseGuardrail {
   }
 
   async preCall(payload: unknown, _context: GuardrailContext): Promise<GuardrailResult<unknown>> {
+    // Redaction off: no copy of the request and no pattern pass over it (the request goes on
+    // as the same object).
+    if (!isRequestPiiMaskingEnabled()) return { block: false, meta: null };
     const result = cloneAndMaskRequestPayload(payload);
     if (!result.modified) {
       return {
@@ -212,6 +215,8 @@ export class PIIMaskerGuardrail extends BaseGuardrail {
     if (!response || typeof response !== "object" || Array.isArray(response)) {
       return { block: false };
     }
+    // Answer redaction off: no copy and no serialising of the answer.
+    if (!isFeatureFlagEnabled("PII_RESPONSE_SANITIZATION")) return { block: false };
 
     const clonedResponse = JSON.parse(JSON.stringify(response)) as JsonRecord;
     const before = JSON.stringify(clonedResponse);
