@@ -1,0 +1,1288 @@
+# TRouteAI: the docs in one file
+
+> Free, self-hosted AI gateway: one OpenAI- and Anthropic-compatible API for Claude Code, Codex and your apps, with fallback across 290+ providers.
+
+Made by scripts/release/llms-txt.mjs from README.md, CHANGELOG.md, CONTRIBUTING.md, SECURITY.md. Source: https://github.com/allswebtech/trouteai
+
+
+<!-- README.md -->
+
+# TRouteAI
+
+Free, self-hosted AI gateway: one OpenAI- and Anthropic-compatible API for Claude Code, Codex and your apps, with fallback across 290+ providers.
+
+[Install](https://github.com/allswebtech/trouteai#install) ·
+[Connect your apps](https://github.com/allswebtech/trouteai#connect-your-apps) ·
+[Questions](https://github.com/allswebtech/trouteai#questions) ·
+[Facts](https://github.com/allswebtech/trouteai#facts) ·
+[Changelog](https://github.com/allswebtech/trouteai/blob/main/CHANGELOG.md) ·
+[Website](https://www.allsweb.com/trouteai) ·
+[npm](https://www.npmjs.com/package/trouteai)
+
+## Quick start
+
+```bash
+npm install -g trouteai
+trouteai
+```
+
+Open <http://localhost:20017> and sign in with the first password ([Install](https://github.com/allswebtech/trouteai#install) shows how
+to read it). Press **Add account**, then **Connect a coding tool** on Home: it shows the address,
+a key and a model name to paste into your app. [Host it on a server](https://github.com/allswebtech/trouteai#host-it-on-a-server) has the
+steps for a server.
+
+What you get:
+
+- **One address for every app:** the OpenAI format (`/v1/chat/completions`, `/v1/responses`) and
+  the Anthropic format (`/v1/messages`) on one port.
+- **290+ providers** by API key or account sign-in, among them Kiro, Claude Code, OpenAI Codex,
+  GitHub Copilot, OpenAI, Anthropic, Gemini, OpenRouter and Ollama.
+- **Combos:** one model name that tries several models and falls back on errors and usage limits.
+- **Made for coding tools:** Claude Code lists your models in `/model`, and since 1.1.5 Claude
+  Code on a Kiro account goes straight to Kiro, with thinking shown as it comes.
+- **Yours:** it runs on your computer or server, keeps its data in one local folder and, by
+  default, sends nothing anywhere but to the providers you add.
+
+## How it works
+
+**Your AI. Your Models. Your Rules.** TRouteAI is a free, open-source (MIT), self-hosted AI
+gateway and LLM router. Add your AI providers once in a web dashboard, create API keys, and point
+any OpenAI- or Anthropic-compatible app at one base URL: Claude Code, Codex CLI, the OpenAI and
+Anthropic SDKs, and other tools. A **combo** is one model name that tries several provider models
+in order, or with another routing strategy, and falls back on errors and usage limits.
+
+```text
+ Claude Code ─┐                               ┌─► OpenAI
+ Codex CLI   ─┤                               ├─► Anthropic
+ Your app    ─┼─►  TRouteAI  (one /v1 API) ───┼─► Gemini, Groq, Mistral, …
+ Any SDK     ─┘    keys · combos · fallback   └─► any OpenAI- or Anthropic-compatible server
+                   usage limits · logs
+```
+
+**Status: stable.** 1.0.9 is the first stable release. Versions 1.0.0 to 1.0.8 were beta
+releases; if you run one of them, update with `trouteai update`.
+
+## Why TRouteAI
+
+- **One API for every provider.** OpenAI format (`/v1/chat/completions`, `/v1/responses`,
+  `/v1/models`, embeddings, images, audio) and Anthropic format (`/v1/messages`). 290+ built-in
+  providers by API key or account sign-in, plus any OpenAI- or Anthropic-compatible server.
+- **Combos with fallback.** In order, round robin, weighted, cost-optimized and 15 more routing
+  strategies. An account whose usage limit (5-hour, weekly, daily) is used up is skipped without
+  a request until it resets, then used again by itself.
+- **Made for coding agents.** Claude Code model discovery, effort and thinking settings passed
+  through, the conversation sent exactly as the client built it, and context-limit errors
+  returned in the wording the agent recovers from (it compacts and goes on).
+- **Lite and private.** Runs on your computer or server (Node.js and SQLite), near-zero CPU when
+  idle, provider credentials encrypted at rest, no telemetry, a random admin password on first
+  start.
+- **Easy, and yours.** One `npm install -g`, a clean dashboard with light and dark themes, and
+  your own app name, logo and credit line.
+
+## Works with
+
+**Apps:** Claude Code, Codex CLI, the OpenAI and Anthropic SDKs (Python, JavaScript and others),
+curl, and any tool that lets you set an OpenAI or Anthropic base URL.
+
+**Providers:** OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek, Groq, Mistral, xAI (Grok),
+Together AI, Fireworks AI, Perplexity, Ollama on your own computer, and 290+ more by API key or
+account sign-in. Any OpenAI- or Anthropic-compatible server can be added as a custom provider.
+
+## Screenshots
+
+- **Providers.** Pick a provider and paste its API key, or sign in with an account.
+- **Combos.** One model name for your apps, with backup models behind it.
+- **API keys.** One key per app, so you can see its usage or turn it off anytime.
+- **Logs.** Every request with its model, provider, combo, tokens and time.
+- **Usage.** Requests, tokens and estimated cost, for all keys or one.
+- **Endpoints.** Copy-paste setup for curl, Python, JavaScript and Claude Code.
+
+## Install
+
+You need [Node.js](https://nodejs.org) 26 (recommended), 24, or 22.22.2 and newer.
+
+```bash
+npm install -g trouteai --allow-scripts=tls-client-node,koffi --loglevel=error
+trouteai
+```
+
+The extra options keep the install quiet and let the two TLS helpers of the browser-session
+providers (ChatGPT Web, Claude Web, Grok Web, Perplexity Web) finish their setup. Plain
+`npm install -g trouteai` works too; newer npm versions then print a note about install scripts.
+
+If the install stops with `EACCES` (permission denied), install Node.js from nodejs.org or with
+nvm, which put it in your own folder, or run `npm config set prefix ~/.npm-global` and add
+`~/.npm-global/bin` to your `PATH`. Do not use `sudo`.
+
+Open <http://localhost:20017> and sign in. On the first start TRouteAI creates a random
+dashboard password and saves it to `initial-admin-password.txt` in the data folder (the start
+screen shows the exact path). To read it:
+
+- macOS and Linux: `cat ~/.trouteai/initial-admin-password.txt`
+- Windows (PowerShell): `Get-Content "$env:APPDATA\trouteai\initial-admin-password.txt"`
+  (or `$HOME\.trouteai\initial-admin-password.txt` if that folder exists)
+
+Stop TRouteAI with `Ctrl+C`.
+
+| Command                          | What it does                 |
+| -------------------------------- | ---------------------------- |
+| `trouteai`                       | Start TRouteAI               |
+| `trouteai --port 20018`          | Start on another port        |
+| `trouteai config`                | Show your settings           |
+| `trouteai config set PORT 20018` | Change a setting             |
+| `trouteai reset-password`        | Set a new dashboard password |
+| `trouteai key create NAME`       | Make an API key, shown once  |
+| `trouteai update`                | Update to the latest version |
+| `trouteai uninstall`             | Remove TRouteAI              |
+| `trouteai --help`                | All commands and options     |
+
+`trouteai update` installs the latest version with a progress line (stop TRouteAI first).
+`trouteai uninstall` removes TRouteAI; it keeps your data folder unless you answer yes.
+
+### Settings
+
+All settings are in one file, `.env` in the data folder (`~/.trouteai/.env`; on Windows
+`%APPDATA%\trouteai\.env` unless `~/.trouteai` exists). `trouteai` creates it on the first start:
+
+| Setting                | Default   | Meaning                                                                      |
+| ---------------------- | --------- | ---------------------------------------------------------------------------- |
+| `PORT`                 | `20017`   | Port for the dashboard and the API                                           |
+| `HOST`                 | empty     | empty = only this computer, `0.0.0.0` = this computer and your network       |
+| `INITIAL_PASSWORD`     | empty     | Password for the first login (8+ characters); empty = random password file   |
+| `REQUIRE_API_KEY`      | `true`    | Apps must send an API key created in the dashboard                           |
+| `NEXT_PUBLIC_BASE_URL` | empty     | Your public address behind a domain, for example `https://ai.example.com`    |
+
+Edit the file or run `trouteai config set KEY VALUE`, then restart TRouteAI. Command-line
+options win over environment variables, which win over the file. `--data-dir <folder>` (or the
+`DATA_DIR` environment variable) keeps settings and data in another folder. Secret keys are
+generated automatically in `server.env` next to the settings file; keep both files private.
+
+The terminal shows only warnings and errors. `trouteai --verbose` (or `APP_LOG_LEVEL=info`) shows
+every message; all logs are also written to `logs/` in the data folder. The app log rotates at
+10 MB and keeps 3 old files (`APP_LOG_MAX_FILE_SIZE`, `APP_LOG_MAX_FILES`). Request detail files
+are kept 7 days and at most 300 MB in total, oldest removed first (`CALL_LOG_RETENTION_DAYS`,
+`CALL_LOG_MAX_TOTAL_MB`). `trouteai` limits server memory to 35% of RAM (512 MB to 4 GB); raise
+it with `TROUTEAI_MAX_HEAP_MB` if the log shows "JavaScript heap out of memory". `npm start` /
+`app.cjs` use `node --max-old-space-size=N` instead.
+
+## Connect your apps
+
+1. Open the dashboard and log in.
+2. **Home** shows one thing before any account: **Add account**. Press it and follow the steps
+   (API key, account sign-in, or a custom OpenAI/Anthropic-compatible server).
+3. Home then shows **Connect a coding tool**: the address, a key (**Make a key** creates one and
+   shows it once, with a copy button) and a model name to paste into your app.
+4. Optional: **Combos** → create a combo, for example `best` = `openai/gpt-4o-mini` →
+   `anthropic/…` ("In order" = try the first model, fall back to the next on errors or limits).
+5. Use it from any client (on a server, replace `http://localhost:20017` with your address):
+
+```bash
+curl http://localhost:20017/v1/chat/completions \
+  -H "Authorization: Bearer sk-your-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"openai/gpt-4o-mini","stream":false,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+- OpenAI-compatible base URL: `http://localhost:20017/v1` (`/chat/completions`, `/responses`,
+  `/models`, `/embeddings`, `/images/generations`, `/audio/*`, …)
+- Anthropic-compatible: `http://localhost:20017/v1/messages` with header `x-api-key: sk-your-key`
+- `model` can be a combo name or a `provider/model` id from `GET /v1/models`
+- Requests without `"stream"` are streamed by default; send `"stream": false` for a JSON reply
+  (or switch the key to JSON mode in **API Keys**)
+- When every slot of a round-robin combo is in use, a request waits for the first slot that
+  frees, up to the combo's queue timeout (default 45 seconds); after that it gets a 429 that
+  says the gateway is busy, with a `Retry-After`. Inside the same time a turn of a known
+  conversation waits for its own account (full, or cooling down from a short rate limit), and a
+  request whose every account is cooling down waits for the first one that comes back. The header
+  `x-trouteai-priority: interactive` or `background` puts a request ahead of or behind the
+  others while it waits (`normal` too; any other value counts as no header); with free slots it
+  changes nothing. A request without the header waits with its key's **Default priority**,
+  set on the key in **API Keys** (normal unless changed)
+
+The sidebar starts with a **simple menu** (main pages only). Use **Show all menus** at the
+bottom of the sidebar to see every page.
+
+### Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL="http://localhost:20017"      # no /v1: Claude Code adds /v1/messages
+export ANTHROPIC_AUTH_TOKEN="sk-your-key"
+export ANTHROPIC_MODEL="cc/claude-sonnet-5-5"
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1      # /model lists your TRouteAI models
+claude
+```
+
+The **Endpoint** page in the dashboard shows these lines with your own address, and examples
+for curl, Python, JavaScript and the Anthropic API.
+
+### OpenAI SDKs and Codex CLI
+
+Use `http://localhost:20017/v1` as the base URL and an API key from the dashboard; the model is
+a combo name or a `provider/model` id. Codex CLI talks to `/v1/responses`.
+
+## Host it on a server
+
+### SixPanel (recommended)
+
+[SixPanel](https://www.allsweb.com/sixpanel) is a free hosting control panel that turns a server
+you rent (a VPS) into your own hosting platform. It installs TRouteAI straight from npm:
+
+- Nothing is built on the server. A deploy downloads the prebuilt `trouteai` package, checks it
+  against the checksum npm publishes and installs it in about 15 seconds.
+- Nothing to configure. The package carries its own
+  [`sixpanel.json`](https://github.com/allswebtech/trouteai/blob/main/sixpanel.json): the start
+  command, the health check, the data folder to keep and the secret keys to generate.
+- HTTPS is free and renews itself.
+- The data folder is kept between deploys and is part of SixPanel's backups.
+- A new version goes live only after it answers, and you can roll back from the **Deploys** page.
+
+You need a fresh Ubuntu 26.04 LTS (recommended), Ubuntu 24.04 LTS or Debian 13 server (x86_64 or
+arm64) with root access and at least 1 GB of memory (2 GB recommended), and a domain name pointed
+at the server.
+
+1. Install SixPanel as root, as the [install guide](https://www.allsweb.com/sixpanel/docs/install)
+   explains:
+
+   ```bash
+   curl -fsSL https://installer.allsweb.net/sixpanel/install.sh | sudo bash
+   ```
+
+2. In SixPanel, open **Projects**, press **Create a new project** and choose **Node.js app**.
+   Under **Where is the code?** choose **From an npm package** and type `trouteai`. SixPanel
+   installs and starts it by itself.
+3. On **Domain & SSL**, add your domain.
+4. Open `https://your-domain` and sign in. The first password is a random one: open the website's
+   **Terminal** in SixPanel and read it with `cat .trouteai-data/initial-admin-password.txt`.
+
+`.trouteai-data/` holds the database, logs and backups; SixPanel keeps it between deploys. SixPanel
+makes the three secret keys once, on the server, and they never change after that. TRouteAI runs
+as one process on purpose: it keeps live connections and timers in its own memory.
+
+**Updates.** When a newer version is on npm, the website's **Deploys** page says so and shows a
+**Deploy** button; **Automatic deploys** on the same page installs new versions by itself
+(`trouteai update` is not used on SixPanel). To stay on one version, choose it there instead of
+`latest`, for example `1.0.9`.
+
+**Password.** To set a new dashboard password, run
+`DATA_DIR=.trouteai-data npm exec --no -- trouteai reset-password` in the website's **Terminal**.
+
+**Moving an existing website.** A TRouteAI website made from an uploaded folder or a git branch
+can switch: make a backup, then on **Deploys** choose **An npm package** → **Choose a package**
+and type `trouteai`.
+
+Everything else about SixPanel is in its [documentation](https://www.allsweb.com/sixpanel/docs).
+
+### Other hosting panels (cPanel "Setup Node.js App", aaPanel, 1Panel, CloudPanel, …)
+
+These panels build TRouteAI from its source code. A Linux build needs about 4.6 GB of memory; on
+a smaller server, build on your own computer and upload the result (step 4).
+
+1. Upload the project folder (without `node_modules` and `.build`) and select Node.js 26
+   (24 or 22.22.2+ also work).
+2. Create `.env` from `.env.example` (`npm install` does this for you) and set:
+   - `INITIAL_PASSWORD`: a strong dashboard password (8+ characters). If you leave it empty, a
+     random one is generated on first start and saved to `DATA_DIR/initial-admin-password.txt`.
+   - `NEXT_PUBLIC_BASE_URL=https://your-domain`: your public URL.
+   - `PORT`: the port your panel assigns or proxies to (default `20017`).
+   - Optional `DATA_DIR`: where the SQLite database lives (default `~/.trouteai`).
+   - Behind a reverse proxy (nginx, Caddy, Cloudflare, or a panel's built-in proxy) that
+     terminates HTTPS, set `TROUTEAI_TRUST_PROXY=loopback` (proxy on this machine) or `private`
+     (proxy on the LAN). The app then trusts `X-Forwarded-Proto` / `X-Forwarded-For`, so the
+     login cookie is marked `Secure` and the real client IP is used for rate limiting and the IP
+     filter. Leave it unset only for a direct (no-proxy) deployment, where clients could fake
+     those headers. `AUTH_COOKIE_SECURE=true` forces the `Secure` cookie on its own.
+
+   > Upgrading an existing reverse-proxy install? Set `TROUTEAI_TRUST_PROXY` (or
+   > `AUTH_COOKIE_SECURE=true`). Earlier versions trusted `X-Forwarded-Proto` unconditionally;
+   > it is now gated so a direct public deployment cannot be spoofed.
+
+3. Install dependencies: `npm install` (or the panel's "Run NPM Install" button). If the panel
+   installs with `NODE_ENV=production`, use `npm install --include=dev`, because the build
+   tools are dev dependencies.
+4. Build: `npm run build`. If the server does not have enough memory, run `npm run build`
+   on your own machine and upload the generated `.build/` folder instead.
+5. Start the app:
+   - panels with a **start command**: `npm start`
+   - panels with an **application startup file**: `app.cjs`
+6. Point the domain at the app port (the panel's reverse proxy / "Node.js app URL") and enable
+   SSL. With your own nginx config, keep `proxy_buffering off;` for the app so streaming works.
+
+Restart the app after changing `.env`. Data (database, logs, backups) stays in `DATA_DIR`, so you
+can redeploy the code without losing providers, keys or combos.
+
+## Run from source
+
+```bash
+git clone https://github.com/allswebtech/trouteai.git
+cd trouteai
+npm install          # also creates .env from .env.example with generated secrets
+npm run build
+npm start            # http://localhost:20017
+```
+
+Development mode: `npm run dev`. A source checkout reads its settings from the project `.env`.
+The tests need no account and no API key: `npm test` after a build (see
+[tests/README.md](https://github.com/allswebtech/trouteai/blob/main/tests/README.md)).
+
+## Your own branding
+
+The app shows no third-party branding, sponsor or affiliate links. Change the app name and logo
+in **Settings → Appearance**. To show your own credit line in the sidebar footer and on the login
+page, set it in `.env` and restart the app:
+
+```bash
+BRAND_CREDIT="Your credit line"
+BRAND_CREDIT_URL=https://your-website.example   # optional link
+```
+
+Leave `BRAND_CREDIT` empty to hide it (the default).
+
+## Security defaults
+
+- The dashboard always requires a password; a first-run setup without a password is only
+  possible from the server itself, never from the internet.
+- `/v1` requires an API key from the dashboard (`REQUIRE_API_KEY=true`).
+- Login attempts are rate-limited; session cookies are `HttpOnly`, `SameSite=Lax`, and `Secure`
+  automatically on HTTPS.
+- Strict security headers (CSP without eval, HSTS, no framing, no `X-Powered-By`).
+- Provider credentials are encrypted at rest (`STORAGE_ENCRYPTION_KEY`, generated on first start).
+- The dashboard and the API ask search engines and AI crawlers not to index them.
+
+## Maintenance
+
+- Update: `trouteai update` (stop TRouteAI first). On a hosting panel, deploy again.
+- Reset the admin password: `trouteai reset-password` (source checkout: `npm run reset-password`;
+  SixPanel: see [above](https://github.com/allswebtech/trouteai#sixpanel-recommended))
+- Back up the data folder (`~/.trouteai` or your `DATA_DIR`). It holds the database, your
+  settings and the key that decrypts your provider credentials.
+- Environment variables: see [`.env.example`](https://github.com/allswebtech/trouteai/blob/main/.env.example)
+- What changed in each version: [CHANGELOG.md](https://github.com/allswebtech/trouteai/blob/main/CHANGELOG.md)
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](https://github.com/allswebtech/trouteai/blob/main/CONTRIBUTING.md) explains
+how to set up the project, where things are and how to check a change. The repository is also
+set up for AI coding agents ([AGENTS.md](https://github.com/allswebtech/trouteai/blob/main/AGENTS.md), and `.claude/` for Claude Code).
+
+The source code is on GitHub: [allswebtech/trouteai](https://github.com/allswebtech/trouteai).
+
+Found a security problem? Please report it privately: see [SECURITY.md](https://github.com/allswebtech/trouteai/blob/main/SECURITY.md).
+
+## Questions
+
+**What is TRouteAI?** TRouteAI is a free, open-source, self-hosted AI gateway (an LLM router).
+It puts one OpenAI- and Anthropic-compatible API in front of many AI providers, with API keys,
+combos (fallback and load balancing) and usage-limit routing, all managed in a web dashboard.
+
+**Who is TRouteAI for?** TRouteAI is for people who use Claude Code, Codex CLI or their own apps
+with more than one AI account or API key. It lets every app use one address and one key, and it
+moves to another model or account when one fails or reaches its usage limit.
+
+**What do I need to run TRouteAI?** TRouteAI needs Node.js 26 (recommended), 24, or 22.22.2 and
+newer, on Windows, macOS or Linux. It runs on your own computer or on a server; on a server,
+[SixPanel](https://github.com/allswebtech/trouteai#sixpanel-recommended) installs it with HTTPS, backups and deploys you can roll back.
+You also need at least one AI provider account or API key.
+
+**How do I install TRouteAI?** Run `npm install -g trouteai`, then `trouteai`, and open
+<http://localhost:20017>. The first dashboard password is random and saved in
+`initial-admin-password.txt` in the data folder (`~/.trouteai` on macOS and Linux).
+
+**Which apps and coding tools work with TRouteAI?** Claude Code, Codex CLI, the OpenAI and
+Anthropic SDKs (Python, JavaScript and others), curl, and any tool that lets you set an OpenAI or
+Anthropic base URL. Claude Code uses `ANTHROPIC_BASE_URL=http://localhost:20017`; OpenAI clients
+use `http://localhost:20017/v1`.
+
+**Which AI providers can I use with TRouteAI?** TRouteAI has 290+ built-in providers, added by
+API key or by account sign-in: among them OpenAI, Anthropic, Google Gemini, OpenRouter, DeepSeek,
+Groq, Mistral, xAI (Grok), Kiro, Claude Code, OpenAI Codex, GitHub Copilot and Ollama on your own
+computer. Any OpenAI- or Anthropic-compatible server can be added as a custom provider.
+
+**Can I use Claude Code with a Kiro account?** Yes. Add the Kiro account on the Accounts page
+(sign-in with a code) and point Claude Code at TRouteAI. Since 1.1.5, Claude Code requests go
+straight between the Anthropic Messages API and Kiro, and long thinking is shown as it comes.
+
+**What happens when a provider hits its usage limit?** In a combo, TRouteAI moves to the next
+model. An account whose usage window is used up is skipped without sending it a request until the
+window resets. When every account is limited, the client gets `429` with `Retry-After`.
+
+**Does TRouteAI change my conversation?** A provider that speaks your client's format gets your
+messages as your client wrote them; any other gets them translated into its own format. On a
+Claude subscription account TRouteAI also adapts the system prompt, the metadata and the cache
+marks as that account requires, and for clients other than Claude Code it breaks up the names of
+other coding tools with an invisible character. Prompt compression exists, but it is off unless
+you turn it on in Settings. A request that is too long for the model gets the error your agent
+knows how to handle (Claude Code compacts the conversation by itself).
+
+**What does TRouteAI cost?** TRouteAI is free and MIT licensed. You pay only your AI providers,
+under your own accounts.
+
+**Is my data sent anywhere?** Your keys and prompts go only to the providers you add. TRouteAI
+stores provider credentials encrypted in a local SQLite database in its data folder and sends no
+telemetry. By default it makes no other call: the check for a newer version is off unless you set
+`TROUTEAI_UPDATE_CHECK=true`.
+
+**How do I update, remove or reset TRouteAI?** Stop TRouteAI, then run `trouteai update` to
+install the latest version. `trouteai uninstall` removes it and keeps your data folder unless you
+answer yes. `trouteai reset-password` sets a new dashboard password.
+
+## Facts
+
+- **Name:** TRouteAI. The npm package and the command are both `trouteai`.
+- **Install:** `npm install -g trouteai`, then `trouteai`.
+- **Node.js:** 26 recommended; 24 and newer, or 22.22.2 and newer 22.
+- **Systems:** Windows, macOS and Linux.
+- **Address:** <http://localhost:20017> for the dashboard and the API, on one port.
+- **API:** OpenAI format (`/v1/chat/completions`, `/v1/responses`, `/v1/models`,
+  `/v1/embeddings`) and Anthropic format (`/v1/messages`).
+- **Providers:** 290+ built in, by API key or account sign-in, plus any OpenAI- or
+  Anthropic-compatible server.
+- **Account sign-in:** Kiro, Claude Code, OpenAI Codex and GitHub Copilot, among others.
+- **Routing strategies:** 19, among them in order (`priority`), `round-robin`, `weighted` and
+  `cost-optimized`.
+- **API keys:** required by default (`REQUIRE_API_KEY=true`).
+- **Data folder:** `~/.trouteai` when it exists; otherwise `%APPDATA%\trouteai` on Windows and
+  `$XDG_CONFIG_HOME/trouteai` when that is set. `DATA_DIR` chooses another. The database is
+  `storage.sqlite` in it.
+- **Network:** by default only the providers you add; the update check is off unless
+  `TROUTEAI_UPDATE_CHECK` is on.
+- **Licence:** MIT.
+- **What it does not do:** it does not run models itself (use Ollama for local models), it has no
+  hosted TRouteAI service or account, no telemetry, no cloud sync and no desktop app.
+
+## License
+
+MIT. See [LICENSE](https://github.com/allswebtech/trouteai/blob/main/LICENSE).
+
+
+<!-- CHANGELOG.md -->
+
+# Changelog
+
+What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
+deploy again.
+
+## 1.1.5 (2026-12-04): thinking shows as it comes, Claude Code goes straight to Kiro
+
+Updating from 1.1.4 keeps your accounts, keys and combos. A few defaults change: read **Before
+you update** first.
+
+### Before you update
+
+- **Keyless providers are off until you switch them on.** A provider that needs no key (under No
+  Auth Providers on the Accounts page) used to be on by itself, so a bare model name could be sent
+  to it although you had never chosen it. Now it is used only after you press Enable for it, or
+  when you have an account row for it; saving a list of blocked providers, for example from an
+  older dashboard tab, never switches one on. At the first start of this version, the keyless
+  providers that one of your combos names are switched on once, so those combos keep working.
+  After that, the combo builder offers a keyless provider only once it is switched on. If you used
+  a keyless provider only by a bare model name, press Enable for it once.
+- **Only a fixed list of the upstream's answer headers is passed on:** the request id
+  (`request-id`, `x-request-id`), `retry-after`, `x-should-retry` and the rate-limit figures
+  (`anthropic-ratelimit-*`, `x-ratelimit-*`). Any other header an upstream sends, such as an
+  organization or workspace id, its server name or its timings, no longer reaches the client,
+  from any provider. The gateway's own `x-trouteai-*` headers are unchanged.
+- **A round-robin combo waits instead of moving a conversation.** A turn of a known conversation
+  now waits for its own account, and a request whose every account is cooling down waits for the
+  first one back, all inside one budget of 45 seconds (see Fixed). The queue time-out of a combo
+  now defaults to 45 seconds instead of 120, so a "busy" answer (429 with `Retry-After`) comes
+  after 45 seconds; a combo with its own queue time-out keeps it. The same default is the slot
+  wait of a priority combo whose accounts have a limit of requests at once. An error about the
+  request itself (see Fixed) is no longer tried on the other accounts of a round-robin combo.
+- **The data folder is readable by its owner only.** On Linux and macOS the gateway now makes its
+  data folder readable only by the user it runs as, and the files it creates there (database,
+  logs, backups, call logs) too. Files already there keep their mode, inside the closed folder. A
+  folder that belongs to another user is left as it is. On Windows its access list decides, as
+  before.
+- **Thinking on Kiro arrives while the model thinks.** A client that showed nothing until the
+  answer began now shows the thinking as it is written. When an attempt is asked again (see
+  Fixed), its thinking stays on screen and the new answer follows in the same message; in 1.1.4
+  that thinking was dropped. Since the thinking has already reached you, a Kiro step of a combo
+  that refuses after thinking, for any reason other than the one the gateway asks again for, now
+  gives its refusal to the client instead of handing the request to the next step.
+- **`TROUTEAI_KIRO_CLAUDE_DIRECT=0` brings back the old route, not 1.1.4.** It sends Claude
+  Messages clients on Kiro through the OpenAI format again, so what the direct path brings (under
+  New) is gone: Claude Code's own `max_tokens`, failed tool results marked as failed, blocks one
+  after the other, a cut tool call stopping as `max_tokens`, and "prompt is too long" for
+  compacting. Every other fix of this release stays, the live thinking too. OpenAI-format clients
+  are not touched by the switch.
+
+### New
+
+- **Claude Code on Kiro goes straight to Kiro.** Before, a Claude Messages request to Kiro was
+  turned into the OpenAI format, and Kiro's answer turned back again. Now both go directly
+  between the Messages API and Kiro. Claude Code's own `max_tokens` is applied (the old route
+  used a limit of its own). A tool result that failed reaches the model as failed; it read as a
+  success. Thinking, text and tool calls come one block after the other, and tool input streams
+  in pieces with ids of the form Claude Code expects. An answer that a limit cut or that Kiro
+  refused stops as `max_tokens` or `refusal` also when it holds tool calls, so a half-written tool
+  call is not run. When the conversation is too long for Kiro, Claude Code gets "prompt is too
+  long" with token numbers and compacts it by itself. The switch to go back is described above.
+- **Opper** can be added as an account with its API key.
+- **The log shows what a Kiro answer cost:** one line per answer with the credits Kiro counted
+  over every attempt, naming each model the answer asked, in order. It is never sent to the
+  client.
+
+### Fixed in this release
+
+- **Long thinking on Kiro is shown as it comes and is no longer cut.** The gateway held Kiro's
+  thinking back until the answer began, to catch a refusal first: the coding tool saw nothing, or
+  only keep-alive pings, for as long as the model thought, and then all of it at once. The
+  gateway's limit for a first answer counted that whole time, so in a combo an answer whose
+  thinking ran longer than about five minutes was cut, started again from the beginning, and
+  then failed at about ten minutes. Now the thinking reaches the client piece by piece as the
+  model writes it, for Claude and OpenAI-format clients, and the limits for a first answer end at
+  its first piece. A combo no longer holds Kiro's thinking back either.
+- **A refusal or a break after thinking is asked again, in the same message (Kiro).** When Kiro
+  refuses after thinking (the "reasoning_extraction" refusal of 1.1.4), the gateway asks the same
+  model again without the line that asks it to write out its reasoning, and when that is refused
+  or cannot be asked, the fallback model. When the answer breaks off while only thinking has been
+  shown (an overload, an error from Kiro, a cut connection), it asks once more as sent, then the
+  fallback model. The answer then goes on in the same message, also on a turn that carries only
+  tool results. An error reaches the client only when every ask fails.
+- **A round-robin combo keeps a conversation on its own account.** When its account was full or
+  met a short rate limit, a conversation moved to another account, where its prompt cache is not
+  warm, and when every account was cooling down the client got an error. Now, inside one budget
+  of 45 seconds, a turn waits for a slot on its own account, waits out a rate limit that ends
+  within 20 seconds, and, when every account is cooling down, waits for the first one back. Past
+  the budget the client gets "busy" as a 429 with `Retry-After`, saying how long it waited and
+  whether the slots are in use or paused after a rate limit. An account whose key is refused or
+  whose usage is used up is left at once, as before.
+- **A round-robin combo whose accounts are all rate limited asks them sparingly.** When it gives
+  up, the client gets a 429 (never a 503) whose `Retry-After` is the first reset still ahead, at
+  least 1 second, and a reset beyond the 45 seconds is answered that way at once. A request
+  that waits asks an account that refused it for a rate at most twice more, each wait at least
+  twice the one before, so one request makes at most three calls to an account. After such a
+  refusal the combo sends that account, for a minute, no more requests in a stretch of time than
+  it took before it refused; a request that would go over waits or goes to another account.
+- **An error about the request itself is not tried on every account of a round-robin combo.** A
+  400, 413 or 422 that is not about the model, a parameter or the conversation's length, a 403
+  from a Claude account that is not about the account, and a request the gateway refused before
+  sending (such as a model name it cannot serve) now go to the client at once. The conversation
+  keeps its account; before, the request was tried on the other accounts and the conversation's
+  account could change.
+- **Each Claude Code session keeps its own account in a round-robin combo.** A conversation was
+  known by its first message, so two sessions that started alike shared one account, and a
+  session could change account after a compact. Now the gateway uses the session id Claude Code
+  sends, and its sub-agent id, so each session and each sub-agent keeps its own account. The
+  session's title and other helper requests go to the same account as the session.
+- **A conversation that went through Kiro goes on on a Claude account.** A thinking block without
+  a signature, such as the first attempt's thinking that stays when a Kiro answer is asked again,
+  made a Claude account refuse the conversation on every later turn with "Invalid signature in
+  thinking block". The gateway now never sends a thinking block without a signature to a Claude
+  account, subscription or API key; signed blocks are sent as they are. The recovery after a
+  refused signature now also covers a Claude API key, as it did a subscription.
+- **Thinking switched off stays off on Kiro.** With thinking off in Claude Code, and for its
+  session titles, Claude Code also sends an effort, and the gateway read that as a request to
+  think at that effort. Kiro cannot switch thinking off entirely, so the gateway now asks for the
+  least: low effort, thinking not shown, and no line that asks for thinking.
+- **After a tool call, Kiro no longer takes the time stamp for your message.** The gateway adds a
+  line with the time to the message it sends Kiro. On a turn that carried only tool results, that
+  line was the turn's whole text, and the model could read it as your message and take the turn
+  as one with no question in it. Such a turn now carries no time line.
+- **Nothing of the conversation is dropped on the way to Kiro.** Kiro has no place for some kinds
+  of content, and the gateway left them out without a word: search results, MCP tool calls and
+  their results, code execution results, compaction summaries, container uploads, and tool
+  results whose call had been compacted away. They now reach the model as text. A tool call you
+  stopped reached the model as a call that succeeded with no output; it now reads as
+  interrupted. Anthropic's bash and memory tools, sent by their type only, reached the model
+  without parameters; they now have them. Tool parameters that point to shared definitions, or
+  that are optional, lost their type; they now keep it.
+- **Your message reaches Kiro as you wrote it.** Its leading indentation and closing newline were
+  cut; they are now kept. The first request of a running session after the update sends its
+  earlier turns that way too, so that session's prompt cache starts cold once.
+- **A tool choice reaches Kiro.** A forced tool, "any tool", "no tool" and "one tool call at a
+  time" were dropped, because Kiro has no field for them. The gateway now adds one line to your
+  message that asks for it; a forced call is asked for alone, with no text before or after it.
+  Whether the model follows the line is the model's part.
+- **An emoji near the 4000th character of a first message no longer breaks the session (Kiro).**
+  When such a character fell exactly at that point, every request of the session failed with a
+  server error.
+- **A model name Kiro cannot serve gets a 404 that names it, and no account is touched.** A name
+  such as `auto-kiro`, an `-agentic` or `[1m]` id, or a `-thinking` id of a model without thinking
+  was answered 500, and every account the gateway tried was put on cooldown as if it had failed.
+  Now the answer is 404 `not_found_error` with the name, nothing is sent upstream and the accounts
+  stay as they were. Any request the gateway cannot prepare, for any provider, is answered 400
+  and marks no account.
+- **A model the provider does not have is a missing model, not a usage limit.** A 404 from the
+  provider cooled down the whole account for two minutes: the next request for that model got
+  "reset after 2m", through a combo a 429 "usage limit", and the account's other models failed
+  too. Now the client gets the provider's own 404, the account keeps serving its other models,
+  and a model that nothing of yours serves answers 404 "Model not found".
+- **A tool whose name is longer than 64 characters is called by its own name.** Kiro takes names
+  up to 64 characters, so the gateway shortens longer ones (long MCP tool names). The answer
+  carried the shortened name back, and the coding tool called a tool it does not have. Now the
+  name comes back as sent, for Claude and OpenAI-format clients, streamed or not, also with the
+  direct path off. Earlier calls in the conversation are sent to Kiro under the name the tool list
+  gives, whether the history holds the long name or the shortened one, so a conversation that
+  used such a tool goes on on either path.
+- **Claude Code's words reach a Claude subscription as you wrote them.** The gateway slipped an
+  invisible character into some words, such as "declined" or "cursor", in the system prompt, the
+  messages and the tool descriptions. It no longer does that for a request from Claude Code;
+  other clients are handled as before.
+- **Errors from a Claude account reach you as Anthropic sent them.** A 403 about the request
+  switched a subscription account off, a 413 was retried several times, and errors came back
+  rebuilt with another type and text and without the request id. Now a 403 or 413 about the
+  request is answered at once as sent, the account is kept, and errors keep their type, message
+  and request id. A 403 that says the organization or account is disabled still takes the
+  account out. A refused account's 401 now says that the account must be connected again in the
+  gateway's dashboard, and that the key used for the gateway is fine.
+- **Nothing of a Claude request or answer is lost on the way.** With a Claude API key, search
+  results, container uploads and other message blocks were dropped, and `max_tokens` was capped
+  at 65536; blocks now reach Claude as sent, and `max_tokens` up to the model's own limit (128000
+  on Opus 5.5) is sent as asked. A request with MCP servers now carries the MCP beta the client
+  sent. An answer that is not streamed keeps the full usage (cache parts by 5 minutes and 1 hour,
+  server tool counts, service tier), as a streamed one does. A stream event of a kind the gateway
+  does not know reaches the client whole instead of as an empty line.
+- **An error in a streamed answer ends it.** A Claude-format client got the error, a second error
+  and an end event; now the stream ends at the one error, also when it comes before any content.
+- **Smaller fixes in Kiro answers.** A length cut no longer ends on half an emoji. The input count
+  is no longer 0 when Kiro reports none. A damaged answer is no longer shown as complete: it ends
+  as cut, and is asked again while only thinking has been shown. Text that merely shows an
+  `<invoke>` tag stays text for Claude models instead of becoming a tool call.
+- **A wrong gateway key fails at once in Claude Code.** The gateway's own 401 and 403 for a client
+  key now say `x-should-retry: false`, so Claude Code stops instead of retrying for minutes.
+- **A gateway key can no longer use the gateway's test headers.** The header of the combo live
+  test switched the circuit breaker, cooldowns, quota rules and off switches out, and
+  `x-trouteai-connection` picked the account, for anyone with a gateway key. The live test now
+  counts only from the gateway itself, and the account header also from the dashboard and a
+  management key; on a client's request both are ignored.
+- **When nothing can answer, the error says why:** that every account is cooling down and when the
+  first one is free again, that the gateway's own time limit for a first answer was reached, or
+  how many accounts were tried.
+- **The usage page shows a real time to the first token** for streamed answers; it showed the
+  whole answer time. Thinking counts as the first token.
+- **After `trouteai reset-password` the new password works at once.** A sign-in could fail for a
+  few seconds after the reset.
+- **A client that stops reading a streamed answer through a combo lets the upstream answer go at
+  once.**
+- **With PII redaction off (the default), requests are no longer copied and scanned** on the way.
+
+Updated: ws 8.23.0, minimatch 11.0.10 and cross-spawn 7.1.2.
+
+## 1.1.4 (2026-12-02): Claude Code sessions keep going
+
+### Fixed in this release
+
+- **A long thinking block no longer ends a Claude Code session (Kiro).** With thinking on, Claude
+  Opus 5.5 on Kiro sometimes thought for a long time and then refused to answer ("safeguards flagged
+  this message ... reasoning_extraction"). Claude Code showed that as an error and ended the
+  session. The gateway now holds the thinking back until it is clear an answer follows. When such a
+  refusal comes instead, it asks the same model once more without the line that asks it to write out
+  its reasoning (and, if that is refused too or cannot be asked, for example at a limit, the
+  fallback model), and you get that answer. The refused attempt's thinking is dropped, so you see
+  only the thinking of the answer you get, and it appears when it is complete rather than piece by
+  piece. A refusal of any other kind still reaches the client as a refusal.
+- **A refusal with no answer is a finished turn, not a server error.** When a model refused and
+  wrote nothing, the gateway answered 502 "empty response", and Claude Code retried it again and
+  again for minutes. It now reaches the client the way the Claude service sends it: a finished
+  turn that stops with `refusal` (`content_filter` for OpenAI-format clients), streamed or not,
+  from an Anthropic or an OpenAI-format upstream. Claude Code then says the model declined, at
+  once. In a combo, a step that refuses, also after thinking, hands the request to the next step
+  first, and the refused step's thinking is not sent; only when no step answers is the refusal
+  sent. An answer that is really empty is still an error, as before.
+- **A refused key is an authentication error, every time.** When a provider refused an
+  account's key, the first request got 401, but the next ones got "no active credentials" or
+  "overloaded", so Claude Code kept retrying for minutes. Every request now gets 401
+  `authentication_error` (with `x-should-retry: false`) while that account's key stays refused,
+  and Claude Code stops at once and says it failed to authenticate. When a global fallback model
+  is set, it still answers for a combo whose accounts all have a refused key, as it did before.
+  A rate limit from an OpenAI-format provider now keeps the provider's own `retry-after` (it was
+  cut to a few seconds), so a client waits as long as the provider asked.
+
+## 1.1.3 (2026-12-02): streamed answers keep their spaces
+
+### Fixed in this release
+
+- **Words no longer run together in streamed answers.** When the model sent the space between two
+  words, or the blank line between two paragraphs, as a piece of its own, the gateway threw that
+  piece away, so Claude Code and other clients showed "bandho" for "band ho" and paragraphs glued
+  together. It happened in the Claude and the Responses formats, most often with Kiro, which sends
+  such pieces often. Every piece of the answer now reaches the client as the model sent it. A
+  blank line that comes before the answer's first words, or before a tool call, is held back
+  until real text follows, so no answer part made only of spaces is sent; the Claude service
+  refuses such a part when the client sends the conversation back.
+- **An answer that names the thinking tag is no longer cut off (Kiro).** Claude on Kiro writes its
+  reasoning inside a thinking tag before the answer. When the answer itself later wrote that tag,
+  for example while explaining code that reads it, the gateway took everything after it for
+  reasoning, and the visible answer stopped in the middle of a sentence. Once the answer has
+  started, the tag is now part of the answer.
+
+## 1.1.2 (2026-12-01): the command token works on Windows
+
+### Fixed in this release
+
+- **Hoprig's set-up and `trouteai key create` work on Windows.** Both show the gateway that they
+  run on the same computer with the command token, the secret in the `cli-token` file of the data
+  folder. On Windows the gateway refused that token every time (HTTP 401), so Hoprig's set-up
+  stopped with "did not let Hoprig look at its keys" and `trouteai key create` made no key. The
+  gateway uses the token file only when no other user can read it. On Windows the file's mode bits
+  say nothing about that (Node reports every file there as readable by everyone), so that test was
+  meant to be skipped there, but the release build had answered "which system is this?" on the
+  computer that built it, a Linux one, and the test ran on Windows too. The gateway now asks when
+  it reads the file. On Linux and macOS the rule stays: a token file that other users can read is
+  still refused and replaced. On Windows the file is protected by the access list of its folder,
+  which by default is in your own user profile. The server's own rule for the data folder had the
+  same fault (on Windows it skipped `%APPDATA%\trouteai`); the start scripts always hand it the
+  folder, so it did not show, and it now gives the same folder as the `trouteai` command.
+- **Other places the build had answered for Linux now ask too.** On Windows a restart from the
+  dashboard restarts the gateway instead of ending it, plugins start (they need `SystemRoot` and
+  `windir`, which they were not given), cursor-agent's installed version is read from its Windows
+  folder, and the machine id is read from Windows, so the id part of keys made from now on changes
+  once (keys made before keep working). On macOS Cursor's auto-import tries each of its known
+  places, and the machine id is read from the system there too, so the id part of keys made from
+  now on changes once on macOS as well (keys made before keep working).
+- **A request the token counter could not count is now in the log.** When the database stayed
+  locked longer than its wait, the per-key token counter dropped that request's tokens without a
+  word; it now writes one line, `Failed to save token-limit usage: …`, without the key.
+
+## 1.1.1 (2026-12-01): usage is no longer lost when two processes write at once
+
+### Fixed in this release
+
+- **Every request is in Usage once, also when two processes share one data folder.** That
+  happens during an update that starts the new gateway before the old one has ended, when the
+  `trouteai` command writes while the server runs, or on a hosting panel that starts two workers.
+  Most of the lost rows failed with `SQLITE_BUSY`: the read-then-write of a usage row gave up
+  at once when another process had just written, instead of waiting its turn. It now takes the
+  write lock first and waits (up to 2 seconds, as every other write does).
+- **Two requests that end in the same millisecond are two rows.** A usage row is now kept apart by
+  the request's own id, so two different requests with the same model and the same token counts
+  are no longer taken for one (the likely cause of the lost rows that showed no error). The same
+  request recorded twice is still one row. Rows written before this release have no id and read as
+  before.
+- **Token limits count every request.** The per-key token counter had the same read-then-write;
+  with several processes some requests were not counted, so a key could go past its limit. It now
+  waits for the lock too. Rejected requests (a provider paused, a combo with no target left) get
+  their own row each.
+- **The password reset of the `trouteai` command waits for the server.** With Bun or the SQLite
+  driver built into Node, the reset could fail at once when the server was writing at that
+  moment; it now waits up to 5 seconds, as it already did with better-sqlite3.
+
+Measured with a new check that starts four processes writing one database at once: before, 142
+of 240 usage rows and 1,365 of 1,680 counted tokens; now 240 of 240 and 1,680 of 1,680. With one
+process nothing else changes: the same answers and limits.
+
+## 1.1.0 (2026-11-29): a new look, a menu of ten, plain words, true cache figures
+
+This is more than a patch: every page is drawn again and the words are new. Your accounts, combos, keys, password and settings are kept on update, and every old
+address still opens its page. Menu presets are gone: a menu choice now covers the ten items only,
+and the simple menu of 1.0.12 and 1.0.13 now shows all ten.
+
+### The new look
+
+- **A menu of ten.** Home, Accounts, Keys, Combos, Usage, Logs, Limits, Costs, Health and Settings.
+  On a phone the bar shows five of them and a **More** tab that lists the rest and finds any page or
+  tab by name. The wide menu shows the same ten.
+- **Every other page lives inside one of the ten, as a tab or a row.** Activity, Audit log, Proxy
+  log, Console and Timeline are tabs of Logs. Combo health, Cache health (now one page with
+  Cache) and Provider stats are tabs of Usage. Utilization and Quota sharing are tabs of Limits.
+  Prices and Budgets are tabs of Costs. Runtime is a tab of Health. Endpoint, Live view and Try a
+  route belong to Home and Combos, Proxy is a row of Settings, and Settings is one page with three
+  open groups.
+- **Old addresses and bookmarks keep working.** The old Usage address opens Usage (its limits tab
+  opens Limits); every other old address lands on its page or the tab that took it.
+- **One look for every page.** Shared parts: a page head that shows the title once, titled groups
+  of rows, number tiles, switch rows, field blocks, closed folds for developer detail, and tables
+  that scroll inside their own box on a phone. Press areas are 44 px high on touch, tabs scroll
+  and show where there is more, and the dark and light button is in every head. The Playground
+  fits the phone screen.
+- **Plain words.** About 1,800 texts were rewritten and about 230 added, for a person, not a programmer: one word for a
+  limit, one for answer time, strategies named plainly with the technical name small beside them,
+  and no storage or format code on the pages.
+
+### The cache, told truly
+
+- **The cache figures are only what the upstream reported.** In Claude-form answers made from
+  an OpenAI-form or Gemini upstream, when the upstream says nothing about its prompt cache, the
+  answer carries no figure (null) instead of a made-up 0, and a header of the gateway's own
+  (`x-trouteai-prompt-cache`) says whether the upstream reported it. On a streamed answer the header
+  says `at-end` and the last event of the stream carries the figures. When the upstream does
+  report, the figure is passed on in whichever form it used. The web search stand-in (for a
+  provider without native search) still counts 0.
+- A conversation keeps one account and an unchanged prompt prefix, so a warm cache stays warm
+  (checked with three accounts and three conversations).
+
+### New
+
+- **`GET /api/health/ready`** says truly whether the gateway can answer a request now, without
+  sending one: starting, stopping, database, no account, every account unavailable, or the model's
+  provider has no usable account. It is open and shows only counts.
+
+### Fixed, found by a real run
+
+- **After a 429 the answer tells the true wait.** The wait in `Retry-After` and "reset after" is
+  now the longer of the model's pause and the account's pause, so a client that waits as told is
+  not refused again.
+- **A combo asked for as `name[1m]` is found.** Before it answered "Unable to determine provider".
+- **A name nobody serves is answered in one sentence.** A Claude fallback name that no combo or
+  account serves now answers 404 with your combos listed, not a message naming providers you never
+  added.
+- **An image to a model of your own compatible account is sent.** Before, the combo refused it as
+  "no model accepts images" because the gateway has no vision flag for a model it does not know.
+  The upstream still says no if it cannot see. The hint now says what to change.
+- **No account, no auto combos listed.** `/v1/models` no longer lists the built-in auto combos when
+  there is no account that could answer them.
+- **Health no longer says "All systems operational" with no account** or with issues listed
+  below. It says "No account yet", "No account can answer right now" or how many things need a
+  look.
+- **A cut answer is told in plain words** ("The account closed the answer early"), without the
+  internal code.
+- **The request log line shows the name of the account's address**, not its internal id in capitals,
+  and a combo's diagnostics name the provider of an account that is used up.
+- **The old Usage address** opened Logs; it now opens Usage.
+
+Faster than before, and what is still so: the gateway now does less work for every request. It no
+longer rebuilds the price list and the model capabilities for each request, it keeps its database
+statements instead of compiling them again, and it no longer reads the feature-flag settings, the
+synced model capabilities and an unchanged circuit-breaker state, or writes that state, again for
+every request. No answer, limit decision or recorded value changes. Measured on a test server with a
+stand-in upstream that answers in about 2 ms: the time to the first byte of a request alone fell from
+about 35 to 47 ms (1.0.13) to about 29 to 39 ms, and with twenty requests at once the average first byte
+fell from about 670 to 830 ms to about 380 to 490 ms. Still so: one process works requests off one
+after another, about 30 ms each, so with twenty clients at once the first byte can take up to about
+half a second. The provider's own answer time (often seconds) is not the gateway's and is not changed.
+
+## 1.0.13 (2026-11-27): easier pages, a sign-in link, a stricter local rule
+
+Version 1.0.12 was tagged but never published: its release stopped at a failing test, so
+everything below is new in 1.0.13.
+
+### Fixed in this release
+
+- **The sign-in link names the port the gateway listens on.** When the configured public address
+  pointed at this computer (`localhost` or `127.0.0.1`) with another port than the one the gateway
+  listens on, for example a leftover `http://localhost:20017` while it runs on another port, the
+  link led to a dead address. It now uses the listening port. A real public address is unchanged.
+
+### Easier to use
+
+- **A menu of six.** The side menu now shows six pages: Home, Accounts, Combos, API Keys, Usage and
+  Settings, with no group headings and no search box. **Show all menus** adds the Status pages
+  (Activity, Health, Runtime and Playground).
+- **A first run that says the one next thing.** The sign-in page shows only the sign-in box. An empty
+  Home is a title and one **Add account** button; once you have an account, Home shows the address,
+  a key to make and the model to copy under **Connect a coding tool**. The old Get started card is
+  gone, and so is the Quick Start switch in Appearance.
+- **Accounts first.** The old Providers pages are now **Accounts**: one row per provider you use with
+  a plain status (connected, needs attention, not tested yet), the full catalog behind a closed
+  fold, and one **Add account** button. A provider page has one add button, one-line empty states,
+  and the model switch and the less used options in closed folds. An account that was never tested
+  shows as connected, not as an error.
+- **Usage in tabs.** Overview, Requests and Costs share one tab bar and one range selector, with
+  the less used parts behind a closed **More** fold. Empty pages are one line, and the console and
+  tables fit a phone.
+- **Combos and API Keys.** One head, one create button (also when the page is empty), a closed
+  **More** fold, rows that fit a phone and a filter that only shows when you have many keys. A combo
+  of API-key accounts no longer shows **Needs attention** only because no quota figure exists, and a
+  priority combo is not flagged for sending to its first step.
+- **Phone first.** Menu entries, breadcrumb links and filter chips are at least 44 px high, and
+  Playground chat uses the full width.
+- **Clearer words.** Pages say Account instead of Provider and Connection, and the example model
+  in Endpoint is written as provider/model.
+
+### Added
+
+- **A list of providers for programs that manage the gateway.** `GET /api/providers/catalog` (the
+  command token or a key with the manage scope) lists every provider with how an account is added:
+  by key, by device code, by a link and a pasted code, or only in the gateway's own page.
+- **A one-time sign-in link.** `POST /api/auth/link` (same rights) answers a link that signs in once
+  within 60 seconds and opens the dashboard, so a program does not need the password.
+
+### Security
+
+- **A public address is always treated as from outside.** A request counts as coming from this
+  computer only when it arrives over this computer's own loopback, names a loopback address as its
+  Host and carries no forwarding header. A tunnel or proxy on the same computer that passes on a
+  public name is therefore treated as remote and stays behind the sign-in. Using the dashboard at
+  `localhost` or `127.0.0.1` on the computer itself works as before.
+
+### Fixed
+
+- **A removed key stops working at once.** Before, a key that was deleted, switched off or banned
+  was still answered for up to a minute, until a restart in some cases, because each part of the
+  server kept its own copy of the key cache. Now it is refused on the very next request.
+- **The Restart button brings the gateway back.** Started with the `trouteai` command, the gateway
+  now starts again on the same port after Restart, also on Windows (before, it only stopped). Started some other way
+  (for example `node app.cjs`), Restart says that nothing would start it again and does nothing;
+  set `TROUTEAI_RESTART_SUPERVISED=true` when a hosting panel or a service manager restarts it for
+  you.
+- **A copy installed by one user starts for another.** Before, a copy installed globally by root
+  and started by a normal user said it was ready and answered an error to every request. The
+  release no longer needs any link made at install or at start. A copy that still cannot be set up
+  stops with one sentence that says what to do.
+- **A response id is never repeated.** The id the gateway makes when a provider sent none could
+  repeat for two answers in the same millisecond. It now has a random part.
+
+### Docs
+
+- `HOST` is empty by default (only this computer), as the command line says; the README now says so,
+  and it explains the way out of an EACCES error, how to read the first password and how to make a
+  key with `trouteai key create`.
+- An install test (`tests/smoke/install-e2e.mjs`) installs the packed build the way the README says,
+  starts it, makes a key, asks the model list, stops it, and checks an upgrade from 1.0.10 keeps the
+  providers, keys and password. A workflow runs it on Ubuntu, macOS and Windows.
+
+Updating from 1.0.11 changes nothing in your accounts, keys and combos; only the pages look different.
+
+## 1.0.11 (2026-11-25): a priority per key, conversations kept together
+
+- **A default priority per API key.** On a key's page in **API Keys**, choose whether its requests
+  wait as interactive, normal or background when a combo is busy. A request's own
+  `x-trouteai-priority` header still wins. Keys you already have stay normal, so nothing changes
+  until you pick something else.
+- **A Responses conversation stays on its account.** A turn that sends only its new input with
+  `previous_response_id` now goes to the account that gave that earlier answer, so the
+  conversation and its prompt cache stay together. Before, such a turn could land on another
+  account. An id the gateway does not know is placed like a new conversation.
+- **A new conversation no longer starts on an account whose quota is used up.** It starts on an
+  account that can answer. Before, the gateway could pick the used-up account first and only then
+  move on.
+
+Updating from 1.0.10 changes nothing in your providers, keys and combos.
+
+## 1.0.10 (2026-11-25): steady under load, honest answers, the prompt cache kept
+
+### Under many requests at once
+
+- **A round-robin combo waits fairly instead of refusing.** Requests for a combo whose accounts are all busy wait
+  in one queue for the first free slot (up to two minutes), then get a clear "busy" answer with the seconds to
+  wait. Before, a request could be refused while a slot was free. A request can carry the header
+  `x-trouteai-priority` to wait in front.
+- **A new conversation starts on the least busy account** that can be used, and keeps that account, so the
+  provider's own cache keeps working. Before, one account could carry most conversations while others idled.
+- **A provider's "high load" answer** is tried again only when nothing of the answer had been sent yet; a
+  conversation stays on its account. The account is no longer marked unavailable for it.
+- An account of a round-robin combo is used again as soon as its usage limit resets.
+- **The runtime page shows what runs and what it costs**: per account and per API key, live.
+
+### The prompt cache
+
+- Clients that speak the OpenAI chat or Responses dialect to the Claude API-key provider keep the prompt cache,
+  and every dialect is told how much was read from and written to the cache.
+
+### Answers you can rely on
+
+- A request gets the model it asked for or a clear error; response headers name who answered and whether a
+  fallback happened. `count_tokens` returns its own count or a labelled estimate. A missing or false `stream`
+  flag returns one JSON answer in every dialect. `/v1/models` lists only what routes, with limits and
+  capabilities. An image reaches every model that can see it.
+- A usage limit is a 429 with its reset time; an outage is a 5xx, never a 429.
+
+### Security and running
+
+- The command key is a secret file only you can read, no longer derived from a machine id. TRouteAI listens on
+  this computer only unless you choose otherwise, accepts both API key headers, shuts down cleanly, and runs
+  nothing while idle that need not run.
+
+Updating from 1.0.9 changes nothing in your providers, keys and combos.
+
+## 1.0.9 (2026-11-13): first stable release
+
+TRouteAI is now **stable**, and its source code is public at
+[github.com/allswebtech/trouteai](https://github.com/allswebtech/trouteai).
+
+Versions 1.0.0 to 1.0.8 were **beta** releases. They were published on npm while the project was
+still being finished and tested in private. 1.0.9 keeps the behaviour of the last beta (1.0.8),
+which is what the beta period tested: updating from 1.0.8 changes nothing in how your providers,
+keys and combos work.
+
+### Highlights
+
+- **Stable.** The beta period is over: this is the version to use every day. An update keeps
+  your data: database changes only add to it, and a backup is made before each one.
+- **Open source.** The full source is public under the MIT license. Bug reports, ideas and pull
+  requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports go through a
+  private form: see [SECURITY.md](SECURITY.md).
+- **Tests anyone can run.** The repository includes the test suite. It runs on your own
+  computer with fake providers, without any account or API key (`npm test`).
+
+### Changes
+
+- The npm page links to the source code and the issue tracker.
+- Hosting on SixPanel is now one step: create a website **From an npm package** and type
+  `trouteai`. The package carries its own settings for SixPanel (start command, health check,
+  kept data folder, generated secret keys), and new versions arrive with one press of **Deploy**
+  or by themselves.
+- The README has a short guide for other hosting panels.
+
+### Fixes
+
+- Provider logos drawn in one colour only (OpenAI, Anthropic, xAI and others) are now visible in
+  both the light and the dark theme.
+
+### What the stable release includes
+
+- One API for every provider: OpenAI format (`/v1/chat/completions`, `/v1/responses`,
+  `/v1/models`, embeddings, images, audio) and Anthropic format (`/v1/messages`).
+- 290+ built-in providers by API key or account sign-in, plus any OpenAI- or
+  Anthropic-compatible server.
+- Combos: one model name that tries several provider models, with 19 routing strategies and
+  fallback on errors and usage limits.
+- Usage-limit routing: an account whose limit is used up is skipped until it resets.
+- Made for coding agents such as Claude Code and Codex CLI: model discovery, effort and
+  thinking settings, web search, PDFs, and context-limit errors the agent recovers from.
+- A dashboard with light and dark themes, API keys, usage analytics and request logs.
+- Secure by default: a random first password, API keys required, provider credentials encrypted
+  at rest, no telemetry.
+
+## Beta releases
+
+### 1.0.8 (2026-11-11)
+
+- Claude clients can use web search and web fetch on providers that have no search of their own.
+- PDFs reach Kiro models as text; scanned pages go along as page images.
+- Thinking is kept between turns on Kiro, and structured output works there.
+- Token counts for Claude models are close to the real numbers.
+- An answer that fails or is cut off midway comes back as an error the client retries, never as
+  a finished answer.
+- A combo of several accounts keeps working when one account reaches its limit.
+
+### 1.0.7 (2026-11-10)
+
+- Anthropic-format answers follow the Messages API more closely: stop sequences, `max_tokens`,
+  message ids, cache counters and the error format.
+- A model refusal is passed on as a refusal, not as a server error, and a fallback model answers
+  once. "Thinking off" is honoured.
+
+### 1.0.6 (2026-11-10)
+
+- Kiro accounts work again after Kiro's client update.
+- A rejected Kiro token no longer blocks the account.
+- Effort and thinking settings reach every Kiro model that supports them.
+
+### 1.0.5 (2026-11-08)
+
+- Usage-limit routing: an account whose 5-hour, weekly or daily limit is used up is skipped
+  until it resets, in every combo strategy.
+- A conversation is never shortened silently. A request that is too long gets the error Claude
+  Code and Codex CLI recover from.
+- SixPanel deploys the prebuilt package; nothing is built on the server.
+- A quieter log, an "only combos as models" option, and the dashboard and API ask search engines
+  not to index them.
+
+### 1.0.4 (2026-11-06)
+
+- New dashboard design, in English.
+- Stricter content security policy; sessions end on logout and on a password change.
+- Every step of a combo has its own ON/OFF switch.
+
+### 1.0.0 to 1.0.3 (2026-11-03 and 2026-11-04)
+
+- The first packages: a prebuilt app and the `trouteai` command with `config`, `reset-password`,
+  `update` and `uninstall`.
+- Security and stability hardening: the real client address behind a proxy, graceful shutdown,
+  protection against requests to private addresses, token limits per minute and per day.
+- Models can be switched ON and OFF; an OFF model is refused on `/v1` and in combos.
+
+These early betas are no longer on npm.
+
+
+<!-- CONTRIBUTING.md -->
+
+# Contributing to TRouteAI
+
+Thank you for helping. Bug reports, ideas, new providers, fixes and documentation are all
+welcome.
+
+- **A bug or an idea:** open an [issue](https://github.com/allswebtech/trouteai/issues).
+- **A security problem:** never in a public issue. Use the private form described in
+  [SECURITY.md](SECURITY.md).
+- **A code change:** for anything larger than a small fix, open an issue first so we can agree
+  on the direction before you spend time on it.
+
+## Set up
+
+You need [Node.js](https://nodejs.org) 26 (recommended), 24, or 22.22.2 and newer.
+
+```bash
+git clone https://github.com/allswebtech/trouteai.git
+cd trouteai
+npm install        # also creates .env from .env.example with generated secrets
+npm run dev        # http://localhost:20017
+```
+
+The development server reads its settings from the project `.env`. Its data folder is
+`~/.trouteai` by default, the same one an installed TRouteAI uses. If you also use TRouteAI on
+this computer, set a separate folder and port in the project `.env` so development never touches
+your real providers and keys:
+
+```bash
+DATA_DIR=./data
+PORT=20018
+```
+
+## Check your change
+
+Run these before you open a pull request. CI runs the same ones.
+
+Run them in this order:
+
+| Command                      | What it checks                                                         |
+| ---------------------------- | ---------------------------------------------------------------------- |
+| `npm run lint`               | ESLint: no errors                                                      |
+| `npm run build`              | The production build                                                   |
+| `npm run typecheck:baseline` | TypeScript: no new type errors (older ones are counted); after a build |
+| `npm test`                   | The smoke test and the offline checks, against the build               |
+| `npm run test:all`           | Every offline suite (context size, usage limits, …)                    |
+
+The tests start TRouteAI on a spare port with a throwaway data folder and fake providers. They
+need no account, no API key and no internet, and they never touch `~/.trouteai`. Details are in
+[tests/README.md](tests/README.md).
+
+Format code with Prettier (`npx prettier --write <files>`): 2 spaces, semicolons, double quotes,
+100 columns.
+
+## Where things are
+
+| Path                              | What is there                                             |
+| --------------------------------- | --------------------------------------------------------- |
+| `src/app/(dashboard)/dashboard/`  | Dashboard pages                                           |
+| `src/app/api/v1/`                 | The client API (`/v1/*` is rewritten to `/api/v1/*`)      |
+| `src/app/api/`                    | The management API the dashboard uses                     |
+| `src/lib/db/`                     | SQLite modules and migrations                             |
+| `src/shared/constants/providers/` | The provider catalog shown in the dashboard               |
+| `open-sse/`                       | The routing engine: combos, executors, format translators |
+| `open-sse/config/providers/`      | Per-provider endpoints and models                         |
+| `bin/`, `scripts/`                | The `trouteai` command, build and start scripts           |
+| `tests/`                          | The offline test suite                                    |
+
+[AGENTS.md](AGENTS.md) has the longer map, the code style and the security rules.
+
+## Common changes
+
+### Add a provider that speaks the OpenAI format
+
+Copy an existing small provider such as `cerebras` at every step.
+
+1. **Catalog entry** in the matching family file under `src/shared/constants/providers/apikey/`
+   (`id`, `name`, `icon`, `color` as `#RRGGBB`, optional `website`, `alias`, `hasFree`). The
+   catalog is validated when the app starts; a wrong entry stops it with a clear message.
+2. **Routing entry** in a new folder `open-sse/config/providers/registry/<id>/index.ts`
+   (`format: "openai"`, `executor: "default"`, `baseUrl`, `authType`, `authHeader`, `models`),
+   then import it and add it to `REGISTRY` in `open-sse/config/providers/index.ts`.
+3. **Icon** as `public/providers/<id>.svg`, and add the id to `KNOWN_SVGS` in
+   `src/shared/components/ProviderIcon.tsx`.
+4. "Test connection" and the request path work without more code for OpenAI-format providers.
+   Add a custom executor in `open-sse/executors/` only when the provider needs its own request
+   shape.
+
+### Change the database
+
+Add a new file `src/lib/db/migrations/NNN_short_name.sql` with the next free three-digit number.
+Migrations run at start, in order, after an automatic backup.
+
+**Only add** tables, columns and indexes. Never drop or rename: during an update the old and the
+new version can run on the same database for a moment, and a rollback runs old code on the new
+schema. Database code lives in `src/lib/db/<module>.ts`; routes never contain SQL.
+
+### Add a dashboard page
+
+Create `src/app/(dashboard)/dashboard/<slug>/page.tsx`, add the sidebar entry in
+`src/shared/constants/sidebarVisibility/` (`types.ts` and `sections.ts`), and put every visible
+text in `src/i18n/messages/en.json`. A new entry is hidden in the default simple menu unless you
+add it to `MINIMAL_SHOWN` in `src/shared/constants/sidebarVisibility.ts`.
+
+## Rules that keep TRouteAI safe and light
+
+- No secrets, tokens, real account ids or personal data in code, tests, fixtures or logs.
+- Check every API input with Zod. Error responses never contain a raw error message or a stack.
+- `/v1` is never open: `REQUIRE_API_KEY` stays `true` by default.
+- No telemetry, and no request to anything except the providers a user added.
+- New runtime dependencies need a good reason: everything the server needs is installed on every
+  user's machine. Runtime dependencies use exact versions.
+- The dashboard is in English; a new language is one file in `src/i18n/messages/`.
+- Keep idle CPU and memory near zero: no timers or polling that run when nobody uses the app.
+
+## Pull requests
+
+- One topic per pull request, as small as it can be.
+- Say what a user now experiences, why, and how you checked it. The template asks for this.
+- Write the commit subject as the change a user sees, for example
+  `Combos: a step whose account hit its limit shows when it resets`.
+- By sending a pull request you agree that your contribution is released under the
+  [MIT license](LICENSE).
+
+## Working with an AI coding agent
+
+The repository is set up for coding agents. [AGENTS.md](AGENTS.md) is the shared guide (Claude
+Code, Codex, Cursor and others read it), and `.claude/` adds Claude Code settings, rules for
+each part of the code, and skills such as `/verify` and `/add-provider`. Please read what your
+agent wrote and run the checks above before you send it: you are the author of your pull
+request.
+
+
+<!-- SECURITY.md -->
+
+# Security policy
+
+TRouteAI sits between your apps and your AI providers and stores provider credentials, so
+security reports get priority over everything else.
+
+## Supported versions
+
+| Version                 | Supported                         |
+| ----------------------- | --------------------------------- |
+| Latest stable (`1.0.x`) | Yes                               |
+| Beta (`1.0.0`–`1.0.8`)  | No. Update with `trouteai update` |
+
+Fixes are released as a new version on npm. Update with `trouteai update`, or redeploy on your
+hosting panel.
+
+## Report a vulnerability
+
+Please do not open a public issue for a security problem.
+
+1. Open the repository's **Security** tab and press **Report a vulnerability**
+   ([direct link](https://github.com/allswebtech/trouteai/security/advisories/new)). The report
+   is private between you and the maintainers.
+2. Tell us what you found, the version (`trouteai --version`), how you run it (npm package,
+   source checkout or a hosting panel) and the steps to reproduce it. A short proof of concept
+   helps a lot.
+3. Remove real API keys, provider tokens, cookies and passwords from logs and screenshots
+   before you attach them.
+
+We confirm that we received the report, tell you whether we can reproduce it, and keep you
+informed until a fix is released. We credit reporters in the release notes unless you ask us
+not to.
+
+## What counts
+
+In scope:
+
+- Reaching the dashboard, the management API or `/v1` without valid credentials
+- Reading or changing another API key's data, or leaking stored provider credentials
+- Server-side request forgery, path traversal, injection, or code execution through any input
+- Weaknesses in session handling, password reset, or the first-start setup
+- Secrets written to logs, error messages or the npm package
+
+Out of scope:
+
+- Problems that need an attacker who already has the admin password, shell access to the
+  server, or the data folder
+- Running with the documented protections switched off (for example `REQUIRE_API_KEY=false` on
+  a public address)
+- Rate limits and outages of the AI providers themselves
+- Reports from automated scanners without a working example
+
+## How TRouteAI protects an install
+
+- The dashboard always needs a password. On the first start a random one is written to a file
+  only the server user can read; a setup without a password is possible only from the machine
+  itself.
+- `/v1` needs an API key created in the dashboard (`REQUIRE_API_KEY=true` by default).
+- Provider credentials are encrypted at rest; the secret keys are generated on the first start.
+- Login attempts are rate-limited. Sessions end on logout and on a password change.
+- Strict security headers: a nonce-based content security policy without `eval`, HSTS, no
+  framing.
+- Outbound requests made on behalf of a user (web fetch, custom provider URLs) are checked
+  against private and loopback addresses.
+- No telemetry. Nothing is sent anywhere except to the providers you add.
+
+## Hardening checklist for a public server
+
+- Put TRouteAI behind HTTPS (a hosting panel or a reverse proxy) and set
+  `TROUTEAI_TRUST_PROXY` as the README explains.
+- Keep `REQUIRE_API_KEY=true`. Give every app its own API key so you can revoke one alone.
+- Keep the data folder (`~/.trouteai` or your `DATA_DIR`) private and backed up. `server.env`
+  holds the key that decrypts your provider credentials.
+- Update when a new version is released.
