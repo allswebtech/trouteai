@@ -4,47 +4,19 @@
 
 <h1 align="center">TRouteAI</h1>
 
-<p align="center"><strong>Your AI. Your Models. Your Rules.</strong></p>
-
 <p align="center">
-  An open-source, self-hosted AI gateway to route, manage, and optimize multiple LLM providers
-  through a single API.
+  <strong>Free, self-hosted AI gateway: one OpenAI- and Anthropic-compatible API for Claude Code, Codex and your apps, with fallback across 290+ providers.</strong>
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/trouteai"><img src="https://img.shields.io/npm/v/trouteai" alt="npm version"></a>
-  <a href="https://www.npmjs.com/package/trouteai"><img src="https://img.shields.io/npm/dm/trouteai" alt="npm downloads"></a>
-  <a href="https://github.com/allswebtech/trouteai/actions/workflows/ci.yml"><img src="https://github.com/allswebtech/trouteai/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://www.npmjs.com/package/trouteai"><img src="https://img.shields.io/node/v/trouteai" alt="Node.js version"></a>
-  <a href="https://github.com/allswebtech/trouteai/blob/main/LICENSE"><img src="https://img.shields.io/npm/l/trouteai" alt="license: MIT"></a>
-</p>
-
-<p align="center">
-  <a href="#screenshots">Screenshots</a> ·
   <a href="#install">Install</a> ·
   <a href="#connect-your-apps">Connect your apps</a> ·
-  <a href="#host-it-on-a-server">Host it on a server</a> ·
-  <a href="#settings">Settings</a> ·
-  <a href="#faq">FAQ</a> ·
+  <a href="#questions">Questions</a> ·
+  <a href="#facts">Facts</a> ·
   <a href="https://github.com/allswebtech/trouteai/blob/main/CHANGELOG.md">Changelog</a> ·
-  <a href="https://github.com/allswebtech/trouteai">GitHub</a>
+  <a href="https://www.allsweb.com/trouteai">Website</a> ·
+  <a href="https://www.npmjs.com/package/trouteai">npm</a>
 </p>
-
-Add your AI providers once in a web dashboard, create API keys, and point any OpenAI- or
-Anthropic-compatible app at one base URL: Claude Code, Codex CLI, the OpenAI and Anthropic SDKs,
-and other tools. A **combo** is one model name that tries several provider models in order, or
-with another routing strategy, and falls back on errors and usage limits.
-
-```text
- Claude Code ─┐                               ┌─► OpenAI
- Codex CLI   ─┤                               ├─► Anthropic
- Your app    ─┼─►  TRouteAI  (one /v1 API) ───┼─► Gemini, Groq, Mistral, …
- Any SDK     ─┘    keys · combos · fallback   └─► any OpenAI- or Anthropic-compatible server
-                   usage limits · logs
-```
-
-**Status: stable.** 1.0.9 is the first stable release. Versions 1.0.0 to 1.0.8 were beta
-releases; if you run one of them, update with `trouteai update`.
 
 ## Quick start
 
@@ -58,12 +30,51 @@ to read it). Press **Add account**, then **Connect a coding tool** on Home: it s
 a key and a model name to paste into your app. [Host it on a server](#host-it-on-a-server) has the
 steps for a server.
 
+What you get:
+
+- **One address for every app:** the OpenAI format (`/v1/chat/completions`, `/v1/responses`) and
+  the Anthropic format (`/v1/messages`) on one port.
+- **290+ providers** by API key or account sign-in, among them Kiro, Claude Code, OpenAI Codex,
+  GitHub Copilot, OpenAI, Anthropic, Gemini, OpenRouter and Ollama.
+- **Combos:** one model name that tries several models and falls back on errors and usage limits.
+- **Made for coding tools:** Claude Code lists your models in `/model`, and since 1.1.5 Claude
+  Code on a Kiro account goes straight to Kiro, with thinking shown as it comes.
+- **Yours:** it runs on your computer or server, keeps its data in one local folder and, by
+  default, sends nothing anywhere but to the providers you add.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://github.com/allswebtech/trouteai/raw/main/docs/images/dashboard-home-dark.png">
     <img src="https://github.com/allswebtech/trouteai/raw/main/docs/images/dashboard-home.png" alt="The TRouteAI dashboard: connection details for your apps and a live map of your providers" width="900">
   </picture>
 </p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/trouteai"><img src="https://img.shields.io/npm/v/trouteai" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/trouteai"><img src="https://img.shields.io/npm/dm/trouteai" alt="npm downloads"></a>
+  <a href="https://github.com/allswebtech/trouteai/actions/workflows/ci.yml"><img src="https://github.com/allswebtech/trouteai/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://www.npmjs.com/package/trouteai"><img src="https://img.shields.io/node/v/trouteai" alt="Node.js version"></a>
+  <a href="https://github.com/allswebtech/trouteai/blob/main/LICENSE"><img src="https://img.shields.io/npm/l/trouteai" alt="license: MIT"></a>
+</p>
+
+## How it works
+
+**Your AI. Your Models. Your Rules.** TRouteAI is a free, open-source (MIT), self-hosted AI
+gateway and LLM router. Add your AI providers once in a web dashboard, create API keys, and point
+any OpenAI- or Anthropic-compatible app at one base URL: Claude Code, Codex CLI, the OpenAI and
+Anthropic SDKs, and other tools. A **combo** is one model name that tries several provider models
+in order, or with another routing strategy, and falls back on errors and usage limits.
+
+```text
+ Claude Code ─┐                               ┌─► OpenAI
+ Codex CLI   ─┤                               ├─► Anthropic
+ Your app    ─┼─►  TRouteAI  (one /v1 API) ───┼─► Gemini, Groq, Mistral, …
+ Any SDK     ─┘    keys · combos · fallback   └─► any OpenAI- or Anthropic-compatible server
+                   usage limits · logs
+```
+
+**Status: stable.** 1.0.9 is the first stable release. Versions 1.0.0 to 1.0.8 were beta
+releases; if you run one of them, update with `trouteai update`.
 
 ## Why TRouteAI
 
