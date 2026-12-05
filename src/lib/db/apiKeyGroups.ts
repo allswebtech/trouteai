@@ -43,6 +43,16 @@ export interface KeyGroupWithPermissions extends KeyGroup {
   memberCount: number;
 }
 
+// A group change changes what its keys may use. The key module keeps its model permission answers
+// for 60 seconds in a map shared on globalThis (apiKeys.ts); it is cleared here as a key change
+// clears it, without importing the key module (which imports this one).
+function clearKeyModelPermissionCache(): void {
+  const holder = globalThis as typeof globalThis & {
+    __trouteaiApiKeyCaches?: { modelPermission?: Map<string, unknown> };
+  };
+  holder.__trouteaiApiKeyCaches?.modelPermission?.clear();
+}
+
 // ── Key Groups CRUD ──────────────────────────────────────────────────────
 
 export function getAllKeyGroups(): KeyGroup[] {
@@ -107,6 +117,7 @@ export function updateKeyGroup(
   sets.push("updated_at = datetime('now')");
 
   db.prepare(`UPDATE key_groups SET ${sets.join(", ")} WHERE id = @id`).run(params);
+  clearKeyModelPermissionCache();
   return getKeyGroup(id);
 }
 
@@ -114,6 +125,7 @@ export function deleteKeyGroup(id: string): boolean {
   const db = getDbInstance() as any;
   // CASCADE deletes permissions and members
   const result = db.prepare("DELETE FROM key_groups WHERE id = ?").run(id);
+  clearKeyModelPermissionCache();
   return result.changes > 0;
 }
 
@@ -142,6 +154,7 @@ export function addGroupPermission(
   db.prepare(
     "INSERT INTO group_model_permissions (id, group_id, model_pattern, provider, access_type, created_at) VALUES (?, ?, ?, ?, ?, ?)"
   ).run(id, groupId, modelPattern, provider || null, accessType, now);
+  clearKeyModelPermissionCache();
 
   return getGroupPermissions(groupId).find((p) => p.id === id)!;
 }
@@ -149,12 +162,14 @@ export function addGroupPermission(
 export function removeGroupPermission(permissionId: string): boolean {
   const db = getDbInstance() as any;
   const result = db.prepare("DELETE FROM group_model_permissions WHERE id = ?").run(permissionId);
+  clearKeyModelPermissionCache();
   return result.changes > 0;
 }
 
 export function clearGroupPermissions(groupId: string): void {
   const db = getDbInstance() as any;
   db.prepare("DELETE FROM group_model_permissions WHERE group_id = ?").run(groupId);
+  clearKeyModelPermissionCache();
 }
 
 // ── Key Group Members ────────────────────────────────────────────────────
@@ -207,6 +222,7 @@ export function addKeyToGroup(keyId: string, groupId: string): boolean {
       keyId,
       groupId
     );
+    clearKeyModelPermissionCache();
     return true;
   } catch {
     return false;
@@ -218,6 +234,7 @@ export function removeKeyFromGroup(keyId: string, groupId: string): boolean {
   const result = db
     .prepare("DELETE FROM key_group_members WHERE key_id = ? AND group_id = ?")
     .run(keyId, groupId);
+  clearKeyModelPermissionCache();
   return result.changes > 0;
 }
 
