@@ -98,7 +98,12 @@ const DEFAULT_COMBO_CONFIG = {
   maxRetries: 1,
   retryDelayMs: 2000,
   fallbackDelayMs: 0,
-  concurrencyPerModel: 3, // max simultaneous requests per model (round-robin)
+  concurrencyPerModel: 3, // requests at once per account to start with (round-robin)
+  // The most requests at once per account (round-robin): while requests wait and the account
+  // gave no rate limit for a while, one more is sent at once, up to this; a rate limit takes
+  // one back. 10 is about three times the start: an upstream that takes fewer refuses once
+  // and the count steps back. A connection's own maxConcurrent stays fixed.
+  concurrencyCeilingPerModel: 10,
   queueTimeoutMs: 45000, // wait budget of a round-robin request: ends before the keep-alive (60 s)
   queueDepth: DEFAULT_COMBO_QUEUE_DEPTH, // pre-cascade semaphore queue depth (round-robin)
   handoffThreshold: 0.85,

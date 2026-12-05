@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getStats as getAccountSemaphoreStats } from "@trouteai/open-sse/services/accountSemaphore.ts";
 import { getStats as getRateLimitSemaphoreStats } from "@trouteai/open-sse/services/rateLimitSemaphore.ts";
+import { comboSlotsByAccount } from "@trouteai/open-sse/services/combo/fairQueue.ts";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { getProviderConnections } from "@/lib/db/providers";
 import { getAccountCostSums, getCostWindows, getKeyCostSums } from "@/lib/db/costView";
@@ -24,6 +25,8 @@ export async function GET(request: Request) {
   const pending = getPendingRequests().byAccount;
   const sums = new Map(getAccountCostSums(nowMs).map((row) => [row.connectionId, row]));
   const connections = (await getProviderConnections()) as Array<Record<string, unknown>>;
+  // An account a round-robin combo uses: its combo slots and the requests waiting for them.
+  const comboSlots = comboSlotsByAccount();
 
   const accounts = connections.map((conn) => {
     const id = String(conn.id);
@@ -32,14 +35,15 @@ export async function GET(request: Request) {
     // concurrency cap. Without one, the request tracker gives the number in flight.
     const gate = accountGates[`${provider}:${id}`];
     const tracked = Object.values(pending[id] || {}).reduce((a, b) => a + Number(b || 0), 0);
+    const combo = comboSlots.get(id);
     const day = sums.get(id);
     return {
       connectionId: id,
       provider,
       name: String(conn.name || conn.displayName || conn.email || id),
-      inFlight: gate ? gate.running : tracked,
-      waiting: gate ? gate.queued : 0,
-      slots: gate ? gate.maxConcurrency : null,
+      inFlight: gate ? gate.running : Math.max(tracked, combo?.inFlight ?? 0),
+      waiting: (gate ? gate.queued : 0) + (combo?.waiting ?? 0),
+      slots: gate ? gate.maxConcurrency : (combo?.slots ?? null),
       limitedUntil: laterOf(
         (conn.rateLimitedUntil as string | null) ?? null,
         gate?.blockedUntil ?? null,

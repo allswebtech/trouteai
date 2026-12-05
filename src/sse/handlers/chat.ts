@@ -1003,6 +1003,7 @@ async function handleChatRequest(
         apiKeyInfo?.defaultPriority
       ),
       conversationKey: conversationKeyFromHeaders(request?.headers),
+      clientKey: apiKeyInfo?.id ?? null,
     });
 
     let response = comboResponse;
