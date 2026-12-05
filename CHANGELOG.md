@@ -3,6 +3,116 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.1.7 (2026-12-05): long answers are no longer cut off, busy accounts take more at once, key groups do what they say
+
+Updating from 1.1.6 keeps your accounts, keys and combos. Two things work differently: read
+**Changed** first if you run the gateway behind a reverse proxy or have key groups with rules.
+
+### Changed
+
+- **Behind a reverse proxy, set `TROUTEAI_TRUST_PROXY`.** The gateway no longer believes an
+  X-Forwarded-For, X-Real-IP or CF-Connecting-IP header from just anyone. Behind a proxy or tunnel
+  on the same computer set `TROUTEAI_TRUST_PROXY=loopback` (a proxy elsewhere on your network:
+  `private`), so the IP list, the sign-in failure limit and the audit log see each visitor's own
+  address. With an IP allow list and without this setting, visitors through the proxy are refused.
+- **The rules of a key group now apply to every key in the group.** A deny rule refuses that model
+  to each key of the group, and allow rules make a list: a key in the group can use only the
+  models an allow rule names, also when the key has no model list of its own. Before, a key
+  without its own list could use every model. Keys in no group, or only in groups without rules,
+  see no change.
+- **Key group rules that name a provider work** (`kiro` or `kr`), also for a model sent without
+  a provider. A group without allow rules no longer refuses every model of a key with its own
+  list, and a change to a group counts on the next request instead of up to a minute later.
+- **Model patterns of key groups are plain wildcards.** A dot matches only a dot, and a pattern
+  such as `c++*` or one with many stars no longer breaks or stalls requests.
+- **Accounts take more requests at once while the upstream allows it.** In a round-robin combo
+  that sets no number of its own, each account starts at 3 requests at once and, while requests
+  wait and no rate limit comes for 10 seconds, gets one more, up to 10; after a rate limit or a
+  high-load answer it gets one fewer. You see fewer requests waiting and fewer "gateway is busy"
+  answers; the Runtime page's "What it costs" card shows each account's live slots and waiting
+  requests.
+- **A number you set stays the most.** A combo (or the global combo defaults) that sets
+  `concurrencyPerModel` keeps it as the most requests at once per account, as in 1.1.6. To let
+  such a combo grow, also set `concurrencyCeilingPerModel` (at most 20) in its config.
+- **Waiting requests are served in turn,** by API key and then by conversation, so one client
+  with many requests no longer holds back another.
+- Dependencies updated: next 16.5.0, monaco-editor 0.58.0, ws 8.23.1, playwright 1.65.2,
+  better-sqlite3 13.2.0, undici 8.14.1 and others; npm audit is clean. If you use the web-cookie
+  providers, run `npx playwright install chromium` again after the update.
+
+### Safer
+
+- The Trae sign-in return page stores a connection only when it is opened on the computer that
+  runs the gateway. In a container with a published port, the Trae sign-in can no longer be
+  finished that way: sign in to Trae on a gateway that runs directly on the computer.
+- An image or video request to Adobe Firefly, or an address written as the IPv6 `::`, can no
+  longer make the gateway fetch a private address or this computer.
+- The IP allow and block list also applies to WebSocket connections (/v1/ws and the Responses
+  WebSocket).
+- Another web page on the same site (for example another app on localhost) can no longer send
+  chat requests, upload or delete files and batches, or change your proxies through your
+  dashboard sign-in. The dashboard, scripts and API keys work as before.
+- Behind a reverse proxy over plain HTTP that changes the Host header, the playground chat now gets
+  403, as dashboard changes to settings already did in 1.1.6. Set `TROUTEAI_PUBLIC_BASE_URL` to
+  the address you open the dashboard at (for example `http://gateway.example.lan`), or have the
+  proxy pass the original Host header.
+- A caller can no longer get a fresh sign-in failure limit or a made-up audit address by sending
+  its own forwarding header.
+- An API key with only a block list (set through the API) is refused its blocked models.
+- The "model not found" answer names only the combos your key may use.
+- Error messages (for requests the gateway cannot read, WebSocket errors, "Repair .env") no longer
+  show source paths, file paths, stack lines or internal addresses.
+- A malformed sign-in cookie no longer leaves a dashboard socket open; database exports and imports
+  keep their temporary copy in a private folder and always remove it.
+- Wait times sent in a request (timeout_ms, poll_interval_ms) to image and video providers stay
+  inside fixed bounds, and very long base URLs or key names no longer stall the gateway.
+- A /v1/ws message over 64 MB closes the connection (code 1009) instead of filling memory.
+
+### Fixed
+
+- **A long answer on an API-key account is no longer cut off after 15 seconds.** The request
+  queue's wait time now counts only the wait before a request is sent. Before, a request still
+  running at 15 seconds was dropped with a 503, and Claude Code could stop with "Repeated 529
+  Overloaded errors".
+- **A busy combo no longer ends a coding tool's turn.** A request that waited too long gets a
+  "gateway is busy" 429 with a Retry-After of at most 55 seconds, so Claude Code asks again, and the
+  request is never sent afterwards. The answer counts every account and says why each cannot take
+  the request now, or until when an account is at its usage limit.
+- When every account of a priority combo cools down for a short while, a request waits up to 45
+  seconds for the first one back instead of failing at once.
+- A refused API key (401 or 403) gives its error at once and no longer blocks the token refresh of
+  the provider's other accounts. A key that used its quota share no longer puts its account on
+  cooldown for every other key.
+- Key groups can be created again on the installed gateway (POST /api/keys/groups answered 405).
+- /v1/ws and the Responses WebSocket connect again on the installed gateway.
+- Kiro answers that arrive in very large pieces are no longer cut off or reported as incomplete.
+- A request with an empty (null) entry in its system prompt, messages, tool results or tools gets
+  a clear 400 instead of an internal error.
+- Cancelling a request during a retry wait ends it at once.
+- Reply ids never repeat, also when many replies come in the same moment.
+- Rate-limit reset times such as "2m59.56s" are read correctly, a wait of more than 24 days is
+  kept, and the "reset after" time no longer reads "NaNs".
+- Qoder on Windows starts with its tools switched off again, and a settings folder with a space
+  in its path works.
+- The cost of reasoning models in the OpenAI format (OpenAI, Codex, DeepSeek and others) no longer
+  counts the reasoning tokens twice, so a key's spending limit is no longer reached early.
+- Key status: a Kiro account's quota share comes from its credit counts (500 of 1000 credits reads
+  50 % used, not 500 %), and numbers from an earlier fetch are marked old with their time.
+- When Kiro refuses the usage request, the last known numbers are kept and marked old, and a
+  guessed quota hold based only on old numbers ends as its rule says.
+- Xiaomi MiMo, xAI and the key status token total no longer count cached tokens twice.
+- Ollama and DuckDuckGo AI Chat streams no longer break characters such as "é" or emoji, or lose
+  a line. DuckDuckGo with tools gives a tool call as a tool call, and its own wait after a rate
+  limit is kept.
+- Progress events (X-TRouteAI-Progress) count every streamed piece.
+- Dashboard: the Codex, Grok, Kiro, Cursor and sign-in windows and the logs, audit and cooldown
+  pages show the server's error message instead of breaking; the first-start wizard can add
+  Google AI; Add connection on the media provider page no longer reloads the page; deleting a
+  combo forgets the account it last used; the first-password setup says "Failed to update
+  settings" when it cannot save.
+- The log says when a round-robin request waits for a free slot and when it got one
+  (`trouteai --verbose` or `APP_LOG_LEVEL=info`).
+
 ## 1.1.6 (2026-12-04): agent steps think as much as they need, used-up accounts come back by themselves
 
 Updating from 1.1.5 keeps your accounts, keys and combos. One combo behaviour changes: read
