@@ -182,4 +182,106 @@ const A = "openai/fake-model-a";
   slots.resetAdaptiveSlots();
 }
 
+// ── 3. Fair between clients: one slot, a request holding it, then a crowd of one client and a
+// single request of another. The single one is served second, not after the crowd.
+async function servedOrder(
+  name: string,
+  crowd: { key?: string; conversation?: string; text: (i: number) => string },
+  single: { key?: string; conversation?: string; text: string }
+): Promise<{ position: number; order: string[]; statuses: number[] }> {
+  semaphore.resetAll();
+  slots.resetAdaptiveSlots();
+  const order: string[] = [];
+  const upstream = async (body: Record<string, unknown>, modelStr: string) => {
+    const messages = body.messages as Array<{ content: string }>;
+    order.push(messages[messages.length - 1].content);
+    await sleep(order.length === 1 ? 300 : 15);
+    return okAnswer(modelStr);
+  };
+  const config = { concurrencyPerModel: 1, queueTimeoutMs: 20_000, maxRetries: 0 };
+  const go = (tag: string, first: string, who: { key?: string; conversation?: string }) =>
+    handleComboChat({
+      body: {
+        model: name,
+        messages: [
+          { role: "user", content: first },
+          { role: "assistant", content: "earlier answer" },
+          { role: "user", content: tag },
+        ],
+      },
+      combo: { name, strategy: "round-robin", models: [A], config },
+      handleSingleModel: upstream as never,
+      isModelAvailable: async () => true,
+      log: quiet,
+      settings: { promptCacheAffinityEnabled: false, disableSessionStickiness: true },
+      allCombos: [],
+      signal: null,
+      clientKey: who.key ?? null,
+      conversationKey: who.conversation ?? null,
+    } as never);
+  const all = [go("hold", "hold", {})];
+  await sleep(20);
+  for (let i = 0; i < 30; i++) {
+    all.push(go(`crowd-${i}`, crowd.text(i), crowd));
+    await sleep(1);
+  }
+  all.push(go("single", single.text, single));
+  const answers = await Promise.all(all);
+  const waiters = order.slice(1);
+  return {
+    position: waiters.indexOf("single") + 1,
+    order: waiters,
+    statuses: [...new Set(answers.map((r) => r.status))],
+  };
+}
+{
+  const r = await servedOrder(
+    "shop-fair-keys",
+    { key: "key-a", text: (i) => `task ${i}` },
+    { key: "key-b", text: "task b" }
+  );
+  check(
+    "30 waiters of API key A, then 1 of key B: B is served second",
+    r.position === 2 && r.order.length === 31 && r.statuses.join() === "200",
+    `B served as ${r.position} of ${r.order.length}, first ${r.order.slice(0, 3).join(",")}`
+  );
+}
+{
+  const r = await servedOrder(
+    "shop-fair-sessions",
+    { key: "key-a", conversation: "session-x", text: () => "task x" },
+    { key: "key-a", conversation: "session-y", text: "task y" }
+  );
+  check(
+    "30 waiters of one conversation, then 1 of another conversation of the same key: served second",
+    r.position === 2 && r.order.length === 31 && r.statuses.join() === "200",
+    `served as ${r.position} of ${r.order.length}`
+  );
+}
+{
+  const r = await servedOrder(
+    "shop-fair-first-message",
+    { text: () => "the same first message" },
+    { text: "another first message" }
+  );
+  check(
+    "no key, no session: 30 waiters of one first message, then 1 of another: served second",
+    r.position === 2 && r.order.length === 31 && r.statuses.join() === "200",
+    `served as ${r.position} of ${r.order.length}`
+  );
+}
+{
+  const r = await servedOrder(
+    "shop-fair-crowd-order",
+    { key: "key-a", text: (i) => `task ${i}` },
+    { key: "key-a", text: "task 30" }
+  );
+  check(
+    "one key, all different conversations: first come, first served as before",
+    r.order.join(",") ===
+      [...Array.from({ length: 30 }, (_, i) => `crowd-${i}`), "single"].join(","),
+    r.order.slice(0, 4).join(",")
+  );
+}
+
 if (failed > 0) process.exitCode = 1;

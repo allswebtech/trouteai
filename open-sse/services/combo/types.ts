@@ -114,6 +114,8 @@ export type HandleComboChatOptions = {
    * a round-robin combo pins the conversation under it instead of its first message's hash.
    */
   conversationKey?: string | null;
+  /** The API key's id: requests waiting for a slot take turns by key, then by conversation. */
+  clientKey?: string | null;
 };
 
 export type HandleRoundRobinOptions = Omit<

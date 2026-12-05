@@ -78,6 +78,7 @@ import {
   clearStickyBinding,
   peekStickyConnectionId,
   resolveDisableSessionStickiness,
+  deriveMessageHash,
 } from "./combo/sessionStickiness.ts";
 import { selectQuotaShareTarget } from "./combo/quotaShareStrategy.ts";
 import { makeConnectionConcurrencyResolver, lookupPositiveCap } from "./combo/concurrencyCaps.ts";
@@ -94,6 +95,7 @@ import {
   parseRequestPriority,
   recordSlotHold,
   type SlotGrant,
+  type WaitClient,
   waitForSlot,
   waitingCount,
 } from "./combo/fairQueue.ts";
@@ -669,6 +671,7 @@ export async function handleComboChat({
   nesting = null,
   priority = null,
   conversationKey = null,
+  clientKey = null,
 }: HandleComboChatOptions): Promise<Response> {
   const comboCtx = createComboContext({ body, combo, settings, relayOptions, log });
   const {
@@ -787,6 +790,7 @@ export async function handleComboChat({
       signal,
       priority,
       conversationKey,
+      clientKey,
     });
   }
 
@@ -2363,6 +2367,7 @@ async function handleRoundRobinCombo({
   signal,
   priority = null,
   conversationKey = null,
+  clientKey = null,
 }: HandleRoundRobinOptions): Promise<Response> {
   const config = settings
     ? resolveComboConfig(combo, settings)
@@ -2669,6 +2674,17 @@ async function handleRoundRobinCombo({
   let grantedSlot: SlotGrant | null = null;
   // The one wait budget of this request: every wait below ends inside it.
   const waitDeadlineMs = startTime + queueTimeout;
+  // Whose request this is, for the turns of the fair queue: its API key, and its conversation
+  // (the session the client names, the answer a Responses turn follows, or its first message).
+  let waitClient: WaitClient | null = null;
+  const whoWaits = (): WaitClient =>
+    (waitClient ??= {
+      key: clientKey,
+      conversation:
+        conversationKey ??
+        previousResponseKey(body) ??
+        deriveMessageHash(normalizeStickinessMessages(body as { messages?: unknown })),
+    });
   // The pinned account's index, while this turn may still wait for it.
   const pinnedIndex = _rrSessionSticky.stuck
     ? filteredTargets.findIndex(
@@ -2743,6 +2759,7 @@ async function handleRoundRobinCombo({
           priority: parseRequestPriority(priority),
           deadlineMs: waitDeadlineMs,
           signal,
+          client: whoWaits(),
         });
         if (!waited.granted) {
           if (waited.reason === "aborted") {
@@ -2970,7 +2987,12 @@ async function handleRoundRobinCombo({
           const waitedPinned = await waitForSlot(
             combo.name,
             [{ key: semaphoreKey, max: targetConcurrency }],
-            { priority: parseRequestPriority(priority), deadlineMs: pinnedDeadlineMs, signal }
+            {
+              priority: parseRequestPriority(priority),
+              deadlineMs: pinnedDeadlineMs,
+              signal,
+              client: whoWaits(),
+            }
           );
           if (waitedPinned.granted) {
             taken = waitedPinned.granted.release;
@@ -3007,6 +3029,7 @@ async function handleRoundRobinCombo({
             deadlineMs: waitDeadlineMs,
             signal,
             resume: true,
+            client: whoWaits(),
           }
         );
         if (waitedSlot.reason === "aborted") return "aborted";
