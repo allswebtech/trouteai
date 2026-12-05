@@ -33,6 +33,16 @@ function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/$/, "");
 }
 
+// The request names these waits (timeout_ms, poll_interval_ms): keep them inside fixed bounds.
+// A timer above 2^31-1 ms fires at once, so an unbounded interval became a tight poll loop.
+const KIE_POLL_TIMEOUT_MS_MAX = 30 * 60_000;
+const KIE_POLL_INTERVAL_MS_MIN = 250;
+const KIE_POLL_INTERVAL_MS_MAX = 30_000;
+
+function clampMs(value: number, min: number, max: number): number {
+  return Number.isFinite(value) ? Math.min(Math.max(value, min), max) : min;
+}
+
 export class KieExecutor extends BaseExecutor {
   constructor() {
     super("kie", { baseUrl: "https://api.kie.ai" });
@@ -74,7 +84,8 @@ export class KieExecutor extends BaseExecutor {
     timeoutMs,
     pollIntervalMs,
   }: KiePollInput): Promise<KieTaskRecord> {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + Math.min(timeoutMs, KIE_POLL_TIMEOUT_MS_MAX);
+    const waitMs = clampMs(pollIntervalMs, KIE_POLL_INTERVAL_MS_MIN, KIE_POLL_INTERVAL_MS_MAX);
 
     while (Date.now() < deadline) {
       const pollUrl = new URL(statusUrl);
@@ -99,7 +110,7 @@ export class KieExecutor extends BaseExecutor {
         return { data: recordData, state };
       }
 
-      await sleep(pollIntervalMs);
+      await sleep(waitMs);
     }
 
     throw Object.assign(new Error("Kie task timed out"), { status: 504 });

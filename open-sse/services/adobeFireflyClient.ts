@@ -22,6 +22,7 @@
  */
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { fetchRemoteImage } from "@/shared/network/remoteImageFetch";
 import { resolvePublicCred } from "../utils/publicCreds.ts";
 import { sanitizeErrorMessage } from "../utils/error.ts";
 
@@ -1352,20 +1353,25 @@ export async function resolveAdobeSourceImageIds(opts: {
     let contentType = "image/png";
 
     if (/^https?:\/\//i.test(src)) {
-      const r = await fetchImpl(src, {
-        method: "GET",
-        headers: { accept: "image/*,*/*" },
-      });
-      if (!r.ok) {
+      // The URL comes from the client's request: download it through the outbound guard
+      // (public addresses only, every redirect checked, size capped) like other image inputs.
+      let remote: Awaited<ReturnType<typeof fetchRemoteImage>>;
+      try {
+        remote = await fetchRemoteImage(src, {
+          fetchImpl: opts.fetchImpl,
+          maxBytes: ADOBE_FIREFLY_MAX_UPLOAD_BYTES,
+        });
+      } catch (err) {
         throw new AdobeFireflyError(
-          `Failed to download reference image (${r.status}): ${src.slice(0, 120)}`,
+          `Failed to download reference image: ${sanitizeErrorMessage(
+            err instanceof Error ? err.message : String(err)
+          ).slice(0, 120)}`,
           400,
           "bad_image"
         );
       }
-      const ab = await r.arrayBuffer();
-      buffer = Buffer.from(ab);
-      const ct = r.headers.get("content-type") || "";
+      buffer = remote.buffer;
+      const ct = remote.contentType || "";
       if (ct.toLowerCase().startsWith("image/")) {
         contentType = ct.split(";")[0]!.trim();
       }

@@ -7,6 +7,7 @@ import {
   CLAUDE_CODE_COMPATIBLE_PREFIX,
 } from "@/shared/constants/providers";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { stripMessagesEndpointSuffix } from "@/lib/providers/validation/urlHelpers";
 import { generateId } from "@/shared/utils";
 import { isCcCompatibleProviderEnabled } from "@/shared/utils/featureFlags";
 import { createProviderNodeSchema, paginationSchema } from "@/shared/validation/schemas";
@@ -50,17 +51,11 @@ function sanitizeVibeProxyBaseUrl(baseUrl: string) {
 }
 
 function sanitizeAnthropicBaseUrl(baseUrl: string) {
-  return (baseUrl || "")
-    .trim()
-    .replace(/\/$/, "")
-    .replace(/\/messages(?:\?[^#]*)?$/i, "");
+  return stripMessagesEndpointSuffix((baseUrl || "").trim().replace(/\/$/, ""));
 }
 
 function sanitizeClaudeCodeCompatibleBaseUrl(baseUrl: string) {
-  return (baseUrl || "")
-    .trim()
-    .replace(/\/$/, "")
-    .replace(/\/(?:v\d+\/)?messages(?:\?[^#]*)?$/i, "");
+  return stripMessagesEndpointSuffix((baseUrl || "").trim().replace(/\/$/, ""), true);
 }
 
 export async function GET(request?: Request) {
