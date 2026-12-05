@@ -11,6 +11,7 @@ import {
   CONTEXT_OVERFLOW_PATTERNS,
   decayModelFailureCount,
   formatRetryAfter,
+  getAllModelLockouts,
   getModelLockoutInfo,
   getRuntimeProviderProfile,
   hasPerModelQuota,
@@ -367,6 +368,26 @@ const RR_RATE_WAIT_FLOOR_MS = 1_000;
 // own limit and reset time are kept on the account; a longer pause here outlived that reset and
 // kept a usable account out of the rotation.
 const SLOT_PAUSE_MAX_MS = 5_000;
+
+/**
+ * When the short lock of one account on one model ends (ms since the epoch), under whatever
+ * provider id the gateway keeps it. A step of a compatible provider names the node by its prefix
+ * while the lock is kept under the node id, so a look-up by the step's provider finds nothing.
+ * Null when no short lock holds the account; a used-up quota is no short lock.
+ */
+function accountLockEndsAt(
+  connectionId: string | null | undefined,
+  rawModel: string | null | undefined
+): number | null {
+  if (!connectionId || !rawModel) return null;
+  let end: number | null = null;
+  for (const lock of getAllModelLockouts()) {
+    if (lock.connectionId !== connectionId || lock.model !== rawModel) continue;
+    if (!(lock.remainingMs > 0) || lock.reason === "quota_exhausted") continue;
+    end = Math.max(end ?? 0, lock.until);
+  }
+  return end;
+}
 
 /**
  * A 429 that names a retry time later than the same-target retry delay (a used-up usage
@@ -2192,6 +2213,56 @@ export async function handleComboChat({
 
       // All set retries exhausted — return the final error
       if (!lastStatus) {
+        // A priority combo whose every account was skipped while it cools down for a short while
+        // waits for the first one back, as a round-robin combo does, inside the same wait budget;
+        // then it asks again in its own order. An account held back by anything without a known
+        // end (switched off, used up, not allowed for the key) ends the wait at once.
+        if (strategy === "priority" && orderedTargets.length > 0) {
+          const now = Date.now();
+          const ends = orderedTargets.map((t) => {
+            const rawModel = parseModel(t.modelStr).model || t.modelStr;
+            const usableAt = targetUsableAt({
+              provider: t.provider,
+              connectionId: t.connectionId,
+              rawModel,
+              slotKey: `combo:${combo.name}:${t.executionKey}`,
+              providerCooldown: {
+                enabled: resilienceSettings.providerCooldown.enabled,
+                settings: resilienceSettings,
+              },
+            });
+            const lockAt = accountLockEndsAt(t.connectionId, rawModel);
+            return usableAt === null && lockAt === null
+              ? null
+              : Math.max(usableAt ?? 0, lockAt ?? 0);
+          });
+          const budgetMs = Number(config.queueTimeoutMs) || RR_WAIT_BUDGET_MS;
+          const deadlineMs = Math.min(
+            comboStartTime + budgetMs,
+            comboTimeoutMs > 0 ? comboStartTime + comboTimeoutMs : Infinity
+          );
+          if (ends.every((at) => at !== null && at > now)) {
+            const waitMs = Math.max(250, Math.min(...(ends as number[])) - now + 50);
+            if (
+              now + waitMs <= deadlineMs &&
+              globalAttempts + orderedTargets.length * (maxRetries + 1) <= MAX_GLOBAL_ATTEMPTS
+            ) {
+              log.info(
+                "COMBO",
+                `Every account of ${combo.name} is cooling down: waiting ${seconds(waitMs)}s for the first one`
+              );
+              if (!(await waitUnlessLeft(waitMs, signal))) {
+                log.info("COMBO", "Client disconnected while every account was cooling down");
+                return errorResponse(499, "Client disconnected");
+              }
+              log.info(
+                "COMBO",
+                `Waited ${seconds(Date.now() - now)}s for the accounts of ${combo.name} to cool down; asking again`
+              );
+              return dispatchWithCooldownRetry();
+            }
+          }
+        }
         notifyWebhookEvent("request.failed", {
           combo: combo.name,
           reason: "ALL_ACCOUNTS_INACTIVE",
@@ -2763,6 +2834,12 @@ async function handleRoundRobinCombo({
           continue;
         }
         const keys = [...busyTargets.values()];
+        // Said in the log so a slow answer is not taken for a slow provider.
+        const slotWaitFrom = Date.now();
+        log.info(
+          "COMBO-RR",
+          `All ${keys.reduce((sum, k) => sum + k.max, 0)} slots of ${combo.name} are in use: waiting up to ${seconds(waitDeadlineMs - slotWaitFrom)}s for the first that frees`
+        );
         const waited = await waitForSlot(combo.name, keys, {
           priority: parseRequestPriority(priority),
           deadlineMs: waitDeadlineMs,
@@ -2874,6 +2951,10 @@ async function handleRoundRobinCombo({
           waited.granted.release();
           continue;
         }
+        log.info(
+          "COMBO-RR",
+          `Waited ${seconds(Date.now() - slotWaitFrom)}s for a slot of ${combo.name}: got one on account ${maskAccount(filteredTargets[grantedIndex]?.connectionId)}`
+        );
         busyTargets.delete(grantedIndex);
         setAside.delete(grantedIndex);
         grantedSlot = waited.granted;

@@ -1263,7 +1263,8 @@ async function handleSingleModelChatInner(
     modelStr,
     body,
     clientRawRequest?.endpoint,
-    clientRawRequest?.headers
+    clientRawRequest?.headers,
+    apiKeyInfo?.allowedCombos ?? null
   );
   if (resolved.error) return resolved.error;
 
@@ -1586,7 +1587,10 @@ async function handleSingleModelChatInner(
             const own = (await getProviderConnections({ provider })) as unknown[];
             if (own.length === 0) {
               const { listComboNames, noServeSentence } = await import("../services/model");
-              unservedMessage = noServeSentence(modelStr, await listComboNames());
+              unservedMessage = noServeSentence(
+                modelStr,
+                await listComboNames(apiKeyInfo?.allowedCombos ?? null)
+              );
             }
           } catch {
             unservedMessage = null;

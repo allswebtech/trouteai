@@ -9,6 +9,7 @@ import { invalidateDbCache } from "./readCache";
 import { invalidateReasoningRoutingRuleCache } from "./reasoningRoutingRules";
 import { normalizeComboRecord } from "@/lib/combos/steps";
 import { clearSessionModelHistoryForCombo } from "./contextHandoffs";
+import { deleteLKGPForCombo } from "./settings/lkgp";
 import { validateComboInvariant } from "@/lib/combos/invariants";
 
 type JsonRecord = Record<string, unknown>;
@@ -339,8 +340,12 @@ export async function reorderCombos(comboIds: string[]) {
 
 export async function deleteCombo(id: string) {
   const db = getDbInstance();
+  const row = db.prepare("SELECT name FROM combos WHERE id = ?").get(id) as
+    { name?: unknown } | undefined;
   const result = db.prepare("DELETE FROM combos WHERE id = ?").run(id);
   if (result.changes === 0) return false;
+  // The account that answered the combo last goes with it; a new combo of the same name starts fresh.
+  if (typeof row?.name === "string" && row.name) deleteLKGPForCombo(row.name);
   invalidateDbCache("combos");
   invalidateReasoningRoutingRuleCache();
   backupDbFile("pre-write");

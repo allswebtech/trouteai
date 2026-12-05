@@ -426,15 +426,40 @@ export async function getComboForModel(modelStr) {
 }
 
 /**
- * The names of the combos, for the sentence that tells a person what can be asked for when no
- * account serves the name they sent.
+ * The names of the combos the caller may use, for the sentence that tells a person what can be
+ * asked for when no account serves the name they sent: never one hidden from the model list or
+ * switched off, and for a key limited to some combos only those.
  */
-export async function listComboNames(): Promise<string[]> {
+export async function listComboNames(allowedCombos?: string[] | null): Promise<string[]> {
   try {
     const { getCombos } = await import("@/lib/localDb");
-    const all = (await getCombos()) as Array<{ name?: unknown; models?: unknown[] }>;
+    const all = (await getCombos()) as Array<{
+      name?: unknown;
+      models?: unknown[];
+      isHidden?: unknown;
+      isActive?: unknown;
+    }>;
+    const allowed =
+      Array.isArray(allowedCombos) && allowedCombos.length > 0
+        ? new Set(
+            allowedCombos.map((rule) =>
+              String(rule)
+                .trim()
+                .replace(/^combo\//, "")
+                .trim()
+            )
+          )
+        : null;
     return all
-      .filter((c) => typeof c?.name === "string" && Array.isArray(c.models) && c.models.length > 0)
+      .filter(
+        (c) =>
+          typeof c?.name === "string" &&
+          Array.isArray(c.models) &&
+          c.models.length > 0 &&
+          c.isHidden !== true &&
+          c.isActive !== false &&
+          (!allowed || allowed.has(c.name))
+      )
       .map((c) => String(c.name));
   } catch {
     return [];

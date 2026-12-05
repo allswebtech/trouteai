@@ -1,7 +1,9 @@
 // A priority combo of two pinned accounts through the same day in small as the round-robin
 // check (thirty sessions of five turns, accounts that refuse above a rate): what it logs and
-// answers. The round-robin waits must not reach it: run it before and after a change to the
-// round-robin handler and compare the DIGEST lines. In-process, stand-in accounts.
+// answers. The waits of the round-robin handler (its tag, a conversation's own account) must not
+// reach it; the wait for the first account back when every account cools down does. Run it before
+// and after a change to the round-robin handler and compare the DIGEST lines. In-process,
+// stand-in accounts.
 //
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-priority-day.mts
 import { handleComboChat } from "../../open-sse/services/combo.ts";
@@ -217,8 +219,8 @@ for (const kind of [...kinds.keys()].sort()) console.log(`DIGEST ${kind}`);
 console.log(`      ${STRATEGY_NOTE} day: turns ${stats.turns}/150, errors to the tool ${stats.errors}, sessions that gave up ${stats.dead}, by account ${JSON.stringify(stats.byAccount)}, upstream 429 ${up.refused}, log lines ${logLines.length}`);
 check("every turn of the priority day is answered", stats.turns === 150 && stats.dead === 0, `${stats.turns}`);
 check(
-  "no round-robin wait reaches a priority combo",
-  !logLines.some((l) => / COMBO-RR /.test(l) || /Waiting up to|of the conversation:|is cooling down: waiting/.test(l))
+  "no wait of the round-robin handler reaches a priority combo",
+  !logLines.some((l) => / COMBO-RR /.test(l) || /Waiting up to|of the conversation:/.test(l))
 );
 sticky.clearAllStickyBindings();
 console.log(failed ? `${failed} failed` : "all passed");
