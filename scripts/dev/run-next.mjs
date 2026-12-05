@@ -148,8 +148,8 @@ if (!useTurbopack) {
 }
 // Without an httpServer, Next attaches its own "upgrade" listener to the server of the first
 // request it handles, and that listener ends the socket of every upgrade on an app route
-// (/v1/ws, /v1/responses) while the bridges below are still answering it. onUpgrade already
-// hands every other upgrade to Next's handler itself, so Next gets a server that never listens.
+// (/v1/ws, /v1/responses) while the bridges below are still answering it. So Next gets a server
+// that never listens, and onUpgrade hands the other upgrades to that same handler of Next.
 const nextUpgradeSink = http.createServer();
 function createNextApp() {
   return next({
@@ -200,7 +200,12 @@ async function start() {
   await prepareWithHeal();
 
   const requestHandler = nextApp.getRequestHandler();
-  const upgradeHandler = nextApp.getUpgradeHandler();
+  // The handler Next's own listener runs: dev hot reload, and it ends an upgrade on a page path.
+  // getUpgradeHandler() is only the page server's, which does nothing outside dev.
+  const upgradeHandler =
+    typeof nextApp.upgradeHandler === "function"
+      ? nextApp.upgradeHandler
+      : nextApp.getUpgradeHandler();
   const responsesWsProxy = createResponsesWsProxy({
     baseUrl: `http://127.0.0.1:${dashboardPort}`,
     bridgeSecret: process.env.TROUTEAI_WS_BRIDGE_SECRET,

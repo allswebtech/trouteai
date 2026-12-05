@@ -135,6 +135,14 @@ try {
       r.status === 101 && r.first?.type === "welcome",
       `status ${r.status} ${r.first?.type ?? ""}`
     );
+    // Any other upgrade still goes to Next's own handler (dev hot reload uses it too), which
+    // ends one on a page path at once instead of leaving the socket open.
+    r = await upgrade("/login");
+    check(
+      "an upgrade on a page path is still ended by Next, not left open",
+      String(r.status).startsWith("error"),
+      `status ${r.status}`
+    );
     const page = await fetch(`${BASE}/login`);
     check("pages still answer after the upgrades", page.status === 200, `status ${page.status}`);
   }
