@@ -85,11 +85,17 @@ const A = "openai/fake-model-a";
   for (let i = 0; i < 12; i++) slots.shrinkAfterRateLimit(key);
   check("never under the floor", slots.slotsNow(key, 0) === 3, `${slots.slotsNow(key, 0)}`);
   const lifted = slots.slotLimit(key, 5, 10);
-  const capped = slots.slotLimit(key, 3, 4);
+  for (let i = 0; i < 3; i++) {
+    await sleep(110);
+    slots.growWhileWaiting(key, slots.slotsNow(key, 0), false);
+  }
+  const grown = slots.slotsNow(key, 0);
+  const capped = slots.slotLimit(key, 5, 6);
+  const lowered = slots.slotLimit(key, 1, 6);
   check(
-    "a floor raised above the count lifts it, a ceiling lowered under it caps it",
-    lifted === 5 && capped === 4,
-    `${lifted}, ${capped}`
+    "a raised floor lifts the count, a lowered ceiling caps it, a lowered floor starts it again",
+    lifted === 5 && grown === 8 && capped === 6 && lowered === 1,
+    `${lifted}, ${grown}, ${capped}, ${lowered}`
   );
   const fixed = "combo:unit:fixed";
   check(

@@ -65,6 +65,13 @@ export function slotLimit(key: string, floor: number, ceiling: number | null | u
     };
     states.set(key, state);
   }
+  if (state.floor !== low) {
+    // A changed concurrencyPerModel starts the count again from it: what was learned above the
+    // old start says nothing about the new one, and a lowered start must hold at once.
+    state.limit = low;
+    state.changedAt = Date.now();
+    state.refusedLevel = null;
+  }
   state.floor = low;
   state.ceiling = top;
   state.limit = Math.min(top, Math.max(low, state.limit));
