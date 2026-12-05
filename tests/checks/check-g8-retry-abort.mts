@@ -1,7 +1,7 @@
 // After a 429 the base executor waits 2 s and asks the same URL again (up to two times). That
-// wait did not listen to the client's abort signal: a request the client had already cancelled
-// held on for up to 2 x 2 s before it ended. The wait now ends on the abort, and the request ends
-// with the same abort error as before, at once. A 429 followed by a working answer is retried
+// wait did not listen to the client's abort signal: a request the client cancelled during the wait
+// held on for the rest of it (up to 2 s) before it ended. The wait now ends on the abort, and the
+// request ends with the same abort error as before, at once. A 429 followed by a working answer is retried
 // as before. fetch answers in place of the provider; no network. Run from the repository root:
 //   sh tests/checks/run.sh check-g8-retry-abort.mts
 for (const level of ["log", "info", "debug", "warn", "error"] as const) console[level] = () => {};
