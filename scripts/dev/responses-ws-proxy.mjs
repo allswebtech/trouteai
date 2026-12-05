@@ -679,8 +679,12 @@ class ResponsesWsSession {
       };
       upstream.onerror = (event) => {
         if (this.closed) return;
+        // The raw message (it may name a proxy address) stays in the server's own history.
         const errorMessage = event.message || "Codex upstream WebSocket error";
-        const failurePayload = this.sendFailure("upstream_websocket_error", errorMessage);
+        const failurePayload = this.sendFailure(
+          "upstream_websocket_error",
+          "The upstream WebSocket reported an error"
+        );
         void this.persistHistory({
           status: 502,
           success: false,

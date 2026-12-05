@@ -180,4 +180,31 @@ check(
   refusal.slice(-140)
 );
 
+// Responses proxy: the upstream socket reports an error after it opened (upstream.onerror).
+socket = fakeSocket();
+let upstreamRef: any = null;
+await createResponsesWsProxy({
+  baseUrl: "http://127.0.0.1:20999",
+  bridgeSecret: sec,
+  fetchImpl: async () =>
+    Response.json({ ok: true, upstreamUrl: "wss://upstream.example/x", response: { model: "m" } }),
+  wsFactory: async () => (upstreamRef = { send() {}, close() {} }),
+}).handleUpgrade(upgradeReq("/v1/responses") as never, socket as never, Buffer.alloc(0));
+socket.emit(
+  "data",
+  maskedText(JSON.stringify({ type: "response.create", response: { model: "m" } }))
+);
+await tick();
+upstreamRef?.onerror?.({ message: DETAIL });
+await tick();
+const upErr =
+  socket.written.split("\n").find((l: string) => l.includes("upstream_websocket_error")) || "";
+check(
+  "responses: an upstream socket error answers upstream_websocket_error",
+  upErr.length > 0,
+  upErr.slice(-140)
+);
+check("responses: without the raw error text", !leaks(upErr), upErr.slice(-140));
+socket.emit("close");
+
 process.exit(failed > 0 ? 1 : 0);
