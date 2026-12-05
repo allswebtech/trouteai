@@ -2692,10 +2692,21 @@ export async function handleChatCore({
         if (decision.retryAfterSeconds) {
           headers["Retry-After"] = String(decision.retryAfterSeconds);
         }
-        return new Response(JSON.stringify(buildErrorBody(429, decision.reason)), {
+        // A result as every other early return gives (the caller read a bare Response as an
+        // upstream 429 with no message and cooled the account for every key). Nothing went
+        // upstream: "not sent" (RATE_LIMIT_COOLDOWN) lets the caller try another account, or the
+        // combo move on, without counting a failure; the client gets the 429 with the reason.
+        const errorBody = buildErrorBody(429, decision.reason);
+        return {
+          success: false,
           status: 429,
-          headers,
-        });
+          errorCode: "RATE_LIMIT_COOLDOWN",
+          error: errorBody.error.message,
+          response: new Response(JSON.stringify(errorBody), {
+            status: 429,
+            headers,
+          }),
+        };
       }
 
       if (decision.kind === "allow" && decision.deprioritize) {
