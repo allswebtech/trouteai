@@ -114,8 +114,15 @@ export const BULK_API_KEY_MAX_LINES = MAX_BULK_LINES;
 
 // Strips a trailing " <digits>" suffix so a colliding name's numeric index can be
 // regenerated instead of stacking (e.g. "Key 1" -> "Key", not "Key 1 2").
+// Written out rather than `/\s+\d+$/`, which takes quadratic time on a long name of spaces.
 function stripTrailingIndex(name: string): string {
-  const stripped = name.replace(/\s+\d+$/, "");
+  let digits = name.length;
+  while (digits > 0 && name.charCodeAt(digits - 1) >= 48 && name.charCodeAt(digits - 1) <= 57) {
+    digits--;
+  }
+  let space = digits;
+  while (space > 0 && /\s/.test(name[space - 1])) space--;
+  const stripped = digits < name.length && space < digits ? name.slice(0, space) : name;
   return stripped.length > 0 ? stripped : name;
 }
 
