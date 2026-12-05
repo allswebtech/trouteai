@@ -43,6 +43,20 @@ export async function setLKGP(
   );
 }
 
+/**
+ * Deletes every row of one combo (keys `<combo name>:<model>`). A combo name holds no colon, so
+ * the prefix is the combo's own; compared exactly, not with LIKE, which ignores case and reads
+ * `_` as any character.
+ */
+export function deleteLKGPForCombo(comboName: string): number {
+  const db = getDbInstance();
+  const prefix = `${comboName}:`;
+  const result = db
+    .prepare("DELETE FROM key_value WHERE namespace = 'lkgp' AND substr(key, 1, length(?)) = ?")
+    .run(prefix, prefix);
+  return Number(result.changes ?? 0);
+}
+
 export function clearAllLKGP(): void {
   const db = getDbInstance();
   db.prepare("DELETE FROM key_value WHERE namespace = 'lkgp'").run();
