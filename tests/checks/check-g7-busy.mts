@@ -14,6 +14,7 @@ import {
   waitingCount,
 } from "../../open-sse/services/combo/fairQueue.ts";
 import * as semaphore from "../../open-sse/services/rateLimitSemaphore.ts";
+import { clearAllModelLockouts, lockModel } from "../../open-sse/services/accountFallback.ts";
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -494,6 +495,32 @@ const late429 = (seconds: number) => () =>
   check(
     "an account with its quota used up: at its own limit until the day and time of its reset",
     /^429 The gateway is busy: 2 of the 3 slots of combo 'shop-used-up' are in use, 1 is on an account at its own limit until \d{4}-\d\d-\d\d \d\d:\d\d UTC and /.test(
+      text
+    ),
+    text
+  );
+}
+
+{
+  // C is skipped before any call: its model is locked with its quota used up for three weeks
+  // (what the gateway holds for an account like that). The text names the day it comes back.
+  lockModel("openai", "conn-c", "fake-model-c", "quota_exhausted", 21 * 24 * 3600 * 1000);
+  const models = [
+    { model: A, connectionId: "conn-a" },
+    { model: B, connectionId: "conn-b" },
+    { model: C, connectionId: "conn-c" },
+  ];
+  const text = await busyText(
+    "shop-locked",
+    models as never,
+    limitedUpstream(late429(30)),
+    ["hold-1", "hold-2"],
+    (modelStr) => modelStr !== C
+  );
+  clearAllModelLockouts();
+  check(
+    "an account skipped for a used-up quota lock: at its own limit until the day of its reset",
+    /^429 The gateway is busy: 2 of the 3 slots of combo 'shop-locked' are in use, 1 is on an account at its own limit until \d{4}-\d\d-\d\d \d\d:\d\d UTC and /.test(
       text
     ),
     text

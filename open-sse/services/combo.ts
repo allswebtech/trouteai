@@ -2813,11 +2813,21 @@ async function handleRoundRobinCombo({
           let outAccounts = 0;
           for (const [index, aside] of setAside) {
             if (busyTargets.has(index)) continue;
-            const connectionId = filteredTargets[index]?.connectionId ?? null;
+            const asideTarget = filteredTargets[index];
+            const connectionId = asideTarget?.connectionId ?? null;
             const ownCap = await resolveConnectionCap(connectionId);
             const max = ownCap > 0 ? ownCap : slotsNow(aside.key, concurrency);
-            // A used-up account the request skipped: its own stored end, when it has one.
+            // A used-up account the request skipped: the end of its model lock, or the end stored
+            // for the account, when it has one.
             let until = aside.until;
+            if (until === null && connectionId && asideTarget?.provider) {
+              const lock = getModelLockoutInfo(
+                asideTarget.provider,
+                connectionId,
+                parseModel(asideTarget.modelStr).model || asideTarget.modelStr
+              );
+              if (lock && lock.remainingMs > 0) until = nowMs + lock.remainingMs;
+            }
             if (until === null && connectionId) {
               const conn = await getCachedProviderConnectionById(connectionId).catch(() => null);
               const at = Date.parse(String(conn?.rateLimitedUntil ?? ""));
