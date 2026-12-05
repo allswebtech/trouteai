@@ -1,8 +1,8 @@
 // When a key has used its quota share, chatCore refused the request with a bare Response, where
 // every other early return hands its caller a result ({ success, status, error, response }).
 // By reading src/sse/handlers/chat.ts (not run here): the caller then took the Response's status
-// 429 for an upstream failure with no message, cooled the account (markAccountUnavailable), and
-// with no other account left handed on `result.response`, which a bare Response does not have. The
+// 429 for an upstream failure with no message and cooled the account (markAccountUnavailable);
+// where it hands the result on (`result.response`), a bare Response has nothing to hand. The
 // refusal is now a result: the client gets the same 429 with the reason and Retry-After, and the
 // caller reads it as "not sent", so it tries another account as before and cools nothing.
 // A temporary data folder holds one pool with a model cap that is used up; fetch refuses, so
