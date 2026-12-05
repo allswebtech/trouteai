@@ -209,7 +209,14 @@ export function getCookieValueFromHeader(
   // Browsers serialize the Cookie header as "a=1; b=2", so the leading-cookie case
   // (auth_token preceded by another cookie) must match too (same-origin proxy auth).
   const match = cookieHeader.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]*)`));
-  return match ? decodeURIComponent(match[1]) : null;
+  if (!match) return null;
+  // Any client can send a broken percent sequence; it reads as no cookie instead of throwing
+  // out of the upgrade handler, which left the socket open and unanswered.
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
 }
 
 async function isDashboardCookieAuthenticated(
