@@ -20,6 +20,20 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const WS_QUERY_TOKEN_KEYS = ["api_key", "token", "access_token"];
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+// The largest frame and the largest reassembled message a client may send: 64 MB, the HTTP body
+// limit of the same /v1 endpoints (MAX_BODY_BYTES_LLM_API in bodySizeGuard.ts), which a long
+// coding turn with images stays under. A larger message would be refused there anyway; here it
+// is refused before it is buffered (a frame header may claim up to 2^63 bytes).
+export const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
+
+/** A client error that ends the session with this WebSocket close code (RFC 6455 7.4.1). */
+class WsCloseError extends Error {
+  constructor(closeCode, reason, message) {
+    super(message);
+    this.closeCode = closeCode;
+    this.reason = reason;
+  }
+}
 
 function isText(value) {
   return typeof value === "string" && value.length > 0;
@@ -73,7 +87,7 @@ function decodeClientFrames(buffer) {
     let headerLength = 2;
 
     if (!masked) {
-      throw new Error("Client WebSocket frames must be masked");
+      throw new WsCloseError(1002, "frame_not_masked", "Client WebSocket frames must be masked");
     }
 
     if (payloadLength === 126) {
@@ -83,11 +97,15 @@ function decodeClientFrames(buffer) {
     } else if (payloadLength === 127) {
       if (buffer.length - offset < 10) break;
       const bigLength = buffer.readBigUInt64BE(offset + 2);
-      if (bigLength > BigInt(Number.MAX_SAFE_INTEGER)) {
-        throw new Error("WebSocket payload too large");
+      if (bigLength > BigInt(MAX_WS_MESSAGE_BYTES)) {
+        throw new WsCloseError(1009, "message_too_large", "WebSocket message too large");
       }
       payloadLength = Number(bigLength);
       headerLength = 10;
+    }
+
+    if (payloadLength > MAX_WS_MESSAGE_BYTES) {
+      throw new WsCloseError(1009, "message_too_large", "WebSocket message too large");
     }
 
     const totalLength = headerLength + 4 + payloadLength;
@@ -243,6 +261,7 @@ class WebSocketSession {
     this.buffer = Buffer.alloc(0);
     this.fragmentOpcode = null;
     this.fragmentParts = [];
+    this.fragmentBytes = 0;
     this.activeRequests = new Map();
     this.lastSeenAt = Date.now();
 
@@ -259,10 +278,15 @@ class WebSocketSession {
     this.socket.setNoDelay(true);
     this.socket.on("data", (chunk) => {
       this.onData(chunk).catch((error) => {
-        this.sendProtocolError(
-          "frame_decode_failed",
-          error instanceof Error ? error.message : String(error)
-        );
+        if (this.closed) return;
+        // Only fixed texts reach the client, never a raw error message.
+        if (error instanceof WsCloseError) {
+          this.sendProtocolError(error.reason, error.message);
+          this.close(error.closeCode, error.reason);
+          return;
+        }
+        this.sendProtocolError("frame_decode_failed", "WebSocket frame could not be read");
+        this.close(1011, "frame_decode_failed");
       });
     });
     this.socket.on("close", () => this.dispose());
@@ -289,12 +313,14 @@ class WebSocketSession {
   }
 
   async onData(chunk) {
+    if (this.closed) return;
     this.lastSeenAt = Date.now();
     this.buffer = Buffer.concat([this.buffer, chunk]);
     const parsed = decodeClientFrames(this.buffer);
     this.buffer = parsed.remaining;
 
     for (const frame of parsed.frames) {
+      if (this.closed) return;
       await this.handleFrame(frame);
     }
   }
@@ -306,12 +332,17 @@ class WebSocketSession {
           this.sendProtocolError("unexpected_continuation", "Unexpected continuation frame");
           return;
         }
+        this.fragmentBytes += frame.payload.length;
+        if (this.fragmentBytes > MAX_WS_MESSAGE_BYTES) {
+          throw new WsCloseError(1009, "message_too_large", "WebSocket message too large");
+        }
         this.fragmentParts.push(frame.payload);
         if (frame.fin) {
           const payload = Buffer.concat(this.fragmentParts);
           const opcode = this.fragmentOpcode;
           this.fragmentOpcode = null;
           this.fragmentParts = [];
+          this.fragmentBytes = 0;
           await this.handleDataFrame(opcode, payload);
         }
         return;
@@ -320,6 +351,7 @@ class WebSocketSession {
         if (!frame.fin) {
           this.fragmentOpcode = frame.opcode;
           this.fragmentParts = [frame.payload];
+          this.fragmentBytes = frame.payload.length;
           return;
         }
         await this.handleDataFrame(frame.opcode, frame.payload);
@@ -543,12 +575,18 @@ class WebSocketSession {
       active.abortController.abort();
     }
     this.activeRequests.clear();
+    this.buffer = Buffer.alloc(0);
+    this.fragmentParts = [];
+    this.fragmentBytes = 0;
 
     const reasonBuffer = Buffer.from(reason, "utf8");
     const payload = Buffer.allocUnsafe(2 + reasonBuffer.length);
     payload.writeUInt16BE(code, 0);
     reasonBuffer.copy(payload, 2);
-    this.sendFrame(0x8, payload);
+    // Written directly: sendFrame() sends nothing once the session is marked closed (above).
+    if (!this.socket.destroyed && this.socket.writable) {
+      this.socket.write(encodeWsFrame(0x8, payload));
+    }
     this.socket.end();
     setTimeout(() => {
       if (!this.socket.destroyed) {
