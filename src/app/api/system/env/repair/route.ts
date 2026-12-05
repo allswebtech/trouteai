@@ -6,7 +6,7 @@
  * Safety: Only fills missing OAuth defaults from .env.example.
  */
 import { copyFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { NextResponse } from "next/server";
 import { isAuthenticated } from "@/shared/utils/apiAuth";
 // @ts-expect-error - .mjs without types
@@ -52,10 +52,9 @@ export async function GET(request: Request) {
       missingKeys: plan.missingEntries.map((entry: { key: string }) => entry.key),
     });
   } catch (error) {
-    return NextResponse.json(
-      { error: (error as Error)?.message || "Failed to inspect env defaults" },
-      { status: 500 }
-    );
+    // The error names files of this computer: it goes to the log, the answer is a fixed text.
+    console.error("[API] env repair status failed:", error);
+    return NextResponse.json({ error: "Failed to inspect env defaults" }, { status: 500 });
   }
 }
 
@@ -73,16 +72,15 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       success: true,
-      backupPath,
+      // The backup lies next to .env; its file name is enough to find it.
+      backupPath: backupPath ? basename(backupPath) : null,
       created: result.created,
       added: result.added,
       missingCount: plan.missingEntries.length,
       missingKeys: plan.missingEntries.map((entry: { key: string }) => entry.key),
     });
   } catch (error) {
-    return NextResponse.json(
-      { error: (error as Error)?.message || "Failed to repair env defaults" },
-      { status: 500 }
-    );
+    console.error("[API] env repair failed:", error);
+    return NextResponse.json({ error: "Failed to repair env defaults" }, { status: 500 });
   }
 }
