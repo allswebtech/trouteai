@@ -2320,9 +2320,12 @@ export async function handleChatCore({
         ? parsedStatus
         : HTTP_STATUS.BAD_REQUEST;
     const typed = typeof error?.errorType === "string";
-    const message = typed
-      ? error?.message || "Invalid request"
-      : `TRouteAI could not prepare this request for ${provider || "the provider"}: ${error?.message || String(error)}`;
+    // An error's message: the client reads its first line only, with no source path or secret.
+    const message = sanitizeErrorMessage(
+      typed
+        ? error?.message || "Invalid request"
+        : `TRouteAI could not prepare this request for ${provider || "the provider"}: ${error?.message || String(error)}`
+    );
     const errorType = typed ? error.errorType : "invalid_request_error";
 
     log?.warn?.("TRANSLATE", `Request translation failed: ${error?.message || String(error)}`);
