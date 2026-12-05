@@ -171,8 +171,9 @@ function aggregateTokens(db: DbLike, apiKeyId: string, periodStartAt: string): T
     cacheReadTokens,
     cacheCreationTokens,
     reasoningTokens,
-    totalTokens:
-      inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens + reasoningTokens,
+    // Cached tokens are inside the input, so they are not added again. Reasoning tokens are
+    // added: xAI reports them beside its completion tokens, not inside them.
+    totalTokens: inputTokens + outputTokens + reasoningTokens,
   };
 }
 
