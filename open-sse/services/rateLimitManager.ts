@@ -238,8 +238,12 @@ function sleepUnlessAborted(ms: number, signal: AbortSignal | null | undefined):
 // account). Waiting there hung a combo for ~150 s until the watchdog reset the queue.
 const cooldownUntil = new Map<string, number>();
 
+// Node runs a timer longer than this after 1 ms, which would end a long pause at once.
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
 // Pause a limiter for retryAfterMs, then restore its configured reservoir cadence.
-function applyCooldown(key: string, limiter: Bottleneck, connectionId, retryAfterMs: number) {
+function applyCooldown(key: string, limiter: Bottleneck, connectionId, requestedMs: number) {
+  const retryAfterMs = Math.min(requestedMs, MAX_TIMER_DELAY_MS);
   // Pause with no refresh cadence, so only the restore timer below ends the cooldown.
   limiter.updateSettings({
     reservoir: 0,
