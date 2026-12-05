@@ -83,6 +83,12 @@ import { selectQuotaShareTarget } from "./combo/quotaShareStrategy.ts";
 import { makeConnectionConcurrencyResolver, lookupPositiveCap } from "./combo/concurrencyCaps.ts";
 import { acquireQuotaShareConcurrencySlot } from "./combo/quotaShareConcurrency.ts";
 import {
+  growWhileWaiting,
+  shrinkAfterRateLimit,
+  slotLimit,
+  slotsNow,
+} from "./combo/adaptiveSlots.ts";
+import {
   busyResponse,
   estimateRetryAfterSeconds,
   parseRequestPriority,
@@ -2362,10 +2368,12 @@ async function handleRoundRobinCombo({
     ? resolveComboConfig(combo, settings)
     : { ...getDefaultComboConfig(), ...(combo.config || {}) };
   const concurrency = config.concurrencyPerModel ?? 3;
+  // The count per account adapts between concurrencyPerModel and this (combo/adaptiveSlots.ts).
+  const concurrencyCeiling = config.concurrencyCeilingPerModel ?? 10;
   // Honor each target connection's own maxConcurrent ceiling (cached per dispatch)
-  // so a low-concurrency subscription account is not flooded; falls back to the
-  // combo-level concurrency when the connection has no positive cap.
-  const resolveTargetConcurrency = makeConnectionConcurrencyResolver(concurrency);
+  // so a low-concurrency subscription account is not flooded: that number stays fixed.
+  // 0 means the connection has none, and the account's count adapts.
+  const resolveConnectionCap = makeConnectionConcurrencyResolver(0);
   // The wait budget: how long a request may wait in the combo's fair queue in all.
   const queueTimeout = config.queueTimeoutMs ?? RR_WAIT_BUDGET_MS;
   const maxRetries = config.maxRetries ?? 1;
@@ -2741,7 +2749,7 @@ async function handleRoundRobinCombo({
             log.info("COMBO-RR", "Client disconnected while waiting for a slot — not sent");
             return errorResponse(499, "Client disconnected");
           }
-          const totalSlots = keys.reduce((sum, k) => sum + k.max, 0);
+          const totalSlots = keys.reduce((sum, k) => sum + slotsNow(k.key, k.max), 0);
           const waiting = waitingCount(combo.name) + 1;
           const retryAfterSec = estimateRetryAfterSeconds(combo.name, waited.position, totalSlots);
           log.warn(
@@ -2762,11 +2770,12 @@ async function handleRoundRobinCombo({
           let paused = 0;
           let pausedForMs: number | null = null;
           for (const k of keys) {
+            const max = slotsNow(k.key, k.max);
             const until = semaphore.pausedUntil(k.key);
-            const running = Math.min(k.max, semaphore.runningCount(k.key));
+            const running = Math.min(max, semaphore.runningCount(k.key));
             inUse += running;
             if (until !== null && until > nowMs) {
-              paused += k.max - running;
+              paused += max - running;
               pausedForMs = Math.max(pausedForMs ?? 0, until - nowMs);
             }
           }
@@ -2920,13 +2929,33 @@ async function handleRoundRobinCombo({
 
       // Acquire semaphore slot (may wait in queue). Honor the connection's own
       // maxConcurrent cap when set; else fall back to the combo-level concurrency.
-      const targetConcurrency = await resolveTargetConcurrency(target.connectionId);
+      const ownCap = await resolveConnectionCap(target.connectionId);
+      const targetConcurrency =
+        ownCap > 0
+          ? slotLimit(semaphoreKey, ownCap, ownCap)
+          : slotLimit(semaphoreKey, concurrency, concurrencyCeiling);
       let release: () => void;
       if (grantedSlot && grantedSlot.key === semaphoreKey) {
         release = grantedSlot.release;
         grantedSlot = null;
       } else {
         let taken = semaphore.tryAcquire(semaphoreKey, targetConcurrency);
+        // Full while requests wait, and no rate limit for a spell: one more at once.
+        if (
+          !taken &&
+          growWhileWaiting(
+            semaphoreKey,
+            semaphore.runningCount(semaphoreKey),
+            semaphore.isPaused(semaphoreKey)
+          )
+        ) {
+          const grown = slotsNow(semaphoreKey, targetConcurrency);
+          log.info(
+            "COMBO-RR",
+            `Account ${maskAccount(target.connectionId)} of ${combo.name}: ${grown} requests at once now`
+          );
+          taken = semaphore.tryAcquire(semaphoreKey, grown);
+        }
         // A turn of a known conversation first waits for a slot of its own account, so the
         // prompt cache that account holds is used: a slot frees within one first frame, and a
         // move costs a cold send. When that account stays full past PINNED_WAIT_MAX_MS (or the
@@ -2968,7 +2997,7 @@ async function handleRoundRobinCombo({
       // the requests that came later. "aborted" when the client left, null when none came free
       // inside the budget.
       const takeSlotAgain = async (): Promise<(() => void) | "aborted" | null> => {
-        const again = semaphore.tryAcquire(semaphoreKey, targetConcurrency);
+        const again = semaphore.tryAcquire(semaphoreKey, slotsNow(semaphoreKey, targetConcurrency));
         if (again) return again;
         const waitedSlot = await waitForSlot(
           combo.name,
@@ -3510,6 +3539,10 @@ async function handleRoundRobinCombo({
               "COMBO-RR",
               `${modelStr} error ${result.status}, slots paused ${slotPauseMs}ms`
             );
+          }
+          // The upstream refused for a rate, or said it is under high load: one fewer at once.
+          if (rateLimitedOnly || isHighLoadAnswer(result.status, errorText)) {
+            shrinkAfterRateLimit(semaphoreKey);
           }
 
           if (isAllAccountsRateLimited) {

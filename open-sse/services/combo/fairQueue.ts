@@ -8,6 +8,7 @@
  * cannot take it first. With free slots nobody waits and the priority changes nothing.
  */
 import * as semaphore from "../rateLimitSemaphore.ts";
+import { growWhileWaiting, slotsNow } from "./adaptiveSlots.ts";
 
 export type RequestPriority = "interactive" | "normal" | "background";
 
@@ -75,12 +76,20 @@ function removeWaiter(comboName: string, waiter: Waiter): number {
 
 // Hands free slots of `freedKey` to waiters, first in order first, while the gate has room:
 // the end of a rate-limit pause can free several slots at once.
+// The count an account has may have grown or shrunk since a waiter came (adaptiveSlots.ts).
+// While waiters are left for a full account, it may open one more slot and hand that out too.
 function handOut(freedKey: string): void {
   for (const [comboName, queue] of [...queues]) {
     for (const waiter of ordered(queue)) {
       const max = waiter.keys.get(freedKey);
       if (max === undefined) continue;
-      const release = semaphore.tryAcquire(freedKey, max);
+      let release = semaphore.tryAcquire(freedKey, slotsNow(freedKey, max));
+      if (
+        !release &&
+        growWhileWaiting(freedKey, semaphore.runningCount(freedKey), semaphore.isPaused(freedKey))
+      ) {
+        release = semaphore.tryAcquire(freedKey, slotsNow(freedKey, max));
+      }
       if (!release) return;
       removeWaiter(comboName, waiter);
       waiter.settle({ granted: { key: freedKey, release } });
@@ -97,7 +106,7 @@ function ensureListening(): void {
 /** Takes a free slot on the first key that has one, without waiting. */
 export function tryTakeAny(keys: SlotKey[]): SlotGrant | null {
   for (const { key, max } of keys) {
-    const release = semaphore.tryAcquire(key, max);
+    const release = semaphore.tryAcquire(key, slotsNow(key, max));
     if (release) return { key, release };
   }
   return null;

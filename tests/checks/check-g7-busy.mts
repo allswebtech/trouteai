@@ -1,0 +1,185 @@
+// A busy round-robin combo: the number of requests an account is sent at once adapts to what
+// the upstream takes (grows while requests wait, shrinks on a rate limit, stays inside its
+// bounds); a stand-in upstream that takes 6 at once and refuses the 7th makes the gateway
+// settle at 6 and refuse nobody 6 slots can serve.
+// In-process, round-robin combos with stand-in models.
+//
+//   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-g7-busy.mts
+import { handleComboChat } from "../../open-sse/services/combo.ts";
+import * as slots from "../../open-sse/services/combo/adaptiveSlots.ts";
+import * as semaphore from "../../open-sse/services/rateLimitSemaphore.ts";
+
+let failed = 0;
+const check = (name: string, ok: boolean, detail = "") => {
+  if (!ok) failed++;
+  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
+};
+
+const quiet = { info() {}, warn() {}, debug() {}, error() {} };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const okAnswer = (model: string) =>
+  new Response(
+    JSON.stringify({
+      id: "chatcmpl-fake",
+      object: "chat.completion",
+      model,
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } }
+  );
+
+const rateLimited = () =>
+  new Response(
+    JSON.stringify({ error: { message: "Too many requests at once", type: "rate_limit_error" } }),
+    { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } }
+  );
+
+const A = "openai/fake-model-a";
+
+// ── 1. Growth, shrink and bounds of one account's count ─────────────────────────────────────
+{
+  slots.resetAdaptiveSlots();
+  slots.__setSlotSpellsForTests({ growAfterMs: 100, retryAfterMs: 400 });
+  const key = "combo:unit:a";
+  check("starts at the floor", slots.slotLimit(key, 3, 10) === 3);
+  check(
+    "no growth before a spell without a rate limit",
+    slots.growWhileWaiting(key, 3, false) === false && slots.slotsNow(key, 0) === 3
+  );
+  await sleep(120);
+  check("no growth while a slot is still free", slots.growWhileWaiting(key, 2, false) === false);
+  check("no growth while the account is paused", slots.growWhileWaiting(key, 3, true) === false);
+  check(
+    "one more after a spell while every slot is in use and requests wait",
+    slots.growWhileWaiting(key, 3, false) === true && slots.slotsNow(key, 0) === 4
+  );
+  check(
+    "only one per spell",
+    slots.growWhileWaiting(key, 4, false) === false && slots.slotsNow(key, 0) === 4
+  );
+  for (let i = 0; i < 10; i++) {
+    await sleep(110);
+    slots.growWhileWaiting(key, slots.slotsNow(key, 0), false);
+  }
+  check("never above the ceiling", slots.slotsNow(key, 0) === 10, `${slots.slotsNow(key, 0)}`);
+  slots.shrinkAfterRateLimit(key);
+  check("a rate limit takes one back", slots.slotsNow(key, 0) === 9);
+  await sleep(120);
+  check(
+    "the refused number is not tried again inside the long spell",
+    slots.growWhileWaiting(key, 9, false) === false && slots.slotsNow(key, 0) === 9
+  );
+  await sleep(320);
+  check(
+    "the refused number is tried again after the long spell",
+    slots.growWhileWaiting(key, 9, false) === true && slots.slotsNow(key, 0) === 10
+  );
+  for (let i = 0; i < 12; i++) slots.shrinkAfterRateLimit(key);
+  check("never under the floor", slots.slotsNow(key, 0) === 3, `${slots.slotsNow(key, 0)}`);
+  const lifted = slots.slotLimit(key, 5, 10);
+  const capped = slots.slotLimit(key, 3, 4);
+  check(
+    "a floor raised above the count lifts it, a ceiling lowered under it caps it",
+    lifted === 5 && capped === 4,
+    `${lifted}, ${capped}`
+  );
+  const fixed = "combo:unit:fixed";
+  check(
+    "a ceiling at the floor keeps the floor and never grows",
+    slots.slotLimit(fixed, 4, 4) === 4 &&
+      slots.growWhileWaiting(fixed, 4, false) === false &&
+      slots.slotsNow(fixed, 4) === 4
+  );
+  check("a ceiling under the floor keeps the floor", slots.slotLimit("combo:unit:low", 6, 2) === 6);
+  slots.resetAdaptiveSlots();
+}
+
+// ── 2. A stand-in upstream that takes 6 at once and refuses the 7th ─────────────────────────
+// Requests arrive at 16 a second, each held 300 ms upstream: 3 at once serve 10 a second, so a
+// fixed 3 refuses many past the 2.5 s wait budget; 6 at once serve 20 a second.
+{
+  semaphore.resetAll();
+  slots.resetAdaptiveSlots();
+  slots.__setSlotSpellsForTests({ growAfterMs: 150, retryAfterMs: 60_000 });
+  const TAKES = 6;
+  let inFlight = 0;
+  let mostAtOnce = 0;
+  let upstreamRefused = 0;
+  let upstreamAnswered = 0;
+  const upstream = async (_body: Record<string, unknown>, modelStr: string) => {
+    if (inFlight >= TAKES) {
+      upstreamRefused++;
+      return rateLimited();
+    }
+    inFlight++;
+    mostAtOnce = Math.max(mostAtOnce, inFlight);
+    await sleep(300);
+    inFlight--;
+    upstreamAnswered++;
+    return okAnswer(modelStr);
+  };
+  const config = { concurrencyPerModel: 3, queueTimeoutMs: 2500, maxRetries: 0 };
+  const go = (n: number, cfg: Record<string, unknown> = config) =>
+    handleComboChat({
+      body: { model: "shop-takes6", messages: [{ role: "user", content: `t${n}` }] },
+      combo: { name: "shop-takes6", strategy: "round-robin", models: [A], config: cfg },
+      handleSingleModel: upstream as never,
+      isModelAvailable: async () => true,
+      log: quiet,
+      settings: { promptCacheAffinityEnabled: false, disableSessionStickiness: true },
+      allCombos: [],
+      signal: null,
+    } as never);
+  const answers: Array<Promise<Response>> = [];
+  const RUN_MS = 6000;
+  const started = Date.now();
+  let n = 0;
+  let key = "";
+  while (Date.now() - started < RUN_MS) {
+    answers.push(go(n++));
+    await sleep(1000 / 16);
+    key ||= Object.keys(semaphore.getStats()).find((k) => k.startsWith("combo:shop-takes6:")) ?? "";
+  }
+  const results = await Promise.all(answers);
+  const statuses: Record<string, number> = {};
+  for (const r of results) statuses[r.status] = (statuses[r.status] || 0) + 1;
+  check(
+    "16 a second, 300 ms each: nobody that 6 at once can serve is refused",
+    results.length > 80 && results.every((r) => r.status === 200),
+    `${results.length} requests: ${JSON.stringify(statuses)}, count ${slots.slotsNow(key, 0)}`
+  );
+
+  // Then nine clients that ask again the moment they have an answer: more than 6 at once is
+  // always wanted, so the count reaches 7, the upstream refuses, and it steps back to 6.
+  const patient = { ...config, queueTimeoutMs: 10_000 };
+  const loopStatuses: Record<string, number> = {};
+  let loopCount = 0;
+  const loopUntil = Date.now() + 4000;
+  await Promise.all(
+    Array.from({ length: 9 }, async (_, c) => {
+      while (Date.now() < loopUntil) {
+        const r = await go(1000 + c * 1000 + loopCount++, patient);
+        loopStatuses[r.status] = (loopStatuses[r.status] || 0) + 1;
+      }
+    })
+  );
+  const learned = slots.slotsNow(key, 0);
+  check(
+    "the account settles at the 6 the upstream takes",
+    learned === 6 && mostAtOnce === 6 && upstreamRefused >= 1,
+    `count ${learned}, most at once upstream ${mostAtOnce}, refused at 7: ${upstreamRefused}`
+  );
+  check(
+    "the upstream refused only the probes above 6, and every client got its answer",
+    upstreamRefused >= 1 &&
+      upstreamRefused <= 3 &&
+      Object.keys(loopStatuses).join(",") === "200" &&
+      upstreamAnswered === results.length + loopCount,
+    `refused ${upstreamRefused}, answered ${upstreamAnswered}, clients ${JSON.stringify(loopStatuses)}`
+  );
+  slots.resetAdaptiveSlots();
+}
+
+if (failed > 0) process.exitCode = 1;

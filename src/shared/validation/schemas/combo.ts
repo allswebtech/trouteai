@@ -162,6 +162,8 @@ export const comboRuntimeConfigSchema = z
     timeoutMs: z.coerce.number().int().min(1000).optional(),
     targetTimeoutMs: z.coerce.number().int().min(0).max(MAX_TIMER_TIMEOUT_MS).optional(),
     concurrencyPerModel: z.coerce.number().int().min(1).max(20).optional(),
+    // The most requests at once per account that round-robin grows to (at least the above).
+    concurrencyCeilingPerModel: z.coerce.number().int().min(1).max(20).optional(),
     queueTimeoutMs: z.coerce.number().int().min(1000).max(120000).optional(),
     // Pre-cascade semaphore queue depth (round-robin). 0 = fail over immediately.
     queueDepth: z.coerce.number().int().min(0).max(100).optional(),
