@@ -106,28 +106,57 @@ function decodeVlq(segment: string): number[] {
 
 // For every repository file in the build: the generated text of each of its source lines.
 const builtLines = new Map<string, Map<number, string[]>>();
+type PlainMap = { sources?: string[]; mappings?: string; sourceRoot?: string };
+type Pos = { line: number; column: number };
+const before = (a: Pos, b: Pos) => a.line < b.line || (a.line === b.line && a.column < b.column);
 function readMap(mapFile: string) {
   const jsFile = mapFile.slice(0, -4);
   if (!fs.existsSync(jsFile)) return;
-  let map: { sources?: string[]; mappings?: string; sourceRoot?: string };
+  let map: PlainMap & { sections?: Array<{ offset?: Partial<Pos>; map?: PlainMap }> };
   try {
     map = JSON.parse(fs.readFileSync(mapFile, "utf8"));
   } catch {
     return;
   }
-  if (!map.sources || typeof map.mappings !== "string") return;
-  const rels = map.sources.map((s) => {
-    const abs = path.resolve(path.dirname(mapFile), map.sourceRoot || "", s);
+  // next 16.5 writes index maps: one section per module, placed at its own offset in the chunk.
+  // A section covers the generated text from its offset to the next section's offset.
+  const parts: Array<{ map?: PlainMap; from: Pos }> = Array.isArray(map.sections)
+    ? map.sections.map((s) => ({
+        map: s.map,
+        from: { line: s.offset?.line ?? 0, column: s.offset?.column ?? 0 },
+      }))
+    : [{ map, from: { line: 0, column: 0 } }];
+  let generated: string[] | null = null;
+  parts.forEach((part, k) => {
+    const sm = part.map;
+    if (!sm?.sources || typeof sm.mappings !== "string") return;
+    const to = k + 1 < parts.length ? parts[k + 1].from : { line: Infinity, column: 0 };
+    generated ??= fs.readFileSync(jsFile, "utf8").split("\n");
+    readSection(mapFile, jsFile, generated, sm.sources, sm.mappings, sm.sourceRoot, part.from, to);
+  });
+}
+function readSection(
+  mapFile: string,
+  jsFile: string,
+  generated: string[],
+  sources: string[],
+  mappings: string,
+  sourceRoot: string | undefined,
+  from: Pos,
+  to: Pos
+) {
+  const rels = sources.map((s) => {
+    const abs = path.resolve(path.dirname(mapFile), sourceRoot || "", s);
     return path.relative(ROOT, abs).split(path.sep).join("/");
   });
   const wanted = rels.map((rel) => (places.some((p) => p.file === rel) ? rel : null));
-  const generated = fs.readFileSync(jsFile, "utf8").split("\n");
-  markersIn(jsFile, generated, map.mappings, rels);
+  markersIn(jsFile, generated, mappings, rels, from, to);
   if (!wanted.some(Boolean)) return;
   let source = 0;
   let srcLine = 0;
-  map.mappings.split(";").forEach((lineText, genLine) => {
-    let genCol = 0;
+  mappings.split(";").forEach((lineText, k) => {
+    const genLine = from.line + k;
+    let genCol = k === 0 ? from.column : 0;
     const segments: Array<{ col: number; source: number; line: number }> = [];
     for (const raw of lineText.split(",")) {
       if (!raw) continue;
@@ -156,13 +185,24 @@ function readMap(mapFile: string) {
 }
 // Every marker of a dropped branch, by the repository file it was built from.
 const markerFiles = new Map<string, number>();
-function markersIn(jsFile: string, generated: string[], mappings: string, rels: string[]) {
+function markersIn(
+  jsFile: string,
+  generated: string[],
+  mappings: string,
+  rels: string[],
+  from: Pos,
+  to: Pos
+) {
   let source = 0;
-  mappings.split(";").forEach((lineText, genLine) => {
+  mappings.split(";").forEach((lineText, k) => {
+    const genLine = from.line + k;
     const text = generated[genLine] || "";
     const at: number[] = [];
-    for (let i = text.indexOf(MARKER); i >= 0; i = text.indexOf(MARKER, i + 1)) at.push(i);
-    let genCol = 0;
+    for (let i = text.indexOf(MARKER); i >= 0; i = text.indexOf(MARKER, i + 1)) {
+      const pos = { line: genLine, column: i };
+      if (!before(pos, from) && before(pos, to)) at.push(i);
+    }
+    let genCol = k === 0 ? from.column : 0;
     const segments: Array<{ col: number; source: number }> = [];
     for (const raw of lineText.split(",")) {
       if (!raw) continue;
