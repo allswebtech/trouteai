@@ -442,15 +442,24 @@ export async function runAuthzPipeline(
     return rejection;
   }
 
+  // A write signed in by the dashboard cookie must come from the dashboard's own page, on the
+  // management API and on /api/v1 alike: the browser sends the cookie along from any other page
+  // of the same site too. On /api/v1 the dashboard sends no CSRF token, so a request the browser
+  // marks as same-origin passes there (as in managementWriteAuth.ts). API keys are not cookies.
+  const cookieWriteClass =
+    classification.routeClass === "MANAGEMENT" || classification.routeClass === "CLIENT_API";
   if (
-    classification.routeClass === "MANAGEMENT" &&
+    cookieWriteClass &&
     outcome.subject.kind === "dashboard_session" &&
     isUnsafeMutationMethod(method)
   ) {
     const originVerdict = validateBrowserMutationOrigin(request);
     const csrfOriginFallback =
       originVerdict.reason === "invalid-origin" && validateDashboardCsrfToken(request);
-    if (!originVerdict.ok && !csrfOriginFallback) {
+    const sameOriginClientWrite =
+      classification.routeClass === "CLIENT_API" &&
+      request.headers.get("sec-fetch-site")?.toLowerCase() === "same-origin";
+    if (!originVerdict.ok && !csrfOriginFallback && !sameOriginClientWrite) {
       const rejection = invalidOriginResponse(requestId);
       rejection.headers.set(AUTHZ_HEADER_ROUTE_CLASS, classification.routeClass);
       applyCorsHeaders(rejection, request);
