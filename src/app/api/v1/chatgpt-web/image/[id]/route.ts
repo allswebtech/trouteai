@@ -8,12 +8,11 @@ export async function OPTIONS() {
 /**
  * Serve a cached ChatGPT-generated image by its opaque cache id.
  *
- * Auth: intentionally unauthenticated. The id is a 128-bit random UUID and
- * the entry has a short TTL, so the URL is unguessable for the lifetime of
- * the chat turn. We need it open because it's loaded by the user's BROWSER
- * (via an `<img>` tag rendered from markdown) — that fetch doesn't carry
- * the TRouteAI API key. Rate limiting / abuse protection sit at the
- * network layer the same way they do for any other static asset.
+ * Auth: the authz pipeline treats this as a client API route, so a request needs an API key or
+ * the dashboard sign-in cookie (or REQUIRE_API_KEY=false); without one it answers 401 before
+ * this handler runs. A browser that loads the image from markdown sends no API key, so the image
+ * shows only in the dashboard or with REQUIRE_API_KEY=false. The id is a 128-bit random value
+ * and the entry expires after 30 minutes.
  */
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
