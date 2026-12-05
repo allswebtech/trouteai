@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { STATUS_CODES } from "node:http";
 
+import { bridgePeerHeaders } from "./ws-peer-forward.mjs";
+
 const _wreqRequire = createRequire(import.meta.url);
 
 let _websocketFn = null;
@@ -314,9 +316,6 @@ function getAuthHeaders(requestUrl, requestHeaders) {
 
   if (isText(requestHeaders.cookie)) headers.cookie = requestHeaders.cookie;
   if (isText(requestHeaders.origin)) headers.origin = requestHeaders.origin;
-  if (isText(requestHeaders["x-forwarded-for"])) {
-    headers["x-forwarded-for"] = requestHeaders["x-forwarded-for"];
-  }
   return headers;
 }
 
@@ -362,10 +361,13 @@ function withPreparedResponseCreate(message, preparedBody) {
   return next;
 }
 
-async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload) {
+// peerHeaders: the upgrade's real peer (ws-peer-forward.mjs), so the IP list judges the client,
+// not this loopback hop.
+async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, peerHeaders = {}) {
   const response = await fetchImpl(new URL(INTERNAL_ROUTE, baseUrl), {
     method: "POST",
     headers: {
+      ...peerHeaders,
       "content-type": "application/json",
       "x-trouteai-ws-bridge-secret": bridgeSecret,
     },
@@ -595,7 +597,8 @@ class ResponsesWsSession {
         headers: getAuthHeaders(this.requestUrl, this.requestHeaders),
         message,
         response: responseBody,
-      }
+      },
+      bridgePeerHeaders(this.requestHeaders)
     );
 
     if (!prepared.ok) {
@@ -887,10 +890,17 @@ export function createResponsesWsProxy({
       }
 
       try {
-        const auth = await callInternal(fetchImpl, baseUrl, bridgeSecret, "authenticate", {
-          requestUrl: req.url || pathname,
-          headers: getAuthHeaders(req.url || pathname, req.headers),
-        });
+        const auth = await callInternal(
+          fetchImpl,
+          baseUrl,
+          bridgeSecret,
+          "authenticate",
+          {
+            requestUrl: req.url || pathname,
+            headers: getAuthHeaders(req.url || pathname, req.headers),
+          },
+          bridgePeerHeaders(req.headers)
+        );
         if (!auth.ok) {
           // Do NOT forward the internal fetch's response headers onto the raw
           // upgrade socket — they carry chunked transfer-encoding + Next security

@@ -16,6 +16,7 @@ import { resolveRuntimePorts, withRuntimePortEnv } from "../build/runtime-env.mj
 import { createTrouteaiWsBridge } from "./v1-ws-bridge.mjs";
 import { createResponsesWsProxy } from "./responses-ws-proxy.mjs";
 import { ensurePeerStampToken, stampPeerIp } from "./peer-stamp.mjs";
+import { stampPeerIpKeepingBridgeStamp } from "./ws-peer-forward.mjs";
 import methodGuard from "./http-method-guard.cjs";
 import headResponseGuard from "./head-response-guard.cjs";
 import { ensureNativeSqlite } from "./ensure-native-sqlite.mjs";
@@ -234,8 +235,9 @@ async function start() {
     req.url = stripApiTrailingSlash(req.url, basePath);
     addEventStreamProxyHeaders(res);
     // Stamp the real TCP peer IP before Next sees the request, so the authz
-    // middleware can decide LOCAL_ONLY locality without trusting the Host header.
-    stampPeerIp(req);
+    // middleware can decide LOCAL_ONLY locality without trusting the Host header. A WebSocket
+    // bridge's loopback call keeps the stamp of the upgrade it serves (ws-peer-forward.mjs).
+    stampPeerIpKeepingBridgeStamp(req);
     shutdownState.activeRequests++;
     const isHealthProbe = isHealthProbePath((req.url || "/").split("?")[0]);
     if (!isHealthProbe) {
@@ -281,6 +283,8 @@ async function start() {
       activityState.inFlight--;
       activityState.lastRequestAt = Date.now();
     });
+    // The bridges pass this stamp on, so the upgrade's real TCP peer decides the IP list.
+    stampPeerIp(req);
     try {
       const pathname = (req.url || "/").split("?")[0];
       if (pathname === liveWsPath && typeof globalThis.__trouteaiLiveWsUpgrade === "function") {

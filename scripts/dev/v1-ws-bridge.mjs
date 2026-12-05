@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { STATUS_CODES } from "node:http";
 
+import { bridgePeerHeaders } from "./ws-peer-forward.mjs";
+
 export const WS_PUBLIC_PATHS = new Set(["/v1/ws", "/api/v1/ws"]);
 export const WS_ALLOWED_ENDPOINTS = new Set([
   "/v1/chat/completions",
@@ -185,6 +187,8 @@ function getForwardHeaders(requestUrl, requestHeaders) {
     headers.origin = origin;
   }
 
+  // Each request of the session is judged by the upgrade's real peer too.
+  Object.assign(headers, bridgePeerHeaders(requestHeaders));
   return headers;
 }
 
@@ -203,7 +207,8 @@ async function performHandshake(fetchImpl, baseUrl, requestUrl, requestHeaders) 
       authorization: requestHeaders.authorization || "",
       cookie: requestHeaders.cookie || "",
       origin: requestHeaders.origin || "",
-      "x-forwarded-for": requestHeaders["x-forwarded-for"] || "",
+      // The upgrade's real peer decides the IP list, not this loopback hop (ws-peer-forward.mjs).
+      ...bridgePeerHeaders(requestHeaders),
     },
   });
 
