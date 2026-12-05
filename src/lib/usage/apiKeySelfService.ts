@@ -183,20 +183,32 @@ function unavailableAccountQuota(reason: string) {
 function quotaWindow(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as JsonRecord;
-  const usedPercentage = toNumber(record.usedPercentage ?? record.used, Number.NaN);
-  const remainingPercentage = toNumber(
-    record.remainingPercentage ?? record.remaining,
-    Number.isFinite(usedPercentage) ? 100 - usedPercentage : Number.NaN
-  );
+  // `used`, `remaining` and `total` are counts (Kiro sends credits: 500 of 1000); only the
+  // percentage fields are percent. Without them the share comes from the counts.
+  let usedPercentage = toNumber(record.usedPercentage, Number.NaN);
+  let remainingPercentage = toNumber(record.remainingPercentage, Number.NaN);
+  if (!Number.isFinite(usedPercentage) && !Number.isFinite(remainingPercentage)) {
+    const total = toNumber(record.total, Number.NaN);
+    const used = toNumber(record.used, Number.NaN);
+    const remaining = toNumber(record.remaining, Number.NaN);
+    if (record.unlimited === true) {
+      remainingPercentage = 100;
+    } else if (Number.isFinite(total) && total > 0) {
+      if (Number.isFinite(used)) usedPercentage = (used / total) * 100;
+      else if (Number.isFinite(remaining)) remainingPercentage = (remaining / total) * 100;
+    } else {
+      usedPercentage = used;
+      remainingPercentage = remaining;
+    }
+  }
   if (!Number.isFinite(usedPercentage) && !Number.isFinite(remainingPercentage)) return null;
+  if (!Number.isFinite(usedPercentage)) usedPercentage = 100 - remainingPercentage;
+  if (!Number.isFinite(remainingPercentage)) remainingPercentage = 100 - usedPercentage;
+  const clamp = (percent: number) => Math.max(0, Math.min(100, percent));
 
   return {
-    usedPercentage: Number.isFinite(usedPercentage)
-      ? roundNumber(usedPercentage, 2)
-      : roundNumber(100 - remainingPercentage, 2),
-    remainingPercentage: Number.isFinite(remainingPercentage)
-      ? roundNumber(remainingPercentage, 2)
-      : roundNumber(100 - usedPercentage, 2),
+    usedPercentage: roundNumber(clamp(usedPercentage), 2),
+    remainingPercentage: roundNumber(clamp(remainingPercentage), 2),
     resetAt: isoOrNull(record.resetAt as DateLike),
   };
 }
