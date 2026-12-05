@@ -3,6 +3,7 @@ import { DEFAULT_THINKING_CLAUDE_SIGNATURE } from "../../config/defaultThinkingS
 import { lookupReasoning, recordReplay } from "../../services/reasoningCache.ts";
 import { getModelTargetFormat } from "../../config/providerModels.ts";
 import { NON_ANTHROPIC_THINKING_PLACEHOLDER } from "../../utils/reasoningPlaceholder.ts";
+import { invalidRequestError } from "./claudeRequestParts.ts";
 
 export { NON_ANTHROPIC_THINKING_PLACEHOLDER } from "../../utils/reasoningPlaceholder.ts";
 
@@ -384,6 +385,9 @@ export function prepareClaudeRequest(
 
   const systemBlocks = body.system;
   if (systemBlocks && Array.isArray(systemBlocks) && !preserveCacheControl) {
+    if (systemBlocks.some((block) => block == null)) {
+      throw invalidRequestError("Invalid request: system holds a null entry.");
+    }
     body.system = systemBlocks.map((block, i) => {
       const { cache_control, ...rest } = block;
       if (i === systemBlocks.length - 1 && supportsPromptCaching) {
@@ -402,6 +406,9 @@ export function prepareClaudeRequest(
     // In passthrough mode, preserve existing cache_control markers
     for (let i = 0; i < len; i++) {
       const msg = body.messages[i];
+      if (Array.isArray(msg?.content) && msg.content.some((block) => block == null)) {
+        throw invalidRequestError("Invalid request: a message's content holds a null entry.");
+      }
 
       // Remove cache_control from content blocks (skip in passthrough mode)
       if (Array.isArray(msg.content) && !preserveCacheControl) {
@@ -438,6 +445,9 @@ export function prepareClaudeRequest(
     // into top-level `{name, description, input_schema}` and drop the stray
     // `type` field. Without this MiniMax rejects with code 2013 ("invalid
     // tool type").
+    if (Array.isArray(body.tools) && body.tools.some((tool) => tool == null)) {
+      throw invalidRequestError("Invalid request: tools holds a null entry.");
+    }
     if (body.tools && Array.isArray(body.tools) && provider !== "claude") {
       body.tools = body.tools
         .filter((tool) => !tool.type || tool.type === "function")

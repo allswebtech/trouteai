@@ -7,6 +7,7 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { serializeToolResultContent } from "./openai-to-kiro/messageHelpers.ts";
+import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import {
   KiroTurnBuilder,
   kiroSystemTurnSplit,
@@ -115,6 +116,14 @@ function convertMessages(messages, builder: KiroTurnBuilder): number {
       !carriesToolResults(msg)
     ) {
       builder.closeTurn();
+    }
+
+    if (
+      (role === "user" || role === "assistant") &&
+      Array.isArray(msg.content) &&
+      msg.content.some((c) => c == null)
+    ) {
+      throw invalidRequestError("Invalid request: a message's content holds a null entry.");
     }
 
     // If role changes, flush pending

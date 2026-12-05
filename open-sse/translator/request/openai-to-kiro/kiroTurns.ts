@@ -18,6 +18,7 @@ import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
 import { ImageInputError, modelCannotSeeMessage } from "../../../utils/imageInput.ts";
 import { normalizeKiroToolSchema, parseToolInput } from "./messageHelpers.ts";
 import { kiroToolName } from "../../../utils/kiroSanitizer.ts";
+import { invalidRequestError } from "../../helpers/claudeRequestParts.ts";
 
 export type KiroImage = { format: string; source: { bytes: string } };
 type KiroToolResult = { toolUseId: unknown; status: string; content: Array<{ text: string }> };
@@ -52,8 +53,12 @@ export function buildKiroToolSpecs(tools): {
 } {
   const docs: string[] = [];
   const specs = tools.map((t) => {
+    if (t == null) throw invalidRequestError("Invalid request: tools holds a null entry.");
     const name = t.function?.name || t.name;
     let description = t.function?.description || t.description || "";
+    if (typeof description !== "string") {
+      throw invalidRequestError("Invalid request: the description of a tool is not text.");
+    }
     if (!description.trim()) description = `Tool: ${name}`;
     if (description.length > KIRO_TOOL_DESC_MAX) {
       docs.push(`## Tool: ${name}\n\n${description}`);

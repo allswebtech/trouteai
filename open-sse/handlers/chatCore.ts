@@ -2320,9 +2320,12 @@ export async function handleChatCore({
         ? parsedStatus
         : HTTP_STATUS.BAD_REQUEST;
     const typed = typeof error?.errorType === "string";
-    const message = typed
-      ? error?.message || "Invalid request"
-      : `TRouteAI could not prepare this request for ${provider || "the provider"}: ${error?.message || String(error)}`;
+    // An error's message: the client reads its first line only, with no source path or secret.
+    const message = sanitizeErrorMessage(
+      typed
+        ? error?.message || "Invalid request"
+        : `TRouteAI could not prepare this request for ${provider || "the provider"}: ${error?.message || String(error)}`
+    );
     const errorType = typed ? error.errorType : "invalid_request_error";
 
     log?.warn?.("TRANSLATE", `Request translation failed: ${error?.message || String(error)}`);
@@ -2689,10 +2692,21 @@ export async function handleChatCore({
         if (decision.retryAfterSeconds) {
           headers["Retry-After"] = String(decision.retryAfterSeconds);
         }
-        return new Response(JSON.stringify(buildErrorBody(429, decision.reason)), {
+        // A result as every other early return gives (the caller read a bare Response as an
+        // upstream 429 with no message and cooled the account for every key). Nothing went
+        // upstream: "not sent" (RATE_LIMIT_COOLDOWN) lets the caller try another account, or the
+        // combo move on, without counting a failure; the client gets the 429 with the reason.
+        const errorBody = buildErrorBody(429, decision.reason);
+        return {
+          success: false,
           status: 429,
-          headers,
-        });
+          errorCode: "RATE_LIMIT_COOLDOWN",
+          error: errorBody.error.message,
+          response: new Response(JSON.stringify(errorBody), {
+            status: 429,
+            headers,
+          }),
+        };
       }
 
       if (decision.kind === "allow" && decision.deprioritize) {

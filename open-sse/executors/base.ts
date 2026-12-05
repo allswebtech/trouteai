@@ -1628,7 +1628,18 @@ export class BaseExecutor {
             "RETRY",
             `429 intra-retry ${attempt}/${BaseExecutor.RETRY_CONFIG.maxAttempts} on ${url} — waiting ${BaseExecutor.RETRY_CONFIG.delayMs}ms`
           );
-          await new Promise((resolve) => setTimeout(resolve, BaseExecutor.RETRY_CONFIG.delayMs));
+          // The wait ends early when the client cancels: the next fetch then rejects at once
+          // with the abort error, as it did after the full wait.
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) return resolve();
+            const done = () => {
+              clearTimeout(timer);
+              signal?.removeEventListener("abort", done);
+              resolve();
+            };
+            const timer = setTimeout(done, BaseExecutor.RETRY_CONFIG.delayMs);
+            signal?.addEventListener("abort", done, { once: true });
+          });
           urlIndex--; // re-run this urlIndex on the next loop iteration
           continue;
         }
