@@ -1,3 +1,4 @@
+import { boundPollIntervalMs, boundPollTimeoutMs } from "../../utils/pollBounds.ts";
 import { isJsonObject } from "../../utils/kieTask.ts";
 import { saveCallLog } from "@/lib/usageDb";
 import { resolveAlibabaProviderMediaBaseUrl } from "@/shared/constants/alibabaProviderRegions";
@@ -55,8 +56,12 @@ export async function handleDashscopeVideoGeneration({
   } | null;
 }) {
   const startTime = Date.now();
-  const timeoutMs = Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : 300000;
-  const pollIntervalMs = Number(body.poll_interval_ms) > 0 ? Number(body.poll_interval_ms) : 2500;
+  const timeoutMs = boundPollTimeoutMs(
+    Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : 300000
+  );
+  const pollIntervalMs = boundPollIntervalMs(
+    Number(body.poll_interval_ms) > 0 ? Number(body.poll_interval_ms) : 2500
+  );
   const token = credentials?.apiKey || credentials?.accessToken;
   const isAlibabaManagedMediaProvider =
     provider === "alibaba" ||

@@ -1,3 +1,4 @@
+import { boundPollIntervalMs, boundPollTimeoutMs } from "../utils/pollBounds.ts";
 import { randomUUID } from "crypto";
 /**
  * Image Generation Handler
@@ -2019,8 +2020,8 @@ async function handleTopazImageGeneration({
 }
 
 async function pollBlackForestLabsResult({ pollingUrl, token, body, log }) {
-  const timeoutMs = normalizePositiveNumber(body.timeout_ms, 300000);
-  const pollIntervalMs = normalizePositiveNumber(body.poll_interval_ms, 1500);
+  const timeoutMs = boundPollTimeoutMs(normalizePositiveNumber(body.timeout_ms, 300000));
+  const pollIntervalMs = boundPollIntervalMs(normalizePositiveNumber(body.poll_interval_ms, 1500));
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
@@ -2881,13 +2882,17 @@ async function handleNanoBananaImageGeneration({
       return { success: false, status: 500, error: errorText };
     }
 
-    const timeoutMs = normalizePositiveNumber(
-      body.timeout_ms,
-      normalizePositiveNumber(process.env.NANOBANANA_POLL_TIMEOUT_MS, 120000)
+    const timeoutMs = boundPollTimeoutMs(
+      normalizePositiveNumber(
+        body.timeout_ms,
+        normalizePositiveNumber(process.env.NANOBANANA_POLL_TIMEOUT_MS, 120000)
+      )
     );
-    const pollIntervalMs = normalizePositiveNumber(
-      body.poll_interval_ms,
-      normalizePositiveNumber(process.env.NANOBANANA_POLL_INTERVAL_MS, 2500)
+    const pollIntervalMs = boundPollIntervalMs(
+      normalizePositiveNumber(
+        body.poll_interval_ms,
+        normalizePositiveNumber(process.env.NANOBANANA_POLL_INTERVAL_MS, 2500)
+      )
     );
 
     let lastTaskData = null;
