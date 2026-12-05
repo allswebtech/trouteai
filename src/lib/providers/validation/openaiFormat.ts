@@ -8,7 +8,12 @@ import {
   isBedrockNativeApiError,
   isBedrockNativeAuthError,
 } from "@trouteai/open-sse/services/bedrock.ts";
-import { addModelsSuffix, normalizeBaseUrl, resolveChatUrl } from "./urlHelpers";
+import {
+  addModelsSuffix,
+  normalizeBaseUrl,
+  resolveChatUrl,
+  trimTrailingSlashes,
+} from "./urlHelpers";
 import { applyCustomUserAgent, buildBearerHeaders } from "./headers";
 import { toValidationErrorResult, validationRead, validationWrite } from "./transport";
 import { validateDirectChatProvider } from "./directChatProbe";
@@ -73,7 +78,7 @@ export async function validateOpenAILikeProvider({
     const endpointUrl = customModelsUrl
       ? customModelsUrl.startsWith("http")
         ? customModelsUrl
-        : `${baseUrl.replace(/\/+$/, "")}/${customModelsUrl.replace(/^\/+/, "")}`
+        : `${trimTrailingSlashes(baseUrl)}/${customModelsUrl.replace(/^\/+/, "")}`
       : // addModelsSuffix strips a trailing /chat/completions before appending /models,
         // so an OpenAI-style baseUrl validates against /v1/models, not /v1/chat/completions/models.
         addModelsSuffix(baseUrl);

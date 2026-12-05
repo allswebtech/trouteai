@@ -59,10 +59,44 @@ export function stripMessagesEndpointSuffix(value: string, allowVersion = false)
   return start === -1 ? value : value.slice(0, start);
 }
 
+/** Removes every trailing "/". Same result as `.replace(/\/+$/, "")`, in linear time. */
+export function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end--;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+const AZURE_DEPLOYMENTS_PATH = "/openai/deployments/";
+const AZURE_CHAT_PATH = "/chat/completions";
+
+function isLineTerminator(c: number): boolean {
+  return c === 10 || c === 13 || c === 0x2028 || c === 0x2029;
+}
+
+// Same result as `.replace(/\/openai\/deployments\/[^/]+\/chat\/completions.*$/i, "")`, in
+// linear time: that expression takes quadratic time on a long input repeating the path.
+function stripAzureDeploymentChatPath(value: string): string {
+  let lastBreak = -1;
+  for (let k = value.length - 1; k >= 0; k--) {
+    if (isLineTerminator(value.charCodeAt(k))) {
+      lastBreak = k;
+      break;
+    }
+  }
+  for (let i = 0; i + AZURE_DEPLOYMENTS_PATH.length <= value.length; i++) {
+    if (!matchesAsciiAt(value, i, AZURE_DEPLOYMENTS_PATH)) continue;
+    const segmentStart = i + AZURE_DEPLOYMENTS_PATH.length;
+    const slash = value.indexOf("/", segmentStart);
+    if (slash <= segmentStart) continue; // the deployment name needs one character or more
+    if (!matchesAsciiAt(value, slash, AZURE_CHAT_PATH)) continue;
+    if (lastBreak >= slash + AZURE_CHAT_PATH.length) continue; // "." stops at a line break
+    return value.slice(0, i);
+  }
+  return value;
+}
+
 export function normalizeAzureOpenAIBaseUrl(baseUrl: string) {
-  return normalizeBaseUrl(baseUrl)
-    .replace(/\/openai$/i, "")
-    .replace(/\/openai\/deployments\/[^/]+\/chat\/completions.*$/i, "");
+  return stripAzureDeploymentChatPath(normalizeBaseUrl(baseUrl).replace(/\/openai$/i, ""));
 }
 
 export function normalizeAnthropicBaseUrl(baseUrl: string) {
