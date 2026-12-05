@@ -32,7 +32,7 @@ export async function GET(request: Request) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trouteai-db-export-"));
     const tmpPath = path.join(tmpDir, exportFilename);
 
-    let fileBuffer: Buffer;
+    let fileBuffer: Buffer<ArrayBuffer>;
     try {
       // Use native SQLite backup API for a consistent snapshot
       const db = getDbInstance();
