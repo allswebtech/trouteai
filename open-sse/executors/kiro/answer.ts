@@ -638,11 +638,9 @@ export function kiroAnswerStream(
     {
       buffer.push(chunk);
 
-      // Parse events from buffer
-      let iterations = 0;
-      const maxIterations = 1000;
-      while (buffer.length >= 16 && iterations < maxIterations) {
-        iterations++;
+      // Parse every whole frame in the buffer. Each pass takes at least 16 bytes, so the loop
+      // ends; a cap here left frames unread when Kiro's last chunk held more than the cap.
+      while (buffer.length >= 16) {
         const totalLength = buffer.peekUint32BE(0);
 
         if (!totalLength || totalLength < 16 || totalLength > buffer.length) break;
@@ -992,10 +990,6 @@ export function kiroAnswerStream(
             };
           }
         }
-      }
-
-      if (iterations >= maxIterations) {
-        console.warn("[Kiro] Max iterations reached in event parsing");
       }
     }
     return false;
