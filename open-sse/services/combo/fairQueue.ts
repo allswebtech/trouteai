@@ -283,6 +283,53 @@ export function waitingCount(comboName: string): number {
   return queues.get(comboName)?.length ?? 0;
 }
 
+// Which account each combo slot key belongs to, and the slots it had when last used, so the
+// cost view can show a combo account's live slots and waiting count. Bounded.
+const slotOwners = new Map<string, { connectionId: string; max: number }>();
+const MAX_SLOT_OWNERS = 2_000;
+
+export function noteSlotOwner(key: string, connectionId: string | null | undefined, max: number) {
+  if (!connectionId) return;
+  slotOwners.delete(key);
+  if (slotOwners.size >= MAX_SLOT_OWNERS) {
+    const oldest = slotOwners.keys().next().value;
+    if (oldest !== undefined) slotOwners.delete(oldest);
+  }
+  slotOwners.set(key, { connectionId, max });
+}
+
+/**
+ * Per account used by a round-robin combo: requests in its combo slots, its slots now, and the
+ * requests waiting in a combo queue that this account could serve (a request that may take any
+ * of three accounts counts on each of them).
+ */
+export function comboSlotsByAccount(): Map<
+  string,
+  { inFlight: number; slots: number; waiting: number }
+> {
+  const out = new Map<string, { inFlight: number; slots: number; waiting: number }>();
+  for (const [key, owner] of slotOwners) {
+    const row = out.get(owner.connectionId) ?? { inFlight: 0, slots: 0, waiting: 0 };
+    row.inFlight += semaphore.runningCount(key);
+    row.slots += slotsNow(key, owner.max);
+    out.set(owner.connectionId, row);
+  }
+  for (const queue of queues.values()) {
+    for (const waiter of queue) {
+      const accounts = new Set<string>();
+      for (const key of waiter.keys.keys()) {
+        const owner = slotOwners.get(key);
+        if (owner) accounts.add(owner.connectionId);
+      }
+      for (const id of accounts) {
+        const row = out.get(id);
+        if (row) row.waiting++;
+      }
+    }
+  }
+  return out;
+}
+
 // Recent average time a request holds a slot, per combo, for the Retry-After estimate.
 const averageHoldMs = new Map<string, number>();
 const DEFAULT_HOLD_MS = 10_000;
@@ -410,4 +457,5 @@ export function resetFairQueues(): void {
   }
   averageHoldMs.clear();
   turnsByCombo.clear();
+  slotOwners.clear();
 }

@@ -92,6 +92,7 @@ import {
 import {
   busyResponse,
   estimateRetryAfterSeconds,
+  noteSlotOwner,
   parseRequestPriority,
   recordSlotHold,
   type SlotGrant,
@@ -2995,6 +2996,7 @@ async function handleRoundRobinCombo({
         ownCap > 0
           ? slotLimit(semaphoreKey, ownCap, ownCap)
           : slotLimit(semaphoreKey, concurrency, concurrencyCeiling);
+      noteSlotOwner(semaphoreKey, target.connectionId, targetConcurrency);
       let release: () => void;
       if (grantedSlot && grantedSlot.key === semaphoreKey) {
         release = grantedSlot.release;
