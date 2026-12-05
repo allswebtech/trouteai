@@ -2776,6 +2776,12 @@ async function handleRoundRobinCombo({
           continue;
         }
         const keys = [...busyTargets.values()];
+        // Said in the log so a slow answer is not taken for a slow provider.
+        const slotWaitFrom = Date.now();
+        log.info(
+          "COMBO-RR",
+          `All ${keys.reduce((sum, k) => sum + k.max, 0)} slots of ${combo.name} are in use: waiting up to ${seconds(waitDeadlineMs - slotWaitFrom)}s for the first that frees`
+        );
         const waited = await waitForSlot(combo.name, keys, {
           priority: parseRequestPriority(priority),
           deadlineMs: waitDeadlineMs,
@@ -2830,6 +2836,10 @@ async function handleRoundRobinCombo({
           waited.granted.release();
           continue;
         }
+        log.info(
+          "COMBO-RR",
+          `Waited ${seconds(Date.now() - slotWaitFrom)}s for a slot of ${combo.name}: got one on account ${maskAccount(filteredTargets[grantedIndex]?.connectionId)}`
+        );
         busyTargets.delete(grantedIndex);
         grantedSlot = waited.granted;
         visitOrder.push(grantedIndex);
