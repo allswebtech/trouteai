@@ -9,6 +9,7 @@
 
 import { getDbInstance } from "@/lib/db/core";
 import { randomUUID } from "crypto";
+import { segmentMatchesWildcard } from "./apiKeys/modelPermissions";
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -276,12 +277,12 @@ export function checkKeyModelAccess(
   return { allowed: false, matchedRules: permissions, deniedBy: null };
 }
 
+// `*` stands for any text, every other character for itself. Matched without a regular
+// expression: the client chooses the model name, so a pattern with many stars must not backtrack,
+// and a pattern such as "c++*" must not throw inside the request path.
 function matchesModelPattern(pattern: string, model: string): boolean {
   if (pattern === "*") return true;
-  if (pattern.includes("*")) {
-    const regex = new RegExp("^" + pattern.replace(/\*/g, ".*") + "$");
-    return regex.test(model);
-  }
+  if (pattern.includes("*")) return segmentMatchesWildcard(pattern, model);
   return pattern === model;
 }
 
