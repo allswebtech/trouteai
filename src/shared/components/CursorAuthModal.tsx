@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useTranslations } from "next-intl";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import Modal from "./Modal";
 import Button from "./Button";
 import Input from "./Input";
@@ -49,7 +50,7 @@ export default function CursorAuthModal({
           setMachineId(data.machineId || "");
           setAutoDetected(true);
         } else {
-          setError(data.error || t("errorAutoDetect"));
+          setError(extractApiErrorMessage(data, t("errorAutoDetect")));
         }
       } catch (err) {
         setError(t("errorAutoDetectFailed"));
@@ -83,7 +84,7 @@ export default function CursorAuthModal({
       const data = await res.json();
 
       if (!res.ok) {
-        throw new Error(data.error || t("errorImportFailed"));
+        throw new Error(extractApiErrorMessage(data, t("errorImportFailed")));
       }
 
       // Success - close modal and trigger refresh

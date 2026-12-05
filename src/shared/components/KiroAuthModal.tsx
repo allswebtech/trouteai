@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import Modal from "./Modal";
 import Button from "./Button";
 import Input from "./Input";
@@ -65,7 +66,7 @@ export default function KiroAuthModal({
           onClose();
           return;
         } else {
-          setError(data.error || "Could not auto-detect token");
+          setError(extractApiErrorMessage(data, "Could not auto-detect token"));
         }
       } catch (err) {
         setError("Failed to auto-detect token");
@@ -111,7 +112,7 @@ export default function KiroAuthModal({
       const data = await res.json();
 
       if (!res.ok) {
-        throw new Error(data.error || "Import failed");
+        throw new Error(extractApiErrorMessage(data, "Import failed"));
       }
 
       // Success - close modal
@@ -149,7 +150,7 @@ export default function KiroAuthModal({
       const data = await res.json();
 
       if (!res.ok) {
-        throw new Error(data.error?.message || data.error || "API key import failed");
+        throw new Error(extractApiErrorMessage(data, "API key import failed"));
       }
 
       onMethodSelect("api-key");

@@ -11,6 +11,7 @@ import {
   OAuthManualInputPanel,
 } from "./OAuthModalPanels";
 import { parseResponseBody, getErrorMessage } from "@/shared/utils/api";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import { isCredentialBlob, submitCredentialBlob } from "@/shared/components/oauthBlobSubmit";
 import {
   looksLikeCodexSessionJson,
@@ -586,8 +587,10 @@ export default function OAuthModal({
 
         if (!data.authUrl) {
           throw new Error(
-            data.error ||
+            extractApiErrorMessage(
+              data,
               "Browser OAuth is unavailable for this provider in the current environment. Use the supported auth method instead."
+            )
           );
         }
 

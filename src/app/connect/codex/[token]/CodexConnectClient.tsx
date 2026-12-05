@@ -8,6 +8,7 @@ import {
   CodexDeviceFlowError,
   type CodexUserCode,
 } from "@/lib/oauth/codexDeviceFlow";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 type Status = "validating" | "ready" | "starting" | "awaiting" | "saving" | "success" | "error";
 
@@ -34,7 +35,7 @@ export default function CodexConnectClient({ token }: { token: string }) {
           setStatus("ready");
         } else {
           const data = await res.json().catch(() => ({}));
-          setError(data?.error || "This link is invalid or expired.");
+          setError(extractApiErrorMessage(data, "This link is invalid or expired."));
           setStatus("error");
         }
       } catch {
@@ -79,7 +80,9 @@ export default function CodexConnectClient({ token }: { token: string }) {
       if (res.ok && data?.success) {
         setStatus("success");
       } else {
-        setError(data?.error || "Could not save the connection. The link may have expired.");
+        setError(
+          extractApiErrorMessage(data, "Could not save the connection. The link may have expired.")
+        );
         setStatus("error");
       }
     } catch (err) {

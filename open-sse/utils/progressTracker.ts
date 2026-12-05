@@ -1,5 +1,3 @@
-const decoder = new TextDecoder();
-
 /**
  * Progress Tracker — Phase 9.3
  *
@@ -33,6 +31,17 @@ export function createProgressTransform({
   let writer;
 
   const encoder = new TextEncoder();
+  // One decoder per stream, and the start of an unfinished line carried to the next chunk: a
+  // `data: ` prefix cut between two chunks is still counted. Only the prefix decides, so no more
+  // than its length is kept.
+  const decoder = new TextDecoder();
+  const PREFIX = "data: ";
+  let pending = "";
+  const countLines = (text: string, final: boolean) => {
+    const lines = (pending + text).split("\n");
+    pending = final ? "" : (lines.pop() ?? "").slice(0, PREFIX.length);
+    tokenCount += lines.filter((l) => l.startsWith(PREFIX)).length;
+  };
 
   return new TransformStream(
     {
@@ -68,16 +77,17 @@ export function createProgressTransform({
       },
 
       transform(chunk, controller) {
-        // Count token events in the chunk
-        const text = typeof chunk === "string" ? chunk : decoder.decode(chunk);
         // Count data lines (each is roughly one token event)
-        const dataLines = text.split("\n").filter((l) => l.startsWith("data: "));
-        tokenCount += dataLines.length;
+        countLines(
+          typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true }),
+          false
+        );
         controller.enqueue(chunk);
       },
 
       flush() {
         clearInterval(intervalId);
+        countLines(decoder.decode(), true);
         // Final progress event
         if (writer) {
           try {

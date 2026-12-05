@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useNotificationStore } from "@/store/notificationStore";
 import { useTranslations } from "next-intl";
 import { Button, Modal, Select } from "@/shared/components";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 interface ImportCodexAuthModalProps {
   onClose: () => void;
   onSuccess: () => void;
@@ -180,7 +181,7 @@ export function ImportCodexAuthModal({ onClose, onSuccess }: ImportCodexAuthModa
           data.code === "duplicate_account"
             ? t("codexImportDuplicate") ||
                 "Account already exists — enable Replace existing to overwrite"
-            : data.error || t("codexImportFailed") || "Failed to import"
+            : extractApiErrorMessage(data, t("codexImportFailed") || "Failed to import")
         );
         return;
       }
@@ -244,7 +245,9 @@ export function ImportCodexAuthModal({ onClose, onSuccess }: ImportCodexAuthModa
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setBulkZipError(data.error || t("codexImportBulkZipError") || "Failed to extract ZIP");
+        setBulkZipError(
+          extractApiErrorMessage(data, t("codexImportBulkZipError") || "Failed to extract ZIP")
+        );
         return;
       }
       const extracted: BulkEntry[] = (data.entries || []).map(
@@ -288,7 +291,7 @@ export function ImportCodexAuthModal({ onClose, onSuccess }: ImportCodexAuthModa
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        notify.error(data.error || t("codexImportFailed") || "Failed to import");
+        notify.error(extractApiErrorMessage(data, t("codexImportFailed") || "Failed to import"));
         return;
       }
       setBulkResult({ success: data.success, failed: data.failed, errors: data.errors || [] });

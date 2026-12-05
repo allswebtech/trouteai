@@ -1,5 +1,4 @@
 import { generateKeyPairSync, randomUUID } from "node:crypto";
-import vm from "node:vm";
 import { solveDuckDuckGoChallenge, makeDuckDuckGoFeSignals } from "./duckduckgo-web/challenge.ts";
 import { BaseExecutor, type ExecuteInput } from "./base.ts";
 import { FETCH_TIMEOUT_MS } from "../config/constants.ts";
@@ -817,11 +816,16 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
   ): Promise<Response> {
     if (!response.ok) {
       const body = await response.text();
+      // DuckDuckGo's own wait goes on with the refusal, so the core waits as long as it asked.
+      const retryAfter = response.headers.get("Retry-After");
       return new Response(
         JSON.stringify({ error: { message: normalizeDuckDuckGoError(response.status, body) } }),
         {
           status: response.status,
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(retryAfter ? { "Retry-After": retryAfter } : {}),
+          },
         }
       );
     }
@@ -834,33 +838,69 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
         });
       }
 
+      // One decoder for the whole stream, and the unfinished last line carried to the next chunk:
+      // a data line or a character whose bytes arrive in two chunks stays whole.
+      const decoder = new TextDecoder();
+      let pending = "";
+      // With tools the model writes a call as a `<tool>` block (prepareToolMessages): the text is
+      // held to the end and read as the answer that is not streamed is, so the client gets a tool
+      // call, never the block as text.
+      let toolText = "";
+      const sse = (value: unknown) =>
+        new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`);
+      const writeLine = (line: string, controller: TransformStreamDefaultController) => {
+        if (!line.trim()) return;
+        if (line === "[DONE]") {
+          if (!hasTools) controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+          return;
+        }
+
+        const data = parseDuckDuckGoDataLine(line);
+        const content = extractDuckDuckGoContent(data);
+        if (content && hasTools) {
+          toolText += content;
+          return;
+        }
+        if (content) {
+          const openaiFormat = {
+            choices: [
+              {
+                delta: { content },
+                index: 0,
+              },
+            ],
+          };
+          const encoded = new TextEncoder().encode(`data: ${JSON.stringify(openaiFormat)}\n\n`);
+          controller.enqueue(encoded);
+        }
+      };
       const transformStream = new TransformStream({
         async transform(chunk, controller) {
-          const text = new TextDecoder().decode(chunk);
-          const lines = text.split("\n");
-
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            if (line === "[DONE]") {
-              controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
-              continue;
-            }
-
-            const data = parseDuckDuckGoDataLine(line);
-            const content = extractDuckDuckGoContent(data);
-            if (content) {
-              const openaiFormat = {
-                choices: [
-                  {
-                    delta: { content },
-                    index: 0,
-                  },
-                ],
-              };
-              const encoded = new TextEncoder().encode(`data: ${JSON.stringify(openaiFormat)}\n\n`);
-              controller.enqueue(encoded);
-            }
-          }
+          const lines = (pending + decoder.decode(chunk, { stream: true })).split("\n");
+          pending = lines.pop() ?? "";
+          for (const line of lines) writeLine(line, controller);
+        },
+        flush(controller) {
+          writeLine(pending + decoder.decode(), controller);
+          pending = "";
+          if (!hasTools) return;
+          const { content, toolCalls, finishReason } = buildToolAwareResult(
+            toolText,
+            requestedTools,
+            "ddg"
+          );
+          const delta = toolCalls
+            ? {
+                role: "assistant",
+                content: null,
+                tool_calls: toolCalls.map((call, index) => ({ index, ...call })),
+              }
+            : { role: "assistant", content };
+          controller.enqueue(sse({ choices: [{ index: 0, delta, finish_reason: null }] }));
+          controller.enqueue(
+            sse({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })
+          );
+          controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
         },
       });
 
