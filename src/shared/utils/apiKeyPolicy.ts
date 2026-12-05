@@ -17,6 +17,7 @@ import {
 } from "@/lib/localDb";
 import { isDashboardSessionAuthenticated } from "./apiAuth";
 import { resolveComboForModel } from "@/lib/db/modelComboMappings";
+import { keyHasGroupModelRules } from "@/lib/db/apiKeyGroups";
 import { checkBudget } from "@/domain/costRules";
 import { checkTokenLimits } from "@trouteai/open-sse/services/tokenLimitCounter.ts";
 import {
@@ -74,6 +75,7 @@ export interface ApiKeyMetadata {
   id: string;
   name?: string;
   allowedModels?: string[];
+  blockedModels?: string[];
   allowedCombos?: string[];
   allowedConnections?: string[];
   allowedQuotas?: string[];
@@ -321,7 +323,9 @@ async function validateStandardRoutingTarget(
 
   const hasModelRestrictions =
     (apiKeyInfo.allowedModels && apiKeyInfo.allowedModels.length > 0) ||
-    apiKeyInfo.disableNonPublicModels === true;
+    Boolean(apiKeyInfo.blockedModels?.length) ||
+    apiKeyInfo.disableNonPublicModels === true ||
+    keyHasGroupModelRules(apiKeyInfo.id);
   if (!requestedComboName && hasModelRestrictions && modelStr.startsWith("auto/")) {
     requestedComboName = modelStr;
   }
@@ -525,8 +529,12 @@ async function validateModelAccess(context: PolicyContext): Promise<Response | n
   if (comboAccess.rejection) return comboAccess.rejection;
   let requestedComboName = comboAccess.comboName;
 
+  // The key's block list and the rules of its groups restrict it as its own model list does.
   const hasModelRestrictions =
-    Boolean(apiKeyInfo.allowedModels?.length) || apiKeyInfo.disableNonPublicModels === true;
+    Boolean(apiKeyInfo.allowedModels?.length) ||
+    Boolean(apiKeyInfo.blockedModels?.length) ||
+    apiKeyInfo.disableNonPublicModels === true ||
+    keyHasGroupModelRules(apiKeyInfo.id);
   if (!requestedComboName && hasModelRestrictions) {
     if (modelStr.startsWith("auto/") || modelStr.startsWith("qtSd/")) {
       requestedComboName = modelStr;

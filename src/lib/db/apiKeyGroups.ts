@@ -9,6 +9,7 @@
 
 import { getDbInstance } from "@/lib/db/core";
 import { randomUUID } from "crypto";
+import { resolveProviderId } from "@/shared/constants/providers";
 import { segmentMatchesWildcard } from "./apiKeys/modelPermissions";
 
 // ── Types ────────────────────────────────────────────────────────────────
@@ -40,6 +41,16 @@ export interface KeyGroupMember {
 export interface KeyGroupWithPermissions extends KeyGroup {
   permissions: GroupModelPermission[];
   memberCount: number;
+}
+
+// A group change changes what its keys may use. The key module keeps its model permission answers
+// for 60 seconds in a map shared on globalThis (apiKeys.ts); it is cleared here as a key change
+// clears it, without importing the key module (which imports this one).
+function clearKeyModelPermissionCache(): void {
+  const holder = globalThis as typeof globalThis & {
+    __trouteaiApiKeyCaches?: { modelPermission?: Map<string, unknown> };
+  };
+  holder.__trouteaiApiKeyCaches?.modelPermission?.clear();
 }
 
 // ── Key Groups CRUD ──────────────────────────────────────────────────────
@@ -106,6 +117,7 @@ export function updateKeyGroup(
   sets.push("updated_at = datetime('now')");
 
   db.prepare(`UPDATE key_groups SET ${sets.join(", ")} WHERE id = @id`).run(params);
+  clearKeyModelPermissionCache();
   return getKeyGroup(id);
 }
 
@@ -113,6 +125,7 @@ export function deleteKeyGroup(id: string): boolean {
   const db = getDbInstance() as any;
   // CASCADE deletes permissions and members
   const result = db.prepare("DELETE FROM key_groups WHERE id = ?").run(id);
+  clearKeyModelPermissionCache();
   return result.changes > 0;
 }
 
@@ -141,6 +154,7 @@ export function addGroupPermission(
   db.prepare(
     "INSERT INTO group_model_permissions (id, group_id, model_pattern, provider, access_type, created_at) VALUES (?, ?, ?, ?, ?, ?)"
   ).run(id, groupId, modelPattern, provider || null, accessType, now);
+  clearKeyModelPermissionCache();
 
   return getGroupPermissions(groupId).find((p) => p.id === id)!;
 }
@@ -148,12 +162,14 @@ export function addGroupPermission(
 export function removeGroupPermission(permissionId: string): boolean {
   const db = getDbInstance() as any;
   const result = db.prepare("DELETE FROM group_model_permissions WHERE id = ?").run(permissionId);
+  clearKeyModelPermissionCache();
   return result.changes > 0;
 }
 
 export function clearGroupPermissions(groupId: string): void {
   const db = getDbInstance() as any;
   db.prepare("DELETE FROM group_model_permissions WHERE group_id = ?").run(groupId);
+  clearKeyModelPermissionCache();
 }
 
 // ── Key Group Members ────────────────────────────────────────────────────
@@ -181,6 +197,24 @@ export function getKeyGroupsForApiKey(keyId: string): KeyGroup[] {
   return rows.map(rowToGroup);
 }
 
+/** True when the key is in a switched-on group that has at least one model rule. */
+export function keyHasGroupModelRules(keyId: string): boolean {
+  if (!keyId) return false;
+  const db = getDbInstance() as any;
+  const row = db
+    .prepare(
+      `
+    SELECT 1 AS found FROM key_group_members m
+    INNER JOIN key_groups g ON g.id = m.group_id
+    INNER JOIN group_model_permissions p ON p.group_id = m.group_id
+    WHERE m.key_id = ? AND g.is_active = 1
+    LIMIT 1
+  `
+    )
+    .get(keyId) as any;
+  return Boolean(row);
+}
+
 export function addKeyToGroup(keyId: string, groupId: string): boolean {
   const db = getDbInstance() as any;
   try {
@@ -188,6 +222,7 @@ export function addKeyToGroup(keyId: string, groupId: string): boolean {
       keyId,
       groupId
     );
+    clearKeyModelPermissionCache();
     return true;
   } catch {
     return false;
@@ -199,6 +234,7 @@ export function removeKeyFromGroup(keyId: string, groupId: string): boolean {
   const result = db
     .prepare("DELETE FROM key_group_members WHERE key_id = ? AND group_id = ?")
     .run(keyId, groupId);
+  clearKeyModelPermissionCache();
   return result.changes > 0;
 }
 
@@ -220,12 +256,19 @@ export interface ModelAccessCheck {
 
 /**
  * Check if an API key has access to a specific model.
- * Deny rules override allow rules. If no rules match, access is allowed by default.
+ * Deny rules override allow rules. Allow rules make an allow list: when the key's groups have any,
+ * a model none of them names is refused. Without allow rules, only the deny rules restrict.
+ *
+ * `provider` and `resolvedModel` are what the request resolves to ("kr/claude-x" is provider kiro,
+ * model claude-x). A rule's pattern is held against the name as sent, the name without its
+ * provider prefix and the resolved model; a rule that names a provider matches only that
+ * provider, written as its id or its short prefix.
  */
 export function checkKeyModelAccess(
   keyId: string,
   model: string,
-  provider?: string
+  provider?: string,
+  resolvedModel?: string
 ): ModelAccessCheck {
   const groups = getKeyGroupsForApiKey(keyId);
   if (groups.length === 0) {
@@ -249,32 +292,34 @@ export function checkKeyModelAccess(
 
   const permissions = rules.map(rowToPermission);
 
+  const candidates = new Set([model]);
+  const slash = model.indexOf("/");
+  if (slash > 0 && slash < model.length - 1) candidates.add(model.slice(slash + 1));
+  if (resolvedModel) candidates.add(resolvedModel);
+  const requestProvider = provider ? resolveProviderId(provider) : null;
+  const ruleMatches = (p: GroupModelPermission) =>
+    [...candidates].some((candidate) => matchesModelPattern(p.modelPattern, candidate)) &&
+    (!p.provider ||
+      (requestProvider !== null && resolveProviderId(p.provider) === requestProvider));
+
   // Check deny rules first (they take precedence)
-  const denyRules = permissions.filter(
-    (p) =>
-      p.accessType === "deny" &&
-      matchesModelPattern(p.modelPattern, model) &&
-      (!p.provider || p.provider === provider)
-  );
+  const denyRules = permissions.filter((p) => p.accessType === "deny" && ruleMatches(p));
 
   if (denyRules.length > 0) {
     return { allowed: false, matchedRules: permissions, deniedBy: denyRules[0] };
   }
 
   // Check allow rules
-  const allowRules = permissions.filter(
-    (p) =>
-      p.accessType === "allow" &&
-      matchesModelPattern(p.modelPattern, model) &&
-      (!p.provider || p.provider === provider)
-  );
+  const allowRules = permissions.filter((p) => p.accessType === "allow" && ruleMatches(p));
 
   if (allowRules.length > 0) {
     return { allowed: true, matchedRules: permissions, deniedBy: null };
   }
 
-  // No matching rules = restricted by group membership but no explicit allow
-  return { allowed: false, matchedRules: permissions, deniedBy: null };
+  // Allow rules make an allow list: a model none of them names stays out. Groups without any allow
+  // rule (no rules at all, or deny rules only) restrict nothing more than their deny rules.
+  const hasAllowRules = permissions.some((p) => p.accessType === "allow");
+  return { allowed: !hasAllowRules, matchedRules: permissions, deniedBy: null };
 }
 
 // `*` stands for any text, every other character for itself. Matched without a regular
