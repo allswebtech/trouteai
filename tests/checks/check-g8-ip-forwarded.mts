@@ -58,14 +58,16 @@ s = await status(FREE_PEER, { "x-forwarded-for": OTHER });
 check("and with a forwarding header of its own too", s === 200, `status ${s}`);
 s = await status("127.0.0.1", {}, "localhost:20128");
 check("this computer itself is never refused", s === 200, `status ${s}`);
-// Without TROUTEAI_TRUST_PROXY the gateway cannot tell a proxy's header from one a client wrote,
-// so behind a proxy the list sees the proxy's own address (.env.example says to set it there).
+// Without TROUTEAI_TRUST_PROXY a forwarded address still counts where it refuses (as before),
+// so a block list behind a proxy keeps working; it can only make the answer stricter.
 s = await status("127.0.0.1", { "x-forwarded-for": BLOCKED });
 check(
-  "no TROUTEAI_TRUST_PROXY: behind a loopback proxy the list sees the proxy, not the header",
-  s === 200,
+  "no TROUTEAI_TRUST_PROXY: a blocked forwarded address behind a loopback proxy is still refused",
+  s === 403,
   `status ${s}`
 );
+s = await status(FREE_PEER, { "x-forwarded-for": BLOCKED });
+check("a free peer that names a blocked address is refused (as before)", s === 403, `status ${s}`);
 
 whitelist(OTHER);
 s = await status(BLOCKED, { "x-forwarded-for": OTHER });

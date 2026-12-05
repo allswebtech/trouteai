@@ -394,18 +394,17 @@ export async function runAuthzPipeline(
   // themselves out of the dashboard (they can always fix the list from
   // localhost). checkIP is a no-op when the filter is disabled.
   if (peerLocality !== "loopback") {
-    // The list decides on the real TCP peer. A forwarding header names the client only when
-    // TROUTEAI_TRUST_PROXY trusts the peer that sent it: any other caller writes these headers
-    // itself, and a forged X-Forwarded-For must neither unblock it nor admit it.
+    let ipVerdict = checkRequestIP(request, trustedClientIp);
+    // A forwarding header names the client only when TROUTEAI_TRUST_PROXY trusts the peer that
+    // sent it. Otherwise any caller may have written it itself, so the real TCP peer must pass
+    // the list too: a forged X-Forwarded-For can then make the answer stricter, never looser.
     const stampedPeer = resolveStampedPeer(
       request.headers.get(PEER_IP_HEADER),
       process.env.TROUTEAI_PEER_STAMP_TOKEN
     );
-    const ipListClientIp =
-      stampedPeer && !trustsForwardedHeaders(request)
-        ? stampedPeer.replace(/^::ffff:/i, "")
-        : trustedClientIp;
-    const ipVerdict = checkRequestIP(request, ipListClientIp);
+    if (ipVerdict.allowed && stampedPeer && !trustsForwardedHeaders(request)) {
+      ipVerdict = checkRequestIP(request, stampedPeer.replace(/^::ffff:/i, ""));
+    }
     if (!ipVerdict.allowed) {
       const blocked = NextResponse.json(
         { error: ipVerdict.reason || "Access denied" },
