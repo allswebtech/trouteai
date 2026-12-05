@@ -359,16 +359,29 @@ export async function runAuthzPipeline(
   // client-controlled X-Forwarded-For / X-Real-IP / CF-Connecting-IP. null
   // (no stamped peer) leaves the header unset so header-based fallbacks still
   // work on socket-less paths.
-  const trustedClientIp = resolveTrustedClientIp(
+  // The forwarding headers name the client only when TROUTEAI_TRUST_PROXY trusts the peer that
+  // sent them (the IP list's rule below). Otherwise any caller writes them itself and would get
+  // a fresh login-guard bucket and a made-up audit address per request.
+  // The IP list still reads the named address first, where it can only refuse more (below).
+  const forwarding = {
+    cfConnectingIp: request.headers.get("cf-connecting-ip"),
+    xForwardedFor: request.headers.get("x-forwarded-for"),
+    xRealIp: request.headers.get("x-real-ip"),
+  };
+  const namedClientIp = resolveTrustedClientIp(
     request.headers.get(PEER_IP_HEADER),
     request.headers.get(VIA_PROXY_HEADER),
-    {
-      cfConnectingIp: request.headers.get("cf-connecting-ip"),
-      xForwardedFor: request.headers.get("x-forwarded-for"),
-      xRealIp: request.headers.get("x-real-ip"),
-    },
+    forwarding,
     process.env.TROUTEAI_PEER_STAMP_TOKEN
   );
+  const trustedClientIp = trustsForwardedHeaders(request)
+    ? namedClientIp
+    : resolveTrustedClientIp(
+        request.headers.get(PEER_IP_HEADER),
+        request.headers.get(VIA_PROXY_HEADER),
+        {},
+        process.env.TROUTEAI_PEER_STAMP_TOKEN
+      );
   if (trustedClientIp) {
     requestHeaders.set(AUTHZ_HEADER_CLIENT_IP, trustedClientIp);
   }
@@ -394,7 +407,7 @@ export async function runAuthzPipeline(
   // themselves out of the dashboard (they can always fix the list from
   // localhost). checkIP is a no-op when the filter is disabled.
   if (peerLocality !== "loopback") {
-    let ipVerdict = checkRequestIP(request, trustedClientIp);
+    let ipVerdict = checkRequestIP(request, namedClientIp);
     // A forwarding header names the client only when TROUTEAI_TRUST_PROXY trusts the peer that
     // sent it. Otherwise any caller may have written it itself, so the real TCP peer must pass
     // the list too: a forged X-Forwarded-For can then make the answer stricter, never looser.
