@@ -7,6 +7,7 @@
  * { "created": 1234567890, "data": [{ "b64_json": "...", "format": "mp4" }] }
  */
 
+import { boundPollIntervalMs, boundPollTimeoutMs } from "../utils/pollBounds.ts";
 import { getVideoProvider, parseVideoModel } from "../config/videoRegistry.ts";
 import { kieExecutor } from "../executors/kie.ts";
 import { vertexGenerateVideo } from "../executors/vertexMedia.ts";
@@ -647,8 +648,8 @@ async function handleRunwayVideoGeneration({
 
   const ratio = resolveRunwayRatio(body);
   const duration = resolveRunwayDuration(body);
-  const timeoutMs = resolvePositiveInteger(body.timeout_ms, 300000);
-  const pollIntervalMs = resolvePositiveInteger(body.poll_interval_ms, 5000);
+  const timeoutMs = boundPollTimeoutMs(resolvePositiveInteger(body.timeout_ms, 300000));
+  const pollIntervalMs = boundPollIntervalMs(resolvePositiveInteger(body.poll_interval_ms, 5000));
   const submitUrl = buildRunwayApiUrl(
     useImageToVideo ? "/image_to_video" : "/text_to_video",
     providerConfig.baseUrl
