@@ -182,6 +182,24 @@ export function getKeyGroupsForApiKey(keyId: string): KeyGroup[] {
   return rows.map(rowToGroup);
 }
 
+/** True when the key is in a switched-on group that has at least one model rule. */
+export function keyHasGroupModelRules(keyId: string): boolean {
+  if (!keyId) return false;
+  const db = getDbInstance() as any;
+  const row = db
+    .prepare(
+      `
+    SELECT 1 AS found FROM key_group_members m
+    INNER JOIN key_groups g ON g.id = m.group_id
+    INNER JOIN group_model_permissions p ON p.group_id = m.group_id
+    WHERE m.key_id = ? AND g.is_active = 1
+    LIMIT 1
+  `
+    )
+    .get(keyId) as any;
+  return Boolean(row);
+}
+
 export function addKeyToGroup(keyId: string, groupId: string): boolean {
   const db = getDbInstance() as any;
   try {

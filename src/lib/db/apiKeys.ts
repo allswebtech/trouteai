@@ -8,7 +8,7 @@ import { getDbInstance, rowToCamel } from "./core";
 import { backupDbFile } from "./backup";
 import { registerDbStateResetter } from "./stateReset";
 import { invalidateReasoningRoutingRuleCache } from "./reasoningRoutingRules";
-import { getKeyGroupsForApiKey, checkKeyModelAccess } from "./apiKeyGroups";
+import { keyHasGroupModelRules, checkKeyModelAccess } from "./apiKeyGroups";
 import { API_KEY_COLUMN_FALLBACKS } from "./apiKeyColumnFallbacks";
 import {
   appendUsageLimitUpdates,
@@ -1520,24 +1520,26 @@ export async function isModelAllowedForKey(
     }
   }
 
-  // Empty array means all models allowed
-  if (!allowedModels || allowedModels.length === 0) {
+  // Empty array means all models allowed, unless a group of the key has model rules
+  const hasOwnList = Boolean(allowedModels && allowedModels.length > 0);
+  const hasGroupRules = Boolean(metadata.id) && keyHasGroupModelRules(metadata.id);
+  if (!hasOwnList && !hasGroupRules) {
     return true;
   }
 
-  let allowed = false;
+  let allowed = !hasOwnList;
 
   // Check if model matches each allowed pattern
   // Support exact match and prefix match (e.g., "openai/*" allows all OpenAI models)
-  for (const pattern of allowedModels) {
+  for (const pattern of hasOwnList ? allowedModels : []) {
     if (modelPatternMatches(pattern, modelPermissionCandidates)) {
       allowed = true;
       break;
     }
   }
 
-  // If key belongs to groups, also check group-level permissions
-  if (metadata.id && getKeyGroupsForApiKey(metadata.id).length > 0) {
+  // If key belongs to groups with rules, also check group-level permissions
+  if (hasGroupRules) {
     const target = await resolveRequestModelTarget(modelId);
     const groupAccess = checkKeyModelAccess(metadata.id, modelId, target.provider, target.model);
     if (!groupAccess.allowed) {
