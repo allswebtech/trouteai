@@ -146,6 +146,11 @@ ensurePeerStampToken();
 if (!useTurbopack) {
   delete process.env.TURBOPACK;
 }
+// Without an httpServer, Next attaches its own "upgrade" listener to the server of the first
+// request it handles, and that listener ends the socket of every upgrade on an app route
+// (/v1/ws, /v1/responses) while the bridges below are still answering it. onUpgrade already
+// hands every other upgrade to Next's handler itself, so Next gets a server that never listens.
+const nextUpgradeSink = http.createServer();
 function createNextApp() {
   return next({
     dev,
@@ -154,6 +159,7 @@ function createNextApp() {
     port: dashboardPort,
     turbopack: useTurbopack,
     webpack: !useTurbopack,
+    httpServer: nextUpgradeSink,
   });
 }
 
