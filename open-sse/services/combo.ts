@@ -11,6 +11,7 @@ import {
   CONTEXT_OVERFLOW_PATTERNS,
   decayModelFailureCount,
   formatRetryAfter,
+  getAllModelLockouts,
   getModelLockoutInfo,
   getRuntimeProviderProfile,
   hasPerModelQuota,
@@ -355,6 +356,26 @@ const RR_RATE_WAIT_FLOOR_MS = 1_000;
 // own limit and reset time are kept on the account; a longer pause here outlived that reset and
 // kept a usable account out of the rotation.
 const SLOT_PAUSE_MAX_MS = 5_000;
+
+/**
+ * When the short lock of one account on one model ends (ms since the epoch), under whatever
+ * provider id the gateway keeps it. A step of a compatible provider names the node by its prefix
+ * while the lock is kept under the node id, so a look-up by the step's provider finds nothing.
+ * Null when no short lock holds the account; a used-up quota is no short lock.
+ */
+function accountLockEndsAt(
+  connectionId: string | null | undefined,
+  rawModel: string | null | undefined
+): number | null {
+  if (!connectionId || !rawModel) return null;
+  let end: number | null = null;
+  for (const lock of getAllModelLockouts()) {
+    if (lock.connectionId !== connectionId || lock.model !== rawModel) continue;
+    if (!(lock.remainingMs > 0) || lock.reason === "quota_exhausted") continue;
+    end = Math.max(end ?? 0, lock.until);
+  }
+  return end;
+}
 
 /**
  * A 429 that names a retry time later than the same-target retry delay (a used-up usage
@@ -2184,18 +2205,23 @@ export async function handleComboChat({
         // end (switched off, used up, not allowed for the key) ends the wait at once.
         if (strategy === "priority" && orderedTargets.length > 0) {
           const now = Date.now();
-          const ends = orderedTargets.map((t) =>
-            targetUsableAt({
+          const ends = orderedTargets.map((t) => {
+            const rawModel = parseModel(t.modelStr).model || t.modelStr;
+            const usableAt = targetUsableAt({
               provider: t.provider,
               connectionId: t.connectionId,
-              rawModel: parseModel(t.modelStr).model || t.modelStr,
+              rawModel,
               slotKey: `combo:${combo.name}:${t.executionKey}`,
               providerCooldown: {
                 enabled: resilienceSettings.providerCooldown.enabled,
                 settings: resilienceSettings,
               },
-            })
-          );
+            });
+            const lockAt = accountLockEndsAt(t.connectionId, rawModel);
+            return usableAt === null && lockAt === null
+              ? null
+              : Math.max(usableAt ?? 0, lockAt ?? 0);
+          });
           const budgetMs = Number(config.queueTimeoutMs) || RR_WAIT_BUDGET_MS;
           const deadlineMs = Math.min(
             comboStartTime + budgetMs,

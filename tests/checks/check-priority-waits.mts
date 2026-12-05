@@ -6,7 +6,7 @@
 //   sh tests/checks/run.sh check-priority-waits.mts
 for (const level of ["log", "info", "debug", "warn"] as const) console[level] = () => {};
 const { handleComboChat } = await import("../../open-sse/services/combo.ts");
-const { clearAllModelLockouts, lockModel } =
+const { clearAllModelLockouts, isModelLocked, lockModel } =
   await import("../../open-sse/services/accountFallback.ts");
 
 let failed = 0;
@@ -48,14 +48,18 @@ async function handleSingleModel(
     }
   );
 }
+// An account of a compatible provider: the gateway keeps its lock under the provider node id,
+// and the availability check reads it there, while a combo step names the node by its prefix.
+const NODE = "anthropic-compatible-node-7";
 const isModelAvailable = async (_m: string, target: { connectionId?: string }) =>
-  !off.has(String(target?.connectionId));
+  !off.has(String(target?.connectionId)) && !isModelLocked(NODE, String(target?.connectionId), RAW);
 
 function send(
   name: string,
   config: Record<string, unknown> = {},
   signal: AbortSignal | null = null,
-  strategy = "priority"
+  strategy = "priority",
+  step: { model: string; providerId?: string } = { model: MODEL, providerId: "kiro" }
 ) {
   return handleComboChat({
     body: { model: name, messages: [{ role: "user", content: `${name}: hi` }], stream: false },
@@ -65,8 +69,7 @@ function send(
       models: ACCOUNTS.map((id, i) => ({
         id: `${name}-${i}`,
         kind: "model",
-        model: MODEL,
-        providerId: "kiro",
+        ...step,
         connectionId: id,
         weight: 0,
       })),
@@ -172,6 +175,20 @@ const waitLine = () => logLines.some((l) => /cooling down: waiting \d+s for the 
     "6. the client leaves during the wait: 499 within a second, nothing sent",
     r.status === 499 && r.ms < 1500 && calls.length === 0,
     `${r.status} after ${r.ms} ms`
+  );
+}
+
+// 7. Accounts of a compatible provider, named by the node prefix: the wait finds their locks
+//    under the node id, as the gateway keeps them (seen on the built server).
+{
+  reset();
+  lockModel(NODE, "alpha", RAW, "rate_limit", 1200);
+  lockModel(NODE, "bravo", RAW, "rate_limit", 1500);
+  const r = await timed(() => send("p7", {}, null, "priority", { model: `lt7/${RAW}` }));
+  check(
+    "7. accounts of a compatible provider cooling for about a second: the request waits, 200",
+    r.status === 200 && calls.join(",") === "alpha" && r.ms >= 1100 && r.ms < 5000,
+    `${r.status} after ${r.ms} ms, calls ${calls.join(",") || "none"}`
   );
 }
 
