@@ -527,4 +527,39 @@ const late429 = (seconds: number) => () =>
   );
 }
 
+{
+  // The same on a custom node: the step names the model by the node prefix ("lm/..."), the
+  // gateway keeps the lock under the node id, the provider of the account.
+  const { createProviderConnection } = await import("../../src/lib/db/providers.ts");
+  const nodeId = "anthropic-compatible-made-up-node";
+  const account = (await createProviderConnection({
+    provider: nodeId,
+    authType: "apikey",
+    name: "node-account",
+    apiKey: "made-up-" + "value",
+  })) as { id: string };
+  const E = "lm/fake-model-e";
+  lockModel(nodeId, account.id, "fake-model-e", "quota_exhausted", 21 * 24 * 3600 * 1000);
+  const models = [
+    { model: A, connectionId: "conn-a" },
+    { model: B, connectionId: "conn-b" },
+    { model: E, connectionId: account.id },
+  ];
+  const text = await busyText(
+    "shop-node-locked",
+    models as never,
+    limitedUpstream(late429(30)),
+    ["hold-1", "hold-2"],
+    (modelStr) => modelStr !== E
+  );
+  clearAllModelLockouts();
+  check(
+    "an account of a custom node skipped for a used-up quota lock: until the day of its reset",
+    /^429 The gateway is busy: 2 of the 3 slots of combo 'shop-node-locked' are in use, 1 is on an account at its own limit until \d{4}-\d\d-\d\d \d\d:\d\d UTC and /.test(
+      text
+    ),
+    text
+  );
+}
+
 if (failed > 0) process.exitCode = 1;

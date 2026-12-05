@@ -2820,16 +2820,24 @@ async function handleRoundRobinCombo({
             // A used-up account the request skipped: the end of its model lock, or the end stored
             // for the account, when it has one.
             let until = aside.until;
-            if (until === null && connectionId && asideTarget?.provider) {
-              const lock = getModelLockoutInfo(
-                asideTarget.provider,
-                connectionId,
-                parseModel(asideTarget.modelStr).model || asideTarget.modelStr
-              );
-              if (lock && lock.remainingMs > 0) until = nowMs + lock.remainingMs;
+            const conn =
+              until === null && connectionId
+                ? await getCachedProviderConnectionById(connectionId).catch(() => null)
+                : null;
+            if (until === null && connectionId && asideTarget) {
+              // A custom node keeps the lock under its node id (the account's provider), not
+              // under the prefix of the model string.
+              const rawModel = parseModel(asideTarget.modelStr).model || asideTarget.modelStr;
+              for (const provider of new Set([asideTarget.provider, conn?.provider])) {
+                if (!provider) continue;
+                const lock = getModelLockoutInfo(String(provider), connectionId, rawModel);
+                if (lock && lock.remainingMs > 0) {
+                  until = nowMs + lock.remainingMs;
+                  break;
+                }
+              }
             }
-            if (until === null && connectionId) {
-              const conn = await getCachedProviderConnectionById(connectionId).catch(() => null);
+            if (until === null) {
               const at = Date.parse(String(conn?.rateLimitedUntil ?? ""));
               if (Number.isFinite(at) && at > nowMs) until = at;
             }
