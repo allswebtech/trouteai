@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createProviderConnection } from "@/models";
+import { isTrustedLoopbackRequest } from "@/shared/utils/apiAuth";
 import { parseTraeCallbackQuery } from "./parseCallback";
 import {
   CSP_HEADER,
@@ -78,6 +79,15 @@ function htmlClose(request: Request, message: Record<string, unknown>): NextResp
 }
 
 export async function GET(request: Request) {
+  // This page runs before any sign-in and stores a connection, so only this computer may use
+  // it. Trae always sends the browser back to http://127.0.0.1:<port>/authorize, so the real
+  // popup is a loopback peer; a caller from the network or through a tunnel is not.
+  if (!isTrustedLoopbackRequest(request)) {
+    return htmlClose(request, {
+      success: false,
+      error: "Trae sign-in can only finish on the computer that runs the gateway",
+    });
+  }
   const url = new URL(request.url);
   const q = url.searchParams;
   const parsed = parseTraeCallbackQuery(q);
