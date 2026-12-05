@@ -167,7 +167,7 @@
     "postcss": "^8.5.18",
     "ip-address": "^10.7.5",
     "uuid": "^14.0.3",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.1",
     "minimatch": "^11.0.10"
   }
 }
