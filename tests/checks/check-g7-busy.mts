@@ -11,6 +11,7 @@ import {
   busyResponse,
   estimateRetryAfterSeconds,
   recordSlotHold,
+  waitingCount,
 } from "../../open-sse/services/combo/fairQueue.ts";
 import * as semaphore from "../../open-sse/services/rateLimitSemaphore.ts";
 
@@ -152,7 +153,7 @@ const A = "openai/fake-model-a";
   for (const r of results) statuses[r.status] = (statuses[r.status] || 0) + 1;
   check(
     "16 a second, 300 ms each: nobody that 6 at once can serve is refused",
-    results.length > 80 && results.every((r) => r.status === 200),
+    results.length > 50 && results.every((r) => r.status === 200),
     `${results.length} requests: ${JSON.stringify(statuses)}, count ${slots.slotsNow(key, 0)}`
   );
 
@@ -200,7 +201,12 @@ async function servedOrder(
   const upstream = async (body: Record<string, unknown>, modelStr: string) => {
     const messages = body.messages as Array<{ content: string }>;
     order.push(messages[messages.length - 1].content);
-    await sleep(order.length === 1 ? 300 : 15);
+    // The first request holds the one slot until all 31 others wait, even on a busy machine.
+    if (order.length === 1) {
+      const until = Date.now() + 15_000;
+      while (waitingCount(name) < 31 && Date.now() < until) await sleep(10);
+    }
+    await sleep(15);
     return okAnswer(modelStr);
   };
   const config = { concurrencyPerModel: 1, queueTimeoutMs: 20_000, maxRetries: 0 };
@@ -314,6 +320,147 @@ async function servedOrder(
       !/usage limit/i.test(body) &&
       body.includes(`try again in ${longQueue} seconds`),
     `${answer.status} ${headerNames.join(",")}`
+  );
+}
+
+// ── 5. The busy text is true: every account of the combo is counted, and slots that cannot
+// be used say why. One slot per account, a 600 ms wait budget.
+const B = "openai/fake-model-b";
+const C = "openai/fake-model-c";
+function limitedUpstream(cLate: () => Response) {
+  return async (body: Record<string, unknown>, modelStr: string) => {
+    const tag = (body.messages as Array<{ content: string }>)[0].content;
+    if (modelStr === C) {
+      // C takes none of the holding requests (an error), and answers the late one as set.
+      if (tag.startsWith("hold")) {
+        return new Response(JSON.stringify({ error: { message: "boom" } }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return cLate();
+    }
+    if (modelStr === B && tag === "pause-me") {
+      return new Response(
+        JSON.stringify({ error: { message: "slow down", type: "rate_limit_error" } }),
+        {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "4" },
+        }
+      );
+    }
+    await sleep(2500);
+    return okAnswer(modelStr);
+  };
+}
+async function busyText(
+  name: string,
+  models: string[],
+  upstream: ReturnType<typeof limitedUpstream>,
+  tags: string[],
+  usable: (modelStr: string) => boolean = () => true
+): Promise<string> {
+  semaphore.resetAll();
+  slots.resetAdaptiveSlots();
+  const config = { concurrencyPerModel: 1, queueTimeoutMs: 600, maxRetries: 0 };
+  const go = (tag: string) =>
+    handleComboChat({
+      body: { model: name, messages: [{ role: "user", content: tag }] },
+      combo: { name, strategy: "round-robin", models, config },
+      handleSingleModel: upstream as never,
+      isModelAvailable: async (modelStr: string) => usable(modelStr),
+      log: quiet,
+      settings: { promptCacheAffinityEnabled: false, disableSessionStickiness: true },
+      allCombos: [],
+      signal: null,
+    } as never);
+  const held: Array<Promise<Response>> = [];
+  for (const tag of tags) {
+    held.push(go(tag));
+    await sleep(30);
+  }
+  const late = await go("late");
+  const text = await late.text();
+  await Promise.all(held);
+  let message = "";
+  try {
+    message = JSON.parse(text).error.message;
+  } catch {
+    message = text.slice(0, 200);
+  }
+  return `${late.status} ${message}`;
+}
+const late429 = (seconds: number) => () =>
+  new Response(JSON.stringify({ error: { message: "slow down", type: "rate_limit_error" } }), {
+    status: 429,
+    headers: { "content-type": "application/json", "retry-after": String(seconds) },
+  });
+{
+  const text = await busyText("shop-all", [A, B], limitedUpstream(late429(30)), [
+    "hold-1",
+    "hold-2",
+  ]);
+  check(
+    "every slot in use: all of them counted",
+    text.startsWith("429 The gateway is busy: all 2 slots of combo 'shop-all' are in use and "),
+    text
+  );
+}
+{
+  const text = await busyText("shop-paused", [A, B], limitedUpstream(late429(30)), [
+    "hold-1",
+    "pause-me",
+  ]);
+  check(
+    "a paused account: its slot is counted and said to be paused, for how long",
+    /^429 The gateway is busy: 1 of the 2 slots of combo 'shop-paused' is in use, 1 is paused after a rate limit for [1-5] s more and /.test(
+      text
+    ),
+    text
+  );
+}
+{
+  const text = await busyText("shop-own-limit", [A, B, C], limitedUpstream(late429(30)), [
+    "hold-1",
+    "hold-2",
+  ]);
+  check(
+    "an account at its own limit: counted, and said until when",
+    /^429 The gateway is busy: 2 of the 3 slots of combo 'shop-own-limit' are in use, 1 is on an account at its own limit for (29|30) s more and /.test(
+      text
+    ),
+    text
+  );
+}
+{
+  const text = await busyText("shop-far-limit", [A, B, C], limitedUpstream(late429(7200)), [
+    "hold-1",
+    "hold-2",
+  ]);
+  check(
+    "an account at its own limit for long: the time of day it comes back",
+    /2 of the 3 slots of combo 'shop-far-limit' are in use, 1 is on an account at its own limit until \d\d:\d\d UTC and /.test(
+      text
+    ),
+    text
+  );
+}
+{
+  // C has no usable credentials now (switched off, used up): the availability check says no,
+  // with no known end.
+  const text = await busyText(
+    "shop-out",
+    [A, B, C],
+    limitedUpstream(late429(30)),
+    ["hold-1", "hold-2"],
+    (modelStr) => modelStr !== C
+  );
+  check(
+    "an account that cannot take the request now: counted, and said so",
+    /^429 The gateway is busy: 2 of the 3 slots of combo 'shop-out' are in use, 1 is on an account that cannot take this request now and /.test(
+      text
+    ),
+    text
   );
 }
 

@@ -2671,6 +2671,9 @@ async function handleRoundRobinCombo({
     Array.from({ length: modelCount }, (_, i) => (rrStartIndex + i) % modelCount);
   const firstVisitOrder = [...visitOrder];
   const busyTargets = new Map<number, { key: string; max: number }>();
+  // Accounts of this round set aside without a wait in the fair queue, for the busy text: at
+  // their own limit until a known time, or (until null) not able to take this request now.
+  const setAside = new Map<number, { key: string; until: number | null }>();
   let grantedSlot: SlotGrant | null = null;
   // The one wait budget of this request: every wait below ends inside it.
   const waitDeadlineMs = startTime + queueTimeout;
@@ -2747,6 +2750,7 @@ async function handleRoundRobinCombo({
           );
           // A new round: its own skips and resets (the last answer stays until a new one comes).
           usableAgainAt.length = 0;
+          setAside.clear();
           roundEndedOtherwise = false;
           earliestRetryAfter = null;
           rrSkipTally = newComboSkipTally();
@@ -2766,9 +2770,9 @@ async function handleRoundRobinCombo({
             log.info("COMBO-RR", "Client disconnected while waiting for a slot — not sent");
             return errorResponse(499, "Client disconnected");
           }
-          const totalSlots = keys.reduce((sum, k) => sum + slotsNow(k.key, k.max), 0);
+          const busySlots = keys.reduce((sum, k) => sum + slotsNow(k.key, k.max), 0);
           const waiting = waitingCount(combo.name) + 1;
-          const retryAfterSec = estimateRetryAfterSeconds(combo.name, waited.position, totalSlots);
+          const retryAfterSec = estimateRetryAfterSeconds(combo.name, waited.position, busySlots);
           log.warn(
             "COMBO-RR",
             `Gateway busy: no slot of combo ${combo.name} freed within ${queueTimeout}ms`
@@ -2796,13 +2800,42 @@ async function handleRoundRobinCombo({
               pausedForMs = Math.max(pausedForMs ?? 0, until - nowMs);
             }
           }
+          // The accounts set aside count too, with why: "6 slots" beside a combo of 9 said
+          // nothing about the other 3.
+          let limited = 0;
+          let limitedAccounts = 0;
+          let limitedUntil: number | null = null;
+          let out = 0;
+          let outAccounts = 0;
+          for (const [index, aside] of setAside) {
+            if (busyTargets.has(index)) continue;
+            const ownCap = await resolveConnectionCap(filteredTargets[index]?.connectionId ?? null);
+            const max = ownCap > 0 ? ownCap : slotsNow(aside.key, concurrency);
+            if (aside.until !== null) {
+              limited += max;
+              limitedAccounts++;
+              limitedUntil = Math.min(limitedUntil ?? Infinity, aside.until);
+            } else {
+              out += max;
+              outAccounts++;
+            }
+          }
           return busyResponse(
             combo.name,
-            totalSlots,
+            busySlots + limited + out,
             waiting,
             retryAfterSec,
             nowMs - startTime,
-            { inUse, paused, pausedForMs }
+            {
+              inUse,
+              paused,
+              pausedForMs,
+              limited,
+              limitedAccounts,
+              limitedForMs: limitedUntil === null ? null : Math.max(0, limitedUntil - nowMs),
+              out,
+              outAccounts,
+            }
           );
         }
         const grantedKey = waited.granted.key;
@@ -2812,6 +2845,7 @@ async function handleRoundRobinCombo({
           continue;
         }
         busyTargets.delete(grantedIndex);
+        setAside.delete(grantedIndex);
         grantedSlot = waited.granted;
         visitOrder.push(grantedIndex);
       }
@@ -2834,6 +2868,7 @@ async function handleRoundRobinCombo({
       if (refusedBefore && refusedBefore.nextAt > Date.now()) {
         if (Number.isFinite(refusedBefore.nextAt)) usableAgainAt.push(refusedBefore.nextAt);
         rateEnds.push(refusedBefore.resetAt);
+        setAside.set(modelIndex, { key: semaphoreKey, until: refusedBefore.resetAt });
         noteCoolingSkip(rrSkipTally, refusedBefore.resetAt - Date.now());
         if (offset > 0) fallbackCount++;
         continue;
@@ -2890,6 +2925,10 @@ async function handleRoundRobinCombo({
             roundEndedOtherwise = true;
             noteOtherSkip(rrSkipTally);
           }
+          setAside.set(modelIndex, {
+            key: semaphoreKey,
+            until: againAt !== null && againAt > now ? againAt : null,
+          });
           log.debug?.(
             "COMBO-RR",
             `Skipping ${modelStr} — no credentials available or model excluded`
@@ -2926,6 +2965,10 @@ async function handleRoundRobinCombo({
         });
         if (againAt !== null && againAt > Date.now()) usableAgainAt.push(againAt);
         else roundEndedOtherwise = true;
+        setAside.set(modelIndex, {
+          key: semaphoreKey,
+          until: againAt !== null && againAt > Date.now() ? againAt : null,
+        });
         if (offset > 0) fallbackCount++;
         continue;
       }
@@ -2940,6 +2983,7 @@ async function handleRoundRobinCombo({
         noteOtherSkip(rrSkipTally);
         log.info("COMBO-RR", exhaustedSkip);
         roundEndedOtherwise = true;
+        setAside.set(modelIndex, { key: semaphoreKey, until: null });
         if (offset > 0) fallbackCount++;
         continue;
       }
@@ -3008,6 +3052,7 @@ async function handleRoundRobinCombo({
         if (!taken) {
           log.debug?.("COMBO-RR", `All slots of ${modelStr} are in use; trying the others first`);
           busyTargets.set(modelIndex, { key: semaphoreKey, max: targetConcurrency });
+          setAside.delete(modelIndex);
           offset--;
           continue;
         }
@@ -3101,6 +3146,7 @@ async function handleRoundRobinCombo({
             usableAgainAt.push(now + paceMs);
             rateEnds.push(now + paceMs);
             noteCoolingSkip(rrSkipTally, paceMs);
+            setAside.set(modelIndex, { key: semaphoreKey, until: now + paceMs });
             if (offset > 0) fallbackCount++;
             break;
           }
@@ -3652,6 +3698,7 @@ async function handleRoundRobinCombo({
           } else {
             roundEndedOtherwise = true;
           }
+          setAside.set(modelIndex, { key: semaphoreKey, until: refusal ? refusal.resetAt : null });
           if (offset > 0) fallbackCount++;
           // A pinned turn never leaves its account for "high load": it had its retry there.
           if (highLoad) {

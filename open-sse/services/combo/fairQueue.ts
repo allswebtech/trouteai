@@ -314,9 +314,35 @@ export function estimateRetryAfterSeconds(
   return Math.min(MAX_BUSY_RETRY_AFTER_SECONDS, Math.max(1, Math.ceil(seconds)));
 }
 
+/** What holds the slots of a combo when a request gives up waiting. */
+export interface BusySlots {
+  inUse: number;
+  // Free slots of accounts paused after a rate limit, and for how long still.
+  paused: number;
+  pausedForMs: number | null;
+  // Slots of accounts at their own limit (a rate limit, a lock, a cooldown), on how many
+  // accounts, and how long until the first of them takes requests again.
+  limited?: number;
+  limitedAccounts?: number;
+  limitedForMs?: number | null;
+  // Slots of accounts that cannot take this request now (an error, used up, switched off).
+  out?: number;
+  outAccounts?: number;
+}
+
+const is = (n: number) => (n === 1 ? "is" : "are");
+
+// "for 40 s more" for a near end, the time of day for a far one.
+function forHowLong(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
+  if (ms <= 120_000) return ` for ${Math.max(1, Math.ceil(ms / 1000))} s more`;
+  return ` until ${new Date(Date.now() + ms).toISOString().slice(11, 16)} UTC`;
+}
+
 /**
  * The 429 a request gets when the wait budget ran out: the gateway is busy, no usage limit.
- * `waitedMs` is how long this request waited inside the gateway.
+ * `totalSlots` counts every account of the combo this request had. `waitedMs` is how long
+ * this request waited inside the gateway.
  */
 export function busyResponse(
   comboName: string,
@@ -324,25 +350,44 @@ export function busyResponse(
   waiting: number,
   retryAfterSec: number,
   waitedMs?: number,
-  // What holds the slots: how many are in use, and how many are paused after a rate limit (and
-  // for how long still). Without it every slot counts as in use.
-  slots?: { inUse: number; paused: number; pausedForMs: number | null }
+  // What holds the slots. Without it every slot counts as in use.
+  slots?: BusySlots
 ): Response {
   const waited =
     typeof waitedMs === "number" && waitedMs >= 0
       ? `waited ${Math.max(1, Math.round(waitedMs / 1000))} s; `
       : "";
-  const pausedFor =
-    slots?.pausedForMs && slots.pausedForMs > 0
-      ? ` for ${Math.max(1, Math.ceil(slots.pausedForMs / 1000))} s more`
-      : "";
-  const held =
-    !slots || slots.paused === 0
-      ? `all ${totalSlots} slots of combo '${comboName}' are in use`
-      : slots.inUse === 0
-        ? `the ${totalSlots} slots of combo '${comboName}' it can use are paused after a rate limit${pausedFor}`
-        : `${slots.inUse} of the ${totalSlots} slots of combo '${comboName}' it can use are in use ` +
-          `and ${slots.paused} are paused after a rate limit${pausedFor}`;
+  const paused = slots?.paused ?? 0;
+  const limited = slots?.limited ?? 0;
+  const out = slots?.out ?? 0;
+  const parts: string[] = [];
+  if (!slots || paused + limited + out === 0) {
+    parts.push(`all ${totalSlots} slots of combo '${comboName}' are in use`);
+  } else {
+    parts.push(
+      `${slots.inUse} of the ${totalSlots} slots of combo '${comboName}' ${is(slots.inUse)} in use`
+    );
+    if (paused > 0) {
+      parts.push(
+        `${paused} ${is(paused)} paused after a rate limit${forHowLong(slots.pausedForMs)}`
+      );
+    }
+    if (limited > 0) {
+      const where =
+        (slots.limitedAccounts ?? 1) === 1
+          ? "an account at its own limit"
+          : "accounts at their own limit";
+      parts.push(`${limited} ${is(limited)} on ${where}${forHowLong(slots.limitedForMs)}`);
+    }
+    if (out > 0) {
+      const where =
+        (slots.outAccounts ?? 1) === 1
+          ? "an account that cannot take this request now"
+          : "accounts that cannot take this request now";
+      parts.push(`${out} ${is(out)} on ${where}`);
+    }
+  }
+  const held = parts.join(", ");
   const message =
     `The gateway is busy: ${held} and ` +
     `${waiting} requests are waiting; ${waited}try again in ${retryAfterSec} seconds`;
