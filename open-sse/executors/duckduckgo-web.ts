@@ -834,33 +834,41 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
         });
       }
 
+      // One decoder for the whole stream, and the unfinished last line carried to the next chunk:
+      // a data line or a character whose bytes arrive in two chunks stays whole.
+      const decoder = new TextDecoder();
+      let pending = "";
+      const writeLine = (line: string, controller: TransformStreamDefaultController) => {
+        if (!line.trim()) return;
+        if (line === "[DONE]") {
+          controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+          return;
+        }
+
+        const data = parseDuckDuckGoDataLine(line);
+        const content = extractDuckDuckGoContent(data);
+        if (content) {
+          const openaiFormat = {
+            choices: [
+              {
+                delta: { content },
+                index: 0,
+              },
+            ],
+          };
+          const encoded = new TextEncoder().encode(`data: ${JSON.stringify(openaiFormat)}\n\n`);
+          controller.enqueue(encoded);
+        }
+      };
       const transformStream = new TransformStream({
         async transform(chunk, controller) {
-          const text = new TextDecoder().decode(chunk);
-          const lines = text.split("\n");
-
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            if (line === "[DONE]") {
-              controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
-              continue;
-            }
-
-            const data = parseDuckDuckGoDataLine(line);
-            const content = extractDuckDuckGoContent(data);
-            if (content) {
-              const openaiFormat = {
-                choices: [
-                  {
-                    delta: { content },
-                    index: 0,
-                  },
-                ],
-              };
-              const encoded = new TextEncoder().encode(`data: ${JSON.stringify(openaiFormat)}\n\n`);
-              controller.enqueue(encoded);
-            }
-          }
+          const lines = (pending + decoder.decode(chunk, { stream: true })).split("\n");
+          pending = lines.pop() ?? "";
+          for (const line of lines) writeLine(line, controller);
+        },
+        flush(controller) {
+          writeLine(pending + decoder.decode(), controller);
+          pending = "";
         },
       });
 
