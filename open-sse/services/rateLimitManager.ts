@@ -760,7 +760,32 @@ export async function withRateLimit(
 
   const limiter = getLimiter(provider, connectionId, model);
   const maxWaitMs = currentRequestQueueSettings.maxWaitMs;
-  const scheduleOpts = maxWaitMs && maxWaitMs > 0 ? { expiration: maxWaitMs } : {};
+  // maxWaitMs bounds the wait in the queue only. Bottleneck's `expiration` would also end a job
+  // that is already running (a long answer), so the bound is a timer of our own that stops
+  // when the job starts; a job given up in the queue is never sent afterwards.
+  let started = false;
+  let givenUp = false;
+  let waitTimer: ReturnType<typeof setTimeout> | undefined;
+  const waitBound =
+    maxWaitMs && maxWaitMs > 0
+      ? new Promise<never>((_, reject) => {
+          waitTimer = setTimeout(() => {
+            if (started) return;
+            givenUp = true;
+            reject(new Error(`This job timed out after ${maxWaitMs} ms.`));
+          }, maxWaitMs);
+          waitTimer.unref?.();
+        })
+      : null;
+  // Keep a rejection of the bound from being reported as unhandled once the job has finished.
+  waitBound?.catch(() => {});
+  const job = () => {
+    if (givenUp) return Promise.reject(new Error("rate-limit-queue-wait-given-up"));
+    started = true;
+    if (waitTimer) clearTimeout(waitTimer);
+    return fn();
+  };
+  const queued = (p: Promise<unknown>) => (waitBound ? Promise.race([p, waitBound]) : p);
 
   // Opt-in admission cap — fast-reject before Bottleneck's
   // schedule() (and before any downstream compression/prompt work runs) when
@@ -818,14 +843,14 @@ export async function withRateLimit(
       });
 
       try {
-        return await Promise.race([limiter.schedule(scheduleOpts, fn), abortPromise]);
+        return await Promise.race([queued(limiter.schedule(job)), abortPromise]);
       } finally {
         if (abortListener) {
           signal.removeEventListener("abort", abortListener);
         }
       }
     } else {
-      return await limiter.schedule(scheduleOpts, fn);
+      return await queued(limiter.schedule(job));
     }
   } catch (err) {
     // Bottleneck's raw `This job timed out after <maxWaitMs> ms.` is
@@ -854,14 +879,15 @@ export async function withRateLimit(
         evictWedgeLimiter(key, limiter);
         return withRateLimit(provider, connectionId, model, fn, signal, false);
       }
+      const retryAfterSec = Math.min(55, Math.max(1, Math.ceil((maxWaitMs || 0) / 1000)));
       const queueErr = new Error(
-        `Request dropped after exceeding the local rate-limit queue budget maxWaitMs (${maxWaitMs}ms) for ` +
-          `${model ? `${provider}/${model}` : provider} — this is TRouteAI's request queue ` +
-          `(resilienceSettings.requestQueue.maxWaitMs), not an upstream timeout. Raise it in ` +
-          `Settings → Resilience if this is queue saturation rather than a slow provider.`,
+        `The gateway is busy: the request waited ${Math.ceil((maxWaitMs || 0) / 1000)} s in the ` +
+          `local request queue of ${model ? `${provider}/${model}` : provider} on this account and ` +
+          `was not sent (Settings → Resilience, request queue); try again in ${retryAfterSec} seconds`,
         { cause: err }
-      ) as Error & { code?: string };
+      ) as Error & { code?: string; retryAfterMs?: number };
       queueErr.code = "RATE_LIMIT_QUEUE_TIMEOUT";
+      queueErr.retryAfterMs = retryAfterSec * 1000;
       throw queueErr;
     }
     // The watchdog's stop({ dropWaitingJobs: true }) wedge-recovery (above) rejects

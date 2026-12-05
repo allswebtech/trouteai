@@ -3443,14 +3443,13 @@ export async function handleChatCore({
     // Not sent because this account is still paused after its own 429: report it as the
     // 429 it is (rate limited), so it is not counted as a server failure.
     const isLocalCooldown = errorCode === "RATE_LIMIT_COOLDOWN";
+    // Waited past the local queue budget and never sent: the busy 429 with Retry-After.
     const failureStatus = isRequestAborted
       ? 499
-      : isLocalCooldown
+      : isLocalCooldown || isLocalQueueTimeout
         ? HTTP_STATUS.RATE_LIMITED
         : isProxyUnreachableFailure
           ? HTTP_STATUS.BAD_GATEWAY
-          : isLocalQueueTimeout
-            ? HTTP_STATUS.SERVICE_UNAVAILABLE
             : error.name === "TimeoutError" || error.name === "BodyTimeoutError"
               ? HTTP_STATUS.GATEWAY_TIMEOUT
               : error.status && typeof error.status === "number"
@@ -3502,6 +3501,18 @@ export async function handleChatCore({
       upstreamErrorCode || (error instanceof Error && error.name ? error.name : "upstream_error")
     );
     console.log(`${COLORS.red}[ERROR] ${failureMessage}${COLORS.reset}`);
+    if (isLocalQueueTimeout) {
+      const retryAfterMs = Number((error as { retryAfterMs?: unknown }).retryAfterMs) || 1000;
+      const busy = createErrorResult(
+        failureStatus,
+        failureMessage,
+        retryAfterMs,
+        upstreamErrorCode,
+        "rate_limit_error"
+      );
+      busy.response.headers.set("Retry-After", String(Math.ceil(retryAfterMs / 1000)));
+      return busy;
+    }
     if (stream && upstreamErrorCode) {
       const result = createStreamingErrorResult(
         failureStatus,
