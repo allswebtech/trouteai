@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { stripMessagesEndpointSuffix } from "@/lib/providers/validation/urlHelpers";
 import { getAuditRequestContext, logAuditEvent } from "@/lib/compliance/index";
 import { validateClaudeCodeCompatibleProvider } from "@/lib/providers/validation";
 import {
@@ -55,17 +56,11 @@ export function augmentDockerLocalhostHint(
 }
 
 function sanitizeAnthropicBaseUrl(baseUrl: string) {
-  return (baseUrl || "")
-    .trim()
-    .replace(/\/$/, "")
-    .replace(/\/messages(?:\?[^#]*)?$/i, "");
+  return stripMessagesEndpointSuffix((baseUrl || "").trim().replace(/\/$/, ""));
 }
 
 function sanitizeClaudeCodeCompatibleBaseUrl(baseUrl: string) {
-  return (baseUrl || "")
-    .trim()
-    .replace(/\/$/, "")
-    .replace(/\/(?:v\d+\/)?messages(?:\?[^#]*)?$/i, "");
+  return stripMessagesEndpointSuffix((baseUrl || "").trim().replace(/\/$/, ""), true);
 }
 
 // Status-specific error message for /models probe failures.

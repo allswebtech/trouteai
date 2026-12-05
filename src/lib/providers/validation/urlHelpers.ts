@@ -19,6 +19,46 @@ export function normalizeBaseUrl(baseUrl: string) {
   return value.trim().replace(/\/$/, "");
 }
 
+const MESSAGES_SUFFIX = "/messages";
+
+// ASCII-only case-insensitive match, like a regular expression's `i` flag without `u`.
+function matchesAsciiAt(value: string, at: number, literal: string): boolean {
+  if (at < 0 || at + literal.length > value.length) return false;
+  for (let k = 0; k < literal.length; k++) {
+    const c = value.charCodeAt(at + k);
+    if ((c >= 65 && c <= 90 ? c + 32 : c) !== literal.charCodeAt(k)) return false;
+  }
+  return true;
+}
+
+/**
+ * Removes a trailing "/messages" endpoint, with an optional "?query" (no "#") after it, and
+ * with `allowVersion` also "/v<digits>/messages". Gives the same result as
+ * `/\/messages(?:\?[^#]*)?$/i` (or `/\/(?:v\d+\/)?messages(?:\?[^#]*)?$/i`) but in linear
+ * time: those expressions take quadratic time on a long base URL repeating "/messages?".
+ */
+export function stripMessagesEndpointSuffix(value: string, allowVersion = false): string {
+  const lastHash = value.lastIndexOf("#");
+  let start = -1;
+  for (let j = 0; j + MESSAGES_SUFFIX.length <= value.length; j++) {
+    if (!matchesAsciiAt(value, j, MESSAGES_SUFFIX)) continue;
+    const end = j + MESSAGES_SUFFIX.length;
+    if (end !== value.length && !(value[end] === "?" && lastHash < end)) continue;
+    let matchStart = j;
+    if (allowVersion) {
+      let d = j - 1;
+      while (d >= 0 && value.charCodeAt(d) >= 48 && value.charCodeAt(d) <= 57) d--;
+      if (d < j - 1 && d >= 1 && (value[d] === "v" || value[d] === "V") && value[d - 1] === "/") {
+        matchStart = d - 1;
+      }
+    }
+    // The first match is the leftmost: a later "/v<digits>" prefix cannot reach back past it.
+    start = matchStart;
+    break;
+  }
+  return start === -1 ? value : value.slice(0, start);
+}
+
 export function normalizeAzureOpenAIBaseUrl(baseUrl: string) {
   return normalizeBaseUrl(baseUrl)
     .replace(/\/openai$/i, "")
