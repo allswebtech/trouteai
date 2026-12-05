@@ -28,8 +28,12 @@ export async function GET(request: NextRequest) {
 
     const db = getDbInstance();
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const tempDir = path.join(os.tmpdir(), `trouteai-export-${timestamp}`);
-    const zipPath = path.join(os.tmpdir(), `trouteai-full-backup-${timestamp}.zip`);
+    // A private folder of its own (mode 0700): the temp folder is shared with the other users of
+    // the computer, and these names can be guessed (the time to the second), so a file or link
+    // planted under them would be written through. Removed as a whole, also on a failure.
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "trouteai-export-all-"));
+    const tempDir = path.join(workDir, `trouteai-export-${timestamp}`);
+    const tarPath = path.join(workDir, `trouteai-full-backup-${timestamp}.tar.gz`);
 
     try {
       // Create temp directory
@@ -75,7 +79,6 @@ export async function GET(request: NextRequest) {
 
       // Create ZIP using tar (available on all Linux/macOS, and the archiver npm package is not installed)
       // We'll use Node.js built-in zlib to create a simple tar.gz instead
-      const tarPath = zipPath.replace(".zip", ".tar.gz");
       execFileSync("tar", ["-czf", tarPath, "-C", path.dirname(tempDir), path.basename(tempDir)], {
         timeout: 30000,
       });
@@ -84,8 +87,7 @@ export async function GET(request: NextRequest) {
       const archiveBuffer = fs.readFileSync(tarPath);
 
       // Cleanup
-      fs.rmSync(tempDir, { recursive: true, force: true });
-      fs.unlinkSync(tarPath);
+      fs.rmSync(workDir, { recursive: true, force: true });
 
       return new NextResponse(archiveBuffer, {
         status: 200,
@@ -98,8 +100,7 @@ export async function GET(request: NextRequest) {
     } catch (innerError) {
       // Cleanup on error
       try {
-        if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
-        if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
+        fs.rmSync(workDir, { recursive: true, force: true });
       } catch {
         /* ignore cleanup errors */
       }
