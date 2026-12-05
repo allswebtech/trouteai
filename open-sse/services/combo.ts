@@ -2178,6 +2178,51 @@ export async function handleComboChat({
 
       // All set retries exhausted — return the final error
       if (!lastStatus) {
+        // A priority combo whose every account was skipped while it cools down for a short while
+        // waits for the first one back, as a round-robin combo does, inside the same wait budget;
+        // then it asks again in its own order. An account held back by anything without a known
+        // end (switched off, used up, not allowed for the key) ends the wait at once.
+        if (strategy === "priority" && orderedTargets.length > 0) {
+          const now = Date.now();
+          const ends = orderedTargets.map((t) =>
+            targetUsableAt({
+              provider: t.provider,
+              connectionId: t.connectionId,
+              rawModel: parseModel(t.modelStr).model || t.modelStr,
+              slotKey: `combo:${combo.name}:${t.executionKey}`,
+              providerCooldown: {
+                enabled: resilienceSettings.providerCooldown.enabled,
+                settings: resilienceSettings,
+              },
+            })
+          );
+          const budgetMs = Number(config.queueTimeoutMs) || RR_WAIT_BUDGET_MS;
+          const deadlineMs = Math.min(
+            comboStartTime + budgetMs,
+            comboTimeoutMs > 0 ? comboStartTime + comboTimeoutMs : Infinity
+          );
+          if (ends.every((at) => at !== null && at > now)) {
+            const waitMs = Math.max(250, Math.min(...(ends as number[])) - now + 50);
+            if (
+              now + waitMs <= deadlineMs &&
+              globalAttempts + orderedTargets.length * (maxRetries + 1) <= MAX_GLOBAL_ATTEMPTS
+            ) {
+              log.info(
+                "COMBO",
+                `Every account of ${combo.name} is cooling down: waiting ${seconds(waitMs)}s for the first one`
+              );
+              if (!(await waitUnlessLeft(waitMs, signal))) {
+                log.info("COMBO", "Client disconnected while every account was cooling down");
+                return errorResponse(499, "Client disconnected");
+              }
+              log.info(
+                "COMBO",
+                `Waited ${seconds(Date.now() - now)}s for the accounts of ${combo.name} to cool down; asking again`
+              );
+              return dispatchWithCooldownRetry();
+            }
+          }
+        }
         notifyWebhookEvent("request.failed", {
           combo: combo.name,
           reason: "ALL_ACCOUNTS_INACTIVE",
