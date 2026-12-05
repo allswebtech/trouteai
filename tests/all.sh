@@ -66,7 +66,7 @@ for s in "$@"; do
       check-combo-sentences.mts check-claude-stream-error-end.mts check-kiro-thinking-line.mts check-round-robin-all-limited.mts \
       check-round-robin-all-limited-load.mts check-round-robin-kiro-limited.mts check-round-robin-kiro-limited-four.mts \
       check-claude-signatures.mts check-real-run-faults.mts \
-      check-kiro-tool-name-history.mts ;;
+      check-kiro-tool-name-history.mts check-s1-explicit-ceiling.mts ;;
     *) echo "unknown suite: $s (smoke, context, quota, status, answers, models, fit, restart, idle, load, speed, checks)"; exit 2 ;;
   esac
 done

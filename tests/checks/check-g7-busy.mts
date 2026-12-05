@@ -133,7 +133,7 @@ const A = "openai/fake-model-a";
     upstreamAnswered++;
     return okAnswer(modelStr);
   };
-  const config = { concurrencyPerModel: 3, queueTimeoutMs: 2500, maxRetries: 0 };
+  const config = { concurrencyPerModel: 3, concurrencyCeilingPerModel: 10, queueTimeoutMs: 2500, maxRetries: 0 };
   const go = (n: number, cfg: Record<string, unknown> = config) =>
     handleComboChat({
       body: { model: "shop-takes6", messages: [{ role: "user", content: `t${n}` }] },

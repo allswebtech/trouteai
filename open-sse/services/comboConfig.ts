@@ -312,6 +312,34 @@ export function getDefaultComboConfig() {
 }
 
 /**
+ * The most requests at once per account of a round-robin combo. A `concurrencyPerModel` that the
+ * combo or the global combo defaults set is a maximum, as before adaptive slots: without a
+ * `concurrencyCeilingPerModel` of its own the count stays at that number. Only a combo that sets
+ * neither adapts, between the default start and the default ceiling.
+ */
+export function resolveConcurrencyCeiling(
+  combo: ComboConfigLike,
+  settings: ComboSettingsLike,
+  merged: { concurrencyPerModel?: unknown; concurrencyCeilingPerModel?: unknown }
+): number {
+  const layers: Array<Record<string, unknown>> = [
+    (settings?.comboDefaults as Record<string, unknown>) || {},
+    (combo?.config as Record<string, unknown>) || {},
+  ];
+  const has = (key: string) =>
+    layers.some((layer) => layer[key] !== undefined && layer[key] !== null);
+  if (has("concurrencyCeilingPerModel")) {
+    return Number(
+      merged.concurrencyCeilingPerModel ?? DEFAULT_COMBO_CONFIG.concurrencyCeilingPerModel
+    );
+  }
+  if (has("concurrencyPerModel")) {
+    return Number(merged.concurrencyPerModel ?? DEFAULT_COMBO_CONFIG.concurrencyPerModel);
+  }
+  return DEFAULT_COMBO_CONFIG.concurrencyCeilingPerModel;
+}
+
+/**
  * Resolve the effective combo config the same way handleComboChat does: cascade via
  * resolveComboConfig when settings exist, else the defaults merged with the combo's own
  * config. Encapsulated here so the ternary lives in one place (DRY) and its inferred union

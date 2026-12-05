@@ -43,6 +43,7 @@ import {
   getDefaultComboConfig,
   resolveComboQueueDepth,
   isComboCooldownWaitEligible,
+  resolveConcurrencyCeiling,
 } from "./comboConfig.ts";
 import {
   maybeGenerateHandoff,
@@ -2448,8 +2449,9 @@ async function handleRoundRobinCombo({
     ? resolveComboConfig(combo, settings)
     : { ...getDefaultComboConfig(), ...(combo.config || {}) };
   const concurrency = config.concurrencyPerModel ?? 3;
-  // The count per account adapts between concurrencyPerModel and this (combo/adaptiveSlots.ts).
-  const concurrencyCeiling = config.concurrencyCeilingPerModel ?? 10;
+  // The count per account adapts between concurrencyPerModel and this (combo/adaptiveSlots.ts);
+  // an explicit concurrencyPerModel without a ceiling of its own stays the most.
+  const concurrencyCeiling = resolveConcurrencyCeiling(combo, settings, config);
   // Honor each target connection's own maxConcurrent ceiling (cached per dispatch)
   // so a low-concurrency subscription account is not flooded: that number stays fixed.
   // 0 means the connection has none, and the account's count adapts.
