@@ -1942,6 +1942,21 @@ async function handleSingleModelChatInner(
         return withSelectedConnectionHeader(result.response, credentials?.connectionId);
       }
 
+      if (result.errorCode === "RATE_LIMIT_QUEUE_TIMEOUT") {
+        // Not sent: it waited past the budget of this account's local queue. No failure of the
+        // account; another account may take it, else the client gets this busy 429 as it is.
+        if (hasForcedConnection) {
+          return withSelectedConnectionHeader(result.response, credentials?.connectionId);
+        }
+        excludedConnectionIds.add(credentials.connectionId);
+        lastError = result.error;
+        lastStatus = result.status;
+        requestRetryLastError = result.error;
+        requestRetryLastStatus = result.status;
+        requestRetryLastUpstream = { status: result.status, response: result.response };
+        continue;
+      }
+
       if (result.errorCode === "RATE_LIMIT_COOLDOWN") {
         // Not sent: this account is still paused after its own 429. Do not count it as a new
         // failure (that would extend its cooldown); try another account, or let the combo
