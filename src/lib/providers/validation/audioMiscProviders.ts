@@ -4,7 +4,7 @@
 // dispatcher-state captures; behavior is byte-identical to the original inline defs.
 import { getRegistryEntry } from "@trouteai/open-sse/config/providerRegistry.ts";
 import { POE_DEFAULT_BASE_URL } from "@trouteai/open-sse/config/providers/registry/poe/index.ts";
-import { normalizeBaseUrl } from "./urlHelpers";
+import { normalizeBaseUrl, trimTrailingSlashes } from "./urlHelpers";
 import {
   applyCustomUserAgent,
   buildBearerHeaders,
@@ -200,9 +200,9 @@ export function getAwsPollyRegion(providerSpecificData: any = {}) {
 }
 
 export function getAwsPollyBaseUrl(providerSpecificData: any = {}, region: string) {
-  return (
+  return trimTrailingSlashes(
     getAwsProviderString(providerSpecificData.baseUrl) || `https://polly.${region}.amazonaws.com`
-  ).replace(/\/+$/, "");
+  );
 }
 
 export async function validateAwsPollyProvider({ apiKey, providerSpecificData = {} }: any) {

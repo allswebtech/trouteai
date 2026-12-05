@@ -9,6 +9,7 @@ import {
   updateProviderNode,
 } from "@/models";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { stripMessagesEndpointSuffix } from "@/lib/providers/validation/urlHelpers";
 import { cleanupComboConnectionRefs } from "@/lib/db/combos";
 import { isClaudeCodeCompatibleProvider } from "@/shared/constants/providers";
 import { updateProviderNodeSchema } from "@/shared/validation/schemas";
@@ -22,17 +23,11 @@ function asRecord(value: unknown): JsonRecord {
 }
 
 function sanitizeAnthropicBaseUrl(baseUrl: string) {
-  return (baseUrl || "")
-    .trim()
-    .replace(/\/$/, "")
-    .replace(/\/messages(?:\?[^#]*)?$/i, "");
+  return stripMessagesEndpointSuffix((baseUrl || "").trim().replace(/\/$/, ""));
 }
 
 function sanitizeClaudeCodeCompatibleBaseUrl(baseUrl: string) {
-  return (baseUrl || "")
-    .trim()
-    .replace(/\/$/, "")
-    .replace(/\/(?:v\d+\/)?messages(?:\?[^#]*)?$/i, "");
+  return stripMessagesEndpointSuffix((baseUrl || "").trim().replace(/\/$/, ""), true);
 }
 
 // PUT /api/provider-nodes/[id] - Update provider node

@@ -65,6 +65,16 @@ export function redactRtkRawOutput(value: string): { text: string; redacted: boo
   return { text, redacted };
 }
 
+// Same result as `.replace(/^_+|_+$/g, "")` in linear time: that expression takes quadratic
+// time on a long run of "_" that does not reach the end, and the command comes from a tool call.
+function trimUnderscores(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 95) start++;
+  while (end > start && value.charCodeAt(end - 1) === 95) end--;
+  return value.slice(start, end);
+}
+
 export function isLikelyFailureOutput(value: string): boolean {
   return /\b(error|failed|failure|exception|traceback|panic|fatal|critical|TS\d{4}|FAIL)\b/i.test(
     value
@@ -88,10 +98,9 @@ export function maybePersistRtkRawOutput(
   const maxBytes = Math.max(1024, Math.floor(options.maxBytes ?? 1_048_576));
   const redaction = redactRtkRawOutput(safeUtf8Slice(raw, maxBytes));
   const now = Date.now();
-  const commandSlug = (options.command || "tool-output")
-    .replace(/[^A-Za-z0-9_-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 48);
+  const commandSlug = trimUnderscores(
+    (options.command || "tool-output").replace(/[^A-Za-z0-9_-]+/g, "_")
+  ).slice(0, 48);
   const id = safeId(`${now}:${commandSlug}:${raw.length}:${redaction.text}`);
   const dir = path.join(dataDir(), "rtk", "raw-output");
   const filePath = path.join(dir, `${now}-${commandSlug || "tool-output"}-${id}.log`);

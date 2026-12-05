@@ -16,6 +16,15 @@ import { saveImageErrorResult, saveImageSuccessResult } from "../../imageGenerat
 
 const DESIGNER_WEB_POLL_TIMEOUT_MS_DEFAULT = 60000;
 const DESIGNER_WEB_POLL_INTERVAL_MS_DEFAULT = 2000;
+// The request and the upstream both name these waits: keep them inside sane bounds. A timer
+// above 2^31-1 ms fires at once, so an unbounded interval becomes a tight poll loop.
+const DESIGNER_WEB_POLL_TIMEOUT_MS_MAX = 10 * 60_000;
+const DESIGNER_WEB_POLL_INTERVAL_MS_MIN = 250;
+const DESIGNER_WEB_POLL_INTERVAL_MS_MAX = 30_000;
+
+function clampMs(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
 const DESIGNER_WEB_BATCH_SIZE = "4";
 
 /** Maps an OpenAI-style "WxH" size string to the closest Designer aspect ratio bucket. */
@@ -160,8 +169,12 @@ function resolveDesignerWebRequest(
       accessToken,
       headers: buildDesignerWebHeaders({ accessToken }),
       formBody: buildDesignerWebFormBody(prompt, body.size),
-      timeoutMs,
-      pollIntervalMs,
+      timeoutMs: Math.min(timeoutMs, DESIGNER_WEB_POLL_TIMEOUT_MS_MAX),
+      pollIntervalMs: clampMs(
+        pollIntervalMs,
+        DESIGNER_WEB_POLL_INTERVAL_MS_MIN,
+        DESIGNER_WEB_POLL_INTERVAL_MS_MAX
+      ),
     },
   };
 }
@@ -213,7 +226,11 @@ async function stepDesignerWebPoll(
   }
   return {
     state: "pending",
-    waitMs: Math.min(parsed.pollIntervalMs ?? pollIntervalMs, pollIntervalMs),
+    waitMs: clampMs(
+      Math.min(parsed.pollIntervalMs ?? pollIntervalMs, pollIntervalMs),
+      DESIGNER_WEB_POLL_INTERVAL_MS_MIN,
+      DESIGNER_WEB_POLL_INTERVAL_MS_MAX
+    ),
   };
 }
 
