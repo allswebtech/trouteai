@@ -337,12 +337,16 @@ async function resolveConnectionAccountQuota(
       };
     }
 
+    // After a failed fetch the provider-limits layer gives the last stored numbers, marked old.
+    const staleSince = usage._stale === true ? isoOrNull(usage._staleSince as DateLike) : null;
+
     return {
       provider: connection.provider,
       connectionId: connection.id,
       shared: true,
       ...(plan !== undefined && { plan }),
       ...(normalizedQuotas && { quotas: normalizedQuotas }),
+      ...(usage._stale === true && { stale: true, staleSince }),
     };
   } catch {
     return {
