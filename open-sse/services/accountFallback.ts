@@ -1864,7 +1864,11 @@ export function formatRetryAfter(
   rateLimitedUntil: string | number | Date | null | undefined
 ): string {
   if (!rateLimitedUntil) return "";
-  const diffMs = new Date(rateLimitedUntil).getTime() - Date.now();
+  // Read as cooldownUntilMs reads it: new Date() cannot parse an epoch time stored as a numeric
+  // string ("1781696905131.0"), and the client read "reset after NaNs".
+  const untilMs = cooldownUntilMs(rateLimitedUntil);
+  if (!Number.isFinite(untilMs)) return "";
+  const diffMs = untilMs - Date.now();
   if (diffMs <= 0) return "reset after 0s";
   const totalSec = Math.ceil(diffMs / 1000);
   const h = Math.floor(totalSec / 3600);
