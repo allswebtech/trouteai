@@ -75,6 +75,7 @@ export interface ApiKeyMetadata {
   id: string;
   name?: string;
   allowedModels?: string[];
+  blockedModels?: string[];
   allowedCombos?: string[];
   allowedConnections?: string[];
   allowedQuotas?: string[];
@@ -322,6 +323,7 @@ async function validateStandardRoutingTarget(
 
   const hasModelRestrictions =
     (apiKeyInfo.allowedModels && apiKeyInfo.allowedModels.length > 0) ||
+    Boolean(apiKeyInfo.blockedModels?.length) ||
     apiKeyInfo.disableNonPublicModels === true ||
     keyHasGroupModelRules(apiKeyInfo.id);
   if (!requestedComboName && hasModelRestrictions && modelStr.startsWith("auto/")) {
@@ -527,9 +529,10 @@ async function validateModelAccess(context: PolicyContext): Promise<Response | n
   if (comboAccess.rejection) return comboAccess.rejection;
   let requestedComboName = comboAccess.comboName;
 
-  // The rules of the key's groups restrict it as its own model list does.
+  // The key's block list and the rules of its groups restrict it as its own model list does.
   const hasModelRestrictions =
     Boolean(apiKeyInfo.allowedModels?.length) ||
+    Boolean(apiKeyInfo.blockedModels?.length) ||
     apiKeyInfo.disableNonPublicModels === true ||
     keyHasGroupModelRules(apiKeyInfo.id);
   if (!requestedComboName && hasModelRestrictions) {
