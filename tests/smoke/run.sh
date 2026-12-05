@@ -93,9 +93,11 @@ if [ "$1" = "node" ] && [ "${SMOKE_SKIP_KIRO:-0}" != "1" ]; then
     printf "%s\n" "$OUT" | grep "^FAIL" | head -5
     KIRO_FAILED=1
   elif [ "$PASSES" -eq 0 ] || [ "$KIRO_MOCK_CODE" -ne 0 ]; then
-    printf "%s\n" "$OUT" | tail -10
+    printf "%s\n" "$OUT" | grep -v "^SERVER" | tail -10
     KIRO_FAILED=1
   fi
+  # kiro-mock.sh's word on its server (still running or ended, its last log lines) when it failed.
+  printf "%s\n" "$OUT" | grep "^SERVER"
   [ "$KIRO_FAILED" -ne 0 ] && STATUS=1
 fi
 exit $STATUS

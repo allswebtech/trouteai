@@ -4,16 +4,23 @@
 # Kiro (mock-kiro.mjs), so no account and no network are needed. Run by run.sh; needs
 # `npm run build`. Temporary data folder and ports.
 #   sh tests/smoke/kiro-mock.sh
-# Env: KIRO_MOCK_SMOKE_PORT (default 8796), KIRO_MOCK_PORT (default 20995),
-#      KIRO_MOCK_KEEP_LOG=<file> keeps the server log,
+# Env: KIRO_MOCK_SMOKE_PORT, KIRO_MOCK_PORT (default: free ports the system gives),
+#      KIRO_MOCK_KEEP_LOG=<file> keeps the server log (kept anyway when a check fails),
 #      KIRO_MOCK_CLAUDE_CODE=1 also runs an installed `claude` (Claude Code) through the server
 #      (claude-code-e2e.mjs, temporary config folders, no login needed: it talks only to this
 #      server); KIRO_MOCK_CAPTURE_DIR=<dir> then also writes every /v1/messages body it sends.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 APP_DIR=$(cd "$HERE/../.." && pwd) || exit 1
-PORT=${KIRO_MOCK_SMOKE_PORT:-8796}
-MOCK_PORT=${KIRO_MOCK_PORT:-20995}
+# Ports the system gives as free, not fixed ones: on a shared computer a fixed port can be in
+# another program's range, and that program's clean-up once ended this server in the middle of
+# the checks (5 Dec 2026: ECONNREFUSED on 8796 after 67 checks).
+free_port() {
+  node -e 'const s = require("net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });'
+}
+PORT=${KIRO_MOCK_SMOKE_PORT:-$(free_port)}
+MOCK_PORT=${KIRO_MOCK_PORT:-$(free_port)}
+while [ "$MOCK_PORT" = "$PORT" ]; do MOCK_PORT=$(free_port); done
 PASSWORD="Kiro-Mock-Pass-123"
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/trouteai-kiromock.XXXXXX")
 LOG="$DATA/app.log"
@@ -52,6 +59,16 @@ export DATA_DIR STORAGE_ENCRYPTION_KEY JWT_SECRET API_KEY_SECRET TROUTEAI_KIRO_R
 
 node "$HERE/mock-kiro.mjs" "$MOCK_PORT" > "$DATA/mock.log" 2>&1 &
 MOCK_PID=$!
+waited=0
+until grep -q "mock kiro on" "$DATA/mock.log" 2>/dev/null; do
+  waited=$((waited + 1))
+  if [ "$waited" -gt 150 ] || ! kill -0 "$MOCK_PID" 2>/dev/null; then
+    echo "FAIL  the fake Kiro did not start on port $MOCK_PORT"
+    tail -5 "$DATA/mock.log"
+    exit 1
+  fi
+  sleep 0.2
+done
 
 cd "$APP_DIR" || exit 1
 CONN_ID=$(KIRO_SEED_ACCOUNTS=1 npx --no-install tsx --tsconfig tsconfig.json "$HERE/kiro-seed.mts" 2>"$DATA/seed.err" | grep '^CONN_ID=' | tail -1 | cut -d= -f2)
@@ -96,5 +113,19 @@ node "$HERE/vision-e2e.mjs" "$DATA/key" "http://127.0.0.1:$PORT" "http://127.0.0
 if [ "${KIRO_MOCK_CLAUDE_CODE:-0}" = "1" ] && command -v claude >/dev/null 2>&1; then
   node "$HERE/claude-code-e2e.mjs" "$DATA/key" "http://127.0.0.1:$PORT" \
     "http://127.0.0.1:$MOCK_PORT" kiro/claude-sonnet-5 || STATUS=1
+fi
+# A check failed or a request was refused: say whether the server under test still runs, and
+# keep its whole log, so the cause can be read afterwards (run.sh prints the SERVER lines).
+if [ "$STATUS" -ne 0 ]; then
+  KEPT=${KIRO_MOCK_KEEP_LOG:-${TMPDIR:-/tmp}/trouteai-kiromock-failed-$$.log}
+  if kill -0 "$APP_PID" 2>/dev/null; then
+    state="still runs"
+  else
+    wait "$APP_PID"
+    state="had ended before the checks did (exit $?)"
+  fi
+  cp "$LOG" "$KEPT" 2>/dev/null
+  echo "SERVER  the server under test (pid $APP_PID, port $PORT) $state; whole log: $KEPT; its last lines:"
+  tail -8 "$LOG" | sed 's/^/SERVER    /'
 fi
 exit $STATUS
