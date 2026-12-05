@@ -8,6 +8,7 @@
  * (https://docs.x.ai/developers/rest-api-reference/inference/videos).
  */
 
+import { boundPollIntervalMs, boundPollTimeoutMs } from "../../utils/pollBounds.ts";
 import { isJsonObject } from "../../utils/kieTask.ts";
 import { saveCallLog } from "@/lib/usageDb";
 import { sanitizeErrorMessage } from "../../utils/error.ts";
@@ -119,8 +120,10 @@ function resolveXaiVideoOptions(
 ) {
   const baseUrl = providerConfig.baseUrl.replace(/\/$/, "");
   return {
-    timeoutMs: Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : 300000,
-    pollIntervalMs: Number(body.poll_interval_ms) > 0 ? Number(body.poll_interval_ms) : 2500,
+    timeoutMs: boundPollTimeoutMs(Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : 300000),
+    pollIntervalMs: boundPollIntervalMs(
+      Number(body.poll_interval_ms) > 0 ? Number(body.poll_interval_ms) : 2500
+    ),
     token: credentials?.apiKey || credentials?.accessToken,
     baseUrl,
     statusUrl: (providerConfig.statusUrl || baseUrl).replace(/\/$/, ""),

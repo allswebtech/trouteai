@@ -8,6 +8,7 @@
 // transition, so the base URL and auth header both come from providerConfig
 // rather than being hardcoded here).
 
+import { boundPollIntervalMs, boundPollTimeoutMs } from "../../../utils/pollBounds.ts";
 import { saveCallLog } from "@/lib/usageDb";
 import { sleep } from "../../../utils/sleep.ts";
 import { sanitizeErrorMessage } from "../../../utils/error.ts";
@@ -262,8 +263,12 @@ export async function handleFreepikImageGeneration({
   const startTime = Date.now();
   const token = credentials?.apiKey || "";
   const prompt = typeof body.prompt === "string" ? body.prompt : String(body.prompt ?? "");
-  const pollIntervalMs = normalizePositiveNumber(body.poll_interval_ms, DEFAULT_POLL_INTERVAL_MS);
-  const pollTimeoutMs = normalizePositiveNumber(body.poll_timeout_ms, DEFAULT_POLL_TIMEOUT_MS);
+  const pollIntervalMs = boundPollIntervalMs(
+    normalizePositiveNumber(body.poll_interval_ms, DEFAULT_POLL_INTERVAL_MS)
+  );
+  const pollTimeoutMs = boundPollTimeoutMs(
+    normalizePositiveNumber(body.poll_timeout_ms, DEFAULT_POLL_TIMEOUT_MS)
+  );
   if (log) {
     log.info(
       "IMAGE",

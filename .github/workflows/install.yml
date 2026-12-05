@@ -13,6 +13,7 @@ on:
       - "bin/**"
       - "scripts/**"
       - "package.json"
+      - "package-lock.json"
   pull_request:
     paths:
       - ".github/workflows/install.yml"
@@ -20,6 +21,7 @@ on:
       - "bin/**"
       - "scripts/**"
       - "package.json"
+      - "package-lock.json"
   workflow_dispatch:
 
 permissions:
@@ -43,9 +45,11 @@ jobs:
       NEXT_TELEMETRY_DISABLED: "1"
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # no step uses git after the checkout
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
