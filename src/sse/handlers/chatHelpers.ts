@@ -113,7 +113,8 @@ export async function resolveModelOrError(
   modelStr: string,
   body: any,
   endpointPath: string = "",
-  requestHeaders: Record<string, unknown> | null | undefined = null
+  requestHeaders: Record<string, unknown> | null | undefined = null,
+  allowedCombos: string[] | null = null
 ) {
   const modelInfo = await getModelInfo(modelStr);
   const sourceFormat = detectFormatFromEndpoint(body, endpointPath);
@@ -272,7 +273,7 @@ export async function resolveModelOrError(
         modelInfo.provider = pick;
       } else {
         const message = (modelInfo as any).noConnectedCandidate
-          ? noServeSentence(modelStr, await listComboNames())
+          ? noServeSentence(modelStr, await listComboNames(allowedCombos))
           : (modelInfo as any).errorMessage ||
             `Ambiguous model '${modelStr}'. Use provider/model prefix (ex: gh/${modelStr} or cc/${modelStr}).`;
         log.warn("CHAT", message, {
