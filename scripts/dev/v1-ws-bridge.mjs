@@ -468,11 +468,16 @@ class WebSocketSession {
     const abortController = new AbortController();
     this.activeRequests.set(requestId, { abortController });
     this.executeRequest(requestId, endpoint, requestPayload, abortController).catch((error) => {
+      const cancelled = abortController.signal.aborted;
+      if (!cancelled) {
+        console.warn(`[WS] A /v1/ws request failed (${error?.code || error?.name || "error"})`);
+      }
+      // A fixed text: the raw error may name internal addresses (AGENTS.md security rules).
       this.sendJson({
-        type: abortController.signal.aborted ? "response.cancelled" : "response.error",
+        type: cancelled ? "response.cancelled" : "response.error",
         id: requestId,
-        code: abortController.signal.aborted ? "client_cancelled" : "request_failed",
-        message: error instanceof Error ? error.message : String(error),
+        code: cancelled ? "client_cancelled" : "request_failed",
+        message: cancelled ? "The request was cancelled" : "The request could not be completed",
       });
       this.activeRequests.delete(requestId);
     });
@@ -697,12 +702,13 @@ export function createTrouteaiWsBridge({
         });
         return true;
       } catch (error) {
+        console.warn(`[WS] The /v1/ws handshake failed (${error?.code || error?.name || "error"})`);
         writeHttpError(
           socket,
           500,
           JSON.stringify({
             error: {
-              message: error instanceof Error ? error.message : String(error),
+              message: "The WebSocket connection could not be set up",
               code: "websocket_bridge_failed",
             },
           })

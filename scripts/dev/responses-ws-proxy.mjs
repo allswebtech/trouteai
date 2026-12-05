@@ -455,9 +455,10 @@ class ResponsesWsSession {
         if (this.closed) return;
         const isTooLarge =
           error instanceof WebSocketInputTooLargeError || error?.closeCode === 1009;
+        // Only fixed texts reach the client, never a raw error message.
         this.sendFailure(
           isTooLarge ? "message_too_large" : "frame_decode_failed",
-          error instanceof Error ? error.message : String(error)
+          isTooLarge ? "WebSocket message too large" : "WebSocket frame could not be read"
         );
         this.close(
           isTooLarge ? 1009 : 1011,
@@ -611,6 +612,8 @@ class ResponsesWsSession {
       const error = new Error(message2);
       error.code = code;
       error.status = prepared.status;
+      // The app's own answer (already a client text), shown to the client as it is.
+      error.clientText = true;
       throw error;
     }
 
@@ -640,7 +643,9 @@ class ResponsesWsSession {
     this.upstreamReady = (async () => {
       const responseBody = getResponseCreatePayload(firstMessage);
       if (responseBody === null) {
-        throw new Error("First Responses WebSocket message must be response.create");
+        const error = new Error("First Responses WebSocket message must be response.create");
+        error.clientText = true;
+        throw error;
       }
       this.firstResponseBody ||= responseBody;
       this.currentRequestBody = responseBody;
@@ -732,9 +737,15 @@ class ResponsesWsSession {
       }
       this.upstream.send(jsonStringifySafe(message));
     } catch (error) {
-      const code = error?.code || "upstream_websocket_connect_failed";
+      const ownText = error?.clientText === true;
+      const code = (ownText && error?.code) || "upstream_websocket_connect_failed";
       const messageText = error instanceof Error ? error.message : String(error);
-      const failurePayload = this.sendFailure(code, messageText);
+      // A raw error (a failed upstream connect may name a proxy address) stays in the server's
+      // own history; the client gets a fixed text.
+      const failurePayload = this.sendFailure(
+        code,
+        ownText ? messageText : "The upstream WebSocket could not be reached"
+      );
       void this.persistHistory({
         status: Number.isInteger(error?.status) ? error.status : 502,
         success: false,
@@ -955,12 +966,15 @@ export function createResponsesWsProxy({
         });
         return true;
       } catch (error) {
+        console.warn(
+          `[WS] The Responses WebSocket handshake failed (${error?.code || error?.name || "error"})`
+        );
         writeHttpError(
           socket,
           500,
           JSON.stringify({
             error: {
-              message: error instanceof Error ? error.message : String(error),
+              message: "The WebSocket connection could not be set up",
               code: "responses_websocket_proxy_failed",
             },
           })
