@@ -2896,12 +2896,13 @@ async function handleRoundRobinCombo({
             const max = ownCap > 0 ? ownCap : slotsNow(aside.key, concurrency);
             // A used-up account the request skipped: the end of its model lock, or the end stored
             // for the account, when it has one.
+            // A model lock that ends later wins over a short slot pause: right after a usage
+            // limit the account is set aside for its pause, but it is at its limit until the lock.
             let until = aside.until;
-            const conn =
-              until === null && connectionId
-                ? await getCachedProviderConnectionById(connectionId).catch(() => null)
-                : null;
-            if (until === null && connectionId && asideTarget) {
+            const conn = connectionId
+              ? await getCachedProviderConnectionById(connectionId).catch(() => null)
+              : null;
+            if (connectionId && asideTarget) {
               // A custom node keeps the lock under its node id (the account's provider), not
               // under the prefix of the model string.
               const rawModel = parseModel(asideTarget.modelStr).model || asideTarget.modelStr;
@@ -2909,14 +2910,14 @@ async function handleRoundRobinCombo({
                 if (!provider) continue;
                 const lock = getModelLockoutInfo(String(provider), connectionId, rawModel);
                 if (lock && lock.remainingMs > 0) {
-                  until = nowMs + lock.remainingMs;
+                  until = Math.max(until ?? 0, nowMs + lock.remainingMs);
                   break;
                 }
               }
             }
-            if (until === null) {
+            {
               const at = Date.parse(String(conn?.rateLimitedUntil ?? ""));
-              if (Number.isFinite(at) && at > nowMs) until = at;
+              if (Number.isFinite(at) && at > nowMs) until = Math.max(until ?? 0, at);
             }
             if (until !== null) {
               limited += max;
