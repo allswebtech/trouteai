@@ -34,13 +34,17 @@ export const ANTHROPIC_HEADERS = {
 export function parseResetTime(value) {
   if (!value) return null;
 
-  // Duration strings: "1s", "500ms", "1m30s"
-  const durationMatch = value.match(/^(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?$/);
+  // Duration strings: "1s", "500ms", "1m30s", and fractional seconds ("2m59.56s") as
+  // OpenAI-format upstreams send them; without the fraction "2m59.56s" fell through to
+  // parseFloat below and read as 2 seconds.
+  const durationMatch = value.match(
+    /^(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+)ms)?$/
+  );
   if (durationMatch) {
     const [, h, m, s, ms] = durationMatch;
-    return (
-      (parseInt(h || 0) * 3600 + parseInt(m || 0) * 60 + parseInt(s || 0)) * 1000 +
-      parseInt(ms || 0)
+    return Math.round(
+      (parseInt(h || 0) * 3600 + parseInt(m || 0) * 60 + parseFloat(s || 0)) * 1000 +
+        parseInt(ms || 0)
     );
   }
 
