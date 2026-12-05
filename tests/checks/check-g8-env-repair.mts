@@ -32,19 +32,26 @@ process.chdir(work);
 const url = "http://localhost:20340/api/system/env/repair";
 const leaks = (text: string) => text.includes(work) || /EACCES|copyfile|open '/.test(text);
 
-fs.chmodSync(example, 0o000);
-let res = await GET(new Request(url));
-let text = await res.text();
-check("a failed read answers 500", res.status === 500, `status ${res.status}`);
-check("the read failure names no file of this computer", !leaks(text), text.slice(0, 160));
-fs.chmodSync(example, 0o600);
+let res: Response;
+let text: string;
+// A file without permissions is the failure; root reads it anyway, so these cases need a user.
+if (process.getuid?.() === 0) {
+  write("SKIP  the failure cases need a user other than root");
+} else {
+  fs.chmodSync(example, 0o000);
+  res = await GET(new Request(url));
+  text = await res.text();
+  check("a failed read answers 500", res.status === 500, `status ${res.status}`);
+  check("the read failure names no file of this computer", !leaks(text), text.slice(0, 160));
+  fs.chmodSync(example, 0o600);
 
-fs.chmodSync(env, 0o000);
-res = await POST(new Request(url, { method: "POST" }));
-text = await res.text();
-check("a failed backup answers 500", res.status === 500, `status ${res.status}`);
-check("the backup failure names no file of this computer", !leaks(text), text.slice(0, 160));
-fs.chmodSync(env, 0o600);
+  fs.chmodSync(env, 0o000);
+  res = await POST(new Request(url, { method: "POST" }));
+  text = await res.text();
+  check("a failed backup answers 500", res.status === 500, `status ${res.status}`);
+  check("the backup failure names no file of this computer", !leaks(text), text.slice(0, 160));
+  fs.chmodSync(env, 0o600);
+}
 
 res = await POST(new Request(url, { method: "POST" }));
 const body = (await res.json()) as { success?: boolean; backupPath?: string; added?: number };
