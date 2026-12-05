@@ -5,6 +5,7 @@ import { useSearchParams } from "next/navigation";
 import { ConfirmModal, RequestLoggerV2 } from "@/shared/components";
 import { useTranslations } from "next-intl";
 import { PagePrimary } from "@/shared/components/layouts/PageHeadContext";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 const TIME_RANGES = [
   { label: "1h", hours: 1 },
@@ -88,7 +89,10 @@ function LogsPageContent() {
 
       if (!res.ok) {
         throw new Error(
-          data?.error || logsText(t, "cleanHistoryFailed", "Failed to clean log history.")
+          extractApiErrorMessage(
+            data,
+            logsText(t, "cleanHistoryFailed", "Failed to clean log history.")
+          )
         );
       }
 
