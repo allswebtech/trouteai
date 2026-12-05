@@ -127,16 +127,30 @@ function decodeClientFrames(buffer) {
   };
 }
 
+// This answer sets its own framing. A copied "Transfer-Encoding: chunked" next to Content-Length,
+// or a second Content-Type, makes an answer a client's HTTP parser rejects.
+const FRAMING_HEADERS = new Set([
+  "transfer-encoding",
+  "content-length",
+  "content-type",
+  "connection",
+  "keep-alive",
+]);
+
 function writeHttpError(socket, status, body, headers = {}) {
   if (!socket.writable || socket.destroyed) return;
 
   const bodyBuffer = Buffer.from(body || "", "utf8");
   const statusText = STATUS_CODES[status] || "Error";
+  const extraHeaders = {};
+  for (const [name, value] of Object.entries(headers || {})) {
+    if (!FRAMING_HEADERS.has(String(name).toLowerCase())) extraHeaders[name] = value;
+  }
   const responseHeaders = {
     Connection: "close",
     "Content-Length": String(bodyBuffer.length),
     "Content-Type": "application/json; charset=utf-8",
-    ...headers,
+    ...extraHeaders,
   };
 
   const head = [
