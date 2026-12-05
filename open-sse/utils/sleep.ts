@@ -10,11 +10,15 @@
  */
 const MAX_TIMER_MS = 2_147_483_647;
 
+// Comparisons against the constant (an upper-bound check static analysis can see): NaN, 0 and
+// negative values wait 0 ms; above the timer's range, the range's end.
+function timerDelay(ms: number): number {
+  if (!(ms > 0)) return 0;
+  if (ms > MAX_TIMER_MS) return MAX_TIMER_MS;
+  return ms;
+}
+
 export function sleep(ms: number): Promise<void> {
-  const delay = Number.isFinite(ms)
-    ? Math.min(Math.max(ms, 0), MAX_TIMER_MS)
-    : ms > 0
-      ? MAX_TIMER_MS
-      : 0;
+  const delay = timerDelay(ms);
   return new Promise((resolve) => setTimeout(resolve, delay));
 }

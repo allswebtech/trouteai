@@ -8,6 +8,7 @@
  */
 
 import { sanitizeErrorMessage } from "../../utils/error.ts";
+import { boundPollIntervalMs, boundPollTimeoutMs } from "../../utils/pollBounds.ts";
 import {
   buildNovitaPollUrl,
   buildNovitaSubmitBody,
@@ -71,9 +72,13 @@ function resolveNovitaTiming(body: NovitaHandlerArgs["body"]): {
   timeoutMs: number;
   pollIntervalMs: number;
 } {
-  const timeoutMs = Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : DEFAULT_TIMEOUT_MS;
-  const pollIntervalMs =
-    Number(body.poll_interval_ms) > 0 ? Number(body.poll_interval_ms) : DEFAULT_POLL_INTERVAL_MS;
+  // The request names these waits: keep them inside the shared poll bounds (pollBounds.ts).
+  const timeoutMs = boundPollTimeoutMs(
+    Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : DEFAULT_TIMEOUT_MS
+  );
+  const pollIntervalMs = boundPollIntervalMs(
+    Number(body.poll_interval_ms) > 0 ? Number(body.poll_interval_ms) : DEFAULT_POLL_INTERVAL_MS
+  );
   return { timeoutMs, pollIntervalMs };
 }
 

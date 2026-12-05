@@ -21,7 +21,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
       headers: { "content-type": "application/json" },
     });
   if (method === "POST")
-    return json({ output: { task_id: "t1" }, request_id: "r1", data: { task_id: "t1" } });
+    return json({ task_id: "t1", output: { task_id: "t1" }, request_id: "r1", data: { task_id: "t1" } });
   polls++;
   return json({
     output: { task_status: "RUNNING" },
@@ -87,6 +87,22 @@ n = await pollsIn(300, () =>
   } as any)
 );
 check("Freepik: a huge poll_interval_ms sends no burst of polls", n <= 1, `${n} polls in 300 ms`);
+
+const { handleNovitaVideoGeneration } =
+  await import("../../open-sse/handlers/videoGeneration/novitaHandler.ts");
+n = await pollsIn(300, () =>
+  handleNovitaVideoGeneration({
+    model: "kling-v2.1-t2v",
+    provider: "novita",
+    providerConfig: { baseUrl: "http://upstream.invalid/v3/async" },
+    body: { prompt: "p", poll_interval_ms: HUGE, timeout_ms: HUGE },
+    credentials: { apiKey: "fake-key" },
+  } as any)
+);
+check("Novita video: a huge poll_interval_ms sends no burst of polls", n <= 1, `${n} polls in 300 ms`);
+check("a huge interval just over the most is capped", boundPollIntervalMs(POLL_INTERVAL_MS_MAX + 1) === POLL_INTERVAL_MS_MAX);
+check("NaN interval is the least", boundPollIntervalMs(Number.NaN) === 250);
+check("NaN timeout is the most", boundPollTimeoutMs(Number.NaN) === POLL_TIMEOUT_MS_MAX);
 
 write(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);

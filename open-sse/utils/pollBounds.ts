@@ -6,12 +6,17 @@ export const POLL_TIMEOUT_MS_MAX = 30 * 60_000;
 export const POLL_INTERVAL_MS_MIN = 250;
 export const POLL_INTERVAL_MS_MAX = 30_000;
 
+// Written as comparisons against the constants (not Math.min/Math.max), so that the bound is
+// an upper-bound check that static analysis (CodeQL js/resource-exhaustion) recognises.
 export function boundPollTimeoutMs(ms: number): number {
-  return Number.isNaN(ms) ? POLL_TIMEOUT_MS_MAX : Math.min(ms, POLL_TIMEOUT_MS_MAX);
+  if (Number.isNaN(ms)) return POLL_TIMEOUT_MS_MAX;
+  if (ms > POLL_TIMEOUT_MS_MAX) return POLL_TIMEOUT_MS_MAX;
+  return ms;
 }
 
 export function boundPollIntervalMs(ms: number): number {
-  return Number.isFinite(ms)
-    ? Math.min(Math.max(ms, POLL_INTERVAL_MS_MIN), POLL_INTERVAL_MS_MAX)
-    : POLL_INTERVAL_MS_MIN;
+  if (!Number.isFinite(ms)) return POLL_INTERVAL_MS_MIN;
+  if (ms > POLL_INTERVAL_MS_MAX) return POLL_INTERVAL_MS_MAX;
+  if (ms < POLL_INTERVAL_MS_MIN) return POLL_INTERVAL_MS_MIN;
+  return ms;
 }

@@ -22,8 +22,12 @@ const DESIGNER_WEB_POLL_TIMEOUT_MS_MAX = 10 * 60_000;
 const DESIGNER_WEB_POLL_INTERVAL_MS_MIN = 250;
 const DESIGNER_WEB_POLL_INTERVAL_MS_MAX = 30_000;
 
+// Comparisons against the bounds (not Math.min/Math.max): an upper-bound check CodeQL sees.
 function clampMs(value: number, min: number, max: number): number {
-  return Math.min(Math.max(value, min), max);
+  if (!Number.isFinite(value)) return min;
+  if (value > max) return max;
+  if (value < min) return min;
+  return value;
 }
 const DESIGNER_WEB_BATCH_SIZE = "4";
 

@@ -34,6 +34,11 @@ const nan = await within(
   sleep(Number.NaN).then(() => "resolved")
 );
 check("sleep(NaN) resolves", nan === "resolved", String(nan));
+const inf = await within(
+  300,
+  sleep(Number.POSITIVE_INFINITY).then(() => "resolved")
+);
+check("sleep(Infinity) does not resolve at once", inf === "open", String(inf));
 const start = Date.now();
 await sleep(120);
 const waited = Date.now() - start;

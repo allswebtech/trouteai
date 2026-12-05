@@ -40,7 +40,10 @@ const KIE_POLL_INTERVAL_MS_MIN = 250;
 const KIE_POLL_INTERVAL_MS_MAX = 30_000;
 
 function clampMs(value: number, min: number, max: number): number {
-  return Number.isFinite(value) ? Math.min(Math.max(value, min), max) : min;
+  if (!Number.isFinite(value)) return min;
+  if (value > max) return max;
+  if (value < min) return min;
+  return value;
 }
 
 export class KieExecutor extends BaseExecutor {
