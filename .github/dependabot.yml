@@ -1,11 +1,27 @@
-# Keeps the GitHub Actions used by the workflows current. Security fixes for npm packages come
-# as their own pull requests (Dependabot security updates); routine npm version bumps are done
-# by hand, because the runtime dependencies are pinned to the versions the release was built with.
+# Keeps the GitHub Actions used by the workflows current, and groups the npm security fixes.
+# Routine npm version bumps are done by hand, because the runtime dependencies are pinned to the
+# versions the release was built with: `open-pull-requests-limit: 0` turns npm version updates
+# off, while Dependabot security updates (switched on in the repository settings) still come,
+# grouped into one pull request instead of one per package.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]
     commit-message:
       prefix: "CI"
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      npm-security-fixes:
+        applies-to: security-updates
+        patterns: ["*"]
