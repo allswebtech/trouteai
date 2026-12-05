@@ -3538,11 +3538,24 @@ export async function handleChatCore({
     delete translatedBody.stream_options;
   }
 
+  // An account that signs in with an API key alone has no token to refresh: asking anyway waited
+  // through three empty attempts and counted each refused key as a failed refresh of the
+  // provider, which blocks the refresh of its other accounts. An account with an access token of
+  // its own (Copilot makes a new one from it) and GigaChat (its access token is made from the
+  // key) still refresh.
+  const isKeyOnlyAccount =
+    typeof credentials?.apiKey === "string" &&
+    credentials.apiKey.length > 0 &&
+    !credentials?.refreshToken &&
+    (!credentials?.accessToken || credentials.accessToken === credentials.apiKey) &&
+    provider !== "gigachat";
+
   // Handle 401/403 - try token refresh using executor
   if (
     (providerResponse.status === HTTP_STATUS.UNAUTHORIZED ||
       providerResponse.status === HTTP_STATUS.FORBIDDEN) &&
-    !hadStreamOptions // Skip refresh if failure may be from stream_options removal, not auth
+    !hadStreamOptions && // Skip refresh if failure may be from stream_options removal, not auth
+    !isKeyOnlyAccount
   ) {
     // Fix A: wrap refreshCredentials in runWithOnPersist so the persist callback
     // executes INSIDE the per-connection mutex held by getAccessToken. This makes
