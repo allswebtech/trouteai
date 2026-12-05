@@ -71,6 +71,9 @@ export function isPrivateHost(hostname: string) {
 
   if (isIP(normalized) === 6) {
     return (
+      // The unspecified address "::" (any spelling of all zeros) connects to this computer,
+      // the same as 0.0.0.0.
+      /^[0:]+$/.test(normalized) ||
       normalized === "::1" ||
       normalized.startsWith("fc") ||
       normalized.startsWith("fd") ||
