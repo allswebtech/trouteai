@@ -760,9 +760,11 @@ function startMock(port: number): Promise<ChildProcess> {
     let seen = "";
     const fail = (why: string) => {
       child.kill();
-      reject(new Error(`${why}: ${seen.slice(0, 200)}`));
+      reject(new Error(`the fake Kiro (pid ${child.pid}, port ${port}) ${why}: ${seen.slice(0, 200)}`));
     };
-    const timer = setTimeout(() => fail("no start line in 15 s"), 15000);
+    // Its start line or its exit ends the wait; the bound is only for a child that hangs. A fixed
+    // 15 s was too short on a loaded computer (5 Dec 2026: load 40, no start line in 15 s).
+    const timer = setTimeout(() => fail("gave no start line in 120 s"), 120_000);
     child.stdout?.on("data", (b) => {
       seen += String(b);
       if (seen.includes("mock kiro on")) {
@@ -775,7 +777,7 @@ function startMock(port: number): Promise<ChildProcess> {
     });
     child.once("exit", (code) => {
       clearTimeout(timer);
-      reject(new Error(`it exited (${code}): ${seen.slice(0, 200)}`));
+      reject(new Error(`the fake Kiro (pid ${child.pid}, port ${port}) exited (${code}) before its start line: ${seen.slice(0, 200)}`));
     });
   });
 }
