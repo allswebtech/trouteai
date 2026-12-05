@@ -11,10 +11,18 @@ import { isDraining } from "../../lib/gracefulShutdown";
 import { checkBodySize, getBodySizeLimit } from "../../shared/middleware/bodySizeGuard";
 import { generateRequestId } from "../../shared/utils/requestId";
 import { applyCorsHeaders } from "../cors/origins";
-import { shouldUseSecureCookie, validateBrowserMutationOrigin } from "../origin/publicOrigin";
+import {
+  shouldUseSecureCookie,
+  trustsForwardedHeaders,
+  validateBrowserMutationOrigin,
+} from "../origin/publicOrigin";
 import { classifyRoute } from "./classify";
 import { validateDashboardCsrfToken } from "./csrf";
-import { classifyStampedPeerLocality, resolveTrustedClientIp } from "./peerStamp";
+import {
+  classifyStampedPeerLocality,
+  resolveStampedPeer,
+  resolveTrustedClientIp,
+} from "./peerStamp";
 import { checkRequestIP } from "@trouteai/open-sse/services/ipFilter.ts";
 import { clientApiPolicy } from "./policies/clientApi";
 import { managementPolicy } from "./policies/management";
@@ -386,7 +394,18 @@ export async function runAuthzPipeline(
   // themselves out of the dashboard (they can always fix the list from
   // localhost). checkIP is a no-op when the filter is disabled.
   if (peerLocality !== "loopback") {
-    const ipVerdict = checkRequestIP(request, trustedClientIp);
+    // The list decides on the real TCP peer. A forwarding header names the client only when
+    // TROUTEAI_TRUST_PROXY trusts the peer that sent it: any other caller writes these headers
+    // itself, and a forged X-Forwarded-For must neither unblock it nor admit it.
+    const stampedPeer = resolveStampedPeer(
+      request.headers.get(PEER_IP_HEADER),
+      process.env.TROUTEAI_PEER_STAMP_TOKEN
+    );
+    const ipListClientIp =
+      stampedPeer && !trustsForwardedHeaders(request)
+        ? stampedPeer.replace(/^::ffff:/i, "")
+        : trustedClientIp;
+    const ipVerdict = checkRequestIP(request, ipListClientIp);
     if (!ipVerdict.allowed) {
       const blocked = NextResponse.json(
         { error: ipVerdict.reason || "Access denied" },
