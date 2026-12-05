@@ -105,11 +105,11 @@
   "optionalDependencies": {
     "better-sqlite3": "13.0.3",
     "tls-client-node": "0.2.0",
-    "wreq-js": "3.2.0"
+    "wreq-js": "3.3.0"
   },
   "devDependencies": {
-    "@anthropic-ai/sdk": "^1.16.0",
-    "@aws-sdk/client-bedrock-runtime": "^3.1164.0",
+    "@anthropic-ai/sdk": "^1.17.0",
+    "@aws-sdk/client-bedrock-runtime": "^3.1185.0",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
@@ -155,7 +155,7 @@
     "tsx": "^4.23.15",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.74.0",
-    "undici": "^8.12.4",
+    "undici": "^8.14.1",
     "uuid": "^14.0.3",
     "xxhash-wasm": "^1.1.0",
     "yazl": "^3.3.1",
