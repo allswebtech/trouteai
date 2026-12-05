@@ -112,6 +112,13 @@ function toProviderLimitsCacheEntry(
   };
 }
 
+// An answer with a message and no quota numbers is a failed fetch (a 429, a refused token):
+// Kiro sends an empty quota map with it. It must not replace the last numbers.
+function isFailedUsageAnswer(quotas: unknown, message: unknown): boolean {
+  const hasNumbers = isRecord(quotas) && Object.keys(quotas).length > 0;
+  return !hasNumbers && typeof message === "string" && message.length > 0;
+}
+
 function getProviderLimitsPostUsageRefreshDelayMs(): number {
   const raw = Number(process.env.PROVIDER_LIMITS_POST_USAGE_REFRESH_DELAY_MS ?? "");
   return Number.isFinite(raw) && raw >= 0
@@ -738,7 +745,7 @@ async function fetchLiveProviderLimitsWithOptions(
         getUsageForProvider(connection as unknown as JsonRecord, options)
       )) as JsonRecord
     );
-    if (isRecord(usage.quotas)) {
+    if (isRecord(usage.quotas) && !isFailedUsageAnswer(usage.quotas, usage.message)) {
       setQuotaCache(connectionId, connection.provider, usage.quotas, {
         overageAllowed: isClaudeOverageAllowed(connection, usage),
       });
@@ -853,7 +860,10 @@ async function fetchLiveProviderLimitsWithOptions(
     result = await fetchUsageWithContext(null);
   }
 
-  if (isRecord(result.usage.quotas)) {
+  if (
+    isRecord(result.usage.quotas) &&
+    !isFailedUsageAnswer(result.usage.quotas, result.usage.message)
+  ) {
     setQuotaCache(connectionId, connection.provider, result.usage.quotas, {
       overageAllowed: isClaudeOverageAllowed(connection, result.usage),
     });
@@ -887,7 +897,7 @@ export async function fetchAndPersistProviderLimits(
 
   // Don't persist error-only entries (429 etc.) — would wipe prior good cache.
   // Serve the prior entry instead; only successful fetches update the cache.
-  const fetchFailed = !newCache.quotas && newCache.message;
+  const fetchFailed = isFailedUsageAnswer(newCache.quotas, newCache.message);
   if (fetchFailed) {
     const previous = getProviderLimitsCache(connectionId);
     if (previous?.quotas && Object.keys(previous.quotas).length > 0) {
@@ -903,7 +913,7 @@ export async function fetchAndPersistProviderLimits(
       };
       return { connection, usage: staleUsage, cache: previous };
     }
-    return { connection, usage, cache: newCache };
+    if (!newCache.quotas) return { connection, usage, cache: newCache };
   }
 
   setProviderLimitsCache(connectionId, newCache);
@@ -937,14 +947,16 @@ export async function syncAllProviderLimits(
     if (result.status === "fulfilled") {
       const { cache } = result.value;
       // Don't persist error-only entries; show prior cache or pass through.
-      if (!cache.quotas && cache.message) {
+      if (isFailedUsageAnswer(cache.quotas, cache.message)) {
         const previous = getProviderLimitsCache(connectionId);
         if (previous?.quotas && Object.keys(previous.quotas).length > 0) {
           caches[connectionId] = previous;
-        } else {
-          caches[connectionId] = cache;
+          return;
         }
-        return;
+        if (!cache.quotas) {
+          caches[connectionId] = cache;
+          return;
+        }
       }
       cacheEntries.push({ connectionId, entry: cache });
       caches[connectionId] = cache;

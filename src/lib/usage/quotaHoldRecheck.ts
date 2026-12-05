@@ -6,10 +6,7 @@
  */
 import { updateProviderConnection } from "@/lib/db/providers";
 import { fetchAndPersistProviderLimits } from "@/lib/usage/providerLimits";
-import {
-  KNOWN_QUOTA_HOLD,
-  usedUpResetAt,
-} from "@trouteai/open-sse/services/monthlyQuota.ts";
+import { KNOWN_QUOTA_HOLD, usedUpResetAt } from "@trouteai/open-sse/services/monthlyQuota.ts";
 
 const running = new Map<string, Promise<"held" | "released">>();
 
@@ -17,7 +14,10 @@ export async function recheckQuotaHold(connectionId: string): Promise<"held" | "
   let quotas: Record<string, unknown> | null = null;
   try {
     const { usage } = await fetchAndPersistProviderLimits(connectionId, "scheduled");
-    quotas = (usage?.quotas as Record<string, unknown> | undefined) ?? null;
+    // Old numbers shown after a failed fetch (`_stale`) are no answer: the hold ends.
+    quotas = usage?._stale
+      ? null
+      : ((usage?.quotas as Record<string, unknown> | undefined) ?? null);
   } catch {
     // The sync could not answer: the hold ends and one request finds out.
   }
