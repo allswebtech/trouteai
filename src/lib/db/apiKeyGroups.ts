@@ -256,7 +256,8 @@ export interface ModelAccessCheck {
 
 /**
  * Check if an API key has access to a specific model.
- * Deny rules override allow rules. If no rules match, access is allowed by default.
+ * Deny rules override allow rules. Allow rules make an allow list: when the key's groups have any,
+ * a model none of them names is refused. Without allow rules, only the deny rules restrict.
  *
  * `provider` and `resolvedModel` are what the request resolves to ("kr/claude-x" is provider kiro,
  * model claude-x). A rule's pattern is held against the name as sent, the name without its
