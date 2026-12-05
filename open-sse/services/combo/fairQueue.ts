@@ -286,6 +286,10 @@ export function waitingCount(comboName: string): number {
 // Recent average time a request holds a slot, per combo, for the Retry-After estimate.
 const averageHoldMs = new Map<string, number>();
 const DEFAULT_HOLD_MS = 10_000;
+// The longest Retry-After the busy answer names. Claude Code asks again (up to ten times) after
+// a 429 whose Retry-After is 60 s or less, and ends the turn at once above that; a client that
+// comes back early waits in the queue again, which is better than giving up.
+export const MAX_BUSY_RETRY_AFTER_SECONDS = 55;
 
 export function recordSlotHold(comboName: string, heldMs: number): void {
   if (!Number.isFinite(heldMs) || heldMs < 0) return;
@@ -296,7 +300,10 @@ export function recordSlotHold(comboName: string, heldMs: number): void {
   );
 }
 
-/** Whole seconds until this waiter can expect a slot: position x average hold / slots. */
+/**
+ * Whole seconds until this waiter can expect a slot: position x average hold / slots, at most
+ * MAX_BUSY_RETRY_AFTER_SECONDS.
+ */
 export function estimateRetryAfterSeconds(
   comboName: string,
   position: number,
@@ -304,7 +311,7 @@ export function estimateRetryAfterSeconds(
 ): number {
   const hold = averageHoldMs.get(comboName) ?? DEFAULT_HOLD_MS;
   const seconds = (Math.max(1, position) * hold) / Math.max(1, totalSlots) / 1000;
-  return Math.max(1, Math.ceil(seconds));
+  return Math.min(MAX_BUSY_RETRY_AFTER_SECONDS, Math.max(1, Math.ceil(seconds)));
 }
 
 /**

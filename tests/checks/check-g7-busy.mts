@@ -7,6 +7,11 @@
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-g7-busy.mts
 import { handleComboChat } from "../../open-sse/services/combo.ts";
 import * as slots from "../../open-sse/services/combo/adaptiveSlots.ts";
+import {
+  busyResponse,
+  estimateRetryAfterSeconds,
+  recordSlotHold,
+} from "../../open-sse/services/combo/fairQueue.ts";
 import * as semaphore from "../../open-sse/services/rateLimitSemaphore.ts";
 
 let failed = 0;
@@ -281,6 +286,34 @@ async function servedOrder(
     r.order.join(",") ===
       [...Array.from({ length: 30 }, (_, i) => `crowd-${i}`), "single"].join(","),
     r.order.slice(0, 4).join(",")
+  );
+}
+
+// ── 4. The busy answer keeps a coding tool asking again: Claude Code retries a 429 up to ten
+// times when its Retry-After is 60 s or less and ends the turn at once above that (measured
+// with Claude Code 2.1.337). A long queue must not name more; no usage-limit headers.
+{
+  for (let i = 0; i < 20; i++) recordSlotHold("shop-long", 30_000);
+  const longQueue = estimateRetryAfterSeconds("shop-long", 51, 9);
+  const shortQueue = estimateRetryAfterSeconds("shop-long", 1, 9);
+  check(
+    "a long queue (51 waiting, 9 slots, 30 s a request) names a Retry-After of 60 s or less",
+    longQueue >= 1 && longQueue <= 60,
+    `${longQueue} s`
+  );
+  check("a short queue keeps its own estimate", shortQueue === 4, `${shortQueue} s`);
+  const answer = busyResponse("shop-long", 9, 51, longQueue, 45_000);
+  const headerNames = [...answer.headers.keys()];
+  const body = await answer.text();
+  check(
+    "the busy answer is a 429 rate_limit_error with only Retry-After, no usage-limit headers",
+    answer.status === 429 &&
+      Number(answer.headers.get("retry-after")) === longQueue &&
+      !headerNames.some((h) => /ratelimit|should-retry/i.test(h)) &&
+      /"type":"rate_limit_error"/.test(body) &&
+      !/usage limit/i.test(body) &&
+      body.includes(`try again in ${longQueue} seconds`),
+    `${answer.status} ${headerNames.join(",")}`
   );
 }
 
