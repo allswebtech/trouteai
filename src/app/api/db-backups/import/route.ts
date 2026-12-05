@@ -56,6 +56,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
   }
+  let tmpDir: string | null = null;
   let tmpPath: string | null = null;
 
   try {
@@ -114,8 +115,10 @@ export async function POST(request: Request) {
       );
     }
 
-    // Write uploaded file to temp location
-    tmpPath = path.join(os.tmpdir(), `trouteai-import-${Date.now()}.sqlite`);
+    // Write the upload into a private folder of its own (mode 0700): the temp folder is shared,
+    // and a guessable file name there could be a link planted by another user.
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trouteai-import-"));
+    tmpPath = path.join(tmpDir, "import.sqlite");
     fs.writeFileSync(tmpPath, fileBuffer!);
 
     // Validate SQLite integrity.
@@ -212,10 +215,10 @@ export async function POST(request: Request) {
     console.error("[API] Error importing database:", error);
     return NextResponse.json({ error: sanitizeErrorMessage(error) }, { status: 500 });
   } finally {
-    // Cleanup temp file
-    if (tmpPath && fs.existsSync(tmpPath)) {
+    // Remove the folder with the copy and the -wal / -shm files the check read left beside it.
+    if (tmpDir) {
       try {
-        fs.unlinkSync(tmpPath);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
       } catch {
         /* best effort */
       }
