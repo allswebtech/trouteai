@@ -354,14 +354,14 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
     ? preCompressionBody.messages
     : null;
   const preCompressionFirstUser = preCompressionMessages?.find(
-    (m: Record<string, unknown>) => m.role === "user"
+    (m: Record<string, unknown> | null) => m?.role === "user"
   );
   const seedFromPreCompression = preCompressionFirstUser
     ? typeof preCompressionFirstUser.content === "string"
       ? preCompressionFirstUser.content
       : Array.isArray(preCompressionFirstUser.content)
-        ? (preCompressionFirstUser.content as Array<{ type: string; text?: string }>)
-            .filter((b) => b.type === "text")
+        ? (preCompressionFirstUser.content as Array<{ type: string; text?: string } | null>)
+            .filter((b) => b?.type === "text")
             .map((b) => b.text || "")
             .join(" ")
         : ""

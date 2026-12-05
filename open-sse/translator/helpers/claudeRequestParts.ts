@@ -22,8 +22,25 @@ export function stripAnthropicBillingHeader(text: unknown): string {
   return text.replace(/^x-anthropic-billing-header:[^\n]*(?:\r?\n)?/i, "");
 }
 
+/**
+ * The 400 of a request the translator cannot read (a null entry in one of its lists), typed so
+ * the client reads these words instead of a TypeError's.
+ */
+export function invalidRequestError(message: string): Error & {
+  statusCode: number;
+  errorType: string;
+} {
+  const error = new Error(message) as Error & { statusCode: number; errorType: string };
+  error.statusCode = 400;
+  error.errorType = "invalid_request_error";
+  return error;
+}
+
 /** The system prompt as one text: blocks joined by "\n", billing lines and empty blocks out. */
 export function claudeSystemText(system: unknown): string {
+  if (Array.isArray(system) && system.some((s) => s == null)) {
+    throw invalidRequestError("Invalid request: system holds a null entry.");
+  }
   return Array.isArray(system)
     ? system
         .map((s) => stripAnthropicBillingHeader(s.text || ""))
@@ -369,6 +386,9 @@ export function readClaudeContent(
   let reasoningRedacted = "";
 
   for (const block of blocks as JsonRecord[]) {
+    if (block == null) {
+      throw invalidRequestError("Invalid request: a message's content holds a null entry.");
+    }
     switch (block.type) {
       case "text": {
         const textPart: { type: "text"; text: unknown; cache_control?: unknown } = {
@@ -486,6 +506,11 @@ export function readClaudeContent(
           let hasImage = false;
           let hasText = false;
           for (const c of block.content as JsonRecord[]) {
+            if (c == null) {
+              throw invalidRequestError(
+                "Invalid request: the content of a tool_result holds a null entry."
+              );
+            }
             if (c.type === "text") {
               textParts.push(c.text as string);
               hasText = true;
