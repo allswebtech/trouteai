@@ -66,7 +66,14 @@ try {
     !refreshCalls.openai,
     `${refreshCalls.openai || 0} refresh calls`
   );
-  check("1. the answer comes without the refresh waits", a.ms < 900, `${a.ms} ms`);
+  // Timed on a second request: the first one also loads the code and the database. Without the
+  // mend a refused key waits 1 s and 2 s between its refresh attempts.
+  const a2 = await ask("openai", "fake-model-a", { apiKey: key });
+  check(
+    "1. a second refused key answers without the refresh waits",
+    a2.status === 401 && a2.ms < 900 && !refreshCalls.openai,
+    `${a2.status} after ${a2.ms} ms, first request ${a.ms} ms`
+  );
   check(
     "1. no failed refresh is counted against the provider",
     failuresOf("openai") === 0,
