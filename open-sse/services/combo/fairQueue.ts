@@ -379,11 +379,15 @@ export interface BusySlots {
 
 const is = (n: number) => (n === 1 ? "is" : "are");
 
-// "for 40 s more" for a near end, the time of day for a far one.
+// "for 40 s more" for a near end, the time of day for a far one, and the date too when it is
+// not today or tomorrow morning.
 function forHowLong(ms: number | null | undefined): string {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "";
   if (ms <= 120_000) return ` for ${Math.max(1, Math.ceil(ms / 1000))} s more`;
-  return ` until ${new Date(Date.now() + ms).toISOString().slice(11, 16)} UTC`;
+  const at = new Date(Date.now() + ms).toISOString();
+  return ms < 20 * 3_600_000
+    ? ` until ${at.slice(11, 16)} UTC`
+    : ` until ${at.slice(0, 10)} ${at.slice(11, 16)} UTC`;
 }
 
 /**

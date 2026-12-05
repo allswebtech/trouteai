@@ -132,7 +132,10 @@ import {
   resolvePromptCacheAffinityKey,
 } from "./combo/promptCacheAffinity.ts";
 import type { CompressionMode } from "./compression/types.ts";
-import { getCachedProviderConnections } from "../../src/lib/db/readCache";
+import {
+  getCachedProviderConnectionById,
+  getCachedProviderConnections,
+} from "../../src/lib/db/readCache";
 import {
   getRemainingCooldownMs,
   isProviderInCooldown,
@@ -2810,12 +2813,20 @@ async function handleRoundRobinCombo({
           let outAccounts = 0;
           for (const [index, aside] of setAside) {
             if (busyTargets.has(index)) continue;
-            const ownCap = await resolveConnectionCap(filteredTargets[index]?.connectionId ?? null);
+            const connectionId = filteredTargets[index]?.connectionId ?? null;
+            const ownCap = await resolveConnectionCap(connectionId);
             const max = ownCap > 0 ? ownCap : slotsNow(aside.key, concurrency);
-            if (aside.until !== null) {
+            // A used-up account the request skipped: its own stored end, when it has one.
+            let until = aside.until;
+            if (until === null && connectionId) {
+              const conn = await getCachedProviderConnectionById(connectionId).catch(() => null);
+              const at = Date.parse(String(conn?.rateLimitedUntil ?? ""));
+              if (Number.isFinite(at) && at > nowMs) until = at;
+            }
+            if (until !== null) {
               limited += max;
               limitedAccounts++;
-              limitedUntil = Math.min(limitedUntil ?? Infinity, aside.until);
+              limitedUntil = Math.min(limitedUntil ?? Infinity, until);
             } else {
               out += max;
               outAccounts++;
@@ -3700,7 +3711,11 @@ async function handleRoundRobinCombo({
           } else {
             roundEndedOtherwise = true;
           }
-          setAside.set(modelIndex, { key: semaphoreKey, until: refusal ? refusal.resetAt : null });
+          // A refusal for a rate ends at its reset; a used-up quota at the answer's Retry-After.
+          setAside.set(modelIndex, {
+            key: semaphoreKey,
+            until: refusal ? refusal.resetAt : retryAtFromAnswer(result),
+          });
           if (offset > 0) fallbackCount++;
           // A pinned turn never leaves its account for "high load": it had its retry there.
           if (highLoad) {

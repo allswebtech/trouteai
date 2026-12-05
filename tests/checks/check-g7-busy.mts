@@ -470,4 +470,34 @@ const late429 = (seconds: number) => () =>
   );
 }
 
+{
+  // C is of another provider and its quota is used up: a usage-limit 429 with a reset three
+  // weeks away. The text names the day it comes back, not "cannot take this request now".
+  const D = "anthropic/fake-model-d";
+  const usedUp = async (body: Record<string, unknown>, modelStr: string) => {
+    if (modelStr === D) {
+      return new Response(
+        JSON.stringify({ error: { message: "usage limit reached", type: "rate_limit_error" } }),
+        {
+          status: 429,
+          headers: {
+            "content-type": "application/json",
+            "retry-after": String(21 * 24 * 3600),
+            "anthropic-ratelimit-unified-status": "rejected",
+          },
+        }
+      );
+    }
+    return limitedUpstream(late429(30))(body, modelStr);
+  };
+  const text = await busyText("shop-used-up", [A, B, D], usedUp as never, ["hold-1", "hold-2"]);
+  check(
+    "an account with its quota used up: at its own limit until the day and time of its reset",
+    /^429 The gateway is busy: 2 of the 3 slots of combo 'shop-used-up' are in use, 1 is on an account at its own limit until \d{4}-\d\d-\d\d \d\d:\d\d UTC and /.test(
+      text
+    ),
+    text
+  );
+}
+
 if (failed > 0) process.exitCode = 1;
