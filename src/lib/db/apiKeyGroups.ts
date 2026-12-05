@@ -9,6 +9,7 @@
 
 import { getDbInstance } from "@/lib/db/core";
 import { randomUUID } from "crypto";
+import { resolveProviderId } from "@/shared/constants/providers";
 import { segmentMatchesWildcard } from "./apiKeys/modelPermissions";
 
 // ── Types ────────────────────────────────────────────────────────────────
@@ -221,11 +222,17 @@ export interface ModelAccessCheck {
 /**
  * Check if an API key has access to a specific model.
  * Deny rules override allow rules. If no rules match, access is allowed by default.
+ *
+ * `provider` and `resolvedModel` are what the request resolves to ("kr/claude-x" is provider kiro,
+ * model claude-x). A rule's pattern is held against the name as sent, the name without its
+ * provider prefix and the resolved model; a rule that names a provider matches only that
+ * provider, written as its id or its short prefix.
  */
 export function checkKeyModelAccess(
   keyId: string,
   model: string,
-  provider?: string
+  provider?: string,
+  resolvedModel?: string
 ): ModelAccessCheck {
   const groups = getKeyGroupsForApiKey(keyId);
   if (groups.length === 0) {
@@ -249,25 +256,25 @@ export function checkKeyModelAccess(
 
   const permissions = rules.map(rowToPermission);
 
+  const candidates = new Set([model]);
+  const slash = model.indexOf("/");
+  if (slash > 0 && slash < model.length - 1) candidates.add(model.slice(slash + 1));
+  if (resolvedModel) candidates.add(resolvedModel);
+  const requestProvider = provider ? resolveProviderId(provider) : null;
+  const ruleMatches = (p: GroupModelPermission) =>
+    [...candidates].some((candidate) => matchesModelPattern(p.modelPattern, candidate)) &&
+    (!p.provider ||
+      (requestProvider !== null && resolveProviderId(p.provider) === requestProvider));
+
   // Check deny rules first (they take precedence)
-  const denyRules = permissions.filter(
-    (p) =>
-      p.accessType === "deny" &&
-      matchesModelPattern(p.modelPattern, model) &&
-      (!p.provider || p.provider === provider)
-  );
+  const denyRules = permissions.filter((p) => p.accessType === "deny" && ruleMatches(p));
 
   if (denyRules.length > 0) {
     return { allowed: false, matchedRules: permissions, deniedBy: denyRules[0] };
   }
 
   // Check allow rules
-  const allowRules = permissions.filter(
-    (p) =>
-      p.accessType === "allow" &&
-      matchesModelPattern(p.modelPattern, model) &&
-      (!p.provider || p.provider === provider)
-  );
+  const allowRules = permissions.filter((p) => p.accessType === "allow" && ruleMatches(p));
 
   if (allowRules.length > 0) {
     return { allowed: true, matchedRules: permissions, deniedBy: null };

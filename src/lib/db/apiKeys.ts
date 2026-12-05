@@ -1433,6 +1433,28 @@ export async function getApiKeyMetadata(
   return metadata;
 }
 
+// The provider and model a request resolves to, read as the request path reads them
+// (resolveModelOrError), so a group rule that names a provider is held against the provider that
+// serves the request, also for a bare model name.
+async function resolveRequestModelTarget(
+  modelId: string
+): Promise<{ provider?: string; model?: string }> {
+  try {
+    const { getModelInfo } = await import("@/sse/services/model");
+    const info = (await getModelInfo(modelId)) as { provider?: unknown; model?: unknown } | null;
+    if (typeof info?.provider === "string" && info.provider) {
+      return {
+        provider: info.provider,
+        model: typeof info.model === "string" && info.model ? info.model : undefined,
+      };
+    }
+  } catch {
+    // Fall back to the prefix the client wrote.
+  }
+  const slash = modelId.indexOf("/");
+  return slash > 0 ? { provider: modelId.slice(0, slash) } : {};
+}
+
 /**
  * Check if a model is allowed for a given API key
  * @param {string} key - The API key
@@ -1515,8 +1537,9 @@ export async function isModelAllowedForKey(
   }
 
   // If key belongs to groups, also check group-level permissions
-  if (metadata.id) {
-    const groupAccess = checkKeyModelAccess(metadata.id, modelId || "");
+  if (metadata.id && getKeyGroupsForApiKey(metadata.id).length > 0) {
+    const target = await resolveRequestModelTarget(modelId);
+    const groupAccess = checkKeyModelAccess(metadata.id, modelId, target.provider, target.model);
     if (!groupAccess.allowed) {
       allowed = false;
     }
