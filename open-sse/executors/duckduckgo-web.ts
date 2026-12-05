@@ -817,11 +817,16 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
   ): Promise<Response> {
     if (!response.ok) {
       const body = await response.text();
+      // DuckDuckGo's own wait goes on with the refusal, so the core waits as long as it asked.
+      const retryAfter = response.headers.get("Retry-After");
       return new Response(
         JSON.stringify({ error: { message: normalizeDuckDuckGoError(response.status, body) } }),
         {
           status: response.status,
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(retryAfter ? { "Retry-After": retryAfter } : {}),
+          },
         }
       );
     }
