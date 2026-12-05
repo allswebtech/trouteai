@@ -33,6 +33,9 @@ const WS_QUERY_TOKEN_KEYS = ["api_key", "token", "access_token"];
 const textDecoder = new TextDecoder();
 const DEFAULT_MAX_WS_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
+// How long a closed session still reads before the socket is destroyed (RFC 6455 7.1.1: the
+// server waits for the client to close the connection after the close frame).
+const CLOSE_GRACE_MS = 5000;
 // Sentinel turn key for session-ending terminal events that don't carry
 // a `response.id` (prepare failure, upstream error/close, connect failure).
 const SESSION_TERMINAL_TURN_KEY = "__session_terminal__";
@@ -824,11 +827,14 @@ class ResponsesWsSession {
       this.socket.write(encodeWsFrame(0x8, payload));
     }
     this.socket.end();
+    // Keep reading (input after the close is dropped) until the client closes its side: a socket
+    // destroyed while the client still writes answers with a reset, and the reset discards the
+    // close frame the client has not read yet, so it would see 1006 instead of this code.
     setTimeout(() => {
       if (!this.socket.destroyed) {
         this.socket.destroy();
       }
-    }, 50).unref?.();
+    }, CLOSE_GRACE_MS).unref?.();
   }
 
   dispose() {

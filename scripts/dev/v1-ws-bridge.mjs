@@ -25,6 +25,9 @@ const textDecoder = new TextDecoder();
 // coding turn with images stays under. A larger message would be refused there anyway; here it
 // is refused before it is buffered (a frame header may claim up to 2^63 bytes).
 export const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
+// How long a closed session still reads before the socket is destroyed (RFC 6455 7.1.1: the
+// server waits for the client to close the connection after the close frame).
+const CLOSE_GRACE_MS = 5000;
 
 /** A client error that ends the session with this WebSocket close code (RFC 6455 7.4.1). */
 class WsCloseError extends Error {
@@ -607,11 +610,14 @@ class WebSocketSession {
       this.socket.write(encodeWsFrame(0x8, payload));
     }
     this.socket.end();
+    // Keep reading (input after the close is dropped) until the client closes its side: a socket
+    // destroyed while the client still writes answers with a reset, and the reset discards the
+    // close frame the client has not read yet, so it would see 1006 instead of this code.
     setTimeout(() => {
       if (!this.socket.destroyed) {
         this.socket.destroy();
       }
-    }, 50).unref?.();
+    }, CLOSE_GRACE_MS).unref?.();
   }
 
   dispose() {
