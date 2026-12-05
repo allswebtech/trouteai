@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { STATUS_CODES } from "node:http";
 
+import { bridgePeerHeaders } from "./ws-peer-forward.mjs";
+
 const _wreqRequire = createRequire(import.meta.url);
 
 let _websocketFn = null;
@@ -31,6 +33,9 @@ const WS_QUERY_TOKEN_KEYS = ["api_key", "token", "access_token"];
 const textDecoder = new TextDecoder();
 const DEFAULT_MAX_WS_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
+// How long a closed session still reads before the socket is destroyed (RFC 6455 7.1.1: the
+// server waits for the client to close the connection after the close frame).
+const CLOSE_GRACE_MS = 5000;
 // Sentinel turn key for session-ending terminal events that don't carry
 // a `response.id` (prepare failure, upstream error/close, connect failure).
 const SESSION_TERMINAL_TURN_KEY = "__session_terminal__";
@@ -314,9 +319,6 @@ function getAuthHeaders(requestUrl, requestHeaders) {
 
   if (isText(requestHeaders.cookie)) headers.cookie = requestHeaders.cookie;
   if (isText(requestHeaders.origin)) headers.origin = requestHeaders.origin;
-  if (isText(requestHeaders["x-forwarded-for"])) {
-    headers["x-forwarded-for"] = requestHeaders["x-forwarded-for"];
-  }
   return headers;
 }
 
@@ -362,10 +364,13 @@ function withPreparedResponseCreate(message, preparedBody) {
   return next;
 }
 
-async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload) {
+// peerHeaders: the upgrade's real peer (ws-peer-forward.mjs), so the IP list judges the client,
+// not this loopback hop.
+async function callInternal(fetchImpl, baseUrl, bridgeSecret, action, payload, peerHeaders = {}) {
   const response = await fetchImpl(new URL(INTERNAL_ROUTE, baseUrl), {
     method: "POST",
     headers: {
+      ...peerHeaders,
       "content-type": "application/json",
       "x-trouteai-ws-bridge-secret": bridgeSecret,
     },
@@ -453,9 +458,10 @@ class ResponsesWsSession {
         if (this.closed) return;
         const isTooLarge =
           error instanceof WebSocketInputTooLargeError || error?.closeCode === 1009;
+        // Only fixed texts reach the client, never a raw error message.
         this.sendFailure(
           isTooLarge ? "message_too_large" : "frame_decode_failed",
-          error instanceof Error ? error.message : String(error)
+          isTooLarge ? "WebSocket message too large" : "WebSocket frame could not be read"
         );
         this.close(
           isTooLarge ? 1009 : 1011,
@@ -595,7 +601,8 @@ class ResponsesWsSession {
         headers: getAuthHeaders(this.requestUrl, this.requestHeaders),
         message,
         response: responseBody,
-      }
+      },
+      bridgePeerHeaders(this.requestHeaders)
     );
 
     if (!prepared.ok) {
@@ -608,6 +615,8 @@ class ResponsesWsSession {
       const error = new Error(message2);
       error.code = code;
       error.status = prepared.status;
+      // The app's own answer (already a client text), shown to the client as it is.
+      error.clientText = true;
       throw error;
     }
 
@@ -637,7 +646,9 @@ class ResponsesWsSession {
     this.upstreamReady = (async () => {
       const responseBody = getResponseCreatePayload(firstMessage);
       if (responseBody === null) {
-        throw new Error("First Responses WebSocket message must be response.create");
+        const error = new Error("First Responses WebSocket message must be response.create");
+        error.clientText = true;
+        throw error;
       }
       this.firstResponseBody ||= responseBody;
       this.currentRequestBody = responseBody;
@@ -668,8 +679,12 @@ class ResponsesWsSession {
       };
       upstream.onerror = (event) => {
         if (this.closed) return;
+        // The raw message (it may name a proxy address) stays in the server's own history.
         const errorMessage = event.message || "Codex upstream WebSocket error";
-        const failurePayload = this.sendFailure("upstream_websocket_error", errorMessage);
+        const failurePayload = this.sendFailure(
+          "upstream_websocket_error",
+          "The upstream WebSocket reported an error"
+        );
         void this.persistHistory({
           status: 502,
           success: false,
@@ -729,9 +744,15 @@ class ResponsesWsSession {
       }
       this.upstream.send(jsonStringifySafe(message));
     } catch (error) {
-      const code = error?.code || "upstream_websocket_connect_failed";
+      const ownText = error?.clientText === true;
+      const code = (ownText && error?.code) || "upstream_websocket_connect_failed";
       const messageText = error instanceof Error ? error.message : String(error);
-      const failurePayload = this.sendFailure(code, messageText);
+      // A raw error (a failed upstream connect may name a proxy address) stays in the server's
+      // own history; the client gets a fixed text.
+      const failurePayload = this.sendFailure(
+        code,
+        ownText ? messageText : "The upstream WebSocket could not be reached"
+      );
       void this.persistHistory({
         status: Number.isInteger(error?.status) ? error.status : 502,
         success: false,
@@ -810,11 +831,14 @@ class ResponsesWsSession {
       this.socket.write(encodeWsFrame(0x8, payload));
     }
     this.socket.end();
+    // Keep reading (input after the close is dropped) until the client closes its side: a socket
+    // destroyed while the client still writes answers with a reset, and the reset discards the
+    // close frame the client has not read yet, so it would see 1006 instead of this code.
     setTimeout(() => {
       if (!this.socket.destroyed) {
         this.socket.destroy();
       }
-    }, 50).unref?.();
+    }, CLOSE_GRACE_MS).unref?.();
   }
 
   dispose() {
@@ -887,10 +911,17 @@ export function createResponsesWsProxy({
       }
 
       try {
-        const auth = await callInternal(fetchImpl, baseUrl, bridgeSecret, "authenticate", {
-          requestUrl: req.url || pathname,
-          headers: getAuthHeaders(req.url || pathname, req.headers),
-        });
+        const auth = await callInternal(
+          fetchImpl,
+          baseUrl,
+          bridgeSecret,
+          "authenticate",
+          {
+            requestUrl: req.url || pathname,
+            headers: getAuthHeaders(req.url || pathname, req.headers),
+          },
+          bridgePeerHeaders(req.headers)
+        );
         if (!auth.ok) {
           // Do NOT forward the internal fetch's response headers onto the raw
           // upgrade socket — they carry chunked transfer-encoding + Next security
@@ -945,12 +976,15 @@ export function createResponsesWsProxy({
         });
         return true;
       } catch (error) {
+        console.warn(
+          `[WS] The Responses WebSocket handshake failed (${error?.code || error?.name || "error"})`
+        );
         writeHttpError(
           socket,
           500,
           JSON.stringify({
             error: {
-              message: error instanceof Error ? error.message : String(error),
+              message: "The WebSocket connection could not be set up",
               code: "responses_websocket_proxy_failed",
             },
           })

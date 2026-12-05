@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { STATUS_CODES } from "node:http";
 
+import { bridgePeerHeaders } from "./ws-peer-forward.mjs";
+
 export const WS_PUBLIC_PATHS = new Set(["/v1/ws", "/api/v1/ws"]);
 export const WS_ALLOWED_ENDPOINTS = new Set([
   "/v1/chat/completions",
@@ -18,6 +20,23 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const WS_QUERY_TOKEN_KEYS = ["api_key", "token", "access_token"];
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+// The largest frame and the largest reassembled message a client may send: 64 MB, the HTTP body
+// limit of the same /v1 endpoints (MAX_BODY_BYTES_LLM_API in bodySizeGuard.ts), which a long
+// coding turn with images stays under. A larger message would be refused there anyway; here it
+// is refused before it is buffered (a frame header may claim up to 2^63 bytes).
+export const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
+// How long a closed session still reads before the socket is destroyed (RFC 6455 7.1.1: the
+// server waits for the client to close the connection after the close frame).
+const CLOSE_GRACE_MS = 5000;
+
+/** A client error that ends the session with this WebSocket close code (RFC 6455 7.4.1). */
+class WsCloseError extends Error {
+  constructor(closeCode, reason, message) {
+    super(message);
+    this.closeCode = closeCode;
+    this.reason = reason;
+  }
+}
 
 function isText(value) {
   return typeof value === "string" && value.length > 0;
@@ -71,7 +90,7 @@ function decodeClientFrames(buffer) {
     let headerLength = 2;
 
     if (!masked) {
-      throw new Error("Client WebSocket frames must be masked");
+      throw new WsCloseError(1002, "frame_not_masked", "Client WebSocket frames must be masked");
     }
 
     if (payloadLength === 126) {
@@ -81,11 +100,15 @@ function decodeClientFrames(buffer) {
     } else if (payloadLength === 127) {
       if (buffer.length - offset < 10) break;
       const bigLength = buffer.readBigUInt64BE(offset + 2);
-      if (bigLength > BigInt(Number.MAX_SAFE_INTEGER)) {
-        throw new Error("WebSocket payload too large");
+      if (bigLength > BigInt(MAX_WS_MESSAGE_BYTES)) {
+        throw new WsCloseError(1009, "message_too_large", "WebSocket message too large");
       }
       payloadLength = Number(bigLength);
       headerLength = 10;
+    }
+
+    if (payloadLength > MAX_WS_MESSAGE_BYTES) {
+      throw new WsCloseError(1009, "message_too_large", "WebSocket message too large");
     }
 
     const totalLength = headerLength + 4 + payloadLength;
@@ -107,16 +130,30 @@ function decodeClientFrames(buffer) {
   };
 }
 
+// This answer sets its own framing. A copied "Transfer-Encoding: chunked" next to Content-Length,
+// or a second Content-Type, makes an answer a client's HTTP parser rejects.
+const FRAMING_HEADERS = new Set([
+  "transfer-encoding",
+  "content-length",
+  "content-type",
+  "connection",
+  "keep-alive",
+]);
+
 function writeHttpError(socket, status, body, headers = {}) {
   if (!socket.writable || socket.destroyed) return;
 
   const bodyBuffer = Buffer.from(body || "", "utf8");
   const statusText = STATUS_CODES[status] || "Error";
+  const extraHeaders = {};
+  for (const [name, value] of Object.entries(headers || {})) {
+    if (!FRAMING_HEADERS.has(String(name).toLowerCase())) extraHeaders[name] = value;
+  }
   const responseHeaders = {
     Connection: "close",
     "Content-Length": String(bodyBuffer.length),
     "Content-Type": "application/json; charset=utf-8",
-    ...headers,
+    ...extraHeaders,
   };
 
   const head = [
@@ -185,6 +222,8 @@ function getForwardHeaders(requestUrl, requestHeaders) {
     headers.origin = origin;
   }
 
+  // Each request of the session is judged by the upgrade's real peer too.
+  Object.assign(headers, bridgePeerHeaders(requestHeaders));
   return headers;
 }
 
@@ -203,7 +242,8 @@ async function performHandshake(fetchImpl, baseUrl, requestUrl, requestHeaders) 
       authorization: requestHeaders.authorization || "",
       cookie: requestHeaders.cookie || "",
       origin: requestHeaders.origin || "",
-      "x-forwarded-for": requestHeaders["x-forwarded-for"] || "",
+      // The upgrade's real peer decides the IP list, not this loopback hop (ws-peer-forward.mjs).
+      ...bridgePeerHeaders(requestHeaders),
     },
   });
 
@@ -238,6 +278,7 @@ class WebSocketSession {
     this.buffer = Buffer.alloc(0);
     this.fragmentOpcode = null;
     this.fragmentParts = [];
+    this.fragmentBytes = 0;
     this.activeRequests = new Map();
     this.lastSeenAt = Date.now();
 
@@ -254,10 +295,15 @@ class WebSocketSession {
     this.socket.setNoDelay(true);
     this.socket.on("data", (chunk) => {
       this.onData(chunk).catch((error) => {
-        this.sendProtocolError(
-          "frame_decode_failed",
-          error instanceof Error ? error.message : String(error)
-        );
+        if (this.closed) return;
+        // Only fixed texts reach the client, never a raw error message.
+        if (error instanceof WsCloseError) {
+          this.sendProtocolError(error.reason, error.message);
+          this.close(error.closeCode, error.reason);
+          return;
+        }
+        this.sendProtocolError("frame_decode_failed", "WebSocket frame could not be read");
+        this.close(1011, "frame_decode_failed");
       });
     });
     this.socket.on("close", () => this.dispose());
@@ -284,12 +330,14 @@ class WebSocketSession {
   }
 
   async onData(chunk) {
+    if (this.closed) return;
     this.lastSeenAt = Date.now();
     this.buffer = Buffer.concat([this.buffer, chunk]);
     const parsed = decodeClientFrames(this.buffer);
     this.buffer = parsed.remaining;
 
     for (const frame of parsed.frames) {
+      if (this.closed) return;
       await this.handleFrame(frame);
     }
   }
@@ -301,12 +349,17 @@ class WebSocketSession {
           this.sendProtocolError("unexpected_continuation", "Unexpected continuation frame");
           return;
         }
+        this.fragmentBytes += frame.payload.length;
+        if (this.fragmentBytes > MAX_WS_MESSAGE_BYTES) {
+          throw new WsCloseError(1009, "message_too_large", "WebSocket message too large");
+        }
         this.fragmentParts.push(frame.payload);
         if (frame.fin) {
           const payload = Buffer.concat(this.fragmentParts);
           const opcode = this.fragmentOpcode;
           this.fragmentOpcode = null;
           this.fragmentParts = [];
+          this.fragmentBytes = 0;
           await this.handleDataFrame(opcode, payload);
         }
         return;
@@ -315,6 +368,7 @@ class WebSocketSession {
         if (!frame.fin) {
           this.fragmentOpcode = frame.opcode;
           this.fragmentParts = [frame.payload];
+          this.fragmentBytes = frame.payload.length;
           return;
         }
         await this.handleDataFrame(frame.opcode, frame.payload);
@@ -431,11 +485,16 @@ class WebSocketSession {
     const abortController = new AbortController();
     this.activeRequests.set(requestId, { abortController });
     this.executeRequest(requestId, endpoint, requestPayload, abortController).catch((error) => {
+      const cancelled = abortController.signal.aborted;
+      if (!cancelled) {
+        console.warn(`[WS] A /v1/ws request failed (${error?.code || error?.name || "error"})`);
+      }
+      // A fixed text: the raw error may name internal addresses (AGENTS.md security rules).
       this.sendJson({
-        type: abortController.signal.aborted ? "response.cancelled" : "response.error",
+        type: cancelled ? "response.cancelled" : "response.error",
         id: requestId,
-        code: abortController.signal.aborted ? "client_cancelled" : "request_failed",
-        message: error instanceof Error ? error.message : String(error),
+        code: cancelled ? "client_cancelled" : "request_failed",
+        message: cancelled ? "The request was cancelled" : "The request could not be completed",
       });
       this.activeRequests.delete(requestId);
     });
@@ -538,18 +597,27 @@ class WebSocketSession {
       active.abortController.abort();
     }
     this.activeRequests.clear();
+    this.buffer = Buffer.alloc(0);
+    this.fragmentParts = [];
+    this.fragmentBytes = 0;
 
     const reasonBuffer = Buffer.from(reason, "utf8");
     const payload = Buffer.allocUnsafe(2 + reasonBuffer.length);
     payload.writeUInt16BE(code, 0);
     reasonBuffer.copy(payload, 2);
-    this.sendFrame(0x8, payload);
+    // Written directly: sendFrame() sends nothing once the session is marked closed (above).
+    if (!this.socket.destroyed && this.socket.writable) {
+      this.socket.write(encodeWsFrame(0x8, payload));
+    }
     this.socket.end();
+    // Keep reading (input after the close is dropped) until the client closes its side: a socket
+    // destroyed while the client still writes answers with a reset, and the reset discards the
+    // close frame the client has not read yet, so it would see 1006 instead of this code.
     setTimeout(() => {
       if (!this.socket.destroyed) {
         this.socket.destroy();
       }
-    }, 50).unref?.();
+    }, CLOSE_GRACE_MS).unref?.();
   }
 
   dispose() {
@@ -654,12 +722,13 @@ export function createTrouteaiWsBridge({
         });
         return true;
       } catch (error) {
+        console.warn(`[WS] The /v1/ws handshake failed (${error?.code || error?.name || "error"})`);
         writeHttpError(
           socket,
           500,
           JSON.stringify({
             error: {
-              message: error instanceof Error ? error.message : String(error),
+              message: "The WebSocket connection could not be set up",
               code: "websocket_bridge_failed",
             },
           })

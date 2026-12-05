@@ -16,6 +16,7 @@ import { resolveRuntimePorts, withRuntimePortEnv } from "../build/runtime-env.mj
 import { createTrouteaiWsBridge } from "./v1-ws-bridge.mjs";
 import { createResponsesWsProxy } from "./responses-ws-proxy.mjs";
 import { ensurePeerStampToken, stampPeerIp } from "./peer-stamp.mjs";
+import { stampPeerIpKeepingBridgeStamp } from "./ws-peer-forward.mjs";
 import methodGuard from "./http-method-guard.cjs";
 import headResponseGuard from "./head-response-guard.cjs";
 import { ensureNativeSqlite } from "./ensure-native-sqlite.mjs";
@@ -145,6 +146,11 @@ ensurePeerStampToken();
 if (!useTurbopack) {
   delete process.env.TURBOPACK;
 }
+// Without an httpServer, Next attaches its own "upgrade" listener to the server of the first
+// request it handles, and that listener ends the socket of every upgrade on an app route
+// (/v1/ws, /v1/responses) while the bridges below are still answering it. So Next gets a server
+// that never listens, and onUpgrade hands the other upgrades to that same handler of Next.
+const nextUpgradeSink = http.createServer();
 function createNextApp() {
   return next({
     dev,
@@ -153,6 +159,7 @@ function createNextApp() {
     port: dashboardPort,
     turbopack: useTurbopack,
     webpack: !useTurbopack,
+    httpServer: nextUpgradeSink,
   });
 }
 
@@ -193,7 +200,12 @@ async function start() {
   await prepareWithHeal();
 
   const requestHandler = nextApp.getRequestHandler();
-  const upgradeHandler = nextApp.getUpgradeHandler();
+  // The handler Next's own listener runs: dev hot reload, and it ends an upgrade on a page path.
+  // getUpgradeHandler() is only the page server's, which does nothing outside dev.
+  const upgradeHandler =
+    typeof nextApp.upgradeHandler === "function"
+      ? nextApp.upgradeHandler
+      : nextApp.getUpgradeHandler();
   const responsesWsProxy = createResponsesWsProxy({
     baseUrl: `http://127.0.0.1:${dashboardPort}`,
     bridgeSecret: process.env.TROUTEAI_WS_BRIDGE_SECRET,
@@ -234,8 +246,9 @@ async function start() {
     req.url = stripApiTrailingSlash(req.url, basePath);
     addEventStreamProxyHeaders(res);
     // Stamp the real TCP peer IP before Next sees the request, so the authz
-    // middleware can decide LOCAL_ONLY locality without trusting the Host header.
-    stampPeerIp(req);
+    // middleware can decide LOCAL_ONLY locality without trusting the Host header. A WebSocket
+    // bridge's loopback call keeps the stamp of the upgrade it serves (ws-peer-forward.mjs).
+    stampPeerIpKeepingBridgeStamp(req);
     shutdownState.activeRequests++;
     const isHealthProbe = isHealthProbePath((req.url || "/").split("?")[0]);
     if (!isHealthProbe) {
@@ -281,6 +294,8 @@ async function start() {
       activityState.inFlight--;
       activityState.lastRequestAt = Date.now();
     });
+    // The bridges pass this stamp on, so the upgrade's real TCP peer decides the IP list.
+    stampPeerIp(req);
     try {
       const pathname = (req.url || "/").split("?")[0];
       if (pathname === liveWsPath && typeof globalThis.__trouteaiLiveWsUpgrade === "function") {
