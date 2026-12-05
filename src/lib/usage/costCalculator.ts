@@ -111,6 +111,20 @@ export function getCodexFastCostMultiplier(
   return 1;
 }
 
+/** Providers whose usage reports reasoning tokens beside the output tokens, not inside them. */
+const REASONING_BESIDE_OUTPUT = new Set(["xai", "gemini", "gemini-cli", "vertex", "antigravity"]);
+
+/**
+ * Whether the output tokens of a provider's usage already hold its reasoning tokens (the OpenAI
+ * format: completion_tokens_details.reasoning_tokens is a part of completion_tokens). Without a
+ * provider the old sum is kept.
+ */
+function reasoningCountedInOutput(provider: string | null | undefined): boolean {
+  const key = normalizeServiceTier(provider);
+  if (!key) return false;
+  return !REASONING_BESIDE_OUTPUT.has(key);
+}
+
 /**
  * Calculate cost for a usage entry.
  *
@@ -158,9 +172,14 @@ export function computeCostFromPricing(
   if (cachedTokens > 0) cost += cachedTokens * (cachedPrice / 1_000_000);
 
   const outputTokens = tokens.output ?? tokens.completion_tokens ?? tokens.output_tokens ?? 0;
-  cost += outputTokens * (outputPrice / 1_000_000);
-
   const reasoningTokens = tokens.reasoning ?? tokens.reasoning_tokens ?? 0;
+  // OpenAI-format usage counts reasoning inside the output tokens: only the rest is priced as
+  // output. xAI and native Gemini report reasoning beside the output, so both are added.
+  const reasoningInsideOutput = reasoningCountedInOutput(options.provider);
+  const plainOutput = reasoningInsideOutput
+    ? Math.max(0, outputTokens - reasoningTokens)
+    : outputTokens;
+  cost += plainOutput * (outputPrice / 1_000_000);
   if (reasoningTokens > 0) cost += reasoningTokens * (reasoningPrice / 1_000_000);
 
   if (cacheCreationTokens > 0) cost += cacheCreationTokens * (cacheCreationPrice / 1_000_000);
