@@ -112,6 +112,27 @@ type SpawnQoderCliOptions = {
 };
 
 /**
+ * The argument list as it is handed to spawn. With the Windows shell (a .cmd wrapper or a bare
+ * command name), Node joins the arguments into one cmd.exe line without quoting them: the empty
+ * value of `--tools` disappears and a path with a space splits in two. Each argument is then
+ * quoted for the C runtime of the child (quotes and the backslashes before them escaped), and
+ * a quoted argument is also safe from cmd.exe's own characters such as & and |.
+ */
+export function buildQoderSpawnArgs(
+  args: string[],
+  useShell: boolean,
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  if (!useShell || platform !== "win32") return args;
+  return args.map((arg) => {
+    const escaped = String(arg)
+      .replace(/(\\*)"/g, '$1$1\\"')
+      .replace(/(\\+)$/, "$1$1");
+    return `"${escaped}"`;
+  });
+}
+
+/**
  * Low-level qodercli spawn. The PAT (if any) is passed via the
  * `QODER_PERSONAL_ACCESS_TOKEN` env var — the only env var the official CLI
  * honors for headless PAT auth — and the prompt is piped through stdin so no
@@ -135,7 +156,7 @@ async function spawnQoderCli(options: SpawnQoderCliOptions): Promise<QoderCliRun
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(command, options.args, {
+      child = spawn(command, buildQoderSpawnArgs(options.args, useShell), {
         env,
         cwd: options.cwd || undefined,
         stdio: ["pipe", "pipe", "pipe"],

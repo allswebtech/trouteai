@@ -359,16 +359,29 @@ export async function runAuthzPipeline(
   // client-controlled X-Forwarded-For / X-Real-IP / CF-Connecting-IP. null
   // (no stamped peer) leaves the header unset so header-based fallbacks still
   // work on socket-less paths.
-  const trustedClientIp = resolveTrustedClientIp(
+  // The forwarding headers name the client only when TROUTEAI_TRUST_PROXY trusts the peer that
+  // sent them (the IP list's rule below). Otherwise any caller writes them itself and would get
+  // a fresh login-guard bucket and a made-up audit address per request.
+  // The IP list still reads the named address first, where it can only refuse more (below).
+  const forwarding = {
+    cfConnectingIp: request.headers.get("cf-connecting-ip"),
+    xForwardedFor: request.headers.get("x-forwarded-for"),
+    xRealIp: request.headers.get("x-real-ip"),
+  };
+  const namedClientIp = resolveTrustedClientIp(
     request.headers.get(PEER_IP_HEADER),
     request.headers.get(VIA_PROXY_HEADER),
-    {
-      cfConnectingIp: request.headers.get("cf-connecting-ip"),
-      xForwardedFor: request.headers.get("x-forwarded-for"),
-      xRealIp: request.headers.get("x-real-ip"),
-    },
+    forwarding,
     process.env.TROUTEAI_PEER_STAMP_TOKEN
   );
+  const trustedClientIp = trustsForwardedHeaders(request)
+    ? namedClientIp
+    : resolveTrustedClientIp(
+        request.headers.get(PEER_IP_HEADER),
+        request.headers.get(VIA_PROXY_HEADER),
+        {},
+        process.env.TROUTEAI_PEER_STAMP_TOKEN
+      );
   if (trustedClientIp) {
     requestHeaders.set(AUTHZ_HEADER_CLIENT_IP, trustedClientIp);
   }
@@ -394,7 +407,7 @@ export async function runAuthzPipeline(
   // themselves out of the dashboard (they can always fix the list from
   // localhost). checkIP is a no-op when the filter is disabled.
   if (peerLocality !== "loopback") {
-    let ipVerdict = checkRequestIP(request, trustedClientIp);
+    let ipVerdict = checkRequestIP(request, namedClientIp);
     // A forwarding header names the client only when TROUTEAI_TRUST_PROXY trusts the peer that
     // sent it. Otherwise any caller may have written it itself, so the real TCP peer must pass
     // the list too: a forged X-Forwarded-For can then make the answer stricter, never looser.
@@ -429,15 +442,24 @@ export async function runAuthzPipeline(
     return rejection;
   }
 
+  // A write signed in by the dashboard cookie must come from the dashboard's own page, on the
+  // management API and on /api/v1 alike: the browser sends the cookie along from any other page
+  // of the same site too. On /api/v1 the dashboard sends no CSRF token, so a request the browser
+  // marks as same-origin passes there (as in managementWriteAuth.ts). API keys are not cookies.
+  const cookieWriteClass =
+    classification.routeClass === "MANAGEMENT" || classification.routeClass === "CLIENT_API";
   if (
-    classification.routeClass === "MANAGEMENT" &&
+    cookieWriteClass &&
     outcome.subject.kind === "dashboard_session" &&
     isUnsafeMutationMethod(method)
   ) {
     const originVerdict = validateBrowserMutationOrigin(request);
     const csrfOriginFallback =
       originVerdict.reason === "invalid-origin" && validateDashboardCsrfToken(request);
-    if (!originVerdict.ok && !csrfOriginFallback) {
+    const sameOriginClientWrite =
+      classification.routeClass === "CLIENT_API" &&
+      request.headers.get("sec-fetch-site")?.toLowerCase() === "same-origin";
+    if (!originVerdict.ok && !csrfOriginFallback && !sameOriginClientWrite) {
       const rejection = invalidOriginResponse(requestId);
       rejection.headers.set(AUTHZ_HEADER_ROUTE_CLASS, classification.routeClass);
       applyCorsHeaders(rejection, request);
