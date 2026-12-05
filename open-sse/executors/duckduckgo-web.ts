@@ -838,15 +838,25 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
       // a data line or a character whose bytes arrive in two chunks stays whole.
       const decoder = new TextDecoder();
       let pending = "";
+      // With tools the model writes a call as a `<tool>` block (prepareToolMessages): the text is
+      // held to the end and read as the answer that is not streamed is, so the client gets a tool
+      // call, never the block as text.
+      let toolText = "";
+      const sse = (value: unknown) =>
+        new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`);
       const writeLine = (line: string, controller: TransformStreamDefaultController) => {
         if (!line.trim()) return;
         if (line === "[DONE]") {
-          controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+          if (!hasTools) controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
           return;
         }
 
         const data = parseDuckDuckGoDataLine(line);
         const content = extractDuckDuckGoContent(data);
+        if (content && hasTools) {
+          toolText += content;
+          return;
+        }
         if (content) {
           const openaiFormat = {
             choices: [
@@ -869,6 +879,24 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
         flush(controller) {
           writeLine(pending + decoder.decode(), controller);
           pending = "";
+          if (!hasTools) return;
+          const { content, toolCalls, finishReason } = buildToolAwareResult(
+            toolText,
+            requestedTools,
+            "ddg"
+          );
+          const delta = toolCalls
+            ? {
+                role: "assistant",
+                content: null,
+                tool_calls: toolCalls.map((call, index) => ({ index, ...call })),
+              }
+            : { role: "assistant", content };
+          controller.enqueue(sse({ choices: [{ index: 0, delta, finish_reason: null }] }));
+          controller.enqueue(
+            sse({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })
+          );
+          controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
         },
       });
 
