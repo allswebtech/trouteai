@@ -142,9 +142,8 @@ export async function POST(request: Request) {
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("[API] Error updating require-login settings:", error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Failed to update settings" },
-      { status: 500 }
-    );
+    // A fixed text: the error can name files of this computer, and this route answers
+    // before any sign-in.
+    return NextResponse.json({ error: "Failed to update settings" }, { status: 500 });
   }
 }

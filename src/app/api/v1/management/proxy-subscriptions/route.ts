@@ -1,4 +1,4 @@
-import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { requireManagementWriteAuth } from "@/app/api/v1/_helpers/managementWriteAuth";
 import { createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
 import {
   listSubscriptions,
@@ -18,7 +18,7 @@ import {
  * and bound through the existing account/provider/global scope resolution.
  */
 export async function GET(request: Request) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
   try {
     // Best-effort: once the operator opens the UI, ensure the auto-refresh
@@ -34,7 +34,7 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
   try {
     const body = await request.json().catch(() => null);

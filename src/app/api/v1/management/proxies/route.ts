@@ -6,7 +6,7 @@ import {
   resolveProxyLookupResponse,
 } from "@/lib/api/proxyRegistryRouteHandlers";
 import { createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
-import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { requireManagementWriteAuth } from "@/app/api/v1/_helpers/managementWriteAuth";
 
 function toPagination(searchParams: URLSearchParams) {
   const limit = Math.max(1, Math.min(200, Number(searchParams.get("limit") || 50)));
@@ -15,7 +15,7 @@ function toPagination(searchParams: URLSearchParams) {
 }
 
 export async function GET(request: Request) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
 
   try {
@@ -35,19 +35,19 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
   return handleProxyCreate(request);
 }
 
 export async function PATCH(request: Request) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
   return handleProxyUpdate(request);
 }
 
 export async function DELETE(request: Request) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
   return handleProxyDelete(request);
 }

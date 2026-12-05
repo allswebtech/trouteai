@@ -1,4 +1,4 @@
-import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { requireManagementWriteAuth } from "@/app/api/v1/_helpers/managementWriteAuth";
 import { createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
 import {
   getSubscriptionById,
@@ -19,7 +19,7 @@ type RouteCtx = { params: Promise<{ id: string }> };
  *        the synced proxy rows).
  */
 export async function GET(_request: Request, ctx: RouteCtx) {
-  const authError = await requireManagementAuth(_request);
+  const authError = await requireManagementWriteAuth(_request);
   if (authError) return authError;
   try {
     const { id } = await ctx.params;
@@ -32,7 +32,7 @@ export async function GET(_request: Request, ctx: RouteCtx) {
 }
 
 export async function PATCH(request: Request, ctx: RouteCtx) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
   try {
     const { id } = await ctx.params;
@@ -51,7 +51,7 @@ export async function PATCH(request: Request, ctx: RouteCtx) {
 }
 
 export async function DELETE(request: Request, ctx: RouteCtx) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
   try {
     const { id } = await ctx.params;

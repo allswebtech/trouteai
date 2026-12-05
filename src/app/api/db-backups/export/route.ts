@@ -27,20 +27,23 @@ export async function GET(request: Request) {
 
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
     const exportFilename = `trouteai-backup-${timestamp}.sqlite`;
-    const tmpDir = os.tmpdir();
+    // A private folder of its own (mode 0700): the temp folder is shared with the other users
+    // of the computer, and the copy holds the whole database. It is removed even on a failure.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trouteai-db-export-"));
     const tmpPath = path.join(tmpDir, exportFilename);
 
-    // Use native SQLite backup API for a consistent snapshot
-    const db = getDbInstance();
-    await db.backup(tmpPath);
-
-    const fileBuffer = fs.readFileSync(tmpPath);
-
-    // Cleanup temp file
+    let fileBuffer: Buffer<ArrayBuffer>;
     try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      /* best effort */
+      // Use native SQLite backup API for a consistent snapshot
+      const db = getDbInstance();
+      await db.backup(tmpPath);
+      fileBuffer = fs.readFileSync(tmpPath);
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
     }
 
     return new Response(fileBuffer, {

@@ -2,11 +2,11 @@ import { bulkAssignProxyToScope } from "@/lib/localDb";
 import { bulkProxyAssignmentSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { createErrorResponse, createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
-import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { requireManagementWriteAuth } from "@/app/api/v1/_helpers/managementWriteAuth";
 import { clearDispatcherCache } from "@trouteai/open-sse/utils/proxyDispatcher";
 
 export async function PUT(request: Request) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
 
   let rawBody: unknown;

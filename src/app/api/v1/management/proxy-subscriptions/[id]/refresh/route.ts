@@ -1,4 +1,4 @@
-import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { requireManagementWriteAuth } from "@/app/api/v1/_helpers/managementWriteAuth";
 import { createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
 import { syncSubscription } from "@/lib/proxySubscription";
 
@@ -10,7 +10,7 @@ type RouteCtx = { params: Promise<{ id: string }> };
  * Returns the SyncResult (node counts, bound count, status, warning).
  */
 export async function POST(request: Request, ctx: RouteCtx) {
-  const authError = await requireManagementAuth(request);
+  const authError = await requireManagementWriteAuth(request);
   if (authError) return authError;
   try {
     const { id } = await ctx.params;
