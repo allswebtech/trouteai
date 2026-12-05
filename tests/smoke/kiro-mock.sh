@@ -62,8 +62,8 @@ MOCK_PID=$!
 waited=0
 until grep -q "mock kiro on" "$DATA/mock.log" 2>/dev/null; do
   waited=$((waited + 1))
-  if [ "$waited" -gt 150 ] || ! kill -0 "$MOCK_PID" 2>/dev/null; then
-    echo "FAIL  the fake Kiro did not start on port $MOCK_PORT"
+  if [ "$waited" -gt 600 ] || ! kill -0 "$MOCK_PID" 2>/dev/null; then
+    echo "FAIL  the fake Kiro (pid $MOCK_PID, port $MOCK_PORT) did not start in 120 s or exited"
     tail -5 "$DATA/mock.log"
     exit 1
   fi

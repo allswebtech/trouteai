@@ -49,8 +49,8 @@ MOCK_PID=$!
 waited=0
 until grep -q "mock load on" "$DATA/mock.log" 2>/dev/null; do
   waited=$((waited + 1))
-  if [ "$waited" -gt 20 ] || ! kill -0 "$MOCK_PID" 2>/dev/null; then
-    echo "Mock upstream did not start:"; cat "$DATA/mock.log"; exit 1
+  if [ "$waited" -gt 240 ] || ! kill -0 "$MOCK_PID" 2>/dev/null; then
+    echo "Mock upstream (pid $MOCK_PID, port $MOCK_PORT) did not start in 120 s or exited:"; cat "$DATA/mock.log"; exit 1
   fi
   sleep 0.5
 done
