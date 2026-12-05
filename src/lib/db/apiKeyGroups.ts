@@ -280,8 +280,10 @@ export function checkKeyModelAccess(
     return { allowed: true, matchedRules: permissions, deniedBy: null };
   }
 
-  // No matching rules = restricted by group membership but no explicit allow
-  return { allowed: false, matchedRules: permissions, deniedBy: null };
+  // Allow rules make an allow list: a model none of them names stays out. Groups without any allow
+  // rule (no rules at all, or deny rules only) restrict nothing more than their deny rules.
+  const hasAllowRules = permissions.some((p) => p.accessType === "allow");
+  return { allowed: !hasAllowRules, matchedRules: permissions, deniedBy: null };
 }
 
 // `*` stands for any text, every other character for itself. Matched without a regular
