@@ -89,7 +89,11 @@ with SIGTERM (port free, no process left), then upgrades from the released 1.0.1
 `.github/workflows/install.yml` runs it on Linux, macOS and Windows with Node 24 and 26.
 
 `npm test` runs `smoke/run.sh`; `npm run test:all` runs `all.sh` (smoke, context, quota, status,
-answers, models, fit, idle, load, speed and the checks above).
+answers, models, fit, idle, load, speed and the checks suite). The checks suite runs every
+`checks/check-*.mts` (`checks/run.sh --suite`, four at once; `CHECKS_JOBS` changes that), less the
+names in `checks/not-here.txt`, each with its reason (today: the checks `smoke/run.sh` and
+`smoke/fit.sh` run). A new check needs no list: `checks/check-every-check-runs.mts` fails when a
+check file is neither run nor named in `not-here.txt`, or when a reason there is wrong.
 
 ## Layout
 
