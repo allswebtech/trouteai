@@ -1,0 +1,19 @@
+# Checks in this folder that the checks suite of test:all (run.sh --suite) does not run itself.
+# One per line: the file name, then the reason. A reason "run by <script>" means that script runs
+# the check; check-every-check-runs.mts fails when that script no longer names it, when a name here
+# has no file or no reason, or when a check file is neither run nor named here.
+check-claude-display.mts run by tests/smoke/run.sh
+check-cli-token.mts run by tests/smoke/fit.sh
+check-count-tokens.mts run by tests/smoke/run.sh
+check-fit.mts run by tests/smoke/fit.sh
+check-kiro-claude-answer.mts run by tests/smoke/run.sh
+check-kiro-claude-errors.mts run by tests/smoke/run.sh
+check-kiro-claude-request.mts run by tests/smoke/run.sh
+check-kiro-refusal.mts run by tests/smoke/run.sh
+check-kiro-usage.mts run by tests/smoke/run.sh
+check-local-request.mts run by tests/smoke/fit.sh
+check-login-link.mts run by tests/smoke/fit.sh
+check-provider-catalog.mts run by tests/smoke/fit.sh
+check-shared-state.mts run by tests/smoke/fit.sh
+check-stream-spaces.mts run by tests/smoke/run.sh
+check-web-search.mts run by tests/smoke/run.sh
