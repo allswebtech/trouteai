@@ -14,6 +14,7 @@ import { extractRelayAuth } from "@/lib/db/proxies";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error";
 import { buildRelayTestResult } from "./relayTestResult";
+import { savedProxyTestTarget } from "./savedProxyTarget";
 import { recordRelayProbe } from "@/lib/db/relayProbeStats";
 
 const BASE_SUPPORTED_PROXY_TYPES = new Set(["http", "https"]);
@@ -74,17 +75,10 @@ export async function POST(request: Request) {
     if (proxyId) {
       const dbProxy = await getProxyById(proxyId, { includeSecrets: true });
       if (dbProxy) {
-        // The stored login is only ever sent to the stored address: an address in the body
-        // would send it (or a relay's stored auth) wherever the caller names.
-        proxy = {
-          ...proxy,
-          host: dbProxy.host,
-          port: String(dbProxy.port),
-          type: dbProxy.type,
-          username: dbProxy.username,
-          password: dbProxy.password,
-        };
-        dbProxyNotes = dbProxy.notes ?? null;
+        // The edited address is tested; the stored login goes only to the stored address.
+        const target = savedProxyTestTarget(proxy, dbProxy);
+        proxy = { ...proxy, ...target.proxy };
+        dbProxyNotes = target.notes;
       }
     }
 

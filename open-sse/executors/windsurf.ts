@@ -452,6 +452,15 @@ function openAIMessagesToWs(messages: OpenAIMessage[]): WsChatMessage[] {
 
 // ─── WindsurfExecutor ─────────────────────────────────────────────────────────
 
+/** grpc-message is percent-encoded; a malformed escape keeps the raw text instead of throwing. */
+function decodeGrpcMessage(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 export class WindsurfExecutor extends BaseExecutor {
   constructor() {
     super("windsurf", PROVIDERS["windsurf"] || { id: "windsurf", baseUrl: WS_CHAT_URL });
@@ -561,7 +570,7 @@ export class WindsurfExecutor extends BaseExecutor {
               if (statusMatch && statusMatch[1] !== "0") {
                 const msgMatch = /grpc-message:\s*(.+)/i.exec(trailer);
                 hadError = msgMatch
-                  ? decodeURIComponent(msgMatch[1].trim())
+                  ? decodeGrpcMessage(msgMatch[1].trim())
                   : `gRPC status ${statusMatch[1]}`;
               }
               return;
@@ -641,7 +650,7 @@ export class WindsurfExecutor extends BaseExecutor {
           if (!hadError && headerStatus && headerStatus.trim() !== "0") {
             const headerMessage = upstream.headers.get("grpc-message");
             hadError = headerMessage
-              ? decodeURIComponent(headerMessage.trim())
+              ? decodeGrpcMessage(headerMessage.trim())
               : `gRPC status ${headerStatus.trim()}`;
           }
           // Bytes left over are a frame the body ended inside: half an answer, not a whole one.

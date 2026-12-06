@@ -325,3 +325,58 @@ export function migrateLegacyEncryptedString(ciphertext: string | null | undefin
   // 3. Un-decryptable or corrupted, leave it alone
   return { updated: false, value: ciphertext };
 }
+
+/**
+ * A check whether stored values open with `secret` (a STORAGE_ENCRYPTION_KEY value), without
+ * changing the key of the running process and without printing anything. A value that is not
+ * stored encrypted counts as open. Used by the database import to refuse accounts it cannot open.
+ */
+export function makeOpenCheck(
+  secret: string | null | undefined,
+  extraKeys: Buffer[] = []
+): (value: unknown) => boolean {
+  const keys: Buffer[] = [...extraKeys];
+  if (typeof secret === "string" && secret.trim().length > 0) {
+    try {
+      keys.unshift(scryptSync(secret, STATIC_SALT, KEY_LENGTH));
+    } catch {
+      /* no usable key: nothing encrypted opens */
+    }
+  }
+  const opensWith = (key: Buffer, parts: string[]) => {
+    try {
+      const decipher = createDecipheriv(ALGORITHM, key, Buffer.from(parts[0], "hex"), {
+        authTagLength: AUTH_TAG_LENGTH,
+      });
+      decipher.setAuthTag(Buffer.from(parts[2], "hex"));
+      decipher.update(parts[1], "hex");
+      decipher.final();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  return (value: unknown) => {
+    if (typeof value !== "string" || !value.startsWith(PREFIX)) return true;
+    const parts = value.slice(PREFIX.length).split(":");
+    if (parts.length !== 3) return false;
+    return keys.some((key) => opensWith(key, parts));
+  };
+}
+
+/**
+ * The legacy key of this gateway's own STORAGE_ENCRYPTION_KEY, which the startup migration still
+ * opens and re-seals; null without a key. For the import's check of a plain database.
+ */
+export function ownLegacyKey(): Buffer | null {
+  return getLegacyDynamicKey();
+}
+
+/**
+ * Forget the derived keys, so the next use reads STORAGE_ENCRYPTION_KEY again. Used after an
+ * import of a backup with its key: the key of the running process changes with the database.
+ */
+export function resetEncryptionKeyCache(): void {
+  _staticKey = null;
+  _legacyDynamicKey = null;
+}

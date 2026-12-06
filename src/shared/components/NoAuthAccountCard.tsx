@@ -106,6 +106,8 @@ export default function NoAuthAccountCard({
   const [connections, setConnections] = useState<Connection[]>([]);
   const [loading, setLoading] = useState(true);
   const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [distributing, setDistributing] = useState(false);
   const [proxyAccountId, setProxyAccountId] = useState<string | null>(null);
   const [proxyMode, setProxyMode] = useState<"saved" | "custom">("saved");
   const [savedProxies, setSavedProxies] = useState<SavedProxy[]>([]);
@@ -174,6 +176,7 @@ export default function NoAuthAccountCard({
   const accountProxies = getAccountProxies(conn);
 
   const handleAddAccount = async () => {
+    if (adding || removing || distributing) return;
     setAdding(true);
     try {
       const accountId = generateAccountId();
@@ -213,7 +216,10 @@ export default function NoAuthAccountCard({
   };
 
   const handleRemoveAccount = async (accountId: string) => {
-    if (!conn) return;
+    if (!conn || adding || removing || distributing) return;
+    // Each write sends the whole list; a second one sent before the first is back would
+    // carry the old list and undo it.
+    setRemoving(true);
     const updated = allAccountIds.filter((id) => id !== accountId);
     const updatedProxies = accountProxies.filter((p) => p.fingerprint !== accountId);
     try {
@@ -230,6 +236,8 @@ export default function NoAuthAccountCard({
       if (res.ok) await fetchConnections();
     } catch (err) {
       console.error("Failed to remove account:", err);
+    } finally {
+      setRemoving(false);
     }
   };
 
@@ -307,8 +315,16 @@ export default function NoAuthAccountCard({
   };
 
   const handleDistributeProxies = async () => {
-    if (!conn || allAccountIds.length === 0) return;
+    if (!conn || allAccountIds.length === 0 || adding || removing || distributing) return;
+    setDistributing(true);
+    try {
+      await distributeProxies(conn);
+    } finally {
+      setDistributing(false);
+    }
+  };
 
+  const distributeProxies = async (conn: Connection) => {
     const proxiesRes = await fetch("/api/settings/proxies");
     if (!proxiesRes.ok) throw new Error(t("fetchProxiesFailed"));
     const proxiesData = await proxiesRes.json();
@@ -368,11 +384,16 @@ export default function NoAuthAccountCard({
             {!loading && allAccountIds.length > 0 && (
               <DistributeProxiesButton
                 onDistribute={handleDistributeProxies}
-                disabled={adding || !enabled}
+                disabled={adding || removing || !enabled}
                 size="sm"
               />
             )}
-            <Button size="sm" icon="add" onClick={handleAddAccount} disabled={adding || !enabled}>
+            <Button
+              size="sm"
+              icon="add"
+              onClick={handleAddAccount}
+              disabled={adding || removing || distributing || !enabled}
+            >
               {adding ? t("adding") : resolvedAddLabel}
             </Button>
           </div>
@@ -429,6 +450,7 @@ export default function NoAuthAccountCard({
                   <button
                     type="button"
                     onClick={() => handleRemoveAccount(id)}
+                    disabled={adding || removing || distributing}
                     className="shrink-0 rounded p-1 text-text-muted opacity-0 transition-colors hover:bg-error/10 hover:text-error group-hover:opacity-100"
                     aria-label={t("removeAccount")}
                   >

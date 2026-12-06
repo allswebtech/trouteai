@@ -73,7 +73,10 @@ export async function handleLeonardoImageGeneration({
         if (imgUrl) {
           // The URL comes from the answer: downloaded through the outbound guard (public
           // addresses only, every redirect checked, size capped); a failure lands in the catch.
-          const image = await fetchRemoteImage(imgUrl);
+          const image = await fetchRemoteImage(imgUrl, {
+            maxBytes: 50 * 1024 * 1024,
+            timeoutMs: 60_000,
+          });
           saveCallLog({
             method: "POST",
             path: "/v1/images/generations",

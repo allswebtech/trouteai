@@ -362,7 +362,7 @@ export class CopilotM365WebExecutor extends BaseExecutor {
 
       if (streamError) {
         return {
-          response: errorResponse(streamError),
+          response: errorResponse(sanitizeErrorMessage(streamError)),
           url: redactWsUrl(wsUrl),
           headers: {},
           transformedBody: { model, prompt: prompt.slice(0, 100) },

@@ -12,6 +12,7 @@ import {
 import { dbBackupCleanupSchema, dbBackupRestoreSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { isAuthenticated } from "@/shared/utils/apiAuth";
+import { BackupKeyError } from "@/lib/db/backupSeal";
 import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error";
 
 async function readOptionalJsonBody(request: NextRequest | Request): Promise<unknown> {
@@ -111,6 +112,9 @@ export async function POST(request: NextRequest) {
     const result = await restoreDbBackup(backupId);
     return NextResponse.json(result);
   } catch (error) {
+    if (error instanceof BackupKeyError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
     console.error("[API] Error restoring DB backup:", error);
     return NextResponse.json({ error: sanitizeErrorMessage(error) }, { status: 500 });
   }

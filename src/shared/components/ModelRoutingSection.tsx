@@ -9,6 +9,16 @@ import Select from "./Select";
 import Toggle from "./Toggle";
 import { Rows, GroupHead, FieldBlock } from "./easy";
 import { matchesOnlyPaidModels } from "@/shared/utils/freeModels";
+import { useNotificationStore } from "@/store/notificationStore";
+
+/** The reason in a refused write's answer body, or null when it carries no readable words. */
+export function refusalReason(body: unknown): string | null {
+  const error = (body as { error?: unknown } | null)?.error;
+  if (typeof error === "string" && error.trim()) return error.trim();
+  const message = (error as { message?: unknown } | null)?.message;
+  if (typeof message === "string" && message.trim()) return message.trim();
+  return null;
+}
 
 export interface ModelMapping {
   id: string;
@@ -28,6 +38,7 @@ interface Combo {
 export default function ModelRoutingSection({ combos: externalCombos }: { combos?: Combo[] } = {}) {
   const t = useTranslations("settings");
   const tc = useTranslations("common");
+  const notify = useNotificationStore();
   const [mappings, setMappings] = useState<ModelMapping[]>([]);
   const [internalCombos, setInternalCombos] = useState<Combo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -152,8 +163,19 @@ export default function ModelRoutingSection({ combos: externalCombos }: { combos
     try {
       const res = await fetch(`/api/model-combo-mappings/${id}`, { method: "DELETE" });
       // Only a rule the server no longer has leaves the list (404: already gone).
-      if (res.ok || res.status === 404) setMappings((prev) => prev.filter((m) => m.id !== id));
-    } catch {}
+      if (res.ok || res.status === 404) {
+        setMappings((prev) => prev.filter((m) => m.id !== id));
+        return;
+      }
+      // A refused delete keeps the row and says why, as the other failed writes on this page do.
+      const body = await res.json().catch(() => null);
+      notify.error(
+        t("deleteRoutingRuleFailed"),
+        refusalReason(body) ?? t("deleteRoutingRuleNoReason")
+      );
+    } catch (err) {
+      notify.error(t("deleteRoutingRuleFailed"), err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleToggle = async (m: ModelMapping) => {

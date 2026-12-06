@@ -2,8 +2,8 @@
 // the proxy list hides ("***"). The host, port and type in the body overrode the stored ones, so
 // the stored login was sent to any address the caller named: a proxy listening there received
 // the saved user name and password in Proxy-Authorization (a relay's stored auth goes the same
-// way in x-relay-auth). With a proxyId the stored address is used now; the dashboard always sends
-// the stored address, so its test gives the same answer. A test without a proxyId still uses the
+// way in x-relay-auth). With a proxyId the stored login goes only to the stored address; another
+// address in the body is tested without it (check-should-proxy-test-edited.mts). A test without a proxyId still uses the
 // address and login of the body. In-process with two fake proxies on loopback that never forward
 // anything: no network. Relays are not run here (their test always goes out over HTTPS).
 // Run from the repository root:
@@ -98,9 +98,9 @@ check(
   `${other.seen.length} requests there`
 );
 check(
-  "the stored address is tested instead",
-  saved.seen.includes(basic(user, pass)),
-  `${saved.seen.length} requests`
+  "the address of the body is tested, without the stored login",
+  other.seen.length > 0 && saved.seen.length === 0,
+  `${other.seen.length} requests there, ${saved.seen.length} at the stored address`
 );
 
 // Without a proxyId the body is tested as given, with its own login.

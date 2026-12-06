@@ -461,6 +461,70 @@ MIT. See [LICENSE](https://github.com/allswebtech/trouteai/blob/main/LICENSE).
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.1.9 (2026-12-07): honest backup import, a backup with its key, safer account and proxy writes
+
+Updating from 1.1.8 keeps your accounts, keys and combos. Import database now refuses a file whose
+accounts this gateway cannot open: read **Fixed** first if you import databases from another gateway.
+
+### Added
+
+- **Settings > Storage > Backup with its key.** It downloads the database together with the key
+  that opens its accounts, sealed with a passphrase you type (at least 12 characters, not saved
+  anywhere). Import database takes the `.trbk` file and asks for the passphrase, so a new gateway
+  gets accounts it can use. A wrong passphrase, or a file that was changed or damaged, is refused
+  and nothing is imported.
+- **Importing a backup with its key replaces this gateway's own key.** The new key is written to
+  `server.env` in the data folder and used at once. The previous key is kept beside the
+  pre-import backup (and beside older backups), and the import notice says where, so Restore can
+  still bring those backups back.
+- **When this gateway takes its key from a `.env` file or its environment** (for example the site
+  settings of a hosting panel), a backup with its key is refused and nothing changes: that setting
+  would win at the next start and the imported accounts could not be opened. Move the key into
+  `server.env` in the data folder, restart, and import again.
+
+### Fixed
+
+- **Import database no longer answers "imported" over accounts this gateway cannot open.** If even
+  one account in the file was saved under another storage key, the whole file is refused with how
+  many accounts cannot be opened, and nothing is replaced. Before, the import said it worked and
+  the accounts could not be used. A file whose accounts all open imports as before.
+- **Restore uses the key that opens the backup's accounts.** When the key kept beside a backup
+  opens more of its accounts than the current key, Restore puts that key back (the notice says
+  so). Otherwise it restores with the current key, as before. Restore is never refused because of
+  accounts; the notice says how many still cannot be opened, so you can add them again. When the
+  key is set in a `.env` file or the environment, the kept key is not used and the notice says why.
+- **Accounts of providers without sign-in no longer undo each other.** On the accounts card, Add,
+  Remove and Distribute proxies each send the whole account list, so a second press before the
+  first write was back sent the old list: a removed account came back, a new account was lost, or
+  a removed account got a proxy. Now, while one of them is on its way, Add and Remove are greyed
+  out, Distribute is greyed out while Add or Remove runs, and a second press of Distribute does
+  nothing until the first ends. They come back once the write ends, also when it fails.
+- **Windsurf:** an error whose message carries a malformed `%` escape now reaches you with its own
+  text. Before, the decode failed and the answer said only "URI malformed".
+- **Media providers page, Embedding and Web fetch cards:** Run works with API keys required. The
+  two routes now accept the signed-in dashboard, as the other media routes do since 1.1.8. A
+  request with no key and no dashboard sign-in, or with a wrong key, is still refused.
+- **Settings > Routing:** when the server refuses to delete a model routing rule, a notice now
+  shows its reason, or a plain sentence when the server gives none. Before, the row stayed and
+  nothing was said.
+- **Settings > Proxies, Test:** a saved proxy stored with no port is tested on 8080, the port the
+  list shows, with its saved login.
+- **`POST /api/settings/proxy/test` with a `proxyId`** tests the host and port in the request,
+  not only the saved ones. The saved login is used only at the saved address; a login field left
+  out or sent as `***` keeps the saved value there. Another address gets only the login the
+  request carries.
+- **Haiper, Ideogram and Leonardo images** download with the same limit as Freepik (50 MB, 60
+  seconds), so a large or slow image no longer fails on these three only.
+
+### Checks
+
+- **A check keeps Kiro requests cache-friendly:** the first three requests of one Claude Code
+  conversation must send the same conversation id, tool list and history prefix, with no time line
+  or billing line in the system turn.
+- **Microsoft 365 Copilot (hardening):** the error read from the answer stream goes through the
+  same cleaning as Copilot (web) before it is returned. Today the stream lines are already
+  cleaned, so nothing changes for you.
+
 ## 1.1.8 (2026-12-06): caches and keys keep requests apart, safer outbound calls, many fixes
 
 Updating from 1.1.7 keeps your accounts, keys and combos. Some things work differently: read

@@ -1,7 +1,8 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { Button, Badge, ConfirmModal } from "@/shared/components";
+import { Button, Badge, ConfirmModal, Input } from "@/shared/components";
+import { importSuccessMessage, restoreSuccessMessage, storageNoticeType } from "./storageNotices";
 import {
   SwitchRow,
   Rows,
@@ -79,6 +80,10 @@ export default function SystemStorageTab() {
   const [importStatus, setImportStatus] = useState({ type: "", message: "" });
   const [confirmImport, setConfirmImport] = useState(false);
   const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
+  // Backup with its key: the passphrase it is sealed with, typed here and never stored.
+  const [keyBackupOpen, setKeyBackupOpen] = useState(false);
+  const [keyBackupPass, setKeyBackupPass] = useState("");
+  const [importPass, setImportPass] = useState("");
   const [clearCacheLoading, setClearCacheLoading] = useState(false);
   const [clearCacheStatus, setClearCacheStatus] = useState({ type: "", message: "" });
   const [purgeLogsLoading, setPurgeLogsLoading] = useState(false);
@@ -511,13 +516,8 @@ export default function SystemStorageTab() {
       const data = await res.json();
       if (res.ok) {
         setRestoreStatus({
-          type: "success",
-          message: t("restoreSuccess", {
-            connections: data.connectionCount,
-            nodes: data.nodeCount,
-            combos: data.comboCount,
-            apiKeys: data.apiKeyCount,
-          }),
+          type: storageNoticeType(data),
+          message: restoreSuccessMessage(t, data),
         });
         await loadBackups();
         await loadStorageHealth();
@@ -663,7 +663,7 @@ export default function SystemStorageTab() {
   const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (!file.name.endsWith(".sqlite")) {
+    if (!file.name.endsWith(".sqlite") && !file.name.endsWith(".trbk")) {
       setImportStatus({
         type: "error",
         message: t("invalidFileType"),
@@ -686,20 +686,20 @@ export default function SystemStorageTab() {
         `/api/db-backups/import?filename=${encodeURIComponent(pendingImportFile.name)}`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/octet-stream" },
+          headers: {
+            "Content-Type": "application/octet-stream",
+            ...(pendingImportFile.name.endsWith(".trbk")
+              ? { "x-backup-passphrase": importPass }
+              : {}),
+          },
           body: arrayBuffer,
         }
       );
       const data = await res.json();
       if (res.ok) {
         setImportStatus({
-          type: "success",
-          message: t("importSuccess", {
-            connections: data.connectionCount,
-            nodes: data.nodeCount,
-            combos: data.comboCount,
-            apiKeys: data.apiKeyCount,
-          }),
+          type: storageNoticeType(data),
+          message: importSuccessMessage(t, data),
         });
         await loadStorageHealth();
         if (backupsExpanded) await loadBackups();
@@ -714,12 +714,40 @@ export default function SystemStorageTab() {
     } finally {
       setImportLoading(false);
       setPendingImportFile(null);
+      setImportPass("");
     }
   };
 
   const handleImportCancel = () => {
     setConfirmImport(false);
     setPendingImportFile(null);
+    setImportPass("");
+  };
+
+  const handleKeyBackup = async () => {
+    setExportLoading(true);
+    try {
+      const res = await fetch("/api/db-backups/exportAll", {
+        headers: { "x-backup-passphrase": keyBackupPass },
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(extractApiErrorMessage(data, t("exportFailed")));
+      }
+      const blob = await res.blob();
+      const disposition = res.headers.get("Content-Disposition") || "";
+      const filenameMatch = disposition.match(/filename="?([^"]+)"?/);
+      triggerDownload(blob, filenameMatch?.[1] || "trouteai-backup-with-key.trbk");
+      setKeyBackupOpen(false);
+      setKeyBackupPass("");
+    } catch (err) {
+      setImportStatus({
+        type: "error",
+        message: t("exportFailedWithError", { error: (err as Error).message }),
+      });
+    } finally {
+      setExportLoading(false);
+    }
   };
 
   const formatBytes = (bytes) => {
@@ -753,19 +781,22 @@ export default function SystemStorageTab() {
     if (!status.message) return null;
     const isInfo = status.type === "info";
     const isSuccess = status.type === "success";
+    const isWarning = status.type === "warning";
     const className =
       "p-3 rounded-lg text-sm " +
       (isSuccess
         ? "bg-success/10 text-success border border-success/20"
-        : isInfo
-          ? "bg-primary/10 text-primary-text border border-primary/20"
-          : "bg-error/10 text-error border border-error/20");
+        : isWarning
+          ? "bg-warning-soft text-warning-text border border-warning/30"
+          : isInfo
+            ? "bg-primary/10 text-primary-text border border-primary/20"
+            : "bg-error/10 text-error border border-error/20");
 
     return (
       <div key={index} className={className} role="alert">
         <div className="flex items-center gap-2">
           <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-            {isSuccess ? "check_circle" : isInfo ? "info" : "error"}
+            {isSuccess ? "check_circle" : isWarning ? "warning" : isInfo ? "info" : "error"}
           </span>
           {status.message}
         </div>
@@ -1285,6 +1316,37 @@ export default function SystemStorageTab() {
             }}
           />
           <DataActionRow
+            title={t("backupWithKey")}
+            sub={t("storageBackupWithKeyDesc")}
+            label={t("storageButtonDownload")}
+            busy={exportLoading}
+            onClick={() => setKeyBackupOpen((v) => !v)}
+          />
+          {keyBackupOpen && (
+            <div data-easy="row" className="flex flex-wrap items-end gap-3 px-4 py-3">
+              <div className="min-w-0 flex-1 basis-60">
+                <Input
+                  type="password"
+                  label={t("backupPassphrase")}
+                  hint={t("backupPassphraseHint")}
+                  autoComplete="new-password"
+                  value={keyBackupPass}
+                  onChange={(e) => setKeyBackupPass(e.target.value)}
+                  minLength={12}
+                />
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                loading={exportLoading}
+                disabled={keyBackupPass.length < 12}
+                onClick={handleKeyBackup}
+              >
+                {t("storageButtonDownload")}
+              </Button>
+            </div>
+          )}
+          <DataActionRow
             title={t("exportJson")}
             sub={t("storageExportJsonDesc")}
             label={t("storageButtonDownload")}
@@ -1309,7 +1371,7 @@ export default function SystemStorageTab() {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".sqlite"
+          accept=".sqlite,.trbk"
           className="hidden"
           onChange={handleFileSelected}
         />
@@ -1335,6 +1397,17 @@ export default function SystemStorageTab() {
                 <p className="mb-2 break-words text-xs text-text-muted">
                   {t("confirmDbImportDesc", { file: pendingImportFile.name })}
                 </p>
+                {pendingImportFile.name.endsWith(".trbk") && (
+                  <div className="mb-2 max-w-sm">
+                    <Input
+                      type="password"
+                      label={t("backupPassphrase")}
+                      autoComplete="off"
+                      value={importPass}
+                      onChange={(e) => setImportPass(e.target.value)}
+                    />
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="primary"

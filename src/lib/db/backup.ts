@@ -14,6 +14,15 @@ import {
   DATA_DIR,
 } from "./core";
 import { resetAllDbModuleState } from "./stateReset";
+import { ownLegacyKey } from "./encryption";
+import {
+  KEY_FILE_SUFFIX,
+  countUnreadableAccounts,
+  keysSetOutsideServerEnv,
+  putKeysInForce,
+  readKeyFileBeside,
+  writeKeyFileBeside,
+} from "./backupSeal";
 import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
 
 type CountRow = { cnt?: number };
@@ -109,6 +118,8 @@ function getBackupDir() {
 }
 
 function getBackupFamilyBase(filename: string) {
+  // The key file beside a backup (backupSeal KEY_FILE_SUFFIX) belongs to it and goes with it.
+  if (filename.endsWith(".sqlite-key")) return filename.slice(0, -4);
   if (filename.endsWith("-wal") || filename.endsWith("-shm")) return filename.slice(0, -4);
   if (filename.endsWith("-journal")) return filename.slice(0, -8);
   return filename;
@@ -461,6 +472,69 @@ export async function listDbBackups() {
 
 // ──────────────── Restore Backup ────────────────
 
+/**
+ * The pre-import copy for an import that replaces this gateway's key: made now and awaited, with
+ * the running key settings beside it (mode 600). Older backups without a key file get one too: they
+ * were made under the same key. Returns the copy's name. Throws when the copy cannot be made, so
+ * the import stops before anything is replaced.
+ */
+export async function makeKeyedPreImportCopy(): Promise<string | null> {
+  if (!SQLITE_FILE || !fs.existsSync(SQLITE_FILE)) return null;
+  const backupDir = getBackupDir();
+  fs.mkdirSync(backupDir, { recursive: true });
+  const name = `db_${new Date().toISOString().replace(/[:.]/g, "-")}_pre-import.sqlite`;
+  const file = path.join(backupDir, name);
+  await getDbInstance().backup(file);
+  writeKeyFileBeside(file);
+  for (const other of fs.readdirSync(backupDir)) {
+    if (!other.startsWith("db_") || !other.endsWith(".sqlite") || other === name) continue;
+    const otherFile = path.join(backupDir, other);
+    if (!fs.existsSync(otherFile + KEY_FILE_SUFFIX)) writeKeyFileBeside(otherFile);
+  }
+  return name;
+}
+
+/**
+ * The key a restore puts in force. A restore is never refused for accounts it cannot open: the
+ * owner must always be able to roll back. Of the running key and the key kept beside the backup,
+ * the one that opens more of its accounts is used. The kept key is not used when the key is set
+ * outside server.env (it would be lost at the next start); the answer says so. `unreadable` is how
+ * many accounts the chosen key still cannot open.
+ */
+async function keysForRestore(
+  backupPath: string,
+  backupDir: string,
+  backupId: string
+): Promise<{
+  keys: Record<string, string> | null;
+  unreadable: number;
+  total: number;
+  keptKeyNotUsed: string | null;
+}> {
+  const { tryOpenSync } = await import("@/lib/db/adapters/driverFactory");
+  const testDb = tryOpenSync(backupPath, { readonly: true });
+  if (!testDb) throw new Error("Backup file is corrupt: could not open");
+  try {
+    const legacy = ownLegacyKey();
+    const now = countUnreadableAccounts(
+      testDb,
+      process.env.STORAGE_ENCRYPTION_KEY,
+      legacy ? [legacy] : []
+    );
+    const result = { keys: null, ...now, keptKeyNotUsed: null };
+    if (now.unreadable === 0) return result;
+    const kept = readKeyFileBeside(backupDir, backupId);
+    if (!kept) return result;
+    const withKept = countUnreadableAccounts(testDb, kept.STORAGE_ENCRYPTION_KEY);
+    if (withKept.unreadable >= now.unreadable) return result;
+    const outside = keysSetOutsideServerEnv(DATA_DIR, Object.keys(kept));
+    if (outside.length > 0) return { ...result, keptKeyNotUsed: "key-set-outside-server-env" };
+    return { keys: kept, ...withKept, keptKeyNotUsed: null };
+  } finally {
+    testDb.close();
+  }
+}
+
 export async function restoreDbBackup(backupId: string) {
   const backupDir = getBackupDir();
 
@@ -509,6 +583,10 @@ export async function restoreDbBackup(backupId: string) {
     throw new Error(`Backup file is corrupt: ${message}`);
   }
 
+  // The accounts must open with the key this gateway will have; checked before anything changes.
+  const restoreChoice = await keysForRestore(backupPath, backupDir, backupId);
+  const restoreKeys = restoreChoice.keys;
+
   // Force pre-restore backup (bypass throttle) and await so the DB is not closed while backup runs
   if (!isSqliteAutoBackupDisabled()) {
     _lastBackupAt = 0;
@@ -523,6 +601,7 @@ export async function restoreDbBackup(backupId: string) {
         );
         const dbForBackup = getDbInstance();
         await dbForBackup.backup(preBackupPath);
+        if (restoreKeys) writeKeyFileBeside(preBackupPath);
         _lastBackupAt = Date.now();
       }
     }
@@ -557,6 +636,7 @@ export async function restoreDbBackup(backupId: string) {
 
   // Copy backup over current DB
   fs.copyFileSync(backupPath, sqliteFile);
+  if (restoreKeys) putKeysInForce(DATA_DIR, restoreKeys);
 
   // Reopen
   const db = getDbInstance();
@@ -575,6 +655,9 @@ export async function restoreDbBackup(backupId: string) {
 
   return {
     restored: true,
+    ...(restoreKeys ? { keyRestored: true } : {}),
+    unreadableAccounts: restoreChoice.unreadable,
+    ...(restoreChoice.keptKeyNotUsed ? { keptKeyNotUsed: restoreChoice.keptKeyNotUsed } : {}),
     backupId,
     connectionCount: connCount,
     nodeCount,

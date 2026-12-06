@@ -6,12 +6,21 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import { execFileSync } from "node:child_process";
+import {
+  BackupKeyError,
+  PASSPHRASE_HEADER,
+  keyLinesFromEnv,
+  packKeyBackup,
+  passphraseProblem,
+  sealWithPassphrase,
+} from "@/lib/db/backupSeal";
 import { isAuthenticated } from "@/shared/utils/apiAuth";
 import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error";
 
 /**
  * GET /api/db-backups/exportAll
  * Exports the entire database + settings as a ZIP archive
+ * With the x-backup-passphrase header: a backup with its key (a sealed .trbk file) instead.
  * Security: Requires admin authentication.
  */
 export async function GET(request: NextRequest) {
@@ -27,6 +36,50 @@ export async function GET(request: NextRequest) {
     }
 
     const db = getDbInstance();
+
+    // Backup with its key: the database and the key settings that open its accounts, sealed with
+    // a passphrase the owner types (a header, never the address). Same sign-in as the full export.
+    const passphrase = request.headers.get(PASSPHRASE_HEADER);
+    if (passphrase !== null) {
+      const problem = passphraseProblem(passphrase);
+      if (problem) return NextResponse.json({ error: problem }, { status: 400 });
+      if (!process.env.STORAGE_ENCRYPTION_KEY?.trim()) {
+        return NextResponse.json(
+          {
+            error:
+              "This gateway has no storage key, so its accounts are not encrypted. Use Export database instead.",
+          },
+          { status: 409 }
+        );
+      }
+      const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), "trouteai-key-backup-"));
+      try {
+        const copy = path.join(keyDir, "storage.sqlite");
+        await db.backup(copy);
+        const sealed = await sealWithPassphrase(
+          packKeyBackup(fs.readFileSync(copy), keyLinesFromEnv()),
+          passphrase
+        );
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+        return new NextResponse(new Uint8Array(sealed), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": `attachment; filename="trouteai-backup-with-key-${stamp}.trbk"`,
+            "Content-Length": sealed.length.toString(),
+            "Cache-Control": "no-store",
+          },
+        });
+      } catch (e) {
+        if (e instanceof BackupKeyError) {
+          return NextResponse.json({ error: e.message }, { status: e.status });
+        }
+        throw e;
+      } finally {
+        fs.rmSync(keyDir, { recursive: true, force: true });
+      }
+    }
+
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     // A private folder of its own (mode 0700): the temp folder is shared with the other users of
     // the computer, and these names can be guessed (the time to the second), so a file or link

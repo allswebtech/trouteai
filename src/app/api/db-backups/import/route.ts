@@ -11,6 +11,21 @@ import {
   countImportedRows,
   unlinkFileWithRetry,
 } from "@/lib/db/backup";
+import { DATA_DIR } from "@/lib/db/core";
+import { ownLegacyKey } from "@/lib/db/encryption";
+import { makeKeyedPreImportCopy } from "@/lib/db/backup";
+import {
+  BackupKeyError,
+  PASSPHRASE_HEADER,
+  SEALED_EXTENSION,
+  countUnreadableAccounts,
+  isSealedName,
+  keySourceRefusal,
+  keysSetOutsideServerEnv,
+  openWithPassphrase,
+  putKeysInForce,
+  unpackKeyBackup,
+} from "@/lib/db/backupSeal";
 import { isAuthRequired, isAuthenticated } from "@/shared/utils/apiAuth";
 import { getSettings } from "@/lib/db/settings";
 import { setSystemPromptConfig } from "@trouteai/open-sse/services/systemPrompt.ts";
@@ -46,6 +61,8 @@ const REQUIRED_TABLES = ["provider_connections", "provider_nodes", "combos", "ap
  * POST /api/db-backups/import — Upload a .sqlite file to replace the current database.
  *
  * Accepts multipart/form-data with a single "file" field containing the .sqlite backup.
+ * A .trbk file (a backup with its key) is opened with the x-backup-passphrase header first.
+ * Accounts that cannot be opened with the gateway's key are refused, never imported.
  * Validates integrity, schema, and required tables before replacing the active database.
  *
  * 🔒 Auth-guarded: requires JWT cookie or Bearer API key (finding #258-3).
@@ -58,6 +75,9 @@ export async function POST(request: Request) {
   }
   let tmpDir: string | null = null;
   let tmpPath: string | null = null;
+  // Key settings of a backup with its key: used for the account check, and kept only after the
+  // database was replaced.
+  let sealedKeys: Record<string, string> | null = null;
 
   try {
     let fileBuffer: Buffer | null = null;
@@ -87,9 +107,9 @@ export async function POST(request: Request) {
     }
 
     // Validate filename extension
-    if (!fileName.endsWith(".sqlite")) {
+    if (!fileName.endsWith(".sqlite") && !isSealedName(fileName)) {
       return NextResponse.json(
-        { error: "Invalid file type. Only .sqlite files are accepted." },
+        { error: "Invalid file type. Only .sqlite and .trbk files are accepted." },
         { status: 400 }
       );
     }
@@ -108,7 +128,30 @@ export async function POST(request: Request) {
       );
     }
 
-    if (fileSize < 4096) {
+    // A backup with its key is opened in memory; a wrong passphrase or a changed file stops here,
+    // before anything is written.
+    if (isSealedName(fileName)) {
+      try {
+        const passphrase = request.headers.get(PASSPHRASE_HEADER) ?? "";
+        const unpacked = unpackKeyBackup(await openWithPassphrase(fileBuffer, passphrase));
+        fileBuffer = Buffer.from(unpacked.sqlite);
+        sealedKeys = unpacked.keys;
+        fileName = fileName.slice(0, -SEALED_EXTENSION.length) + ".sqlite";
+        // The key goes into server.env. Where .env or the environment sets it, that wins at the
+        // next start and the imported accounts could not be opened then: refuse now.
+        const outside = keysSetOutsideServerEnv(DATA_DIR, Object.keys(unpacked.keys));
+        if (outside.length > 0) {
+          return NextResponse.json({ error: keySourceRefusal(outside) }, { status: 409 });
+        }
+      } catch (e) {
+        if (e instanceof BackupKeyError) {
+          return NextResponse.json({ error: e.message }, { status: e.status });
+        }
+        throw e;
+      }
+    }
+
+    if (fileBuffer.length < 4096) {
       return NextResponse.json(
         { error: "File too small to be a valid SQLite database." },
         { status: 400 }
@@ -150,6 +193,29 @@ export async function POST(request: Request) {
         );
       }
 
+      // The accounts must open with the key this gateway will have (its own, or the one the backup
+      // with its key brings). Rows nobody can open are not a backup: nothing is replaced then.
+      // A plain database may still hold values under this gateway's legacy key, which the startup
+      // migration re-seals. A backup with its key was made after that migration: its key only.
+      const secret = sealedKeys?.STORAGE_ENCRYPTION_KEY ?? process.env.STORAGE_ENCRYPTION_KEY;
+      const legacy = sealedKeys ? null : ownLegacyKey();
+      const { total, unreadable } = countUnreadableAccounts(testDb, secret, legacy ? [legacy] : []);
+      if (unreadable > 0) {
+        testDb.close();
+        testDb = null;
+        return NextResponse.json(
+          {
+            error:
+              `${unreadable} of ${total} accounts in this file cannot be opened with this gateway's key ` +
+              `(they were saved under another key), so nothing was imported. ` +
+              `Make a backup with its key on the other gateway and import that, or add the accounts again.`,
+            unreadableAccounts: unreadable,
+            accounts: total,
+          },
+          { status: 400 }
+        );
+      }
+
       testDb.close();
       testDb = null;
     } catch (e) {
@@ -160,8 +226,11 @@ export async function POST(request: Request) {
       );
     }
 
-    // Create pre-import backup
-    backupDbFile("pre-import");
+    // Create pre-import backup. A backup with its key replaces this gateway's key, so its copy is
+    // made every time, awaited, with the key that opens it written beside it.
+    let previousKeyKept: string | null = null;
+    if (sealedKeys) previousKeyKept = await makeKeyedPreImportCopy();
+    else backupDbFile("pre-import");
 
     // Close and reset current DB connection
     resetDbInstance();
@@ -184,6 +253,10 @@ export async function POST(request: Request) {
     // Copy imported file over current DB
     fs.copyFileSync(tmpPath, SQLITE_FILE!);
 
+    // The key that opens the imported accounts: kept in server.env (mode 600) for the next start,
+    // and used by this process from now on.
+    if (sealedKeys) putKeysInForce(DATA_DIR, sealedKeys);
+
     // Reopen and verify
     getDbInstance();
     const { connCount, nodeCount, comboCount, keyCount } = countImportedRows();
@@ -205,6 +278,15 @@ export async function POST(request: Request) {
 
     return NextResponse.json({
       imported: true,
+      ...(sealedKeys ? { keyImported: true } : {}),
+      ...(previousKeyKept
+        ? {
+            previousKeyKept,
+            note:
+              `This gateway's previous key is kept beside the backup ${previousKeyKept}, ` +
+              `so restoring that backup brings back its accounts.`,
+          }
+        : {}),
       filename: fileName,
       connectionCount: connCount,
       nodeCount,
