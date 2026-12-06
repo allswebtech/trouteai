@@ -10,6 +10,7 @@ import {
 import { handleEmbedding } from "@trouteai/open-sse/handlers/embeddings.ts";
 import * as log from "@/sse/utils/logger";
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
+import { keyAllowedConnections } from "@/app/api/v1/_helpers/apiKeyScope";
 import { v1EmbeddingsSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 
@@ -71,7 +72,11 @@ export async function POST(request, { params }) {
     }
   }
 
-  const credentials = await getProviderCredentialsWithQuotaPreflight(providerEntry.id);
+  const credentials = await getProviderCredentialsWithQuotaPreflight(
+    providerEntry.id,
+    null,
+    keyAllowedConnections(policy.apiKeyInfo)
+  );
   if (!credentials) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, `No credentials for provider: ${rawProvider}`);
   }

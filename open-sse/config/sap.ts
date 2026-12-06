@@ -18,7 +18,8 @@ export function normalizeSapBaseUrl(value: string | null | undefined): string {
   const normalized = normalizeBaseUrl(value || SAP_DEFAULT_BASE_URL);
   if (!normalized) return SAP_DEFAULT_BASE_URL;
 
-  return sanitizeUrl(normalized.replace(/\/chat\/completions$/i, ""));
+  // Drop the query first: a pasted chat address carries ?api-version=.
+  return sanitizeUrl(sanitizeUrl(normalized).replace(/\/chat\/completions$/i, ""));
 }
 
 export function isSapDeploymentUrl(value: string | null | undefined): boolean {

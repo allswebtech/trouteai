@@ -45,7 +45,8 @@ Run them in this order:
 | `npm run test:all`           | Every offline suite (context size, usage limits, …)                    |
 
 The tests start TRouteAI on a spare port with a throwaway data folder and fake providers. They
-need no account, no API key and no internet, and they never touch `~/.trouteai`. Details are in
+need no account, no API key and no internet, and they never touch `~/.trouteai`. A check that tries
+to reach the internet is refused (`tests/checks/no-network.mjs`): give it a stand-in. Details are in
 [tests/README.md](tests/README.md).
 
 Format code with Prettier (`npx prettier --write <files>`): 2 spaces, semicolons, double quotes,

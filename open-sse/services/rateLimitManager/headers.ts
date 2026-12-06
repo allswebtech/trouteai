@@ -48,6 +48,13 @@ export function parseResetTime(value) {
     );
   }
 
+  // An RFC 3339 time (Anthropic's anthropic-ratelimit-*-reset): the time left until it. Read
+  // before the number below, which took the year in front ("2026-...") as 2026 seconds.
+  if (/^\d{4}-\d{2}-\d{2}/.test(value)) {
+    const date = new Date(value);
+    if (!isNaN(date.getTime())) return Math.max(0, date.getTime() - Date.now());
+  }
+
   // Pure number: assume seconds
   const num = parseFloat(value);
   if (!isNaN(num) && num > 0) {

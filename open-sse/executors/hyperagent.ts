@@ -489,6 +489,17 @@ export function storeHyperAgentThreadAfterTurn(
 
 // ─── HTTP helpers ───────────────────────────────────────────────────────────
 
+/** An upstream refusal while a thread is made or set up, with the status HyperAgent sent. */
+class HyperAgentUpstreamError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message);
+    this.name = "HyperAgentUpstreamError";
+  }
+}
+
 function browserHeaders(cookie: string, extra?: Record<string, string>): Record<string, string> {
   return {
     accept: "*/*",
@@ -569,8 +580,9 @@ export async function createHyperAgentThread(
     if (m) return m[1]!;
   }
 
-  throw new Error(
-    `Could not create HyperAgent thread (HTTP ${res2.status}). Ensure the session Cookie is valid and not expired.`
+  throw new HyperAgentUpstreamError(
+    `Could not create HyperAgent thread (HTTP ${res2.status}). Ensure the session Cookie is valid and not expired.`,
+    res2.status
   );
 }
 
@@ -616,8 +628,9 @@ export async function configureHyperAgentThread(
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(
-      `HyperAgent configure thread HTTP ${res.status}: ${errText.slice(0, 300) || res.statusText}`
+    throw new HyperAgentUpstreamError(
+      `HyperAgent configure thread HTTP ${res.status}: ${errText.slice(0, 300) || res.statusText}`,
+      res.status
     );
   }
 }
@@ -982,7 +995,16 @@ export class HyperAgentExecutor extends BaseExecutor {
       return finalize(parsed, messages, clientFacing, threadId, cookieKey, wantStream);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const status = /cookie|401|unauthor/i.test(msg) ? 401 : /timeout/i.test(msg) ? 504 : 502;
+      // A usage limit or an outage keeps its status, so it is not read as a dead cookie.
+      const upstreamStatus = err instanceof HyperAgentUpstreamError ? err.status : 0;
+      const status =
+        upstreamStatus === 429 || (upstreamStatus >= 500 && upstreamStatus < 600)
+          ? upstreamStatus
+          : /cookie|401|unauthor/i.test(msg)
+            ? 401
+            : /timeout/i.test(msg)
+              ? 504
+              : 502;
       return makeErrorResult(status, `HyperAgent: ${msg}`, body, `${ORIGIN}/api/threads`);
     }
   }

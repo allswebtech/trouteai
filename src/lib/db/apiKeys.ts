@@ -1532,7 +1532,7 @@ export async function isModelAllowedForKey(
   // Check if model matches each allowed pattern
   // Support exact match and prefix match (e.g., "openai/*" allows all OpenAI models)
   for (const pattern of hasOwnList ? allowedModels : []) {
-    if (modelPatternMatches(pattern, modelPermissionCandidates)) {
+    if (modelPatternMatches(pattern, modelPermissionCandidates, true)) {
       allowed = true;
       break;
     }

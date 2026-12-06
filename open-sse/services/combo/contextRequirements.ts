@@ -5,6 +5,7 @@
  */
 
 import { getModelContextLimit } from "../../../src/lib/modelCapabilities";
+import { parseModel } from "../model.ts";
 import type { ComboLogger, ResolvedComboTarget } from "./types.ts";
 
 export interface ContextRequirements {
@@ -18,7 +19,9 @@ export interface ContextRequirements {
  * Returns null if unknown.
  */
 function getTargetContextWindow(target: ResolvedComboTarget): number | null {
-  const limit = getModelContextLimit(target.provider, target.modelStr);
+  // The catalog is keyed by the bare model id: "claude/claude-sonnet-4-5" read whole is unknown.
+  const modelId = parseModel(target.modelStr).model || target.modelStr;
+  const limit = getModelContextLimit(target.provider, modelId);
   return typeof limit === "number" && limit > 0 ? limit : null;
 }
 

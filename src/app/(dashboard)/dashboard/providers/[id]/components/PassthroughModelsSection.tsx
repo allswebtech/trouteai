@@ -341,11 +341,13 @@ export default function PassthroughModelsSection({
   const handleAdd = async () => {
     if (!newModel.trim() || adding) return;
     const modelId = newModel.trim();
+    // Stored with the provider in front, as the list above and request routing expect.
+    const fullModel = `${providerAlias}/${modelId}`;
 
     // Block re-adding the SAME model, but disambiguate DISTINCT models
     // that would otherwise collapse to the same last-segment alias (e.g.
     // enx/gpt-5.5 vs enx/codebuddy/gpt-5.5 → both "gpt-5.5").
-    if (Object.values(modelAliases).includes(modelId)) {
+    if (Object.values(modelAliases).includes(fullModel)) {
       notify.error(t("aliasExistsAlert", { alias: modelId }));
       return;
     }
@@ -353,7 +355,7 @@ export default function PassthroughModelsSection({
 
     setAdding(true);
     try {
-      await onSetAlias(modelId, defaultAlias);
+      await onSetAlias(fullModel, defaultAlias);
       setNewModel("");
     } catch (error) {
       console.error("Error adding model:", error);
@@ -435,7 +437,7 @@ export default function PassthroughModelsSection({
                 copied={copied}
                 onCopy={onCopy}
                 onDeleteAlias={source === "alias" && alias ? () => onDeleteAlias(alias) : undefined}
-                onSetAlias={(a) => onSetAlias(modelId, a)}
+                onSetAlias={(a) => onSetAlias(`${providerAlias}/${modelId}`, a)}
                 t={t}
                 showDeveloperToggle
                 effectiveModelNormalize={effectiveModelNormalize}

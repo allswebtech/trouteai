@@ -113,6 +113,7 @@ export function modelSupportsContext1mBeta(model: string | null | undefined): bo
     .trim()
     .toLowerCase()
     .replace(/^.*\//, "")
+    .replace(/(\d)\.(\d)/g, "$1-$2")
     .replace(/-\d{8}$/, "");
   return CONTEXT_1M_BETA_MODELS.some(
     (id) =>

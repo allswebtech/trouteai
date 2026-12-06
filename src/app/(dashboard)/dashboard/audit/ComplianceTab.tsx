@@ -59,6 +59,12 @@ function formatJson(value: unknown) {
   }
 }
 
+// The From and To boxes hold a local time with no zone; the server reads such a value as UTC.
+function toIsoTime(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toISOString();
+}
+
 function formatLocalDate(value: string) {
   if (!value) return "";
   try {
@@ -96,8 +102,8 @@ export default function ComplianceTab() {
       params.set("limit", String(PAGE_SIZE));
       params.set("offset", String(offset));
       if (eventType) params.set("action", eventType);
-      if (from) params.set("from", from);
-      if (to) params.set("to", to);
+      if (from) params.set("from", toIsoTime(from));
+      if (to) params.set("to", toIsoTime(to));
 
       const response = await fetch(`/api/compliance/audit-log?${params.toString()}`);
       const data = await response.json().catch(() => []);

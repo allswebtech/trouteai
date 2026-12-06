@@ -27,6 +27,8 @@ type LockoutEntry = {
   remainingMs?: number;
   model?: string;
   accountId?: string;
+  provider?: string;
+  connectionId?: string;
 };
 
 type SessionTop = {
@@ -44,8 +46,10 @@ type QuotaMonitor = {
   accountId?: string;
   provider?: string;
   window?: string;
-  status?: "ok" | "alerting" | "exhausted" | "error" | string;
+  // The quota monitor marks an account at 80 % of its limit "warning", at 95 % "exhausted".
+  status?: "starting" | "idle" | "healthy" | "warning" | "exhausted" | "error" | string;
   remainingPercent?: number;
+  lastQuotaPercent?: number | null;
 };
 
 type HealthPayload = {
@@ -217,6 +221,47 @@ function getBreakerTone(normalizedState: string): BreakerTone {
   return BREAKER_TONE[normalizedState] || FALLBACK_BREAKER_TONE;
 }
 
+// The health route sends its model lockouts as a list. The page names and diffs them by key, so
+// each lockout is keyed by its provider, model and account instead of its place in the list.
+function keyLockouts(lockouts: unknown): Record<string, LockoutEntry> {
+  if (!Array.isArray(lockouts)) {
+    return lockouts && typeof lockouts === "object"
+      ? (lockouts as Record<string, LockoutEntry>)
+      : {};
+  }
+  const keyed: Record<string, LockoutEntry> = {};
+  for (const entry of lockouts as LockoutEntry[]) {
+    if (!entry || typeof entry !== "object") continue;
+    const name = [entry.provider, entry.model].filter(Boolean).join("/") || "?";
+    let key = entry.connectionId ? `${name} · ${shortId(entry.connectionId, 8)}` : name;
+    if (key in keyed) key = `${name} · ${entry.connectionId ?? Object.keys(keyed).length}`;
+    keyed[key] = entry;
+  }
+  return keyed;
+}
+
+// The quota monitor sends the used share of the limit (0 to 1) as lastQuotaPercent; the page shows
+// the share left, in percent.
+function withRemainingPercent(m: QuotaMonitor): QuotaMonitor {
+  if (!m || typeof m.remainingPercent === "number" || typeof m.lastQuotaPercent !== "number") {
+    return m;
+  }
+  return { ...m, remainingPercent: Math.max(0, (1 - m.lastQuotaPercent) * 100) };
+}
+
+function toPageHealth(raw: unknown): HealthPayload | null {
+  if (!raw || typeof raw !== "object") return null;
+  const health = raw as HealthPayload;
+  const monitors = health.quotaMonitor?.monitors;
+  return {
+    ...health,
+    lockouts: keyLockouts(health.lockouts),
+    ...(Array.isArray(monitors)
+      ? { quotaMonitor: { ...health.quotaMonitor, monitors: monitors.map(withRemainingPercent) } }
+      : {}),
+  };
+}
+
 function pushFeed(prev: FeedEvent[], events: FeedEvent[]): FeedEvent[] {
   if (events.length === 0) return prev;
   const merged = [...events, ...prev];
@@ -373,7 +418,7 @@ function diffSnapshots(
         title: `${m.accountId ?? "?"} EXHAUSTED`,
         detail: `${m.window ?? ""}${m.provider ? ` · ${m.provider}` : ""}`,
       });
-    } else if (m.status === "alerting") {
+    } else if (m.status === "warning") {
       out.push({
         id: `qa-${key}-${nowTs}`,
         ts: nowTs,
@@ -383,7 +428,7 @@ function diffSnapshots(
           typeof m.remainingPercent === "number" ? ` · ${Math.round(m.remainingPercent)}% left` : ""
         }`,
       });
-    } else if (prevStatus === "exhausted" || prevStatus === "alerting") {
+    } else if (prevStatus === "exhausted" || prevStatus === "warning") {
       out.push({
         id: `qr-${key}-${nowTs}`,
         ts: nowTs,
@@ -421,9 +466,10 @@ export default function RuntimePageClient() {
     try {
       const [healthRes, connsRes] = await Promise.all([
         fetch("/api/monitoring/health"),
-        fetch("/api/providers/client"),
+        // The masked list: the page shows no key or token, so it does not poll them every 5 s.
+        fetch("/api/providers"),
       ]);
-      const healthData: HealthPayload | null = healthRes.ok ? await healthRes.json() : null;
+      const healthData = healthRes.ok ? toPageHealth(await healthRes.json()) : null;
       const connsData = connsRes.ok ? await connsRes.json() : null;
       const conns: Connection[] = Array.isArray(connsData?.connections)
         ? connsData.connections
@@ -983,7 +1029,7 @@ export default function RuntimePageClient() {
           {(() => {
             const monitors = health?.quotaMonitor?.monitors ?? [];
             const exhausted = monitors.filter((m) => m.status === "exhausted");
-            const alerting = monitors.filter((m) => m.status === "alerting");
+            const alerting = monitors.filter((m) => m.status === "warning");
             const errors = monitors.filter((m) => m.status === "error");
             const total = exhausted.length + alerting.length + errors.length;
             if (total === 0) {

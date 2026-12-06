@@ -37,27 +37,12 @@ interface ProxyShape {
 const PROXY_FALLBACK_CACHE = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
-type ProxyFallbackTestHooks = {
-  getProxyCandidates?: (targetUrl?: string) => Promise<string[]>;
-  testSingleProxy?: (
-    proxyUrl: string,
-    targetUrl: string,
-    timeoutMs?: number
-  ) => Promise<{ ok: boolean; latencyMs: number | null }>;
-};
-
-let proxyFallbackTestHooks: ProxyFallbackTestHooks | null = null;
-
 /**
  * Clear the in-memory proxy fallback cache.
  * Useful for testing or admin operations.
  */
 export function clearProxyFallbackCache(): void {
   PROXY_FALLBACK_CACHE.clear();
-}
-
-export function __setProxyFallbackTestHooks(hooks: ProxyFallbackTestHooks | null): void {
-  proxyFallbackTestHooks = hooks;
 }
 
 // ---------------------------------------------------------------------------
@@ -316,9 +301,7 @@ export async function findWorkingProxy(
   }
 
   // Collect candidates
-  const candidates = await (proxyFallbackTestHooks?.getProxyCandidates ?? getProxyCandidates)(
-    targetUrl
-  );
+  const candidates = await getProxyCandidates(targetUrl);
   if (candidates.length === 0) {
     return null;
   }
@@ -326,10 +309,7 @@ export async function findWorkingProxy(
   // Test all in parallel, return first that works
   const results = await Promise.allSettled(
     candidates.map(async (proxyUrl) => {
-      const { ok } = await (proxyFallbackTestHooks?.testSingleProxy ?? testSingleProxy)(
-        proxyUrl,
-        targetUrl
-      );
+      const { ok } = await testSingleProxy(proxyUrl, targetUrl);
       return { proxyUrl, ok };
     })
   );

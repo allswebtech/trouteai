@@ -629,7 +629,7 @@ export default function RequestLoggerDetail({
                     {detail?.comboName || log.comboName}
                   </span>
                 ) : (
-                  <div className="text-sm text-text-muted">\u2014</div>
+                  <div className="text-sm text-text-muted">{"\u2014"}</div>
                 )}
               </div>
             </div>

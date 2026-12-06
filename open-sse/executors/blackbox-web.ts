@@ -7,6 +7,7 @@ import {
 import { FETCH_TIMEOUT_MS } from "../config/constants.ts";
 import { normalizeSessionCookieHeader } from "@/lib/providers/webCookieAuth";
 import { prepareToolMessages, buildToolAwareResult } from "../translator/webTools.ts";
+import { sanitizeErrorMessage } from "../utils/error.ts";
 
 const BLACKBOX_CHAT_API = "https://app.blackbox.ai/api/chat";
 const BLACKBOX_DEFAULT_COOKIE = "next-auth.session-token";
@@ -514,7 +515,7 @@ export class BlackboxWebExecutor extends BaseExecutor {
       const errorResponse = new Response(
         JSON.stringify({
           error: {
-            message: `Blackbox Web connection failed: ${message}`,
+            message: `Blackbox Web connection failed: ${sanitizeErrorMessage(message)}`,
             type: "upstream_error",
           },
         }),
@@ -589,14 +590,22 @@ export class BlackboxWebExecutor extends BaseExecutor {
 
     // Blackbox sometimes returns HTTP 200 with in-band error messages instead of proper HTTP status codes.
     // Detect known error patterns and surface them as real errors.
+    // Only a short reply is an in-band error message: a real answer that explains rate
+    // limits, logins or upgrades must not become a 429/401/402.
+    const mayBeInbandError = responseText.length <= 300;
     const lowerText = responseText.toLowerCase();
     const isSubscriptionError =
-      /not upgraded|upgrade to a premium plan|upgrade.required/i.test(responseText) ||
-      lowerText.includes("please upgrade");
+      mayBeInbandError &&
+      (/not upgraded|upgrade to a premium plan|upgrade.required/i.test(responseText) ||
+        lowerText.includes("please upgrade"));
     const isAuthError =
+      mayBeInbandError &&
       /please login|login required|authentication required/i.test(responseText) &&
       !isSubscriptionError;
-    const isRateLimit = /rate limit|too many requests/i.test(responseText) && !isSubscriptionError;
+    const isRateLimit =
+      mayBeInbandError &&
+      /rate limit|too many requests/i.test(responseText) &&
+      !isSubscriptionError;
 
     if (isSubscriptionError) {
       log?.warn?.("BLACKBOX-WEB", "Blackbox returned subscription error in response body");

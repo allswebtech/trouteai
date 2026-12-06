@@ -3,6 +3,159 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.1.8 (2026-12-06): caches and keys keep requests apart, safer outbound calls, many fixes
+
+Updating from 1.1.7 keeps your accounts, keys and combos. Some things work differently: read
+**Changed** first if you use the semantic cache, OIDC sign-in, key model lists or web search.
+
+### Changed
+
+- **The semantic cache tells more requests apart.** Its key now includes the system prompt or
+  instructions, the tool list, the token limits and the output format, not only the messages. A
+  request that differs in one of them gets its own answer instead of a stored one. Answers that
+  1.1.7 stored are not found again, so the cache fills up anew after the update.
+- **Requests sent at the same moment share one upstream call only when they are the same request.**
+  The de-duplication compares the whole request, so two different prompts never share an answer.
+- **An Idempotency-Key replay also compares the Responses input and the Gemini contents,** so two
+  such requests with one key but different text no longer get the same answer.
+- **Task-aware and web-search routing keep the model you asked for when your key may not use the
+  model they would route to.** Before, the routed model was used even if the key's model list did
+  not allow it.
+- **A key allowed `provider/*` gets only that provider,** not another provider whose id starts the
+  same way.
+- **Web search sends a stored search key only to the address set in the dashboard.** A
+  `provider_options.baseUrl` from a request is used only for a search provider without a key (such
+  as a keyless SearXNG), and that address must be public.
+- **OIDC sign-in:** an empty allow list now lets nobody in; the sign-in sends a state, a nonce and
+  a PKCE challenge and checks them on return; changing the OIDC issuer, client or allowed subjects
+  asks for the current password; a backup import leaves the OIDC and local-only sign-in settings
+  as they are.
+- **With the TLS fingerprint on, a request meant to go direct no longer goes through the proxy
+  set in the environment.**
+- **Poe Web has its own alias,** so its requests no longer pick the Poe API-key accounts.
+- **Limits on waits named by an upstream or a request:** a Retry-After or reset header locks a
+  model for at most 30 days, ModelScope's own 429 retry waits at most one minute, and an Adobe
+  Firefly video or image waits at most 30 minutes whatever `timeout_ms` says.
+- **Codex image generation refuses `n` above 10** instead of starting one upstream call per image.
+- **Webhooks no longer follow a redirect** to an address the webhook check would refuse.
+
+- **API keys limited to some endpoint kinds are checked on every address of a route,** also on
+  `/api/v1/...`, `/v1/v1/...`, the short addresses (`/models`, `/responses`, `/codex`,
+  `/chat/completions`), `/v1/providers/<id>/...` and the VS Code addresses. In 1.1.7 such a key got
+  through there. `/v1beta/models` now counts as chat, so a key allowed only "models" gets 403 there.
+  Keys without an endpoint list work as before.
+- **Settings changes that contain any OIDC field ask for the current password,** even when the value
+  is unchanged; a script that sends the whole settings object gets PASSWORD_REQUIRED. An OIDC
+  sign-in started before the update and finished after it fails once; start it again.
+- **Semantic cache entries of requests with temperature 0 and a system prompt, tools or a token
+  limit miss once** after the update, then fill again.
+- **Claude prices follow the list:** cache reads cost a tenth of the input price, cache writes 1.25
+  times; Fable, Opus 4.5 to 5.5, Sonnet 5.5 and Haiku 5.5 have their list prices. Usage recorded
+  before the update keeps its old cost.
+- **Passthrough provider models are stored with their provider in front.** Models added this way
+  under 1.1.7 stay hidden; add them again.
+- **Image downloads from Haiper, Ideogram and Leonardo** go through the default limits (20 MB, 15 s);
+  Freepik and Kie get 50 MB and 60 s.
+- **A model alias saved through the models route is stored the way the router reads it.** Aliases
+  1.1.7 saved the other way round keep working.
+- **Log clean-up deletes only the copies log rotation made,** not other files in the log folder.
+- **The Feature Flags page shows "warn" for the injection guard when nothing is set,** the mode it
+  runs in.
+- **The flow views (Home map, combo Live view) use @xyflow/react 13;** they look the same.
+
+### Safer
+
+- Dashboard pages no longer receive stored secrets: the account list masks API keys and leaves
+  OAuth tokens out, provider answers leave out the stored Copilot token and Kiro client secret,
+  and the Runtime page reads the masked list. The media example cards hide the key in the shown
+  cURL until Reveal key is pressed.
+- Keys no longer reach the log: the model list cache no longer logs the client's API key, timeout,
+  retry and model list errors name the provider URL without its query, and the TLS client log line
+  leaves out the proxy's user name and password.
+- Every redirect of a guarded outbound request (web fetch, webhooks and others) is checked again,
+  and images and audio from Freepik, Haiper, Leonardo, Ideogram and Kie are downloaded through the
+  same check. Gladia's result address is polled with the key only on the Gladia API, ChatGPT Web
+  sends its cookie and token only to chatgpt.com, and the browser-backed web chat takes its
+  answer only from the provider's own domain.
+- Proxy subscriptions and the CLIProxyAPI address refuse private addresses, also when written in
+  IPv6 form, and the CLIProxyAPI address is refused before it is saved.
+- Music, video, search, web fetch and the other media routes use only the accounts an API key may
+  use. Deleting finished batches with an API key removes only that key's batches and keyless ones.
+- Answers, prompts, PDFs, tool schemas and error texts that are very long or crafted can no longer
+  stall the gateway: they are read in time that grows with their length, and PDF reading and schema
+  inlining stay inside fixed limits.
+- An auth-file ZIP import checks each entry's size before unpacking it; audio uploads use a random
+  multipart boundary; audio voice and model names refuse dot-dot spellings; a payload rule path
+  through `__proto__` does nothing; model names such as `toString` are read as plain names.
+- The Gemini chat address encodes the model name; the DuckDuckGo challenge runs in a closed
+  sandbox; key devices show the address the gateway saw, not one from a forwarding header.
+
+- The Inner.ai and GitHub Enterprise Copilot model lists go through the outbound check, so a
+  metadata address gets no token. The separate API port passes on the caller it really saw, so a
+  visitor through a tunnel is not taken for this computer, and its error answer no longer names the
+  dashboard address. A failed pricing sync no longer shows source paths.
+- The proxy log detail no longer shows a proxy user name, password or relay sign-in.
+- Prompt compression's risk gate also protects the input of Responses requests and the text inside
+  Claude tool results, and an engine never drops a span it protects.
+- The injection guard also reads the input list sent next to the messages and no longer skips a
+  message with an empty part. The credential masker, PII redaction, model-to-combo patterns and
+  five compression engines read long crafted text in linear time.
+
+### Fixed
+
+- **Routing and accounts.** A round-robin step that names no account goes round all accounts
+  again, also without a conversation pin. A Claude account is no longer cooled down after a 403
+  about the request itself. A funded account is no longer blocked by an open credit balance with
+  no limit. A per-model usage window (also Codex Spark and Antigravity families) keeps blocking
+  after the 5-hour window resets. A changed key budget counts without a restart, and request
+  limiters refill after a settings change. Reorder by availability no longer makes the best
+  account refused. A half-open breaker gives its probe slot back; a cancelled DuckDuckGo request
+  no longer counts as a failure. Dead proxies are no longer handed out from the pool.
+- **Cancelled requests.** Round-robin, nested and quota-share combos, Antigravity retries, the
+  stream stall timer and the Auggie CLI stop at once when the client leaves.
+- **Streams and answers.** Many providers (Grok, Perplexity, ChatGPT Web, Adapta, Bedrock, t3.chat,
+  Yuanbao, Zed, Command Code, Windsurf, ZenMux, Ollama, Copilot web, Microsoft 365 Copilot and
+  others) now end a broken answer as an error instead of a normal stop or an empty 200. Characters
+  and emoji split between two pieces stay whole (Devin, Auggie, LMArena, Grok Build). Tool-call
+  arguments cut inside a string stay valid JSON; a textual tool call reaches the client once; a
+  Grok answer containing `[DONE]` is no longer cut there; a stream cut inside an event no longer
+  loses or repeats text when it goes on.
+- **Usage numbers.** Cached tokens are counted once in Responses-to-Chat and Gemini-to-Claude
+  streams, a finished Responses batch reports its output and reasoning tokens, requests per
+  provider per day count every request, and the cache trend counts only its own hours.
+- **Requests.** A null entry in tools, tool results or message parts, a tool name or tool_use id
+  that is not text get a clear 400 instead of an internal error. A system prompt sent as text parts
+  stays the instructions in Chat-to-Responses. Rate-limit reset times in RFC 3339 form are read
+  correctly.
+- **Batches.** A long Retry-After waits as asked, a negative one falls back to the backoff, a
+  cancelled batch stops retrying its item, and old batch uploads are removed again.
+- **Database.** Migration 073 runs again when it is missing from the record, and the retention
+  clean-up removes old compression rows and keeps cache rows still inside the retention.
+- **Sign-in and accounts.** OIDC sign-in completes again; Kiro, Kimi and GitHub device sign-in and
+  Google, GitHub and Qoder token refreshes report a bad answer or a network error instead of
+  breaking; an expired connection that can heal is retried.
+- **Dashboard.** Many pages show the server's message instead of `[object Object]` or an error page
+  (limits, settings, storage, provider nodes, file import, proxies, compatible providers). Also
+  fixed: account move arrows on later pages, deleting many accounts at once, editing a relay proxy
+  keeps its token, the API keys page shows the new key after regenerate, the audit date range uses
+  your local time, the storage page keeps a tidy-up hour of 0, the Runtime page names model
+  lockouts and shows each monitored quota, the Playground keeps cut stream lines and shows the
+  right token count, and the add-provider wizard's details link opens the provider page.
+- **More fixes.** Files whose name has a wide character, a quote or a line break download again;
+  file and batch lists, call log capture and the combo playground answer clearly to a bad value or
+  body; Improve prompt in the Playground works with the dashboard session. A rule or proxy update
+  changes only the fields sent; the database settings keep the three retention periods; OpenRouter
+  catalog caching and the stop wait keep working when their environment value is not a number;
+  long-context and 1M-window checks follow Claude ids written with a dot; NVIDIA audio models reach
+  NVIDIA under their listed id; watsonx and SAP base addresses with a query work; a tool parameter
+  named `__proto__` is kept; lookups treat names like `constructor` as unknown. Compression keeps
+  spaces next to code and links, keeps equal tool results, turns inline SVG into a placeholder, and
+  its judge reads the final verdict line. Dashboard: Escape closes only the top sheet, a double
+  Save stores a routing rule once, the year heatmap months sit right west of UTC, tooltips stay by
+  their button on a scrolled page, the request log keeps an id from a link, many windows show the
+  error message instead of `[object Object]`, the Codex import finds the account e-mail again, and
+  MonsterAPI shows as retired.
+
 ## 1.1.7 (2026-12-05): long answers are no longer cut off, busy accounts take more at once, key groups do what they say
 
 Updating from 1.1.6 keeps your accounts, keys and combos. Two things work differently: read

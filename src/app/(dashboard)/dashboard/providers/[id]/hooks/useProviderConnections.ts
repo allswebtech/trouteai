@@ -650,22 +650,28 @@ export function useProviderConnections(
     setBatchDeleteConfirmOpen(false);
     setBatchDeleting(true);
     try {
-      const res = await fetch("/api/providers", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: Array.from(selectedIds) }),
-      });
-
-      if (res.ok) {
-        const count = selectedIds.size;
-        setSelectedIds(new Set());
-        await fetchConnections();
-        notify.success(t("batchDeleteSuccess", { count }));
-        if (onAfter) await onAfter();
-      } else {
-        const data = await res.json();
-        notify.error(data.error || "Batch delete failed");
+      // The route deletes at most MAX_BULK_IDS per call, so a larger selection goes in parts.
+      const ids = Array.from(selectedIds);
+      for (let i = 0; i < ids.length; i += MAX_BULK_IDS) {
+        const res = await fetch("/api/providers", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: ids.slice(i, i + MAX_BULK_IDS) }),
+        });
+        if (!res.ok) {
+          const data = await res.json();
+          // Earlier parts are already deleted: show the list as it is now.
+          if (i > 0) await fetchConnections();
+          notify.error(data.error || "Batch delete failed");
+          return;
+        }
       }
+
+      const count = selectedIds.size;
+      setSelectedIds(new Set());
+      await fetchConnections();
+      notify.success(t("batchDeleteSuccess", { count }));
+      if (onAfter) await onAfter();
     } catch {
       notify.error("Network error during batch delete");
     } finally {

@@ -200,7 +200,9 @@ export function correctFromRateLimitHeaders(
     getHeader(headers, "retry-after"),
     now
   );
-  if (resetMs !== null) {
+  // A reset outside the range of a date (a bad header value) is left out: the status would
+  // throw on it, and shows the next UTC midnight instead.
+  if (resetMs !== null && Number.isFinite(new Date(resetMs).getTime())) {
     state.serverResetAtMs = resetMs;
   }
 }

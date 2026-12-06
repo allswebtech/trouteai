@@ -1,5 +1,4 @@
 export { parseQuotaData } from "./quotaParsing";
-import { hasFixedQuotaOrder } from "./quotaParsing";
 
 const PROVIDER_PLAN_FALLBACKS = new Set([
   "claude code",
@@ -99,67 +98,6 @@ export function formatQuotaLabel(name: string) {
   }
 
   return trimmed;
-}
-
-/**
- * Format ISO date string to countdown format (inspired by vscode-antigravity-cockpit)
- * @param {string|Date} date - ISO date string or Date object
- * @returns {string} Formatted countdown (e.g., "2d 5h 30m", "4h 40m", "15m") or "-"
- */
-export function formatResetTime(date) {
-  if (!date) return "-";
-
-  try {
-    const resetDate = typeof date === "string" ? new Date(date) : date;
-    const now = new Date();
-    const diffMs = (resetDate as any) - (now as any);
-
-    if (diffMs <= 0) return "-";
-
-    const totalMinutes = Math.ceil(diffMs / (1000 * 60));
-
-    // < 60 minutes: show only minutes
-    if (totalMinutes < 60) {
-      return `${totalMinutes}m`;
-    }
-
-    const totalHours = Math.floor(totalMinutes / 60);
-    const remainingMinutes = totalMinutes % 60;
-
-    // < 24 hours: show hours and minutes
-    if (totalHours < 24) {
-      return `${totalHours}h ${remainingMinutes}m`;
-    }
-
-    // >= 24 hours: show days, hours, and minutes
-    const days = Math.floor(totalHours / 24);
-    const remainingHours = totalHours % 24;
-    return `${days}d ${remainingHours}h ${remainingMinutes}m`;
-  } catch (error) {
-    return "-";
-  }
-}
-
-/**
- * Get Tailwind color class based on percentage
- * @param {number} percentage - Remaining percentage (0-100)
- * @returns {string} Color name: "green" | "yellow" | "red"
- */
-export function getStatusColor(percentage) {
-  if (percentage > 70) return "green";
-  if (percentage >= 30) return "yellow";
-  return "red"; // 0-29% including 0% (out of quota) - show red
-}
-
-/**
- * Get status emoji based on percentage
- * @param {number} percentage - Remaining percentage (0-100)
- * @returns {string} Emoji: "🟢" | "🟡" | "🔴"
- */
-export function getStatusEmoji(percentage) {
-  if (percentage > 70) return "🟢";
-  if (percentage >= 30) return "🟡";
-  return "🔴"; // 0-29% including 0% (out of quota) - show red
 }
 
 /**
@@ -358,33 +296,6 @@ export function worstStatus(quotas: any[] | undefined): CardStatus {
   return worst;
 }
 
-const STATUS_ORDER: Record<"critical" | "alert" | "ok", number> = {
-  critical: 0,
-  alert: 1,
-  ok: 2,
-};
-
-export function topQuotas(quotas: any[], n = 3, providerId?: string): any[] {
-  const filtered = quotas.filter(Boolean);
-
-  // Providers with a deterministic fixed-window order (codex, glm family — see
-  // quotaParsing.ts's sortCodexOrder()/sortGlmOrder()) must keep the order
-  // parseQuotaData() already established rather than being re-sorted by
-  // status/remaining-%, which would undo it (collapsed-card sibling of the same fix).
-  if (hasFixedQuotaOrder(providerId)) {
-    return filtered.slice(0, n);
-  }
-
-  return [...filtered]
-    .sort((a, b) => {
-      const sa = STATUS_ORDER[quotaStatus(a)];
-      const sb = STATUS_ORDER[quotaStatus(b)];
-      if (sa !== sb) return sa - sb;
-      return quotaRemainingPercent(a) - quotaRemainingPercent(b);
-    })
-    .slice(0, n);
-}
-
 export function getQuotaRemainingPercentage(q: any): number {
   if (q?.unlimited) return 100;
   if (q?.remainingPercentage !== undefined) return Number(q.remainingPercentage);
@@ -441,23 +352,6 @@ export function formatCountdown(resetAt: string | null | undefined): string | nu
   } catch {
     return null;
   }
-}
-
-export function getNextResetSummary(quotas: any[] | undefined): string | null {
-  if (!quotas || quotas.length === 0) return null;
-  const now = Date.now();
-  let soonest = Number.POSITIVE_INFINITY;
-  let soonestIso: string | null = null;
-  for (const q of quotas) {
-    if (!q?.resetAt) continue;
-    const ts = new Date(q.resetAt).getTime();
-    if (!Number.isFinite(ts) || ts <= now) continue;
-    if (ts < soonest) {
-      soonest = ts;
-      soonestIso = typeof q.resetAt === "string" ? q.resetAt : new Date(ts).toISOString();
-    }
-  }
-  return soonestIso ? formatCountdown(soonestIso) : null;
 }
 
 function addQuotaModelIdVariants(out: Set<string>, provider: string, modelId: string) {

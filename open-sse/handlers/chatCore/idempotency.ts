@@ -81,7 +81,12 @@ export async function checkIdempotencyCache({
     rawKey: rawIdempotencyKey,
     provider,
     model,
-    messages: (body as { messages?: unknown } | undefined)?.messages,
+    // The body is still in the client's shape here: a Responses request carries `input` and a
+    // Gemini request `contents`, so those feed the digest when there are no `messages`.
+    messages:
+      (body as { messages?: unknown; input?: unknown; contents?: unknown } | undefined)?.messages ??
+      (body as { input?: unknown } | undefined)?.input ??
+      (body as { contents?: unknown } | undefined)?.contents,
   });
   const cachedIdemp = checkIdempotency(idempotencyKey);
   if (cachedIdemp) {

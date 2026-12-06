@@ -8,7 +8,6 @@
 import {
   checkFallbackError,
   classifyLockoutReason,
-  CONTEXT_OVERFLOW_PATTERNS,
   decayModelFailureCount,
   formatRetryAfter,
   getAllModelLockouts,
@@ -16,7 +15,6 @@ import {
   getRuntimeProviderProfile,
   hasPerModelQuota,
   isModelLocked,
-  MODEL_ACCESS_DENIED_PATTERNS,
   recordModelLockoutFailure,
   recordProviderFailure,
   selectLockoutCooldownMs,
@@ -37,7 +35,7 @@ import {
 } from "./combo/failureTracker.ts";
 import { buildNoUpstreamResponseDiagnostics, buildRecoveryHint } from "./combo/pinRecovery.ts";
 import { buildTargetTimeoutRunner } from "./combo/targetTimeoutRunner.ts";
-import { recordComboRequest, recordComboShadowRequest, getComboMetrics } from "./comboMetrics.ts";
+import { recordComboRequest, getComboMetrics } from "./comboMetrics.ts";
 import {
   resolveComboConfig,
   getDefaultComboConfig,
@@ -57,7 +55,6 @@ import {
   getLastSessionModel,
   getHandoff,
 } from "../../src/lib/db/contextHandoffs.ts";
-import { extractSessionAffinityKey } from "@/sse/services/auth";
 import { getHiddenModelsByProvider } from "@/models";
 import { resolveModelLockoutSettings } from "../../src/lib/resilience/modelLockoutSettings";
 import { fetchCodexQuota } from "./codexQuotaFetcher.ts";
@@ -71,7 +68,6 @@ import { checkCredentialGate, logCredentialSkip } from "./credentialGate.ts";
 import { emit } from "../../src/lib/events/eventBus";
 import { notifyWebhookEvent } from "../../src/lib/webhookDispatcher";
 import { type ProviderCandidate } from "./autoCombo/scoring.ts";
-import { estimateTokens } from "./contextManager.ts";
 import { getSessionConnection } from "./sessionManager.ts";
 import {
   applySessionStickiness,
@@ -82,7 +78,6 @@ import {
   resolveDisableSessionStickiness,
   deriveMessageHash,
 } from "./combo/sessionStickiness.ts";
-import { selectQuotaShareTarget } from "./combo/quotaShareStrategy.ts";
 import { makeConnectionConcurrencyResolver, lookupPositiveCap } from "./combo/concurrencyCaps.ts";
 import { acquireQuotaShareConcurrencySlot } from "./combo/quotaShareConcurrency.ts";
 import {
@@ -131,7 +126,6 @@ import {
   applyPromptCacheAffinity,
   expandPromptCacheAffinityTargets,
   expandPromptCacheAffinityTargetsFromConnections,
-  resolvePromptCacheAffinityKey,
 } from "./combo/promptCacheAffinity.ts";
 import type { CompressionMode } from "./compression/types.ts";
 import {
@@ -172,11 +166,8 @@ import {
   MAX_RR_COUNTERS,
   rrCounters,
   rrStickyTargets,
-  clampStickyRoundRobinTargetLimit,
-  clampStickyWeightedTargetLimit,
   getStickyRoundRobinStartIndex,
   recordStickyRoundRobinSuccess,
-  getStickyWeightedExecutionKey,
   recordStickyWeightedSuccess,
   resolveComboStickyRoundRobinLimit,
 } from "./combo/rrState.ts";
@@ -195,7 +186,7 @@ import {
   computeClosestRetryAfter,
   waitForCooldownAwareRetry,
 } from "../../src/sse/services/cooldownAwareRetry.ts";
-import { dispatchChaosFromCombo, type ChaosTuning } from "./autoCombo/chaosEngine.ts";
+import { dispatchChaosFromCombo } from "./autoCombo/chaosEngine.ts";
 import {
   TRANSIENT_FOR_SEMAPHORE,
   isHighLoadAnswer,
@@ -215,10 +206,7 @@ import {
   isTokenLimitBreachErrorBody,
   toRecordedTarget,
   getExhaustedTargetSkipReason,
-  clampPercent,
   quotaRemainingPercentFromQuota,
-  normalizeConnectionStatus,
-  hasFutureRateLimitUntil,
   getConnectionStatusQuotaCutoffReason,
   isContextOverflow400,
   isParamValidation400,
@@ -244,7 +232,6 @@ import {
   isUsageLimitAnswer,
   retryAfterFromRateLimitAnswer,
 } from "./combo/finalStatus.ts";
-import { isRecord } from "./combo/comboData.ts";
 import {
   expandProviderWildcardsInCombo,
   expandProviderWildcardsInCollection,
@@ -263,7 +250,6 @@ import { getKnownContextOverflow } from "./combo/knownContextOverflow.ts";
 import {
   QUOTA_SOFT_DEPRIORITIZE_FACTOR,
   setCandidateQuotaSoftPenalty,
-  _registerExecutionCandidates,
   _unregisterExecutionCandidates,
   applyRequestTagRouting,
   scoreAutoTargets,
@@ -1547,14 +1533,6 @@ export async function handleComboChat({
                   handleSingleModel: handleSingleModelWithTimeout,
                 });
               }
-
-              recordSessionModelUsage(
-                relayOptions.sessionId,
-                combo.name,
-                modelStr,
-                provider,
-                target.connectionId ?? undefined
-              );
             }
             // Context-relay intentionally splits responsibilities:
             // combo.ts decides whether a successful turn should generate a handoff,
@@ -1753,7 +1731,11 @@ export async function handleComboChat({
                       : undefined,
                 }
               : undefined;
-          const scopedFailure = isScopedFailure(result.status, errorText, structuredError);
+          // A Claude 403 that is not about the account belongs to the request: the next target
+          // still gets the request, but the account keeps its state (no lockout, no cooldown).
+          const scopedFailure =
+            isScopedFailure(result.status, errorText, structuredError) ||
+            (result.status === 403 && isClaudeRequestScopedError(provider, 403, errorText));
 
           // Input-bound request-scoped failures (context_length_exceeded) are
           // deterministic for the same input — retrying on other accounts of the same
@@ -2133,9 +2115,7 @@ export async function handleComboChat({
 
         if (zeroLatencyOptimizationsEnabled && config.hedging && i + 1 < orderedTargets.length) {
           const hedgeDelay = resolveDelayMs(config.hedgeDelayMs, 500);
-          let timeoutResolve: () => void;
           const timeoutPromise = new Promise<void>((r) => {
-            timeoutResolve = r;
             setTimeout(r, hedgeDelay);
           });
           await Promise.race([task, globalPromise, timeoutPromise]);
@@ -2407,6 +2387,7 @@ export async function handleComboChat({
       {
         queueTimeoutMs: config.queueTimeoutMs ?? 30000,
         maxQueueSize: resolveComboQueueDepth(config),
+        signal,
       },
       log
     );
@@ -2548,6 +2529,15 @@ async function handleRoundRobinCombo({
     log
   );
 
+  // A step that names no account stands for every active account of its provider: it becomes
+  // one target per account on each request, so an account added later is used without a step
+  // of its own, and a conversation is pinned to its account as with hand-made pinned steps.
+  // Done before the rotation picks its start, so the rotation goes round the accounts.
+  if (filteredTargets.some((t) => !t.connectionId)) {
+    filteredTargets = await expandPromptCacheAffinityTargets(filteredTargets);
+    modelCount = filteredTargets.length;
+  }
+
   // Sticky batch size at the combo level. A per-combo `stickyRoundRobinLimit` (in
   // combo.config, resolved through the cascade) overrides the global setting so one
   // combo can batch differently from the default. When the per-combo value is unset,
@@ -2639,13 +2629,6 @@ async function handleRoundRobinCombo({
     settings as Record<string, unknown> | null | undefined
   );
   const rrAffinityEnabled = settings?.promptCacheAffinityEnabled !== false;
-  // A step that names no account stands for every active account of its provider: it becomes
-  // one target per account on each request, so an account added later is used without a step
-  // of its own, and a conversation is pinned to its account as with hand-made pinned steps.
-  if (filteredTargets.some((t) => !t.connectionId)) {
-    filteredTargets = await expandPromptCacheAffinityTargets(filteredTargets);
-    modelCount = filteredTargets.length;
-  }
   const _rrSessionSticky = disableSessionStickiness
     ? ({ targets: filteredTargets, messageHash: null, stuck: false } as const)
     : await applySessionStickiness(
@@ -3200,6 +3183,11 @@ async function handleRoundRobinCombo({
       let waitedForReset = false;
       try {
         for (let retry = 0; retry <= maxRetries; retry++) {
+          // A client that left is not asked for again: no retry, no next account.
+          if (signal?.aborted) {
+            log.info("COMBO-RR", `Client disconnected — not sent to ${modelStr}`);
+            return errorResponse(499, "Client disconnected");
+          }
           globalAttempts++;
           if (globalAttempts > MAX_GLOBAL_ATTEMPTS) {
             log.warn(
@@ -3220,7 +3208,10 @@ async function handleRoundRobinCombo({
               "COMBO-RR",
               `Retrying ${modelStr} in ${retryDelayMs}ms (attempt ${retry + 1}/${maxRetries + 1})`
             );
-            await new Promise((r) => setTimeout(r, retryDelayMs));
+            if (!(await waitUnlessLeft(retryDelayMs, signal))) {
+              log.info("COMBO-RR", "Client disconnected during retry delay — aborting");
+              return errorResponse(499, "Client disconnected");
+            }
           }
           waitedForReset = false;
 
@@ -3566,7 +3557,11 @@ async function handleRoundRobinCombo({
                       : undefined,
                 }
               : undefined;
-          const scopedFailure = isScopedFailure(result.status, errorText, structuredError);
+          // A Claude 403 that is not about the account belongs to the request: the account
+          // keeps its state (no cooldown), as in handleComboChat.
+          const scopedFailure =
+            isScopedFailure(result.status, errorText, structuredError) ||
+            (result.status === 403 && isClaudeRequestScopedError(provider, 403, errorText));
           const fallbackResult = checkFallbackError(
             result.status,
             errorText,

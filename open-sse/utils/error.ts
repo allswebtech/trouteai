@@ -1,4 +1,3 @@
-import { CORS_HEADERS } from "./cors.ts";
 import { unwrapClinepassEnvelope } from "./clinepassEnvelope.ts";
 import { getDefaultErrorMessage, getErrorInfo } from "../config/errorConfig.ts";
 import { normalizePayloadForLog } from "@/lib/logPayloads";
@@ -184,11 +183,6 @@ export interface ComboRecoveryHint {
   next_step: string;
 }
 
-export interface ComboExclusion {
-  provider: string;
-  model?: string;
-  reason: string;
-}
 export interface ComboDiagnostics {
   poolSize: number;
   attempted: number;
@@ -349,22 +343,6 @@ export function errorResponse(statusCode: number, message: string): Response {
   });
 }
 
-/**
- * Write error to SSE stream (for streaming)
- * @param {WritableStreamDefaultWriter} writer - Stream writer
- * @param {number} statusCode - HTTP status code
- * @param {string} message - Error message
- */
-export async function writeStreamError(
-  writer: WritableStreamDefaultWriter<Uint8Array>,
-  statusCode: number,
-  message: string
-): Promise<void> {
-  const errorBody = buildErrorBody(statusCode, sanitizeErrorMessage(message));
-  const encoder = new TextEncoder();
-  await writer.write(encoder.encode(`data: ${JSON.stringify(errorBody)}\n\n`));
-}
-
 function normalizeRetryAfterSeconds(retryAfter?: string | number | Date | null): number {
   if (typeof retryAfter === "number" && Number.isFinite(retryAfter)) {
     if (retryAfter > 0 && retryAfter < 1_000_000_000) {
@@ -478,9 +456,9 @@ export async function parseUpstreamError(response: Response, provider: string | 
     }
   }
 
-  // Parse Antigravity-specific retry time from error message
+  // Parse Antigravity-specific retry time from error message; without one the header's wait stays
   if (provider === "antigravity" && response.status === 429) {
-    retryAfterMs = parseAntigravityRetryTime(messageStr);
+    retryAfterMs = parseAntigravityRetryTime(messageStr) ?? retryAfterMs;
   }
 
   // Also parse retry time for other providers (Qwen, etc.) with "quota will reset after XhYmZs" format

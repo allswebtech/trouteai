@@ -182,16 +182,43 @@ function stripInternalToolEnvelopeText(content: string): string {
   return sanitized.replace(/\n{3,}/g, "\n\n").trim();
 }
 
+// The textual tool-call header is read by forward scans: the expressions it replaces ran over the
+// rest of the text again from each "[Tool call:" or each space after it, so a long answer of
+// marks or spaces without a "]" held the process for seconds.
+const TOOL_CALL_HEADER_MARK = "[Tool call:";
+const HEADER_SPACE_CHAR = /\s/;
+
+// After the "]" at `close`: spaces that end in a line break, then "Arguments:". Its index, or -1.
+function argumentsMarkAfter(text: string, close: number): number {
+  let i = close + 1;
+  while (i < text.length && HEADER_SPACE_CHAR.test(text[i])) i++;
+  return i > close + 1 && text[i - 1] === "\n" && text.startsWith("Arguments:", i) ? i : -1;
+}
+
+// /^\[Tool call:\s*([^\]\n]+)\]\s*\nArguments:\s*/ as a scan: the trimmed name and an end
+// from which the trimmed rest is the same.
+function matchToolCallHeaderAtStart(text: string): { name: string; end: number } | null {
+  if (!text.startsWith(TOOL_CALL_HEADER_MARK)) return null;
+  let nameStart = TOOL_CALL_HEADER_MARK.length;
+  while (nameStart < text.length && HEADER_SPACE_CHAR.test(text[nameStart])) nameStart++;
+  let close = nameStart;
+  while (close < text.length && text[close] !== "]" && text[close] !== "\n") close++;
+  if (close === text.length || text[close] !== "]") return null;
+  const argumentsAt = argumentsMarkAfter(text, close);
+  if (argumentsAt === -1) return null;
+  return { name: text.slice(nameStart, close).trim(), end: argumentsAt + "Arguments:".length };
+}
+
 function parseTextualToolCallContent(content: unknown): { name: string; args: unknown } | null {
   if (typeof content !== "string") return null;
   const normalized = stripInternalToolEnvelopeText(content);
   const toolCallIndex = normalized.lastIndexOf("[Tool call:");
   if (toolCallIndex < 0) return null;
   const candidate = normalized.slice(toolCallIndex);
-  const headerMatch = candidate.match(/^\[Tool call:\s*([^\]\n]+)\]\s*\nArguments:\s*/);
+  const headerMatch = matchToolCallHeaderAtStart(candidate);
   if (!headerMatch) return null;
-  const name = headerMatch[1]?.trim();
-  const rawArgs = candidate.slice(headerMatch[0].length).trim();
+  const name = headerMatch.name;
+  const rawArgs = candidate.slice(headerMatch.end).trim();
   if (!name || !rawArgs) return null;
   const decoders = [
     (value: string) => value,
@@ -216,12 +243,30 @@ function parseTextualToolCallContent(content: unknown): { name: string; args: un
 // "[Tool call: name]\nArguments:" (with optional whitespace).  Using the full
 // header pattern prevents false positives when the model quotes "[Tool call:"
 // in prose, code examples, or terminal output.
-const TEXTUAL_TOOL_CALL_HEADER = /\[Tool call:[^\]\n]+\]\s*\nArguments:/;
+// The test of /\[Tool call:[^\]\n]+\]\s*\nArguments:/ as one scan.
+function hasTextualToolCallHeader(text: string): boolean {
+  let close = -1;
+  let argsFollow = false;
+  for (
+    let mark = text.indexOf(TOOL_CALL_HEADER_MARK);
+    mark !== -1;
+    mark = text.indexOf(TOOL_CALL_HEADER_MARK, mark + 1)
+  ) {
+    const nameStart = mark + TOOL_CALL_HEADER_MARK.length;
+    if (close < nameStart) {
+      close = nameStart;
+      while (close < text.length && text[close] !== "]" && text[close] !== "\n") close++;
+      if (close === text.length) return false;
+      argsFollow = text[close] === "]" && argumentsMarkAfter(text, close) !== -1;
+    }
+    if (argsFollow && close > nameStart) return true;
+  }
+  return false;
+}
 
 function containsTextualToolCallContent(content: unknown): boolean {
   return (
-    typeof content === "string" &&
-    TEXTUAL_TOOL_CALL_HEADER.test(stripInternalToolEnvelopeText(content))
+    typeof content === "string" && hasTextualToolCallHeader(stripInternalToolEnvelopeText(content))
   );
 }
 

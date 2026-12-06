@@ -212,7 +212,13 @@ function getProviderVisual(
 
 function deriveConnectionStatus(connection: ProviderConnectionLike): BuilderConnectionStatus {
   if (connection.isActive === false) return "inactive";
-  const rateLimitedUntil = toNumberOrNull(connection.rateLimitedUntil);
+  // The database keeps the limit as an ISO date text; older rows may hold epoch milliseconds.
+  const rawUntil: unknown = connection.rateLimitedUntil;
+  const rateLimitedUntil =
+    toNumberOrNull(rawUntil) ??
+    (typeof rawUntil === "string" && Number.isFinite(Date.parse(rawUntil))
+      ? Date.parse(rawUntil)
+      : null);
   if (typeof rateLimitedUntil === "number" && rateLimitedUntil > Date.now()) {
     return "rate-limited";
   }

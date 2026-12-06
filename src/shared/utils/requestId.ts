@@ -58,21 +58,6 @@ export async function withRequestId<T>(
 }
 
 /**
- * Create headers object with the current request ID.
- * Useful for outgoing provider requests.
- *
- * @param {Record<string, string>} [headers={}] - Existing headers
- * @returns {Record<string, string>} Headers with x-request-id added
- */
-export function addRequestIdHeader(headers: Record<string, string> = {}): Record<string, string> {
-  const requestId = getRequestId();
-  if (requestId) {
-    return { ...headers, "x-request-id": requestId };
-  }
-  return headers;
-}
-
-/**
  * Next.js middleware-compatible wrapper.
  * Attaches `x-request-id` to response headers.
  *

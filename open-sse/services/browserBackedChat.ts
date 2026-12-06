@@ -34,8 +34,6 @@ const MAX_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB
 const COOKIE_CACHE_TTL_MS = 5 * 60 * 1000; // Cache fresh cookies for 5 minutes
 const COOKIE_POLL_INTERVAL_MS = 500; // Poll for cookies every 500ms
 const COOKIE_POLL_TIMEOUT_MS = 5000; // Max poll time for cookies
-const CIRCUIT_BASE_COOLDOWN_MS = 30_000; // 30s base cooldown
-const CIRCUIT_MAX_COOLDOWN_MS = 600_000; // 10 min max cooldown
 
 // Cookie cache — avoids repeated browser launches when cookies are still valid
 interface CachedCookies {
@@ -232,7 +230,9 @@ export function chatUrlMatcher(u: string, matchDomain: string, chatUrl: string):
   } catch {
     return false;
   }
-  if (!parsed.host.endsWith(matchDomain)) return false;
+  // The domain itself or a subdomain of it: a bare "ends with" also took look-alike hosts
+  // (evilduck.ai for duck.ai).
+  if (parsed.host !== matchDomain && !parsed.host.endsWith(`.${matchDomain}`)) return false;
   const chatSeg = chatParsed.pathname.split("/").filter(Boolean);
   const reqSeg = parsed.pathname.split("/").filter(Boolean);
   if (chatSeg.length < 2 || reqSeg.length !== chatSeg.length) return false;
@@ -533,7 +533,9 @@ export async function httpBackedChat(
       }
     }
 
-    const responseBody = Buffer.from(await response.text());
+    // Without a content-length (a chunked answer) the check above sees nothing: the body itself
+    // is read against the same limit.
+    const responseBody = await readBodyWithLimit(response, MAX_RESPONSE_BYTES);
     const responseStatus = response.status;
     const contentType = response.headers.get("content-type") || "text/event-stream";
 
@@ -576,6 +578,25 @@ export async function httpBackedChat(
       },
     };
   }
+}
+
+async function readBodyWithLimit(response: Response, maxBytes: number): Promise<Buffer> {
+  const stream = response.body;
+  if (!stream) return Buffer.from(await response.text());
+  const reader = stream.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error("Response too large");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
 }
 
 /**
@@ -763,9 +784,8 @@ export async function tryBackedChat(
   const abortController = req.signal ? null : new AbortController();
   const effectiveSignal = req.signal ?? abortController?.signal ?? null;
 
-  if (abortController) {
-    setTimeout(() => abortController.abort(), 45000);
-  }
+  // Cleared in the finally below: an answer must not leave its 45 s timer behind.
+  const timer = abortController ? setTimeout(() => abortController.abort(), 45000) : null;
 
   // Parallel browser warmup: start acquireBrowserContext while
   // httpBackedChat is in flight. If httpBackedChat succeeds, the
@@ -846,6 +866,8 @@ export async function tryBackedChat(
       };
     }
     throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

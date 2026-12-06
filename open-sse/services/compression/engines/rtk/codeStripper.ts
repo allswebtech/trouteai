@@ -23,9 +23,41 @@ function defaultLoadTypeScriptModule(): TypeScriptModule | null {
   }
 }
 
+// The parts of the compiler API that stripJsTsComments calls.
+const PARSER_API = [
+  "createSourceFile",
+  "forEachChild",
+  "getLeadingCommentRanges",
+  "getTrailingCommentRanges",
+  "isJsxElement",
+  "isJsxFragment",
+  "isJsxSelfClosingElement",
+] as const;
+
+function hasParserApi(ts: TypeScriptModule): boolean {
+  return (
+    PARSER_API.every((name) => typeof ts[name] === "function") &&
+    ts.ScriptTarget != null &&
+    ts.ScriptKind != null
+  );
+}
+
 function resolveTypeScript(): TypeScriptModule | null {
   if (typeScriptModule === undefined) {
     typeScriptModule = loadTypeScriptModule();
+    // TypeScript 7 answers require("typescript") with its version only: no parser API.
+    if (typeScriptModule && !hasParserApi(typeScriptModule)) {
+      const version = String(typeScriptModule.version);
+      typeScriptModule = null;
+      if (!warnedMissingTypeScript) {
+        warnedMissingTypeScript = true;
+        console.warn(
+          `[compression/rtk] the installed 'typescript' (${version}) has no parser API; ` +
+            "skipping AST-based code-comment stripping (compression still works). " +
+            "Install TypeScript 6 to re-enable it."
+        );
+      }
+    }
     if (!typeScriptModule && !warnedMissingTypeScript) {
       warnedMissingTypeScript = true;
       // One-time warning: compression still works, just without AST-based

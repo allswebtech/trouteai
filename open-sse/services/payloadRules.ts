@@ -250,10 +250,13 @@ export async function getPayloadRulesConfig(options: { forceRefresh?: boolean } 
 }
 
 function getPathSegments(pathValue: string) {
-  return pathValue
+  const segments = pathValue
     .split(".")
     .map((segment) => segment.trim())
     .filter(Boolean);
+  // A "__proto__" step leads out of the request body into Object.prototype, which every
+  // object of the server shares: such a path names no field of a request and does nothing.
+  return segments.includes("__proto__") ? [] : segments;
 }
 
 function isIndexSegment(segment: string) {

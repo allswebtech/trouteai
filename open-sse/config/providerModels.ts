@@ -270,11 +270,3 @@ export function supportsXHighEffort(aliasOrId: string, modelId: string): boolean
   // providers follow the same rule except for canonical Claude aliases above.
   return true;
 }
-
-/** @deprecated Use supportsXHighEffort(); max normalization now follows the same opt-out policy. */
-export function supportsXHighEffortForMaxNormalization(
-  aliasOrId: string,
-  modelId: string
-): boolean {
-  return supportsXHighEffort(aliasOrId, modelId);
-}

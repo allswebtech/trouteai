@@ -33,7 +33,7 @@ export default function DocumentationTab() {
           {`http://user:pass@1.2.3.4:8080\nhttps://5.6.7.8:3128\nsocks5://9.0.1.2:1080`}
         </pre>
         <p className="text-sm text-text-muted mt-1">
-          {t("proxyDocumentationBulkDesc")} <code>type|host|port|user|pass|name</code>
+          {t("proxyDocumentationBulkDesc")} <code>name|host|port|user|pass|type</code>
         </p>
       </section>
 

@@ -212,10 +212,6 @@ export function extractComboTestStreamResult(streamBody: string): ComboTestStrea
   return { text: collected.join("").trim(), ...(streamError ? { error: streamError } : {}) };
 }
 
-export function extractComboTestStreamText(streamBody: string): string {
-  return extractComboTestStreamResult(streamBody).text;
-}
-
 export function extractComboTestResponseText(responseBody: unknown): string {
   const body = asRecord(responseBody);
 

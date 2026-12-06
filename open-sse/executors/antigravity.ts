@@ -33,6 +33,7 @@ import {
   stripCloudCodeThinkingConfig,
 } from "../services/cloudCodeThinking.ts";
 import { buildGeminiTools } from "../translator/helpers/geminiToolsSanitizer.ts";
+import { buildErrorBody } from "../utils/error.ts";
 import {
   type AntigravityCollectedStream,
   processAntigravitySSEText,
@@ -79,6 +80,23 @@ const ANTIGRAVITY_TRANSIENT_RETRY_MAX_MS = 15_000;
 // Bounded per-URL auto-retry count for both the Retry-After-driven short retry and
 // the no-Retry-After transient/429 backoff loop in executeOnce().
 const MAX_AUTO_RETRIES = 3;
+
+/**
+ * Wait before a same-URL retry. It ends early when the client cancels: the next send then
+ * rejects at once with the abort error, as it did after the full wait.
+ */
+function waitUnlessAborted(ms: number, signal: AbortSignal | null | undefined): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
 
 const ANTIGRAVITY_TRANSIENT_ERROR_PATTERNS: RegExp[] = [
   /high\s+traffic/i,
@@ -936,6 +954,7 @@ export class AntigravityExecutor extends BaseExecutor {
       };
       const partialLine = { value: "" };
       let timedOut = false;
+      let broken = false;
       const timeout = AbortSignal.timeout(SSE_COLLECT_TIMEOUT_MS);
       try {
         while (true) {
@@ -961,6 +980,8 @@ export class AntigravityExecutor extends BaseExecutor {
       } catch (err) {
         const msg = err?.message || String(err);
         timedOut = msg.includes("timed out");
+        // The upstream stream broke in the middle: the half answer is an error, not a finish.
+        broken = !timedOut && !signal?.aborted;
         log?.warn?.("SSE_COLLECT", `Error collecting SSE stream: ${msg}`);
         // Cancel the stream to prevent locking the socket in Undici pool
         try {
@@ -976,6 +997,22 @@ export class AntigravityExecutor extends BaseExecutor {
       }
       processAntigravitySSEText(decoder.decode(), partialLine, collected, logger);
       flushAntigravitySSEText(partialLine, collected, logger);
+
+      if (broken) {
+        const errorBody = buildErrorBody(
+          HTTP_STATUS.BAD_GATEWAY,
+          "Antigravity upstream stream ended before the answer was complete."
+        );
+        return {
+          response: new Response(JSON.stringify(errorBody), {
+            status: HTTP_STATUS.BAD_GATEWAY,
+            headers: { "Content-Type": "application/json" },
+          }),
+          url,
+          headers,
+          transformedBody,
+        };
+      }
 
       const result = {
         id: `chatcmpl-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
@@ -1343,7 +1380,7 @@ export class AntigravityExecutor extends BaseExecutor {
   private async handleAntigravityRateLimit(
     ctx: AntigravityRateLimitContext
   ): Promise<AntigravityRateLimitOutcome> {
-    const { response, log, urlIndex, retryAttemptsByUrl, fallbackCount } = ctx;
+    const { response, log, urlIndex, retryAttemptsByUrl, fallbackCount, signal } = ctx;
 
     // Try to get retry time from headers first
     let retryMs: number | null = this.parseRetryHeaders(response.headers);
@@ -1371,7 +1408,7 @@ export class AntigravityExecutor extends BaseExecutor {
         "RETRY",
         `${response.status} retry ${retryAttemptsByUrl[urlIndex]}/${MAX_AUTO_RETRIES} with Retry-After: ${Math.ceil(effectiveRetryMs / 1000)}s, waiting...`
       );
-      await new Promise((resolve) => setTimeout(resolve, effectiveRetryMs));
+      await waitUnlessAborted(effectiveRetryMs, signal);
       return { action: "retrySameUrl" };
     }
 
@@ -1392,7 +1429,7 @@ export class AntigravityExecutor extends BaseExecutor {
           "RETRY",
           `${response.status} transient auto retry ${retryAttemptsByUrl[urlIndex]}/${MAX_AUTO_RETRIES} after ${backoffMs / 1000}s`
         );
-        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        await waitUnlessAborted(backoffMs, signal);
         return { action: "retrySameUrl" };
       }
     }

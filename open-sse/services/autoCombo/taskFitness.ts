@@ -14,7 +14,7 @@
 
 // ─── Static fitness table (unchanged, fallback layer 4) ─────────────────
 
-import { getDbInstance } from "../../../src/lib/db/core.ts";
+import { getSyncedCapabilities } from "../../../src/lib/modelsDevSync.ts";
 import {
   getModelIntelligenceBySource,
   setUserFitnessOverrideEntry,
@@ -220,6 +220,9 @@ function queryModelIntelligence(model: string, category: string, source: string)
 // ─── Models.dev capability → tier → fitness resolution ──────────────────
 
 let _capabilitiesCache: Record<string, ModelCapRow> | null = null;
+// The synced data the cache was built from. The models.dev sync replaces that object at each
+// save or clear, so a sync after the first read is seen instead of the first read kept for good.
+let _capabilitiesSource: unknown = null;
 
 interface ModelCapRow {
   tool_call: boolean | null;
@@ -235,40 +238,24 @@ function deriveTierFromCapabilities(cap: ModelCapRow): string {
 }
 
 function loadModelCapabilities(): Record<string, ModelCapRow> | null {
-  if (_capabilitiesCache) return _capabilitiesCache;
-
   try {
-    const db = getDbInstance();
-    const tableExists = db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='model_capabilities'")
-      .get();
-    if (!tableExists) return null;
+    const synced = getSyncedCapabilities();
+    if (_capabilitiesCache && _capabilitiesSource === synced) return _capabilitiesCache;
 
-    const rows = db.prepare("SELECT * FROM model_capabilities").all() as Record<string, unknown>[];
     const cache: Record<string, ModelCapRow> = {};
-
-    for (const row of rows) {
-      const modelId = typeof row.model_id === "string" ? row.model_id : "";
-      if (!modelId) continue;
-
-      cache[modelId.toLowerCase()] = {
-        tool_call:
-          row.tool_call === true || row.tool_call === 1
-            ? true
-            : row.tool_call === false || row.tool_call === 0
-              ? false
-              : null,
-        reasoning:
-          row.reasoning === true || row.reasoning === 1
-            ? true
-            : row.reasoning === false || row.reasoning === 0
-              ? false
-              : null,
-        limit_context: typeof row.limit_context === "number" ? row.limit_context : null,
-      };
+    for (const models of Object.values(synced)) {
+      for (const [modelId, cap] of Object.entries(models)) {
+        if (!modelId) continue;
+        cache[modelId.toLowerCase()] = {
+          tool_call: cap.tool_call,
+          reasoning: cap.reasoning,
+          limit_context: cap.limit_context,
+        };
+      }
     }
 
     _capabilitiesCache = cache;
+    _capabilitiesSource = synced;
     return cache;
   } catch {
     return null;
@@ -422,10 +409,6 @@ export function clearUserFitnessOverride(model: string, category: string): void 
       `Failed to clear user fitness override for ${model}/${category}: ${err instanceof Error ? err.message : String(err)}`
     );
   }
-}
-
-export function getTaskTypes(): string[] {
-  return Object.keys(FITNESS_TABLE).filter((k) => k !== "default");
 }
 
 export function invalidateFitnessCache(): void {

@@ -6,6 +6,7 @@
 
 import { saveCallLog } from "@/lib/usageDb";
 import { sanitizeErrorMessage } from "../../utils/error.ts";
+import { boundPollTimeoutMs } from "../../utils/pollBounds.ts";
 import {
   AdobeFireflyError,
   adobeFireflyGenerateVideo,
@@ -47,7 +48,8 @@ export async function handleAdobeFireflyVideoGeneration({
 
   try {
     const accessToken = await resolveAdobeAccessToken(credentials, fetchImpl);
-    const timeoutMs = normalizePositiveNumber(body.timeout_ms, 300_000);
+    // The request names this wait: keep it inside the shared poll bound (pollBounds.ts).
+    const timeoutMs = boundPollTimeoutMs(normalizePositiveNumber(body.timeout_ms, 300_000));
     const seed =
       typeof body.seed === "number"
         ? body.seed

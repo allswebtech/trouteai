@@ -6,6 +6,7 @@ import { attachTRouteAIMetaHeaders } from "@/domain/trouteaiResponseMeta";
 import { extractUsageFromResponse } from "../usageExtractor.ts";
 import { TROUTEAI_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { echoModelInObject } from "../../services/responseModelEcho.ts";
+import { semanticCacheConversation } from "./semanticCacheStore.ts";
 
 export async function checkSemanticCache({
   semanticCacheEnabled,
@@ -23,6 +24,7 @@ export async function checkSemanticCache({
   apiKeyId,
   echoModel = null,
   requestedModel = null,
+  cacheParams,
 }: {
   semanticCacheEnabled: boolean;
   // Only the fields this read path actually touches are named; everything else
@@ -43,11 +45,13 @@ export async function checkSemanticCache({
   echoModel?: string | null;
   /** The model string the client sent, for the routing headers. */
   requestedModel?: string | null;
+  /** semanticCacheParams() of this request; read from the body when not given. */
+  cacheParams?: string | null;
 }) {
   if (semanticCacheEnabled && isCacheableForRead(body, clientRawRequest?.headers)) {
     const signature = generateSignature(
       model,
-      body.messages ?? body.input,
+      semanticCacheConversation(body, cacheParams),
       body.temperature,
       body.top_p,
       apiKeyId ?? undefined

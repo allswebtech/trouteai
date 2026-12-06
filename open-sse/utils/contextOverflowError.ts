@@ -91,8 +91,18 @@ type ParsedOverflow = {
   output?: number;
 };
 
+/**
+ * The patterns below search ahead from each start of a sentence, so their work grows with the
+ * square of the text's length; a provider's numbers are in its first lines.
+ */
+const MAX_OVERFLOW_PARSE_CHARS = 16_384;
+
 /** Token numbers from a provider's overflow message, when it gives them. */
-function parseOverflow(text: string): ParsedOverflow | null {
+function parseOverflow(fullText: string): ParsedOverflow | null {
+  const text =
+    fullText.length > MAX_OVERFLOW_PARSE_CHARS
+      ? fullText.slice(0, MAX_OVERFLOW_PARSE_CHARS)
+      : fullText;
   const sized = (input: number, limit: number, output?: number): ParsedOverflow =>
     output !== undefined && input <= limit
       ? { kind: "output", input, limit, output }

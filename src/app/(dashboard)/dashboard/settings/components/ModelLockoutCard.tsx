@@ -115,7 +115,11 @@ export default function ModelLockoutCard() {
         setDraft(parsed);
         setErrorCodesInput("");
       } catch (error) {
-        notify.error(error instanceof Error ? error.message : t("modelLockoutLoadFailed"));
+        // Read from the store here: `notify` is a new object after every toast, and as a
+        // dependency it loaded the settings again each time and threw away the draft.
+        useNotificationStore
+          .getState()
+          .error(error instanceof Error ? error.message : t("modelLockoutLoadFailed"));
       } finally {
         if (mounted) setLoading(false);
       }
@@ -125,7 +129,7 @@ export default function ModelLockoutCard() {
     return () => {
       mounted = false;
     };
-  }, [notify, t]);
+  }, [t]);
 
   const hasChanges =
     draft.enabled !== data.enabled ||
@@ -169,11 +173,13 @@ export default function ModelLockoutCard() {
             "modelLockout.maxBackoffSteps": t("modelLockoutMaxBackoffSteps"),
             "modelLockout.errorCodes": t("modelLockoutErrorCodes"),
           };
+          // The route names the field in `field` ("modelLockout.baseCooldownMs"); a Zod issue
+          // names it as a `path` list.
           const msg = issues
-            .map(
-              (d: { path?: (string | number)[]; message?: string }) =>
-                `${fieldLabels[String(d.path?.[0])] || String(d.path?.[0] || "")}: ${d.message}`
-            )
+            .map((d: { field?: string; path?: (string | number)[]; message?: string }) => {
+              const field = d.field ?? d.path?.join(".") ?? "";
+              return `${fieldLabels[field] || field}: ${d.message}`;
+            })
             .filter(Boolean)
             .join("\n");
           if (msg) throw new Error(msg);

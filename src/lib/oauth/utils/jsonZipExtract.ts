@@ -32,15 +32,28 @@ export function extractJsonZip(
   const maxFileSize = options.maxFileSizeBytes ?? DEFAULT_MAX_FILE_SIZE;
   const maxTotal = options.maxTotalSizeBytes ?? DEFAULT_MAX_TOTAL;
 
-  let unzipped: Unzipped;
+  const zipData = new Uint8Array(zipBuffer);
+
+  // Every limit is checked on the sizes the archive's directory declares, before anything is
+  // unpacked: unzipSync reserves each entry's declared size up front, so checking the unpacked
+  // bytes afterwards let a small upload make the server reserve and inflate gigabytes, also for
+  // entries the import ignores. This first pass only lists the entries (the filter unpacks
+  // nothing). A later entry of the same name replaces an earlier one, as in unzipSync's result.
+  const listed = new Map<string, { size: number; copies: number }>();
   try {
-    unzipped = unzipSync(new Uint8Array(zipBuffer));
+    unzipSync(zipData, {
+      filter: (file) => {
+        if (file.compression !== 0 && file.compression !== 8) throw new Error("compression");
+        const size = file.compression === 0 ? file.size : file.originalSize;
+        listed.set(file.name, { size, copies: (listed.get(file.name)?.copies ?? 0) + 1 });
+        return false;
+      },
+    });
   } catch {
     throw new Error("Could not parse ZIP archive — file may be corrupt or not a valid ZIP");
   }
 
-  const entries = Object.entries(unzipped).filter(([, data]) => data !== undefined);
-  const jsonEntries = entries.filter(([name]) => name.toLowerCase().endsWith(".json"));
+  const jsonEntries = [...listed].filter(([name]) => name.toLowerCase().endsWith(".json"));
 
   if (jsonEntries.length === 0) {
     throw new Error("ZIP archive contains no .json files");
@@ -53,9 +66,8 @@ export function extractJsonZip(
   }
 
   let totalBytes = 0;
-  const result: ExtractedZipFile[] = [];
 
-  for (const [entryName, data] of jsonEntries) {
+  for (const [entryName, { size }] of jsonEntries) {
     const baseName = path.basename(entryName);
 
     if (!isSafeEntryName(baseName)) {
@@ -70,20 +82,38 @@ export function extractJsonZip(
       );
     }
 
-    if (data.byteLength > maxFileSize) {
+    if (size > maxFileSize) {
       throw new Error(
-        `ZIP entry "${baseName}" is ${data.byteLength} bytes — exceeds ${maxFileSize} byte limit per file`
+        `ZIP entry "${baseName}" is ${size} bytes — exceeds ${maxFileSize} byte limit per file`
       );
     }
 
-    totalBytes += data.byteLength;
+    totalBytes += size;
     if (totalBytes > maxTotal) {
       throw new Error(`ZIP archive total uncompressed size exceeds ${maxTotal} byte limit`);
     }
-
-    const content = new TextDecoder("utf-8").decode(data);
-    result.push({ name: baseName, content });
   }
 
-  return result;
+  // Second pass: unpack only the accepted .json entries, and of a repeated name only its last
+  // copy (the one whose size was checked). A declared size bounds what fflate writes.
+  const seen = new Map<string, number>();
+  let unzipped: Unzipped;
+  try {
+    unzipped = unzipSync(zipData, {
+      filter: (file) => {
+        const entry = listed.get(file.name);
+        if (!entry || !file.name.toLowerCase().endsWith(".json")) return false;
+        const copy = (seen.get(file.name) ?? 0) + 1;
+        seen.set(file.name, copy);
+        return copy === entry.copies;
+      },
+    });
+  } catch {
+    throw new Error("Could not parse ZIP archive — file may be corrupt or not a valid ZIP");
+  }
+
+  return jsonEntries.map(([entryName]) => ({
+    name: path.basename(entryName),
+    content: new TextDecoder("utf-8").decode(unzipped[entryName]),
+  }));
 }

@@ -5,6 +5,7 @@ import { runAsAnswerFallback } from "../answerFallbackContext.ts";
 import { recordComboRequest } from "../comboMetrics.ts";
 import { resolveDelayMs } from "./comboPredicates.ts";
 import { comboFailureResponse, type ComboFailedAttempt } from "./finalStatus.ts";
+import { waitUnlessLeft } from "./roundRobinWaits.ts";
 import {
   comboStepHoldsReasoning,
   validateResponseQuality,
@@ -209,8 +210,8 @@ export async function executeRuntimeUnitCombo(args: {
       if (args.nesting.attemptBudget.count > args.nesting.attemptBudget.limit) {
         return { response: errorResponse(503, "Maximum combo retry limit reached"), unit };
       }
-      if (retry > 0) {
-        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      if (retry > 0 && !(await waitUnlessLeft(retryDelayMs, args.signal))) {
+        return { response: errorResponse(499, "Client disconnected"), unit };
       }
       args.log.info(
         "COMBO",

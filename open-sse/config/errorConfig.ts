@@ -237,9 +237,10 @@ export function serviceSupervisorCooldown(
   if (status !== 503 || !headers) return null;
   const hintValue =
     typeof (headers as Headers).get === "function"
-      ? (headers as Headers).get("x-omni-fallback-hint")
-      : (headers as Record<string, string>)["x-omni-fallback-hint"] ||
-        (headers as Record<string, string>)["X-TRouteAI-Fallback-Hint"];
+      ? (headers as Headers).get("x-trouteai-fallback-hint")
+      : Object.entries(headers as Record<string, string>).find(
+          ([key]) => key.toLowerCase() === "x-trouteai-fallback-hint"
+        )?.[1];
   if (typeof hintValue !== "string" || hintValue.toLowerCase() !== "connection_cooldown") {
     return null;
   }

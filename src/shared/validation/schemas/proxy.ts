@@ -148,6 +148,10 @@ export const createProxyRegistrySchema = proxyRegistryFieldsSchema
 export const updateProxyRegistrySchema = proxyRegistryFieldsSchema
   .partial()
   .extend({
+    // Without their defaults: Zod fills a default even in an optional field, so a rename set
+    // the proxy active again and its address family back to auto.
+    status: proxyRegistryFieldsSchema.shape.status.unwrap(),
+    family: proxyRegistryFieldsSchema.shape.family.unwrap(),
     id: z.string().trim().min(1, "id is required"),
     assignment: inlineProxyAssignmentSchema.optional(),
   })

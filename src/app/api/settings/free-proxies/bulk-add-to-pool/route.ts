@@ -20,7 +20,14 @@ async function testProxyQuick(
   port: number,
   type: string
 ): Promise<{ ok: boolean; latencyMs: number }> {
-  const proxyUrl = proxyConfigToUrl({ type, host, port });
+  // A type the pool cannot use (socks4, or socks5 while it is turned off) makes the address
+  // builder throw: that row failed its test, the rest of the list still runs.
+  let proxyUrl: string | null;
+  try {
+    proxyUrl = proxyConfigToUrl({ type, host, port });
+  } catch {
+    return { ok: false, latencyMs: 0 };
+  }
   if (!proxyUrl) return { ok: false, latencyMs: 0 };
   const dispatcher = createProxyDispatcher(proxyUrl);
   const start = Date.now();

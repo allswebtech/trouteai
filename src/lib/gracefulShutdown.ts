@@ -18,8 +18,13 @@ import { markServerStopping } from "@/lib/serverLifecycle";
  * How long open requests may finish after a stop signal (default 7 s, SHUTDOWN_TIMEOUT_MS
  * changes it). Supervisors kill a process that does not stop in time (10 s is a common limit),
  * so the default drain plus the close steps below stays under 10 s even with a stream open.
+ * A value that is not a number keeps the default: as NaN, the timer that ends a stuck stop
+ * fired at once and cut every open request.
  */
-const SHUTDOWN_TIMEOUT_MS = parseInt(process.env.SHUTDOWN_TIMEOUT_MS || "7000", 10);
+const configuredShutdownTimeout = parseInt(process.env.SHUTDOWN_TIMEOUT_MS || "7000", 10);
+const SHUTDOWN_TIMEOUT_MS = Number.isNaN(configuredShutdownTimeout)
+  ? 7000
+  : configuredShutdownTimeout;
 /** Longest wait for Next.js to close once the drain is over. */
 const CLOSE_NEXT_TIMEOUT_MS = 1000;
 

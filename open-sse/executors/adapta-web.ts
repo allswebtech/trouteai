@@ -33,11 +33,13 @@ interface CachedSession {
   jwtExpiresAt: number; // unix ms
 }
 
-// Keyed by the first 32 chars of the stored __client JWT
+// Keyed by the whole stored __client JWT. Its first characters are the JWT header, which every
+// Clerk token of the same instance shares, so a prefix key mixed up accounts. The map holds the
+// token in memory either way, so the key is the token itself.
 const sessionCache = new Map<string, CachedSession>();
 
 function cacheKey(clientJwt: string): string {
-  return clientJwt.slice(0, 32);
+  return clientJwt;
 }
 
 function cachedJwt(clientJwt: string): string | null {
@@ -273,6 +275,14 @@ function transformStream(adaptaStream: ReadableStream, model: string): ReadableS
         controller.close();
       };
 
+      // A failed answer ends as an error, never with a normal finish reason.
+      const failWith = (message: string) => {
+        ensureRole();
+        emit({ error: { message, type: "upstream_error", code: "ADAPTA_STREAM_ERROR" } });
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      };
+
       try {
         while (true) {
           const { done, value } = await reader.read();
@@ -312,7 +322,7 @@ function transformStream(adaptaStream: ReadableStream, model: string): ReadableS
               ensureRole();
               // Emit the error as content so the user sees it
               chunk({ content: `\n\n[Erro: ${errText}]` });
-              finalize();
+              failWith(sanitizeErrorMessage(errText));
               return;
             } else if (type === "done" || type === "end") {
               finalize();
@@ -321,7 +331,14 @@ function transformStream(adaptaStream: ReadableStream, model: string): ReadableS
           }
         }
       } catch {
-        // Stream aborted or network error — emit what we have
+        // Stream aborted or network error: what was sent stays, and the answer ends as an
+        // error. After a client abort the stream may be closed already.
+        try {
+          failWith("Adapta stream ended before the answer was complete.");
+        } catch {
+          /* already closed */
+        }
+        return;
       }
 
       finalize();
@@ -467,6 +484,7 @@ export class AdaptaWebExecutor extends BaseExecutor {
     const reader = resp.body!.getReader();
     let buf = "";
     let fullText = "";
+    let upstreamErrorText: string | null = null;
 
     try {
       while (true) {
@@ -481,6 +499,8 @@ export class AdaptaWebExecutor extends BaseExecutor {
             const ev = JSON.parse(line.slice(6));
             if (ev.type === "text-delta" && ev.id !== "quick-response") {
               fullText += String(ev.delta ?? "");
+            } else if (ev.type === "error" && upstreamErrorText === null) {
+              upstreamErrorText = String(ev.errorText ?? "Adapta upstream error");
             }
           } catch {
             // skip
@@ -489,6 +509,20 @@ export class AdaptaWebExecutor extends BaseExecutor {
       }
     } finally {
       reader.releaseLock();
+    }
+
+    // A failed answer is an error, never a 200 with the text so far.
+    if (upstreamErrorText !== null) {
+      log?.warn?.("ADAPTA-WEB", `Upstream error event: ${sanitizeErrorMessage(upstreamErrorText)}`);
+      return {
+        response: makeErrorResponse(
+          502,
+          `Adapta upstream error: ${sanitizeErrorMessage(upstreamErrorText)}`
+        ),
+        url: ADAPTA_STREAM_URL,
+        headers,
+        transformedBody: requestPayload,
+      };
     }
 
     if (hasTools) {

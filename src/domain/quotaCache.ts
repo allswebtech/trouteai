@@ -323,10 +323,18 @@ export function quotaSnapshotChanged(
   );
 }
 
+/**
+ * An open balance (CrofAI's credits): unlimited, with no percent and no total. It has no limit to
+ * use up, so it is left out: read as 0 % it blocked a funded account after every usage sync.
+ */
+function isOpenBalanceWindow(q: Record<string, any>): boolean {
+  return q.unlimited === true && safePercentage(q.remainingPercentage) === undefined && !(q.total > 0);
+}
+
 function normalizeQuotas(rawQuotas: Record<string, any>): Record<string, QuotaInfo> {
   const result: Record<string, QuotaInfo> = {};
   for (const [key, q] of Object.entries(rawQuotas)) {
-    if (q && typeof q === "object") {
+    if (q && typeof q === "object" && !isOpenBalanceWindow(q)) {
       result[key] = {
         remainingPercentage:
           safePercentage(q.remainingPercentage) ??
@@ -416,8 +424,9 @@ export function isQuotaExhaustedForRequest(
   const now = Date.now();
   const advanced = advancedWindowResetAt(entry, now);
   if (advanced) {
+    // The aggregate reset passed. A window that resets later (Claude's weekly opus, Codex
+    // Spark, an Antigravity family) still blocks its own model: the checks below decide.
     entry.exhausted = false;
-    return false;
   }
 
   if (provider === "antigravity" || provider === "agy") {
@@ -511,7 +520,7 @@ export function setQuotaCache(
 
   if (entry && rawQuotas) {
     for (const [windowKey, quotaInfo] of Object.entries(rawQuotas)) {
-      if (!quotaInfo || typeof quotaInfo !== "object") continue;
+      if (!quotaInfo || typeof quotaInfo !== "object" || isOpenBalanceWindow(quotaInfo)) continue;
       const remainingPercentage =
         safePercentage(quotaInfo.remainingPercentage) ??
         (quotaInfo.total > 0

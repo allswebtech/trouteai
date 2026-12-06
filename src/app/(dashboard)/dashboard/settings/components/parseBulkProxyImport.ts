@@ -76,7 +76,8 @@ function pushShorthandEntry(
     return false;
   }
   const port = Number(portStr);
-  if (!portStr || isNaN(port) || port < 1 || port > 65535) {
+  // A port the route's schema refuses (8080.5) would fail the whole import, not this line.
+  if (!portStr || !Number.isInteger(port) || port < 1 || port > 65535) {
     errors.push({ line: lineNum, reason: "bulkImportErrorInvalidPort" });
     return false;
   }
@@ -127,8 +128,9 @@ function parseShorthandLine(
     working = protocolMatch[2];
   }
 
-  // Check for user:pass@host:port format (after protocol stripped)
-  const atIdx = working.indexOf("@");
+  // Check for user:pass@host:port format (after protocol stripped). The host follows the last
+  // "@", as in a URL, so an "@" in the user name or the password stays in it.
+  const atIdx = working.lastIndexOf("@");
   if (atIdx > 0) {
     const authPart = working.slice(0, atIdx);
     const hostPart = working.slice(atIdx + 1);
@@ -232,7 +234,7 @@ export function parseBulkImportText(text: string): {
         continue;
       }
       const port = Number(portStr);
-      if (!portStr || isNaN(port) || port < 1 || port > 65535) {
+      if (!portStr || !Number.isInteger(port) || port < 1 || port > 65535) {
         errors.push({ line: lineNum, reason: "bulkImportErrorInvalidPort" });
         continue;
       }

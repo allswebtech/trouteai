@@ -233,22 +233,12 @@ export function createSseTextTransform(
             throw err;
           }
           if (err instanceof SyntaxError) {
-            // JSON parsing failed. Check if it looks like JSON that failed to parse.
-            if (trimmedSegment.startsWith("{") || trimmedSegment.startsWith("[")) {
-              console.warn(
-                "[SSE-TRANSFORM] Dropping malformed JSON chunk to prevent syntax injection:",
-                trimmedSegment.slice(0, 100)
-              );
-              pendingEventLine = "";
-            } else {
-              if (pendingEventLine) {
-                controller.enqueue(encoder.encode(pendingEventLine + "\n"));
-                pendingEventLine = "";
-              }
-              // Treat segment as raw text delta (fail-open)
-              const processed = processor(segment, "content");
-              controller.enqueue(encoder.encode(prefix + processed + "\n"));
-            }
+            // The segment starts like JSON (checked above) but did not parse: drop it.
+            console.warn(
+              "[SSE-TRANSFORM] Dropping malformed JSON chunk to prevent syntax injection:",
+              trimmedSegment.slice(0, 100)
+            );
+            pendingEventLine = "";
           } else {
             throw err;
           }

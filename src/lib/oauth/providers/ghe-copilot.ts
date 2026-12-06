@@ -53,11 +53,12 @@ export const gheCopilot = {
         grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       }),
     });
+    // A body can be read once: read it as text, so an answer that is not JSON is still reported.
+    const text = await response.text();
     let data;
     try {
-      data = await response.json();
-    } catch (e) {
-      const text = await response.text();
+      data = JSON.parse(text);
+    } catch {
       data = { error: "invalid_response", error_description: sanitizeErrorMessage(text) };
     }
     return {

@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl";
 
 import Badge from "@/shared/components/Badge";
 import { Stat } from "@/shared/components/easy";
-import { getProviderDisplayName } from "@/lib/display/names";
+import { useProviderNodeMap, resolveProviderName } from "@/lib/display/useProviderNodeMap";
 import { cn } from "@/shared/utils/cn";
 
 type HealthState = "healthy" | "degraded" | "down";
@@ -268,6 +268,7 @@ function AccountRow({ account }: { account: HealthMatrixAccount }) {
 
 export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKey?: number }) {
   const t = useTranslations("health");
+  const nodeMap = useProviderNodeMap();
   const [data, setData] = useState<HealthMatrixResponse | null>(null);
   const [range, setRange] = useState<RangeValue>("24h");
   const [providerFilter, setProviderFilter] = useState("");
@@ -420,7 +421,7 @@ export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKe
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate text-sm font-semibold text-text-main">
-                      {getProviderDisplayName(provider.provider)}
+                      {resolveProviderName(provider.provider, nodeMap)}
                     </span>
                     <Badge variant={stateVariant(provider.state)} size="sm" dot>
                       {provider.state}

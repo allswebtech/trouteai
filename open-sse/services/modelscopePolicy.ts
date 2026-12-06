@@ -83,6 +83,11 @@ export function classifyModelScope429(
   return { kind: "rate_limited", retryable: true, snapshot };
 }
 
+// The in-place retry holds the client's request while it waits, and the provider's Retry-After
+// sets the wait: keep it at most one minute (also inside the timer limit, past which a timer
+// fires at once). Comparisons, not Math.min, so the upper bound is visible to CodeQL.
+const MAX_RETRY_DELAY_MS = 60_000;
+
 export function getModelScopeRetryDelayMs(
   headers: Record<string, string>,
   attempt: number
@@ -90,7 +95,11 @@ export function getModelScopeRetryDelayMs(
   const retryAfter = headers["retry-after"] ?? null;
   if (retryAfter) {
     const parsed = Number.parseFloat(retryAfter);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed * 1000;
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const ms = parsed * 1000;
+      if (ms > MAX_RETRY_DELAY_MS) return MAX_RETRY_DELAY_MS;
+      return ms;
+    }
   }
   return 3000 * (attempt + 1);
 }

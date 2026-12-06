@@ -81,8 +81,22 @@ function validateReasoningRule(
 
 export const createReasoningRoutingRuleSchema =
   reasoningRoutingRuleObjectSchema.superRefine(validateReasoningRule);
+const ruleShape = reasoningRoutingRuleObjectSchema.shape;
 export const updateReasoningRoutingRuleSchema = reasoningRoutingRuleObjectSchema
   .partial()
+  // `.partial()` keeps each default and Zod fills it even in an optional field, so an update
+  // that sent one field (the on/off switch sends only `enabled`) reset the others.
+  .extend({
+    description: ruleShape.description.unwrap(),
+    sourceEffort: ruleShape.sourceEffort.unwrap(),
+    requestTags: ruleShape.requestTags.unwrap(),
+    tagMatchMode: ruleShape.tagMatchMode.unwrap(),
+    effortMode: ruleShape.effortMode.unwrap(),
+    targetKind: ruleShape.targetKind.unwrap(),
+    budgetAction: ruleShape.budgetAction.unwrap(),
+    priority: ruleShape.priority.unwrap(),
+    enabled: ruleShape.enabled.unwrap(),
+  })
   .refine((value) => Object.keys(value).length > 0, "No fields to update");
 
 export const simulateReasoningRoutingSchema = z.object({

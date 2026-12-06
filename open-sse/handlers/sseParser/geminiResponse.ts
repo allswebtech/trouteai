@@ -24,18 +24,78 @@ function stripZeroWidth(value: unknown): unknown {
   return value;
 }
 
+const TOOL_CALL_MARK = "[Tool call:";
+const ARGUMENTS_MARK = "Arguments:";
+const WHITESPACE_CHAR = /\s/;
+
+function isSpaceAt(text: string, i: number): boolean {
+  return WHITESPACE_CHAR.test(text[i]);
+}
+
+/**
+ * Find the first "[Tool call: name]" whose "]" is followed by whitespace that ends in a line
+ * break, then "Arguments:" and at least one more character. One pass over the text, with the same
+ * result as /^[\s\S]*?\[Tool call:\s*([^\]\n]+)\]\s*\nArguments:\s*([\s\S]+?)\s*$/ (both groups
+ * trimmed): that expression backtracked over long runs of spaces in an answer text, and one
+ * answer held the whole process for seconds.
+ */
+export function matchTextualToolCall(text: string): { name: string; rawArgs: string } | null {
+  let closeAt = -1;
+  let argsStart = -1; // -1: the text after this "]" is not "\nArguments:" and more
+  let lastBreak = -1; // the last "\n" before closeAt, looked for back to the first name start
+  for (
+    let mark = text.indexOf(TOOL_CALL_MARK);
+    mark !== -1;
+    mark = text.indexOf(TOOL_CALL_MARK, mark + 1)
+  ) {
+    const nameStart = mark + TOOL_CALL_MARK.length;
+    if (closeAt < nameStart) {
+      // The first "]" after this name start; it stays the first for every later mark before it.
+      closeAt = text.indexOf("]", nameStart);
+      if (closeAt === -1) return null;
+      let i = closeAt + 1;
+      while (i < text.length && isSpaceAt(text, i)) i++;
+      argsStart =
+        i > closeAt + 1 &&
+        text[i - 1] === "\n" &&
+        text.startsWith(ARGUMENTS_MARK, i) &&
+        i + ARGUMENTS_MARK.length < text.length
+          ? i + ARGUMENTS_MARK.length
+          : -1;
+      lastBreak = -1;
+      for (let k = closeAt - 1; k >= nameStart; k--) {
+        if (text[k] === "\n") {
+          lastBreak = k;
+          break;
+        }
+      }
+    }
+    if (argsStart === -1 || nameStart >= closeAt) continue;
+    // The name part: whitespace, then at least one character, every line break in the whitespace.
+    if (lastBreak >= nameStart) {
+      if (lastBreak === closeAt - 1) continue;
+      let k = nameStart;
+      while (k < lastBreak && isSpaceAt(text, k)) k++;
+      if (k < lastBreak) continue;
+    }
+    return {
+      name: text.slice(nameStart, closeAt).trim(),
+      rawArgs: text.slice(argsStart).trim(),
+    };
+  }
+  return null;
+}
+
 /**
  * Detect the `[Tool call: name]\nArguments: {...}` textual convention some
  * Gemini/Antigravity models emit instead of a native functionCall part.
  */
 function tryParseTextualToolCall(text: string): { name: string; args: unknown } | null {
   const normalized = text.replace(/[\u200B-\u200D\uFEFF]/g, "");
-  const match = normalized.match(
-    /^[\s\S]*?\[Tool call:\s*([^\]\n]+)\]\s*\nArguments:\s*([\s\S]+?)\s*$/
-  );
+  const match = matchTextualToolCall(normalized);
   if (!match) return null;
-  const name = match[1]?.trim();
-  const rawArgs = match[2]?.trim();
+  const name = match.name;
+  const rawArgs = match.rawArgs;
   if (!name || !rawArgs) return null;
   try {
     return { name, args: stripZeroWidth(JSON.parse(rawArgs)) };

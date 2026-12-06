@@ -21,6 +21,7 @@ import { dispatch } from "@/lib/batches/dispatch";
 import type { SupportedBatchEndpoint } from "@/shared/constants/batchEndpoints";
 import { DEFAULT_BATCH_EXPIRATION_SECONDS } from "@/shared/constants/batch";
 import { setIdleAwareInterval } from "@/lib/idleState";
+import { sleep } from "../utils/sleep.ts";
 
 let isProcessing: boolean = false;
 let stopPolling: (() => void) | null = null;
@@ -288,7 +289,9 @@ async function cleanupExpiredBatches(): Promise<void> {
 
     // Cleanup orphan files (batch-purpose files stuck in validating after 48h)
     // Use asc order so oldest files are processed first; use a high limit to avoid missing old orphans.
-    const allFiles = listFiles({ order: "asc", limit: 100 });
+    // Only batch uploads: with files of other purposes in the first 100, an old batch upload
+    // was never reached.
+    const allFiles = listFiles({ purpose: "batch", order: "asc", limit: 100 });
     for (const file of allFiles) {
       if (file.purpose === "batch" && now - file.createdAt > DEFAULT_BATCH_EXPIRATION_SECONDS) {
         deleteFile(file.id);
@@ -388,7 +391,7 @@ async function processBatchItems(batch: BatchRecord, items: BatchRequestItem[]):
     markBatchItemProcessing(batch.id, item);
 
     try {
-      const response = await processSingleItemWithRetry(item, apiKey);
+      const response = await processSingleItemWithRetry(item, apiKey, batch.id);
       let responseBody: unknown;
       try {
         responseBody = await response.clone().json();
@@ -477,7 +480,23 @@ async function resolveApiKey(batch: BatchRecord): Promise<any> {
   return resolveBatchApiKeyValue(batch, apiKeyRow);
 }
 
-async function processSingleItemWithRetry(item: BatchRequestItem, apiKey: string) {
+// The retry wait runs in steps, so a batch cancelled during a long wait stops within seconds
+// instead of holding the one batch slot until the wait ends.
+const CANCEL_CHECK_STEP_MS = 2_000;
+
+async function waitUnlessCancelled(batchId: string | undefined, ms: number): Promise<void> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (batchId && isBatchCancelled(batchId)) return;
+    await sleep(Math.min(CANCEL_CHECK_STEP_MS, end - Date.now()));
+  }
+}
+
+async function processSingleItemWithRetry(
+  item: BatchRequestItem,
+  apiKey: string,
+  batchId?: string
+) {
   // Time-based retry limit: individual batch items can retry for up to 24 hours.
   // This accommodates large batches against heavily rate-limited providers.
   const MAX_RETRY_DURATION_MS = BATCH_RETRY_DURATION_MS;
@@ -508,7 +527,15 @@ async function processSingleItemWithRetry(item: BatchRequestItem, apiKey: string
         return response;
       }
       const delay = getRetryDelayMs(response.headers) ?? getBackoffDelayMs(attempt);
-      await sleep(delay);
+      // A provider's Retry-After can ask for more than the retry window (or more than a timer
+      // holds, which setTimeout would turn into 1 ms and a burst of retries): wait at most
+      // until the window ends.
+      await waitUnlessCancelled(
+        batchId,
+        Math.min(delay, MAX_RETRY_DURATION_MS - (Date.now() - retryStartedAt))
+      );
+      // A cancelled batch makes no more provider calls: the last answer stands.
+      if (batchId && isBatchCancelled(batchId)) return response;
       continue;
     }
 
@@ -555,15 +582,14 @@ function getBackoffDelayMs(attempt: number) {
   return Math.floor(exp * jitterFactor);
 }
 
-function sleep(ms: number) {
-  return new Promise((res) => setTimeout(res, ms));
-}
 function getRetryDelayMs(headers: Headers): number | null {
   const retryAfter = headers.get("retry-after");
   if (retryAfter) {
     const seconds = Number(retryAfter);
     if (!Number.isNaN(seconds)) {
-      return seconds * 1_000;
+      // A negative count is not a valid Retry-After (it was a wait of 0 and up to 200 retries
+      // at once): the backoff applies instead.
+      return seconds >= 0 ? seconds * 1_000 : null;
     }
 
     // fallback: HTTP-date
@@ -746,8 +772,12 @@ async function finalizeBatch(
       if (!body) continue;
       const usage = body.usage || {};
       inputTokens += usage.prompt_tokens ?? usage.input_tokens ?? usage.total_tokens ?? 0;
-      outputTokens += usage.completion_tokens ?? 0;
-      reasoningTokens += usage.completion_tokens_details?.reasoning_tokens ?? 0;
+      // Chat Completions names them completion_tokens, the Responses API output_tokens.
+      outputTokens += usage.completion_tokens ?? usage.output_tokens ?? 0;
+      reasoningTokens +=
+        usage.completion_tokens_details?.reasoning_tokens ??
+        usage.output_tokens_details?.reasoning_tokens ??
+        0;
     } catch (err) {
       console.error("Failed to aggregate usage for batch", batchId, err);
     }

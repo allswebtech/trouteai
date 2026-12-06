@@ -718,6 +718,14 @@ export default function ApiManagerPageClient() {
       const data = await res.json();
       if (res.ok) {
         setCreatedKey(data.key);
+        // The old value is dead now, so a cached reveal must not show it on the next show.
+        setRevealedKeys((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Map(prev);
+          if (typeof data?.key === "string") next.set(id, data.key);
+          else next.delete(id);
+          return next;
+        });
         await fetchData();
       } else {
         setPageError(extractApiErrorMessage(data, t("failedRegenerateKey")));
@@ -2364,7 +2372,7 @@ const PermissionsModal = memo(function PermissionsModal({
                       const val = parseInt(e.target.value) || 0;
                       setRateLimits((prev) => {
                         const next = [...prev];
-                        next[index].limit = val;
+                        next[index] = { ...next[index], limit: val };
                         return next;
                       });
                     }}
@@ -2381,7 +2389,7 @@ const PermissionsModal = memo(function PermissionsModal({
                       const val = parseInt(e.target.value) || 0;
                       setRateLimits((prev) => {
                         const next = [...prev];
-                        next[index].window = val;
+                        next[index] = { ...next[index], window: val };
                         return next;
                       });
                     }}

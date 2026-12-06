@@ -15,6 +15,7 @@
  */
 import { withBodyTimeout as defaultWithBodyTimeout } from "../../utils/stream.ts";
 import { synthesizeOpenAiSseFromJson as defaultSynthesize } from "../../utils/jsonToSse.ts";
+import { MAX_NONSTREAMING_RESPONSE_BYTES, readBoundedText } from "./nonStreamingResponseBody.ts";
 
 type LoggerLike = { debug?: (...args: unknown[]) => void } | null | undefined;
 
@@ -135,7 +136,13 @@ export async function maybeConvertJsonBodyToSse(
   const { sseResponse, jsonBody } = await sniffJsonBodyForSse(providerResponse, ctx, deps);
   if (sseResponse) return sseResponse;
 
-  const jsonText = await deps.withBodyTimeout<string>(jsonBody.text());
+  // The whole body is held before it is converted, so it has the non-streaming byte cap: a
+  // chunked body declares no size.
+  const jsonText = await deps.withBodyTimeout<string>(
+    jsonBody.body
+      ? readBoundedText(jsonBody.body, MAX_NONSTREAMING_RESPONSE_BYTES)
+      : jsonBody.text()
+  );
   const synthesizedSse = deps.synthesizeOpenAiSseFromJson(jsonText);
   const rebuiltHeaders = new Headers(providerResponse.headers);
   rebuiltHeaders.delete("content-length");

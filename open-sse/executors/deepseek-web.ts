@@ -568,7 +568,63 @@ export function messagesToPrompt(
     parts.push(lastUserContent);
   }
 
-  return parts.join("\n\n").replace(/!\[.*?\]\(.*?\)/g, "");
+  return stripMarkdownImages(parts.join("\n\n"));
+}
+
+/**
+ * Removes markdown images ("![alt](url)") as text.replace(/!\[.*?\]\(.*?\)/g, "") did, in
+ * linear time: that expression backtracked over a long line of "![](" with no ")" after it.
+ * An image starts at "![", ends at the first ")" after the first "](" after it, and stays on
+ * one line. Every search below only moves forward, so each one reads the text at most once.
+ */
+function stripMarkdownImages(text: string): string {
+  const n = text.length;
+  let lineEnd = -1;
+  let bracket = -1;
+  let paren = -1;
+  const nextLineEnd = (from: number) => {
+    if (lineEnd < from) {
+      lineEnd = from;
+      while (lineEnd < n) {
+        const code = text.charCodeAt(lineEnd);
+        if (code === 10 || code === 13 || code === 0x2028 || code === 0x2029) break;
+        lineEnd++;
+      }
+    }
+    return lineEnd;
+  };
+  const nextBracket = (from: number) => {
+    if (bracket < from) {
+      bracket = text.indexOf("](", from);
+      if (bracket < 0) bracket = n;
+    }
+    return bracket;
+  };
+  const nextParen = (from: number) => {
+    if (paren < from) {
+      paren = text.indexOf(")", from);
+      if (paren < 0) paren = n;
+    }
+    return paren;
+  };
+
+  let out = "";
+  let kept = 0;
+  let start = text.indexOf("![");
+  while (start >= 0) {
+    const close = nextBracket(start + 2);
+    if (close >= n) break;
+    const end = nextParen(close + 2);
+    if (end >= n) break;
+    if (nextLineEnd(start + 2) > end) {
+      out += text.slice(kept, start);
+      kept = end + 1;
+      start = text.indexOf("![", end + 1);
+    } else {
+      start = text.indexOf("![", start + 1);
+    }
+  }
+  return out + text.slice(kept);
 }
 
 // ── DeepSeek API calls (Bearer token auth, like Chat2API) ───────────────

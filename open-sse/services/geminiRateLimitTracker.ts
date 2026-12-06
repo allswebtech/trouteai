@@ -223,13 +223,6 @@ export function incrementRequestCount(modelId: string): void {
   incrementMinuteRequestCount(modelId);
 }
 
-// ── Composite check ──────────────────────────────────────────────────────────
-
-/** Returns true if either RPM or TPM is exhausted for this model. */
-export function isMinuteRateExhausted(modelId: string): boolean {
-  return isRpmExhausted(modelId) || isTpmExhausted(modelId);
-}
-
 // ── Reset (testing) ──────────────────────────────────────────────────────────
 
 export function resetCounters(): void {

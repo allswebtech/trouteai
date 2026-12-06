@@ -245,7 +245,8 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "poe-web": {
     id: "poe-web",
-    alias: "poe",
+    // Not "poe": that is the id of the Poe API-key provider, whose accounts it then picked.
+    alias: "poe-web",
     name: "Poe Web (Subscription)",
     icon: "auto_awesome",
     color: "#6C3AED",

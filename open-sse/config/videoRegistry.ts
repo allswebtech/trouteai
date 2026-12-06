@@ -354,7 +354,7 @@ export const VIDEO_PROVIDERS: Record<string, VideoProvider> = {
  * Get video provider config by ID
  */
 export function getVideoProvider(providerId: string): VideoProvider | null {
-  return VIDEO_PROVIDERS[providerId] || null;
+  return Object.hasOwn(VIDEO_PROVIDERS, providerId) ? VIDEO_PROVIDERS[providerId] : null;
 }
 
 /**

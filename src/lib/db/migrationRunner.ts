@@ -18,7 +18,6 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import type { SqliteAdapter } from "./adapters/types";
-import { DEFAULT_DATABASE_SETTINGS } from "@/types/databaseSettings";
 import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
 import {
   RENAMED_MIGRATION_COMPATIBILITY,
@@ -430,9 +429,9 @@ function isSchemaAlreadyApplied(
         hasColumn(db, "version_manager", "provider_expose") &&
         hasColumn(db, "version_manager", "last_sync_at")
       );
-    case "073":
+    case "083":
       // Guard memory_vec migration. Without this case, an
-      // unmarked re-run of 073_memory_vec.sql would have its ALTER TABLE fail
+      // unmarked re-run of 083_memory_vec.sql would have its ALTER TABLE fail
       // mid-file and skip the CREATE INDEX that follows, leaving the index
       // missing on DBs that re-execute the script after a partial first run.
       return hasColumn(db, "memories", "needs_reindex");
@@ -482,20 +481,6 @@ function applyApiKeyLifecycleMigration(db: SqliteAdapter): void {
     CREATE INDEX IF NOT EXISTS idx_api_keys_revoked_at ON api_keys(revoked_at);
     CREATE INDEX IF NOT EXISTS idx_api_keys_expires_at ON api_keys(expires_at);
   `);
-}
-
-function isSearchRequestTypeMigration(migration: { version: string; name: string }): boolean {
-  return migration.version === "007";
-}
-
-function applySearchRequestTypeMigration(db: SqliteAdapter): void {
-  ensureColumn(
-    db,
-    "call_logs",
-    "request_type",
-    "ALTER TABLE call_logs ADD COLUMN request_type TEXT DEFAULT NULL"
-  );
-  db.exec("CREATE INDEX IF NOT EXISTS idx_call_logs_request_type ON call_logs(request_type);");
 }
 
 function applyCompressionReceiptsMigration(db: SqliteAdapter): void {
@@ -1019,59 +1004,5 @@ export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }
     console.log(`[Migration] ${count} migration(s) applied successfully.`);
   }
 
-  // After applying all migrations, insert default settings if we just ran migration 46
-  try {
-    if (appliedRecords.some((m) => m.name.startsWith("051_"))) {
-      insertDefaultDatabaseSettings(db);
-    }
-  } catch (error) {
-    console.error("Error inserting default database settings:", error);
-  }
-
   return count;
-}
-
-function insertDefaultDatabaseSettings(db: SqliteAdapter) {
-  const tx = db.transaction(() => {
-    // Insert all default settings
-    for (const [section, values] of Object.entries(DEFAULT_DATABASE_SETTINGS)) {
-      for (const [key, value] of Object.entries(values as Record<string, unknown>)) {
-        db.prepare("INSERT OR IGNORE INTO key_value (namespace, key, value) VALUES (?, ?, ?)").run(
-          "databaseSettings",
-          `${section}.${key}`,
-          JSON.stringify(value)
-        );
-      }
-    }
-  });
-
-  // Run in an immediate transaction to avoid nested transactions
-  try {
-    db.immediate(() => {
-      tx();
-    });
-  } catch (error) {
-    console.error("Transaction error inserting default settings:", error);
-    throw error;
-  }
-}
-
-/**
- * Get migration status for diagnostics.
- */
-export function getMigrationStatus(db: SqliteAdapter): {
-  applied: Array<{ version: string; name: string; applied_at: string }>;
-  pending: Array<{ version: string; name: string }>;
-} {
-  ensureMigrationsTable(db);
-
-  const appliedRows = db
-    .prepare("SELECT version, name, applied_at FROM _trouteai_migrations ORDER BY version")
-    .all() as Array<{ version: string; name: string; applied_at: string }>;
-
-  const appliedVersions = new Set(appliedRows.map((r) => r.version));
-  const allFiles = getMigrationFiles();
-  const pending = allFiles.filter((f) => !appliedVersions.has(f.version));
-
-  return { applied: appliedRows, pending };
 }

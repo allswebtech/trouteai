@@ -109,35 +109,6 @@ export type KiroModelsResult = {
   source: "api" | "fallback";
 };
 
-/**
- * Parse a CodeWhisperer `ListAvailableModels` response into managed model rows.
- * Only ids present in the live response are returned, which gives the exact
- * per-account / per-tier entitlement filtering.
- */
-export function parseKiroModels(data: unknown): KiroModel[] {
-  const payload = asRecord(data);
-  const items = Array.isArray(payload.models)
-    ? (payload.models as unknown[])
-    : Array.isArray(payload.availableModels)
-      ? (payload.availableModels as unknown[])
-      : [];
-
-  const seen = new Set<string>();
-  const models: KiroModel[] = [];
-
-  for (const value of items) {
-    const item = asRecord(value);
-    const id = toNonEmptyString(item.modelId) || toNonEmptyString(item.id);
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    const name = toNonEmptyString(item.modelName) || toNonEmptyString(item.name) || id;
-    const promptCaching = parsePromptCaching(item.promptCaching);
-    models.push({ id, name, owned_by: "kiro", ...(promptCaching && { promptCaching }) });
-  }
-
-  return models;
-}
-
 function formatDisplayName(modelName: unknown, modelId: string, rateMultiplier: unknown): string {
   const base = toNonEmptyString(modelName) || modelId;
   const rate = Number(rateMultiplier);

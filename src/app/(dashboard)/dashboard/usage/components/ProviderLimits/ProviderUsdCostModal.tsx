@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 interface ProviderWindowCostRow {
   apiKeyKey: string;
@@ -99,7 +100,7 @@ export default function ProviderUsdCostModal({
         const response = await fetch(`/api/usage/provider-window-costs?${params.toString()}`);
         if (!response.ok) {
           const body = await response.json().catch(() => ({}));
-          throw new Error(body.error || `HTTP ${response.status}`);
+          throw new Error(extractApiErrorMessage(body, `HTTP ${response.status}`));
         }
         const data = (await response.json()) as ProviderWindowCostPayload;
         if (alive) setPayload(data);

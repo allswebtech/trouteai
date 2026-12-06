@@ -266,21 +266,3 @@ export async function checkAndRefreshToken(provider: string, credentials: any) {
 
   return updatedCredentials;
 }
-
-// Local-specific: Refresh GitHub and Copilot tokens together
-export async function refreshGitHubAndCopilotTokens(credentials: any) {
-  const newGitHubCredentials = await refreshGitHubToken(credentials.refreshToken, credentials);
-  if (newGitHubCredentials?.accessToken) {
-    const copilotToken = await refreshCopilotToken(newGitHubCredentials.accessToken, credentials);
-    if (copilotToken) {
-      return {
-        ...newGitHubCredentials,
-        providerSpecificData: {
-          copilotToken: copilotToken.token,
-          copilotTokenExpiresAt: copilotToken.expiresAt,
-        },
-      };
-    }
-  }
-  return newGitHubCredentials;
-}

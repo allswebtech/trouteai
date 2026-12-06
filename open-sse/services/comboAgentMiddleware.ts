@@ -9,12 +9,10 @@
  * 2. **Tool Filter Regex**: If the combo defines a `tool_filter_regex`,
  *    only tools whose name matches the pattern are forwarded to the provider.
  *
- * 3. **Context Caching Protection**: If the combo enables
- *    `context_cache_protection`, the proxy:
- *    a. On response: injects `<trouteaiModel>provider/model</trouteaiModel>` tag into
- *       the first assistant message content string.
- *    b. On request: scans the message history for the tag, and if found,
- *       overrides the requested model with the pinned one.
+ * 3. **Context Caching Protection**: the pin of `context_cache_protection` is kept
+ *    server-side (combo/comboSetup.ts, session_model_history). Here a
+ *    `<trouteaiModel>` tag left in the message history is only stripped before the
+ *    request goes to the provider.
  *
  * All features are opt-in per combo and backward compatible with existing setups.
  */
@@ -53,69 +51,6 @@ const CACHE_TAG_PATTERN = /<trouteaiModel>([^<]+)<\/trouteaiModel>/;
 // (no polynomial backtracking); 16 is far beyond any real streaming wrap.
 const CACHE_TAG_PATTERN_GLOBAL =
   /(?:\\n|\n|\r){0,16}<trouteaiModel>([^<]+)<\/trouteaiModel>(?:\\n|\n|\r){0,16}/g;
-
-/**
- * Inject the model tag into the last assistant message (or append a new one).
- * Only modifies string content — does not touch array content to avoid breaking
- * Claude/Gemini multi-part message formats.
- */
-export function injectModelTag(messages: Message[], providerModel: string): Message[] {
-  // Remove any existing tags first to avoid duplication on context compaction
-  const cleaned = messages.map((msg) => {
-    if (msg.role === "assistant" && typeof msg.content === "string") {
-      return { ...msg, content: msg.content.replace(CACHE_TAG_PATTERN_GLOBAL, "").trimEnd() };
-    }
-    return msg;
-  });
-
-  // Find last assistant message with string content
-  const lastAssistantIdx = cleaned.map((m) => m.role).lastIndexOf("assistant");
-
-  // If no assistant message exists yet (first turn), append a synthetic one
-  // so the tag is present when the client sends the next request with the response.
-  if (lastAssistantIdx === -1) {
-    return [
-      ...cleaned,
-      { role: "assistant", content: `<trouteaiModel>${providerModel}</trouteaiModel>` },
-    ];
-  }
-
-  const msg = cleaned[lastAssistantIdx];
-  // Handle messages where content is not a string (tool_calls responses).
-  // In this case, append a synthetic assistant message with the tag so the pin
-  // roundtrips through the conversation history.
-  if (typeof msg.content !== "string") {
-    // If the message has tool_calls but no string content, append a new assistant
-    // message with the tag rather than silently failing.
-    return [
-      ...cleaned,
-      { role: "assistant", content: `<trouteaiModel>${providerModel}</trouteaiModel>` },
-    ];
-  }
-
-  const tagged = [...cleaned];
-  tagged[lastAssistantIdx] = {
-    ...msg,
-    content: `${msg.content}<trouteaiModel>${providerModel}</trouteaiModel>`,
-  };
-  return tagged;
-}
-
-/**
- * Scan message history for the model tag injected by a previous response.
- * Returns the pinned "provider/model" string, or null if not found.
- */
-export function extractPinnedModel(messages: Message[]): string | null {
-  // Scan from newest to oldest for efficiency
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role === "assistant" && typeof msg.content === "string") {
-      const match = CACHE_TAG_PATTERN.exec(msg.content);
-      if (match) return match[1];
-    }
-  }
-  return null;
-}
 
 // ── System Message Override ──────────────────────────────────────────────────
 

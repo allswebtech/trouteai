@@ -639,6 +639,36 @@ function getLimiterKey(provider, connectionId, model = null) {
   return `${provider}:${connectionId}`;
 }
 
+// Bottleneck 2.19.5 stops the reservoir refresh timer on every updateSettings() and never starts
+// it again (_startHeartbeat clears the interval but keeps its handle), so a reservoir lowered by a
+// response or restored after a 429 pause was never refilled. Start the timer again after each
+// update; Bottleneck starts it only when the new settings still ask for a refresh. A new refresh
+// interval (a reset time from the headers, the end of a 429 pause) counts from now.
+function keepReservoirRefresh(key: string, limiter: Bottleneck): void {
+  type LocalStore = {
+    heartbeat?: ReturnType<typeof setInterval> | null;
+    _lastReservoirRefresh?: number;
+    _startHeartbeat?: () => void;
+  };
+  const store = (limiter as unknown as { _store?: LocalStore })._store;
+  if (!store || typeof store._startHeartbeat !== "function") return;
+  const update = limiter.updateSettings.bind(limiter);
+  limiter.updateSettings = (options) => {
+    const result = update(options);
+    void Promise.resolve(result).then(
+      () => {
+        if (limiters.get(key) !== limiter) return; // evicted: its disconnect() ends the timer
+        clearInterval(store.heartbeat ?? undefined);
+        store.heartbeat = null;
+        if (options?.reservoirRefreshInterval) store._lastReservoirRefresh = Date.now();
+        store._startHeartbeat?.();
+      },
+      () => {}
+    );
+    return result;
+  };
+}
+
 function getLimiter(provider, connectionId, model = null) {
   const key = getLimiterKey(provider, connectionId, model);
 
@@ -659,6 +689,7 @@ function getLimiter(provider, connectionId, model = null) {
       ...defaults,
       id: key,
     });
+    keepReservoirRefresh(key, limiter);
     // Heartbeat: timestamp every dispatch so the watchdog can tell a healthy
     // queue (just dispatched a job) from a wedged one (queue has work but
     // nothing has been dispatched in a while).

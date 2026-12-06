@@ -17,6 +17,7 @@ import {
   normalizeScope,
   normalizeAssignmentScopeId,
 } from "./mappers";
+import { PROXY_ALIVE_PREDICATE } from "./guards";
 
 // Rotation state keys off the SAME normalized scope_id as assignments so a global
 // pool ('__global__') and a per-scope pool share one deterministic cursor row.
@@ -207,14 +208,6 @@ function fetchAlivePoolRows(
     .prepare(`${baseSelect}AND a.scope_id IS ? AND ${PROXY_ALIVE_PREDICATE}${order}`)
     .all(scope, scopeIdFilter) as JsonRecord[];
 }
-
-// A proxy is "alive" for resolution unless it has been explicitly marked dead
-// (by an operator or a health check). Conservative: active/null/unknown stay
-// usable so a working proxy is never stranded; only known-dead states are
-// excluded so a dead proxy stops being handed out (every request would
-// otherwise pay the timeout or leak out the host IP).
-export const PROXY_ALIVE_PREDICATE =
-  "(p.status IS NULL OR LOWER(p.status) NOT IN ('inactive','error','disabled','dead','down'))";
 
 // Resolve one scope's alive pool to a single proxy via its rotation strategy.
 // Returns the standard registry resolution shape, or null when the pool is empty

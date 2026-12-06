@@ -73,7 +73,8 @@ export default function AppearanceTab() {
       .catch(() => setLoading(false));
   }, []);
 
-  const updateSetting = async (key: string, value: any) => {
+  // Answers whether the setting was saved, so an upload the route refuses can say so.
+  const updateSetting = async (key: string, value: any): Promise<boolean> => {
     try {
       const res = await fetch("/api/settings", {
         method: "PATCH",
@@ -83,8 +84,10 @@ export default function AppearanceTab() {
       if (res.ok) {
         setSettings((prev) => ({ ...prev, [key]: value }));
       }
+      return res.ok;
     } catch (err) {
       console.error("Failed to update", key, err);
+      return false;
     }
   };
 
@@ -411,9 +414,12 @@ export default function AppearanceTab() {
                         reader.onerror = () => {
                           setUploadError({ target: "logo", message: t("failedToReadFile") });
                         };
-                        reader.onload = (event) => {
+                        reader.onload = async (event) => {
                           const base64 = event.target?.result as string;
-                          updateSetting("customLogoBase64", base64);
+                          // The route takes a logo of at most 100000 characters (about 73 KB).
+                          if (!(await updateSetting("customLogoBase64", base64))) {
+                            setUploadError({ target: "logo", message: t("saveFailed") });
+                          }
                         };
                         reader.readAsDataURL(file);
                       }
@@ -511,9 +517,12 @@ export default function AppearanceTab() {
                         reader.onerror = () => {
                           setUploadError({ target: "favicon", message: t("failedToReadFile") });
                         };
-                        reader.onload = (event) => {
+                        reader.onload = async (event) => {
                           const base64 = event.target?.result as string;
-                          updateSetting("customFaviconBase64", base64);
+                          // The route takes a favicon of at most 50000 characters (about 36 KB).
+                          if (!(await updateSetting("customFaviconBase64", base64))) {
+                            setUploadError({ target: "favicon", message: t("saveFailed") });
+                          }
                         };
                         reader.readAsDataURL(file);
                       }

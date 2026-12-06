@@ -25,6 +25,73 @@ type CacheBody = {
 
 type UsageLike = { prompt_tokens?: number; completion_tokens?: number } | null | undefined;
 
+// Fields besides the conversation that change the answer. A stored answer is served only to a
+// request with the same values; a request with none of them keeps the key it had.
+const SEMANTIC_CACHE_PARAM_FIELDS = [
+  "system",
+  "instructions",
+  "tools",
+  "tool_choice",
+  "functions",
+  "function_call",
+  "response_format",
+  "text",
+  "max_tokens",
+  "max_completion_tokens",
+  "max_output_tokens",
+  "stop",
+  "stop_sequences",
+  "n",
+  "seed",
+  "top_k",
+  "presence_penalty",
+  "frequency_penalty",
+  "logit_bias",
+  "reasoning",
+  "reasoning_effort",
+  "thinking",
+] as const;
+
+/**
+ * The answer-changing fields of a request, as one string, or null when it has none. The
+ * pipeline rewrites some of them (token fields, tools) before the store, so chatCore takes this
+ * once at the cache read and hands the same value to the store.
+ */
+export function semanticCacheParams(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const record = body as Record<string, unknown>;
+  const present: Record<string, unknown> = {};
+  let found = false;
+  for (const field of SEMANTIC_CACHE_PARAM_FIELDS) {
+    if (record[field] !== undefined) {
+      present[field] = record[field];
+      found = true;
+    }
+  }
+  if (!found) return null;
+  try {
+    return JSON.stringify(present);
+  } catch {
+    return null;
+  }
+}
+
+/** The conversation the cache signature reads: the messages (or input) and the params. */
+export function semanticCacheConversation(
+  body: CacheBody,
+  params: string | null = semanticCacheParams(body)
+): unknown {
+  const conversation = body.messages ?? body.input;
+  if (!params) return conversation;
+  const items =
+    typeof conversation === "string"
+      ? [{ role: "user", content: conversation }]
+      : Array.isArray(conversation)
+        ? conversation
+        : [];
+  return [...items, { role: "x-trouteai-request-params", content: params }];
+}
+
 export interface SemanticCacheStoreDeps {
   isCacheableForWrite: typeof defaultIsCacheableForWrite;
   isSmallEnoughForSemanticCache: typeof defaultIsSmallEnough;
@@ -49,6 +116,8 @@ export function storeSemanticCacheResponse(
     apiKeyId?: string | number;
     usage?: UsageLike;
     log?: LoggerLike;
+    /** semanticCacheParams() of the request as it was at the cache read. */
+    cacheParams?: string | null;
   },
   deps: SemanticCacheStoreDeps = DEFAULT_DEPS
 ): void {
@@ -61,7 +130,7 @@ export function storeSemanticCacheResponse(
   }
   const signature = deps.generateSignature(
     args.model,
-    args.body.messages ?? args.body.input,
+    semanticCacheConversation(args.body, args.cacheParams),
     args.body.temperature,
     args.body.top_p,
     args.apiKeyId ?? undefined

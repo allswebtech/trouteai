@@ -25,7 +25,9 @@ const KIMI_CODE_STATIC_THINKING_POLICIES: Record<string, KimiCodeThinkingPolicy>
 
 export function getKimiCodeStaticThinkingPolicy(modelId: unknown): KimiCodeThinkingPolicy | null {
   if (typeof modelId !== "string") return null;
-  return KIMI_CODE_STATIC_THINKING_POLICIES[modelId] || null;
+  return Object.hasOwn(KIMI_CODE_STATIC_THINKING_POLICIES, modelId)
+    ? KIMI_CODE_STATIC_THINKING_POLICIES[modelId]
+    : null;
 }
 
 export type KimiCodeDeviceIdentity = {

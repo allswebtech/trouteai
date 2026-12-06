@@ -339,6 +339,9 @@ export class CopilotM365WebExecutor extends BaseExecutor {
       const reader = wsStream.getReader();
       const decoder = new TextDecoder();
       let fullText = "";
+      // A failed handshake, a socket error or a turn with no content arrives as an error
+      // line; it stays an error answer instead of a normal finish with no text.
+      let streamError = "";
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -348,12 +351,22 @@ export class CopilotM365WebExecutor extends BaseExecutor {
           if (!data || data === "[DONE]") continue;
           try {
             const parsed = JSON.parse(data);
+            if (typeof parsed.error?.message === "string") streamError = parsed.error.message;
             const content = parsed.choices?.[0]?.delta?.content;
             if (typeof content === "string") fullText += content;
           } catch {
             /* skip malformed SSE lines */
           }
         }
+      }
+
+      if (streamError) {
+        return {
+          response: errorResponse(streamError),
+          url: redactWsUrl(wsUrl),
+          headers: {},
+          transformedBody: { model, prompt: prompt.slice(0, 100) },
+        };
       }
 
       return {

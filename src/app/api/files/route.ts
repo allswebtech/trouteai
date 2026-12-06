@@ -8,7 +8,9 @@ export async function GET(request: Request) {
 
   try {
     const url = new URL(request.url);
-    const limit = Number.parseInt(url.searchParams.get("limit") || "100", 10);
+    // A limit that is not a number gives the default list instead of a failed query.
+    const parsedLimit = Number.parseInt(url.searchParams.get("limit") || "100", 10);
+    const limit = Number.isFinite(parsedLimit) ? parsedLimit : 100;
     const files = listFiles({ limit });
     return NextResponse.json({ files });
   } catch (error) {

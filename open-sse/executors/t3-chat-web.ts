@@ -14,7 +14,7 @@
  */
 
 import { BaseExecutor, type ExecuteInput } from "./base.ts";
-import { errorResponse } from "../utils/error.ts";
+import { errorResponse, sanitizeErrorMessage } from "../utils/error.ts";
 import { prepareToolMessages, buildToolAwareResult } from "../translator/webTools.ts";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -220,8 +220,17 @@ function transformTSSStream(upstreamStream: ReadableStream, model: string): Read
               }
             }
           }
-        } catch {
-          // Stream error — fall through to close
+        } catch (err) {
+          // A body that breaks off is an error, not a normal finish: with a stop finish a
+          // coding agent would take half an answer as a whole one.
+          controller.error(
+            new Error(
+              sanitizeErrorMessage(
+                `t3.chat stream error: ${err instanceof Error ? err.message : String(err)}`
+              )
+            )
+          );
+          return;
         }
 
         close();

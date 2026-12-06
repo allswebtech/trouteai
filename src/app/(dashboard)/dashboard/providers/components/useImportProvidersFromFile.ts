@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import {
   parseProviderImportFile,
   type ParsedProviderImportEntry,
@@ -20,12 +21,15 @@ export function useImportProvidersFromFile(onImported: () => Promise<void>) {
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
+  // Why the last Import press did not go through (the server refused it, or no answer came).
+  const [importError, setImportError] = useState<string | null>(null);
 
   const resetParsed = () => {
     setEntries([]);
     setErrors([]);
     setSelected(new Set());
     setResult(null);
+    setImportError(null);
   };
 
   const handleFile = async (file: File) => {
@@ -64,16 +68,23 @@ export function useImportProvidersFromFile(onImported: () => Promise<void>) {
     const toImport = entries.filter((_, idx) => selected.has(idx));
     if (toImport.length === 0) return;
     setImporting(true);
+    setImportError(null);
     try {
       const res = await fetch("/api/providers/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ entries: toImport }),
+      }).catch((err: unknown) => {
+        setImportError(err instanceof Error ? err.message : String(err));
+        return null;
       });
+      if (!res) return;
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setResult({ success: data.success ?? 0, failed: data.failed ?? 0, total: data.total ?? 0 });
         await onImported();
+      } else {
+        setImportError(extractApiErrorMessage(data, `HTTP ${res.status}`));
       }
     } finally {
       setImporting(false);
@@ -88,6 +99,7 @@ export function useImportProvidersFromFile(onImported: () => Promise<void>) {
     selected,
     importing,
     result,
+    importError,
     handleFile,
     toggleRow,
     toggleAll,

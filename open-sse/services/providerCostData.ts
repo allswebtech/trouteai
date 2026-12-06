@@ -37,12 +37,13 @@ export const KNOWN_MODEL_PRICING: Record<string, ModelPricing> = {
 };
 
 export function getModelPricing(provider: string, model: string): ModelPricing {
+  // Own entries only: a model named "constructor" must not read Object.prototype as a price.
   const directKey = model.toLowerCase();
-  if (KNOWN_MODEL_PRICING[directKey]) {
+  if (Object.hasOwn(KNOWN_MODEL_PRICING, directKey)) {
     return KNOWN_MODEL_PRICING[directKey];
   }
   const providerKey = `${provider}/${model}`.toLowerCase();
-  if (KNOWN_MODEL_PRICING[providerKey]) {
+  if (Object.hasOwn(KNOWN_MODEL_PRICING, providerKey)) {
     return KNOWN_MODEL_PRICING[providerKey];
   }
   return { inputCostPer1M: 5.0, outputCostPer1M: 15.0, isFree: false };

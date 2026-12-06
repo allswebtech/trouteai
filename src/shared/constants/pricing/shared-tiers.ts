@@ -42,11 +42,53 @@ export const GPT_5_6_LUNA_PRICING = {
 };
 
 export const CLAUDE_FABLE_5_PRICING = {
-  input: 15.0,
-  output: 75.0,
-  cached: 7.5,
-  reasoning: 112.5,
-  cache_creation: 15.0,
+  input: 10.0,
+  output: 50.0,
+  cached: 1.0,
+  reasoning: 50.0,
+  cache_creation: 12.5,
+};
+
+// Anthropic list rates: thinking at the output rate, a 5-minute cache write at 1.25x input.
+export const CLAUDE_FABLE_5_2_PRICING = {
+  input: 8.0,
+  output: 40.0,
+  cached: 0.2,
+  reasoning: 40.0,
+  cache_creation: 10.0,
+};
+
+export const CLAUDE_FABLE_5_1_PRICING = {
+  input: 10.0,
+  output: 50.0,
+  cached: 0.25,
+  reasoning: 50.0,
+  cache_creation: 12.5,
+};
+
+export const CLAUDE_OPUS_5_5_PRICING = {
+  input: 4.0,
+  output: 20.0,
+  cached: 0.2,
+  reasoning: 20.0,
+  cache_creation: 5.0,
+};
+
+export const CLAUDE_SONNET_5_5_PRICING = {
+  input: 2.0,
+  output: 10.0,
+  cached: 0.1,
+  reasoning: 10.0,
+  cache_creation: 2.5,
+};
+
+// Prompts up to 100K tokens; the higher rate above that is not encoded.
+export const CLAUDE_HAIKU_5_5_PRICING = {
+  input: 0.1,
+  output: 0.5,
+  cached: 0.01,
+  reasoning: 0.5,
+  cache_creation: 0.125,
 };
 
 export const CLAUDE_OPUS_5_PRICING = {
@@ -60,33 +102,33 @@ export const CLAUDE_OPUS_5_PRICING = {
 export const CLAUDE_OPUS_4_PRICING = {
   input: 15.0,
   output: 75.0,
-  cached: 7.5,
+  cached: 1.5,
   reasoning: 112.5,
-  cache_creation: 15.0,
+  cache_creation: 18.75,
 };
 
 export const CLAUDE_SONNET_4_PRICING = {
   input: 3.0,
   output: 15.0,
-  cached: 1.5,
+  cached: 0.3,
   reasoning: 15.0,
-  cache_creation: 3.0,
+  cache_creation: 3.75,
 };
 
 export const CLAUDE_OPUS_46_PRICING = {
   input: 5.0,
   output: 25.0,
-  cached: 2.5,
+  cached: 0.5,
   reasoning: 37.5,
-  cache_creation: 5.0,
+  cache_creation: 6.25,
 };
 
 export const CLAUDE_SONNET_46_PRICING = {
   input: 3.0,
   output: 15.0,
-  cached: 1.5,
+  cached: 0.3,
   reasoning: 22.5,
-  cache_creation: 3.0,
+  cache_creation: 3.75,
 };
 
 // Claude Sonnet 5 — Sonnet-tier ($3/$15/M, same sticker as Sonnet 4.6; intro
@@ -94,9 +136,9 @@ export const CLAUDE_SONNET_46_PRICING = {
 export const CLAUDE_SONNET_5_PRICING = {
   input: 3.0,
   output: 15.0,
-  cached: 1.5,
+  cached: 0.3,
   reasoning: 22.5,
-  cache_creation: 3.0,
+  cache_creation: 3.75,
 };
 
 export const GLM_PRICING = {

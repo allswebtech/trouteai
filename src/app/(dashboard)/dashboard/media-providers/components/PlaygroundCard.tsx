@@ -56,7 +56,7 @@ export function PlaygroundCard({
   // Mask the Authorization header value in the displayed snippet unless revealed
   const displayedCurl = keyRevealed
     ? curlSnippet
-    : curlSnippet.replace(/(Authorization': Bearer )([^\s']+)/g, "$1••••••••");
+    : curlSnippet.replace(/(Authorization: Bearer )([^\s']+)/g, "$1••••••••");
 
   return (
     <Card padding="md">

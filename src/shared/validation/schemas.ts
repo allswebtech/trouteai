@@ -9,7 +9,6 @@ export * from "./schemas/payloadRules";
 export * from "./schemas/routing";
 export * from "./schemas/apiV1";
 export * from "./schemas/gemini";
-export * from "./schemas/evals";
 export * from "./schemas/cloud";
 export * from "./schemas/misc";
 export * from "./schemas/reasoningRouting";

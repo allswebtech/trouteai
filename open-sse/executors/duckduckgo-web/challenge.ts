@@ -11,7 +11,7 @@ type DuckDuckGoChallengeResult = { client_hashes?: unknown[] } & Record<string, 
 export const CHALLENGE_STUBS = String.raw`
 var __ua = __DDG_REAL_UA__;
 var __HTML_LOOKUP = __DDG_HTML_LOOKUP__;
-export function __makeHtmlElement(tag) {
+function __makeHtmlElement(tag) {
   var state = { _innerHTML: '', _qsaCount: 0, _cssText: '' };
   var el = {
     tagName: String(tag).toUpperCase(), nodeName: String(tag).toUpperCase(), nodeType: 1,
@@ -33,7 +33,7 @@ export function __makeHtmlElement(tag) {
   Object.defineProperty(el, 'contentDocument', { get: function(){ return __ifDoc; }, enumerable: true });
   return el;
 }
-export function __mkObj(name, base) {
+function __mkObj(name, base) {
   base = base || {};
   return new Proxy(base, {
     get: function(t, k) {
@@ -57,8 +57,8 @@ export function __mkObj(name, base) {
     has: function(t, k){ return k in t; }, set: function(t, k, v){ t[k] = v; return true; }
   });
 }
-export function __parseCssDisplay(cssText){ if(!cssText) return ''; var m = String(cssText).match(/(?:^|;)\\s*display\\s*:\\s*([^;]+)/i); return m ? String(m[1]).trim() : ''; }
-export function __getComputedStyle(el){ var cssText = el && el.style && el.style.cssText || ''; var display = __parseCssDisplay(cssText); return { getPropertyValue: function(name){ if(String(name).toLowerCase()==='display') return display; return ''; }, cssText: cssText, display: display }; }
+function __parseCssDisplay(cssText){ if(!cssText) return ''; var m = String(cssText).match(/(?:^|;)\\s*display\\s*:\\s*([^;]+)/i); return m ? String(m[1]).trim() : ''; }
+function __getComputedStyle(el){ var cssText = el && el.style && el.style.cssText || ''; var display = __parseCssDisplay(cssText); return { getPropertyValue: function(name){ if(String(name).toLowerCase()==='display') return display; return ''; }, cssText: cssText, display: display }; }
 var __ifMeta = __mkObj('meta', { getAttribute: function(a){ return a==='content' ? "default-src 'none'; script-src 'unsafe-inline';" : null; }, hasAttribute: function(a){ return a==='content'; }, tagName: 'META', nodeName: 'META' });
 var __ifDoc = __mkObj('iframeDoc', { querySelector: function(s){ if (s && s.indexOf('Content-Security-Policy') !== -1) return __ifMeta; if (s === 'meta') return __ifMeta; return null; }, querySelectorAll: function(s){ if (s && s.indexOf('Content-Security-Policy') !== -1) return [__ifMeta]; if (s === 'meta') return [__ifMeta]; return []; }, getElementsByTagName: function(t){ return t && t.toLowerCase()==='meta' ? [__ifMeta] : []; }, body: __mkObj('iframeBody'), head: __mkObj('iframeHead'), documentElement: __mkObj('iframeRoot'), createElement: function(){ return __mkObj('elem', {setAttribute:function(){}, appendChild:function(){}, removeChild:function(){}, getAttribute:function(){return null;}, hasAttribute:function(){return false;}}); }, cookie: '', readyState: 'complete' });
 var __iframeEl = __mkObj('iframe', { contentDocument: __ifDoc, contentWindow: __mkObj('iframeWin', { document: __ifDoc, top: undefined, parent: undefined }), document: __ifDoc, getAttribute: function(a){ if (a==='sandbox') return 'allow-scripts allow-same-origin'; if (a==='srcdoc') return ''; if (a==='id') return 'jsa'; return null; }, hasAttribute: function(a){ return a==='sandbox'||a==='id'; }, tagName: 'IFRAME', nodeName: 'IFRAME', id: 'jsa' });
@@ -67,7 +67,7 @@ var document = __mkObj('document', { querySelector: function(s){ if (s === '#jsa
 window.top = window; window.self = window; window.window = window; window.parent = window; window.globalThis = window;
 var top = window, self = window, parent = window, navigator = window.navigator, location = window.location, screen = window.screen, performance = window.performance, history = window.history;
 var __R = null, __E = null;
-export function __HTMLClass(name){ var c = function(){}; c.prototype = __mkObj(name+'.proto'); return c; }
+function __HTMLClass(name){ var c = function(){}; c.prototype = __mkObj(name+'.proto'); return c; }
 var HTMLElement = __HTMLClass('HTMLElement'), HTMLDivElement = __HTMLClass('HTMLDivElement'), HTMLIFrameElement = __HTMLClass('HTMLIFrameElement'), HTMLDocument = __HTMLClass('HTMLDocument'), Document = __HTMLClass('Document'), Element = __HTMLClass('Element'), Node = __HTMLClass('Node'), Window = __HTMLClass('Window'), Event = __HTMLClass('Event'), MouseEvent = __HTMLClass('MouseEvent'), KeyboardEvent = __HTMLClass('KeyboardEvent'), TouchEvent = __HTMLClass('TouchEvent'), XMLHttpRequest = __HTMLClass('XMLHttpRequest'), WebSocket = __HTMLClass('WebSocket'), Image = __HTMLClass('Image'), FormData = __HTMLClass('FormData'), Blob = __HTMLClass('Blob'), File = __HTMLClass('File'), FileReader = __HTMLClass('FileReader'), URL = __HTMLClass('URL'), URLSearchParams = __HTMLClass('URLSearchParams'), Headers = __HTMLClass('Headers'), Request = __HTMLClass('Request'), Response = __HTMLClass('Response');
 var fetch = function(){ return Promise.resolve(__mkObj('resp', {ok:true, status:200, json:function(){return Promise.resolve({});}, text:function(){return Promise.resolve('');}})); };
 var getComputedStyle = __getComputedStyle;
@@ -117,11 +117,32 @@ export async function solveDuckDuckGoChallenge(
     "__DDG_HTML_LOOKUP__",
     JSON.stringify(buildHtmlLookup(js))
   );
-  const context = vm.createContext({});
+  // The context has a global of its own (no gateway object whose constructor leads back to the
+  // gateway's Function), its promises run inside the timeout, and only a JSON string leaves it:
+  // gateway code never calls a function or reads an object the challenge could have changed.
+  const context = vm.createContext(vm.constants.DONT_CONTEXTIFY, {
+    microtaskMode: "afterEvaluate",
+  });
   vm.runInContext(stubs, context, { timeout: 5000 });
-  const result = (await vm.runInContext(js, context, {
-    timeout: 5000,
-  })) as DuckDuckGoChallengeResult;
+  vm.runInContext(
+    `Promise.resolve().then(function () { return (0, eval)(${JSON.stringify(js)}); }).then(` +
+      "function (v) { __R = JSON.stringify(v); }, function (e) { __E = String(e); });",
+    context,
+    { timeout: 5000 }
+  );
+  const raw: unknown = vm.runInContext(
+    'typeof __R === "string" ? __R : "\\u0000" + (typeof __E === "string" ? __E : "no answer")',
+    context,
+    { timeout: 5000 }
+  );
+  if (typeof raw !== "string" || raw.startsWith("\u0000")) {
+    throw new Error(`DuckDuckGo challenge failed: ${String(raw).slice(1, 200)}`);
+  }
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("DuckDuckGo challenge returned no answer object");
+  }
+  const result = parsed as DuckDuckGoChallengeResult;
   const clientHashes = Array.isArray(result.client_hashes) ? result.client_hashes : [];
   if (clientHashes.length === 0)
     throw new Error("DuckDuckGo challenge returned empty client_hashes");

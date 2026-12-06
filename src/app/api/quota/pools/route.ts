@@ -27,8 +27,14 @@ export async function GET(request: Request): Promise<Response> {
 
   try {
     const { searchParams } = new URL(request.url);
-    const limit = searchParams.has("limit") ? Number(searchParams.get("limit")) : undefined;
-    const offset = searchParams.has("offset") ? Number(searchParams.get("offset")) : 0;
+    // A value that is not a whole number reads as not given: SQLite refuses a fraction as LIMIT
+    // or OFFSET ("datatype mismatch"), which made the list answer 500.
+    const wholeNumber = (raw: string | null) => {
+      const value = Number(raw);
+      return raw !== null && Number.isSafeInteger(value) ? value : undefined;
+    };
+    const limit = wholeNumber(searchParams.get("limit"));
+    const offset = wholeNumber(searchParams.get("offset")) ?? 0;
     const result = listPools(limit !== undefined ? { limit, offset } : undefined);
     return NextResponse.json({ pools: result.items, total: result.total });
   } catch (err) {

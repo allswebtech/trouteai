@@ -63,7 +63,9 @@ export async function readNonStreamingResponseBody(
     if (Number.isFinite(declared) && declared > maxBytes) {
       throw new NonStreamingResponseTooLargeError(declared, maxBytes);
     }
-    return withBodyTimeout<string>(response.text());
+    // A chunked body declares no size, so the cap is also counted while reading.
+    if (!response.body) return withBodyTimeout<string>(response.text());
+    return withBodyTimeout<string>(readBoundedText(response.body, maxBytes));
   }
 
   return drainNonStreamingSseBody(response.body, maxBytes);
@@ -84,6 +86,33 @@ function cancelNonStreamingReader(
     void reader.cancel(reason).catch(() => {});
   } catch {
     // The caller is already unwinding or returning a complete terminal response.
+  }
+}
+
+/** Read a whole body as UTF-8 text, failing as too large past `maxBytes`. */
+export async function readBoundedText(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number
+): Promise<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytesSeen = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      bytesSeen += value.byteLength;
+      if (bytesSeen > maxBytes) {
+        cancelNonStreamingReader(reader, "non-streaming response exceeded byte cap");
+        throw new NonStreamingResponseTooLargeError(bytesSeen, maxBytes);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return text + decoder.decode();
+  } finally {
+    reader.releaseLock();
   }
 }
 

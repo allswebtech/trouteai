@@ -67,18 +67,6 @@ const QUOTA_PATTERNS: ReadonlyArray<RegExp> = [
 ];
 
 /**
- * Best-effort case-insensitive header lookup.
- */
-function getHeader(headers: Record<string, string> | undefined, name: string): string | undefined {
-  if (!headers) return undefined;
-  const target = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === target) return v;
-  }
-  return undefined;
-}
-
-/**
  * Coerce a body of unknown shape to a string for keyword scanning.
  * - string: returned as-is
  * - object: JSON-stringified (so nested error.message gets scanned)
@@ -95,13 +83,31 @@ function bodyToText(body: unknown): string {
 }
 
 /**
+ * A `head.*tail` pattern tried every head on a line and ran to the end of the line from each one:
+ * seconds of a stalled server on a long 429 answer of repeated words. The same match in linear
+ * time: the first head on the line, then the tail anywhere after it on that line.
+ */
+const QUOTA_MATCHERS: ReadonlyArray<(line: string) => boolean> = QUOTA_PATTERNS.map((pat) => {
+  const at = pat.source.indexOf(".*");
+  if (at < 0) return (line: string) => pat.test(line);
+  const head = new RegExp(pat.source.slice(0, at), pat.flags);
+  const tail = new RegExp(pat.source.slice(at + 2), pat.flags);
+  return (line: string) => {
+    const found = head.exec(line);
+    return found !== null && tail.test(line.slice(found.index + found[0].length));
+  };
+});
+
+/**
  * Returns true if the body looks like an explicit quota-exhausted
  * error — i.e. the upstream is telling us a long-period cap was hit.
  */
 export function looksLikeQuotaExhausted(body: unknown): boolean {
   const text = bodyToText(body);
   if (!text) return false;
-  return QUOTA_PATTERNS.some((pat) => pat.test(text));
+  // `.` never crosses a line end, so every pattern is matched one line at a time.
+  const lines = text.split(/[\n\r\p{Zl}\p{Zp}]/u);
+  return QUOTA_MATCHERS.some((matches) => lines.some(matches));
 }
 
 /**
@@ -129,65 +135,9 @@ export function classify429(response: {
 }
 
 /**
- * Parse a `Retry-After` header value into seconds.
- *
- * Accepts:
- * - integer seconds: `"60"`
- * - HTTP date: `"Wed, 08 May 2026 03:00:00 GMT"`
- * - Groq-style relative: `"60s"`, `"5m"`, `"2h"`
- *
- * Returns `null` if unparseable.
- *
- * Note: integer seconds vs Groq relative units are easy to confuse —
- * `parseInt("5m", 10)` returns `5` (parses leading digits and ignores
- * trailing). This helper checks the relative-unit pattern FIRST.
- */
-export function parseRetryAfter(headerValue: string | undefined): number | null {
-  if (!headerValue) return null;
-  const trimmed = headerValue.trim();
-  if (!trimmed) return null;
-
-  // Groq-style relative: must check BEFORE plain int parse.
-  const relMatch = trimmed.match(/^(\d+)([smh])$/i);
-  if (relMatch) {
-    const n = Number(relMatch[1]);
-    const unit = relMatch[2].toLowerCase();
-    if (Number.isFinite(n)) {
-      if (unit === "s") return n;
-      if (unit === "m") return n * 60;
-      if (unit === "h") return n * 3600;
-    }
-  }
-
-  // Pure integer seconds.
-  if (/^\d+$/.test(trimmed)) {
-    const n = Number(trimmed);
-    return Number.isFinite(n) ? n : null;
-  }
-
-  // HTTP date.
-  const ts = Date.parse(trimmed);
-  if (Number.isFinite(ts)) {
-    return Math.max(0, Math.floor((ts - Date.now()) / 1000));
-  }
-
-  return null;
-}
-
-/**
- * Convenience wrapper: pull the Retry-After from a response's headers
- * and parse it to seconds. Returns null if absent or unparseable.
- */
-export function retryAfterFromResponse(response: {
-  headers?: Record<string, string>;
-}): number | null {
-  return parseRetryAfter(getHeader(response.headers, "retry-after"));
-}
-
-/**
  * Normalize an unknown headers-like value into a plain `Record<string, string>`.
  * Native `Headers` (from `fetch`) does NOT respond to `Object.entries` — it
- * exposes `.entries()` instead. Without this normalization, `getHeader` would
+ * exposes `.entries()` instead. Without this normalization, a header lookup would
  * silently miss every header on a Headers instance.
  */
 function normalizeHeaders(raw: unknown): Record<string, string> | undefined {

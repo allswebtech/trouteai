@@ -36,7 +36,7 @@ function toNonEmptyString(value: unknown): string | undefined {
 }
 
 export function resolveKimiWebModelConfig(modelId: string): KimiWebModelConfig | null {
-  return STATIC_MODEL_CONFIGS[modelId] || null;
+  return Object.hasOwn(STATIC_MODEL_CONFIGS, modelId) ? STATIC_MODEL_CONFIGS[modelId] : null;
 }
 
 export function resolveKimiWebReasoningEffort(

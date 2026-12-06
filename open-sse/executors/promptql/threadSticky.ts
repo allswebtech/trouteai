@@ -101,8 +101,24 @@ export function normalizeForFingerprint(text: string): string {
     if (m) t = m[1]!;
   }
   // Collapse whitespace for stable hashes across minor reformats
-  t = t.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
+  t = cutBlanksBeforeLineEnds(t).replace(/\n{3,}/g, "\n\n");
   return t.trim().slice(0, 2000);
+}
+
+/**
+ * Cut the spaces and tabs before each line end, as /[ \t]+\n/g did, in one pass. That pattern
+ * started again at each space of a long run with no line end after it: a time in the square of
+ * the run, so one long message held the server for seconds.
+ */
+function cutBlanksBeforeLineEnds(text: string): string {
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length - 1; i++) {
+    const line = lines[i]!;
+    let end = line.length;
+    while (end > 0 && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
+    if (end < line.length) lines[i] = line.slice(0, end);
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -116,8 +132,18 @@ export function extractToolNameSignature(text: string): string {
   for (const m of text.matchAll(/tool_call:([A-Za-z0-9_.-]+):/g)) names.add(m[1]!.toLowerCase());
   for (const m of text.matchAll(/function_call:([A-Za-z0-9_.-]+):/g))
     names.add(m[1]!.toLowerCase());
-  for (const m of text.matchAll(/\[tool result for\s+([^\]]+)\]/gi)) {
-    names.add(m[1]!.trim().toLowerCase());
+  // "[tool result for <name>]" read by hand, with the matches of
+  // /\[tool result for\s+([^\]]+)\]/gi: that pattern ran to the end of the text once for each
+  // tag with no "]" after it, a time in the square of the text.
+  const tag = /\[tool result for/gi;
+  for (let m = tag.exec(text); m; m = tag.exec(text)) {
+    const start = m.index + m[0].length;
+    if (!/\s/.test(text[start] ?? "")) continue;
+    const close = text.indexOf("]", start);
+    if (close < 0) break;
+    if (close - start < 2) continue;
+    names.add(text.slice(start, close).trim().toLowerCase());
+    tag.lastIndex = close + 1;
   }
   return [...names].sort().join(",");
 }

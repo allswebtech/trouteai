@@ -143,9 +143,11 @@ export default function FreePoolTab() {
       });
       if (res.ok) {
         const body = await res.json();
-        if (body.ok !== true) return;
-        // Optimistic: remove from local list since it's now in pool
-        setProxies((prev) => prev.filter((p) => p.id !== id));
+        // The route answers `success: true` once the proxy is in the pool; the button is
+        // released below in every case.
+        if (body.success === true) {
+          setProxies((prev) => prev.filter((p) => p.id !== id));
+        }
       }
     } catch {}
     setAddingIds((prev) => {

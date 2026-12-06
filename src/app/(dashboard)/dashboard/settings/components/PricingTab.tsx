@@ -317,10 +317,22 @@ export default function PricingTab() {
     async (providerAlias: string) => {
       setSaving(true);
       try {
+        // A synced entry can carry more than the token prices (`mode`, per-image prices); the
+        // save route accepts the five token prices only, so only those are sent.
+        const models = Object.fromEntries(
+          Object.entries(pricingData[providerAlias] || {}).map(([model, entry]) => [
+            model,
+            Object.fromEntries(
+              Object.entries(entry).filter(([field]) =>
+                (PRICING_FIELDS as readonly string[]).includes(field)
+              )
+            ),
+          ])
+        );
         const response = await fetch("/api/pricing", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ [providerAlias]: pricingData[providerAlias] || {} }),
+          body: JSON.stringify({ [providerAlias]: models }),
         });
 
         if (!response.ok) {

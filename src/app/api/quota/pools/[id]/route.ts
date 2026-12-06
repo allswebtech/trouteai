@@ -83,7 +83,22 @@ export async function PATCH(request: Request, { params }: RouteParams): Promise<
       }
     }
 
-    const pool = updatePool(id, parsed.data);
+    let pool: ReturnType<typeof updatePool>;
+    try {
+      pool = updatePool(id, parsed.data);
+    } catch (updateErr) {
+      // The update was refused (for example members of two providers) and the pool is as it
+      // was: make the combos removed above again, then answer as before.
+      if (combosNeedResync) {
+        try {
+          const { syncQuotaCombos } = await import("@/lib/quota/quotaCombos");
+          await syncQuotaCombos(id);
+        } catch {
+          // Guard: combo-sync failure must never hide the update error.
+        }
+      }
+      throw updateErr;
+    }
     if (!pool) {
       return NextResponse.json(buildErrorBody(404, "Pool not found"), { status: 404 });
     }

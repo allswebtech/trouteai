@@ -144,6 +144,12 @@ function sanitizePath(path: string): boolean {
 
 type JsonRecord = Record<string, unknown>;
 
+/** A URL for an error text or a log line: without its query, where a key can travel (?key=). */
+function urlWithoutQuery(url: string): string {
+  const at = url.indexOf("?");
+  return at === -1 ? url : url.slice(0, at);
+}
+
 export type ProviderConfig = {
   id?: string;
   baseUrl?: string;
@@ -928,7 +934,7 @@ export class BaseExecutor {
           if (timeoutController) {
             timeoutId = setTimeout(() => {
               const timeoutError = new Error(
-                `Fetch timeout after ${fetchStartTimeoutMs}ms on ${requestUrl}`
+                `Fetch timeout after ${fetchStartTimeoutMs}ms on ${urlWithoutQuery(requestUrl)}`
               );
               timeoutError.name = "TimeoutError";
               timeoutController.abort(timeoutError);
@@ -1506,7 +1512,7 @@ export class BaseExecutor {
             }
             log?.debug?.(
               "CONTEXT_EDITING",
-              `Upstream 400 rejected context_management on ${url} — retrying without it`
+              `Upstream 400 rejected context_management on ${urlWithoutQuery(url)} — retrying without it`
             );
             response = await fetchWithStartTimeout(url, { ...fetchOptions, body: retryBody });
           }
@@ -1545,7 +1551,7 @@ export class BaseExecutor {
               }
               log?.info?.(
                 "THINKING_BUDGET",
-                `Upstream 400 rejected thinking_budget on ${url} — clamped to ${upstreamMax} and retrying (learned for ${this.provider}/${model})`
+                `Upstream 400 rejected thinking_budget on ${urlWithoutQuery(url)} — clamped to ${upstreamMax} and retrying (learned for ${this.provider}/${model})`
               );
               response = await fetchWithStartTimeout(url, { ...fetchOptions, body: retryBody });
             }
@@ -1576,7 +1582,7 @@ export class BaseExecutor {
             }
             log?.debug?.(
               "FIELD_400",
-              `Upstream 400 rejected ${offending} on ${url} — retrying without it`
+              `Upstream 400 rejected ${offending} on ${urlWithoutQuery(url)} — retrying without it`
             );
             response = await fetchWithStartTimeout(url, { ...fetchOptions, body: retryBody });
           } else {
@@ -1601,7 +1607,7 @@ export class BaseExecutor {
                   }
                   log?.info?.(
                     "AUTO_LEARN",
-                    `Auto-learned "${autoLearned}" for provider ${this.provider} (model: ${model}) from 400 on ${url} — retrying`
+                    `Auto-learned "${autoLearned}" for provider ${this.provider} (model: ${model}) from 400 on ${urlWithoutQuery(url)} — retrying`
                   );
                   response = await fetchWithStartTimeout(url, { ...fetchOptions, body: retryBody });
                 }
@@ -1626,7 +1632,7 @@ export class BaseExecutor {
           const attempt = retryAttemptsByUrl[urlIndex];
           log?.debug?.(
             "RETRY",
-            `429 intra-retry ${attempt}/${BaseExecutor.RETRY_CONFIG.maxAttempts} on ${url} — waiting ${BaseExecutor.RETRY_CONFIG.delayMs}ms`
+            `429 intra-retry ${attempt}/${BaseExecutor.RETRY_CONFIG.maxAttempts} on ${urlWithoutQuery(url)} — waiting ${BaseExecutor.RETRY_CONFIG.delayMs}ms`
           );
           // The wait ends early when the client cancels: the next fetch then rejects at once
           // with the abort error, as it did after the full wait.
@@ -1646,11 +1652,14 @@ export class BaseExecutor {
 
         // Handle 401 authentication errors — log and continue to fallback
         if (response.status === 401 && credentials.connectionId && credentials.apiKey) {
-          log?.warn?.("AUTH", `401 on ${url} - API key may be invalid`);
+          log?.warn?.("AUTH", `401 on ${urlWithoutQuery(url)} - API key may be invalid`);
         }
 
         if (!skipUpstreamRetry && this.shouldRetry(response.status, urlIndex)) {
-          log?.debug?.("RETRY", `${response.status} on ${url}, trying fallback ${urlIndex + 1}`);
+          log?.debug?.(
+            "RETRY",
+            `${response.status} on ${urlWithoutQuery(url)}, trying fallback ${urlIndex + 1}`
+          );
           lastStatus = response.status;
           continue;
         }
@@ -1660,11 +1669,17 @@ export class BaseExecutor {
         // Distinguish timeout errors from other abort errors
         const err = error instanceof Error ? error : new Error(String(error));
         if (err.name === "TimeoutError") {
-          log?.warn?.("TIMEOUT", `Fetch timeout after ${this.getTimeoutMs()}ms on ${url}`);
+          log?.warn?.(
+            "TIMEOUT",
+            `Fetch timeout after ${this.getTimeoutMs()}ms on ${urlWithoutQuery(url)}`
+          );
         }
         lastError = err;
         if (!skipUpstreamRetry && urlIndex + 1 < fallbackCount) {
-          log?.debug?.("RETRY", `Error on ${url}, trying fallback ${urlIndex + 1}`);
+          log?.debug?.(
+            "RETRY",
+            `Error on ${urlWithoutQuery(url)}, trying fallback ${urlIndex + 1}`
+          );
           continue;
         }
         throw err;

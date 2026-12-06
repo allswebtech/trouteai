@@ -76,13 +76,22 @@ export async function GET(request: Request) {
       }
     }
 
+    // A model's alias is the key whose value names the model; a row stored the other way round
+    // (key=<model>) still shows as before.
+    const aliasByModel = new Map<string, string>();
+    for (const [aliasKey, target] of Object.entries(modelAliases)) {
+      if (typeof target === "string" && !aliasByModel.has(target)) {
+        aliasByModel.set(target, aliasKey);
+      }
+    }
+
     const models = AI_MODELS.map((m: any) => {
       const fullModel = `${m.provider}/${m.model}`;
       const available = !activeProviders || activeProviders.has(m.provider);
       return {
         ...m,
         fullModel,
-        alias: modelAliases[fullModel] || m.model,
+        alias: aliasByModel.get(fullModel) || modelAliases[fullModel] || m.model,
         available,
       };
     }).filter((m: any) => showAll || m.available);
@@ -136,17 +145,16 @@ export async function PUT(request) {
 
     const modelAliases = await getModelAliases();
 
+    // The alias store keeps key=<alias>, value=<model>, as /api/models/alias and the router read it.
     // Check if alias already exists for different model
-    const existingModel = Object.entries(modelAliases).find(
-      ([key, val]) => val === alias && key !== model
-    );
+    const existingModel = modelAliases[alias];
 
-    if (existingModel) {
+    if (existingModel !== undefined && existingModel !== model) {
       return NextResponse.json({ error: "Alias already in use" }, { status: 400 });
     }
 
     // Update alias
-    await setModelAlias(model, alias);
+    await setModelAlias(alias, model);
 
     return NextResponse.json({ success: true, model, alias });
   } catch (error) {

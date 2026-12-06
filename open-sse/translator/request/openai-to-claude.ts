@@ -10,6 +10,9 @@ import { isAdaptiveThinkingOnly } from "../../../src/shared/constants/modelSpecs
 import { fitThinkingToMaxTokens } from "./openai-to-claude/thinkingBudget.ts";
 import { enforceToolResultAdjacency } from "./openai-to-claude/toolResultAdjacency.ts";
 import { sanitizeToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
+import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
+
+const NULL_CONTENT_ENTRY = "Invalid request: a message's content holds a null entry.";
 
 // Reasoning-effort levels Anthropic accepts on `output_config.effort`. Used to steer
 // adaptive-only Claude models (Opus 4.7+/Fable 5) without ever emitting a manual budget.
@@ -128,6 +131,7 @@ export function normalizeContentToString(content: string | unknown[] | null | un
   if (!content) return "";
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
+    if (content.some((b) => b == null)) throw invalidRequestError(NULL_CONTENT_ENTRY);
     return (content as Array<Record<string, unknown>>)
       .filter((b) => b.type === "text")
       .map((b) => String(b.text ?? ""))
@@ -397,6 +401,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   if (body.tools && Array.isArray(body.tools)) {
     result.tools = body.tools
       .map((tool) => {
+        if (tool == null) throw invalidRequestError("Invalid request: tools holds a null entry.");
         // Function-shaped tools arrive in two flavors from real clients:
         //   (a) openai-spec: { type: "function", function: { name, ... } }
         //   (b) bare/loose:  { function: { name, ... } }   (no parent `type`)
@@ -559,6 +564,7 @@ function getContentBlocksFromMessage(
       }
     } else if (Array.isArray(msg.content)) {
       for (const part of msg.content) {
+        if (part == null) throw invalidRequestError(NULL_CONTENT_ENTRY);
         if (part.type === "text" && part.text) {
           blocks.push({ type: "text", text: part.text });
         } else if (part.type === "tool_result") {
@@ -579,7 +585,10 @@ function getContentBlocksFromMessage(
             ...(cacheControl !== undefined && { cache_control: cacheControl }),
           });
         } else if (part.type === "image_url") {
-          const url = part.image_url.url;
+          const url = part.image_url?.url;
+          if (typeof url !== "string") {
+            throw invalidRequestError("Invalid request: an image_url part has no url text.");
+          }
           const match = url.match(/^data:([^;]+);base64,(.+)$/);
           if (match) {
             blocks.push({
@@ -667,7 +676,13 @@ function getContentBlocksFromMessage(
         } else if (part.type === "tool_use") {
           // Tool name already has prefix from tool declarations, keep as-is
           // CRITICAL: Skip tool_use blocks with empty name (causes Claude 400 error)
+          if (part.name && typeof part.name !== "string") {
+            throw invalidRequestError("Invalid request: the name of a tool_use block is not text.");
+          }
           if (part.name && part.name.trim()) {
+            if (part.id != null && typeof part.id !== "string") {
+              throw invalidRequestError("Invalid request: the id of a tool_use block is not text.");
+            }
             blocks.push({
               type: "tool_use",
               id: sanitizeToolId(part.id),
@@ -689,6 +704,9 @@ function getContentBlocksFromMessage(
         if (tc.type === "function") {
           // CRITICAL: Skip tool_calls with empty function name (causes Claude 400 error)
           const fnName = tc.function?.name;
+          if (fnName && typeof fnName !== "string") {
+            throw invalidRequestError("Invalid request: the name of a tool call is not text.");
+          }
           if (!fnName || !fnName.trim()) continue;
 
           // Apply prefix to tool name (skip if disabled)

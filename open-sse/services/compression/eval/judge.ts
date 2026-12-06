@@ -26,6 +26,11 @@ export function buildJudgePrompt(fullAnswer: string, compressedAnswer: string): 
 /** PURE verdict parser. Tolerant of case/format; unrecognized output => "unparseable" (never guessed). */
 export function parseJudgeVerdict(raw: string): JudgeVerdict {
   const text = raw.toLowerCase();
+  // The prompt asks for one final "VERDICT:" line. When there is one, the last one decides, so
+  // a word like "differs" in the reasoning above it cannot overturn a SAME verdict.
+  const verdictLines = [...text.matchAll(/verdict:\s*(materially[_\s-]*differs|same)\b/g)];
+  const lastVerdict = verdictLines.at(-1)?.[1];
+  if (lastVerdict) return lastVerdict === "same" ? "same" : "materially-differs";
   const differs = /materially[_\s-]*differs|differs[_\s]+materially|\bdiffers\b/.test(text);
   const same = /verdict:\s*same|\bsame\b/.test(text);
   if (differs) return "materially-differs";

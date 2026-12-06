@@ -22,7 +22,16 @@ export const ENDPOINT_CATEGORIES: readonly EndpointCategory[] = [
     id: "chat",
     label: "Chat / Messages",
     description: "Chat completions, text completions, messages, and responses",
-    prefixes: ["/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"],
+    prefixes: [
+      "/v1/chat/completions",
+      "/v1/completions",
+      "/v1/messages",
+      "/v1/responses",
+      // The same chat handler in the Ollama, Antigravity and Gemini request forms.
+      "/v1/api/chat",
+      "/v1/antigravity",
+      "/v1beta/models",
+    ],
   },
   {
     id: "search",
@@ -113,13 +122,49 @@ const SORTED_PREFIXES: readonly { prefix: string; categoryId: string }[] =
     cat.prefixes.map((prefix) => ({ prefix, categoryId: cat.id }))
   ).sort((a, b) => b.prefix.length - a.prefix.length);
 
+/** Root addresses next.config.mjs rewrites to a /v1 route, with that route. */
+const ROOT_ALIASES: readonly { alias: string; target: string }[] = [
+  { alias: "/chat/completions", target: "/v1/chat/completions" },
+  { alias: "/responses", target: "/v1/responses" },
+  { alias: "/codex", target: "/v1/responses" },
+  { alias: "/models", target: "/v1/models" },
+];
+
+/**
+ * The /v1 form of a client API path. The same handlers answer under other addresses: the
+ * /api/v1 route itself (a client can call it directly, and the /v1 rewrite leads there), the
+ * /v1/v1 double prefix, the root aliases, the provider-scoped routes (/v1/providers/<id>/...)
+ * and the VS Code token routes (/v1/vscode/[raw/|combos/]<token>/...). Without this, a key
+ * limited to some categories was let in on those addresses.
+ */
+function canonicalClientApiPath(pathname: string): string {
+  let path = pathname;
+  if (/^\/api\/v1(?:beta)?(?:\/|$)/.test(path)) path = path.slice("/api".length);
+  if (/^\/v1\/v1(?:\/|$)/.test(path)) path = path.slice("/v1".length);
+  for (const { alias, target } of ROOT_ALIASES) {
+    if (path === alias || path.startsWith(alias + "/")) return target + path.slice(alias.length);
+  }
+  const segments = path.split("/");
+  if (segments[1] === "v1" && segments[2] === "providers" && segments.length > 4) {
+    return `/v1/${segments.slice(4).join("/")}`;
+  }
+  if (segments[1] === "v1" && segments[2] === "vscode") {
+    const tokenAt = segments[3] === "raw" || segments[3] === "combos" ? 4 : 3;
+    let rest = segments.slice(tokenAt + 1);
+    if (rest[0] === "v1") rest = rest.slice(1);
+    if (rest.length > 0) return `/v1/${rest.join("/")}`;
+  }
+  return path;
+}
+
 /**
  * Map a request pathname to its endpoint category ID.
  * Returns `null` if the path doesn't match any category (e.g. management routes).
  */
 export function resolveEndpointCategory(pathname: string): string | null {
+  const path = canonicalClientApiPath(pathname);
   for (const { prefix, categoryId } of SORTED_PREFIXES) {
-    if (pathname === prefix || pathname.startsWith(prefix + "/")) {
+    if (path === prefix || path.startsWith(prefix + "/")) {
       return categoryId;
     }
   }

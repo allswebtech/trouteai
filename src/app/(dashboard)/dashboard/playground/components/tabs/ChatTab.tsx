@@ -154,6 +154,7 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
       const reader = res.body?.getReader();
       const decoder = new TextDecoder();
       let assistantResponse = "";
+      let buffer = "";
       let usageData: { prompt_tokens?: number; completion_tokens?: number } | undefined;
 
       if (reader) {
@@ -166,8 +167,10 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
             firstChunk = false;
           }
 
-          const chunk = decoder.decode(value, { stream: true });
-          const lines = chunk.split("\n");
+          // A read can end inside a line: keep the unfinished tail for the next read.
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
 
           for (const line of lines) {
             if (line === "data: [DONE]") continue;
@@ -199,9 +202,8 @@ export default function ChatTab({ configState, onMetricsUpdate }: ChatTabProps) 
         }
       }
 
-      streamMetrics.finish(usageData);
-      // metrics state will update asynchronously; snapshot from refs via computeMetrics directly
-      const metricsSnapshot = streamMetrics.metrics;
+      // finish() returns the final numbers; streamMetrics.metrics is still this render's old value.
+      const metricsSnapshot = streamMetrics.finish(usageData);
 
       // Attach metrics to the assistant message
       setMessages((prev) => {

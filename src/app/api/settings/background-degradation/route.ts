@@ -1,14 +1,23 @@
 import { NextResponse } from "next/server";
+import { z } from "zod";
 import {
   getBackgroundDegradationConfig,
   setBackgroundDegradationConfig,
   resetStats,
 } from "@trouteai/open-sse/services/backgroundTaskDetector.ts";
 import { getSettings, updateSettings } from "@/lib/db/settings";
-import { jsonObjectSchema, resetStatsActionSchema } from "@/shared/validation/schemas";
+import { resetStatsActionSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { isPaidModelTarget } from "@/shared/utils/freeModels";
+
+// Every chat request reads this config (chatCore/backgroundRedirect.ts), so a field of the wrong
+// type must be refused here: a pattern list that is not a list made each request throw.
+const backgroundDegradationSchema = z.object({
+  enabled: z.boolean().optional(),
+  degradationMap: z.record(z.string(), z.string()).optional(),
+  detectionPatterns: z.array(z.string()).optional(),
+});
 
 /**
  * Is any degradation "to" target a paid-only model while hidePaidModels is on?
@@ -66,11 +75,11 @@ export async function PUT(request: Request) {
   }
 
   try {
-    const validation = validateBody(jsonObjectSchema, rawBody);
+    const validation = validateBody(backgroundDegradationSchema, rawBody);
     if (isValidationFailure(validation)) {
       return NextResponse.json({ error: validation.error }, { status: 400 });
     }
-    const config = validation.data as { degradationMap?: Record<string, string> };
+    const config = validation.data;
 
     if (await hasBlockedPaidTarget(config.degradationMap)) {
       return NextResponse.json(

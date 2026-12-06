@@ -405,7 +405,8 @@ export async function getProxyConfig() {
   const db = getDbInstance();
   const rows = db.prepare("SELECT key, value FROM key_value WHERE namespace = 'proxyConfig'").all();
 
-  const raw: ProxyConfig = { ...DEFAULT_PROXY_CONFIG };
+  // Fresh maps per read: setProxyForLevel fills the map it gets, which must not be the default.
+  const raw: ProxyConfig = { ...DEFAULT_PROXY_CONFIG, providers: {}, combos: {}, keys: {} };
   for (const row of rows) {
     const record = toRecord(row);
     const key = typeof record.key === "string" ? record.key : null;
@@ -814,8 +815,6 @@ export { type LKGPRecord, getLKGP, setLKGP, clearAllLKGP } from "./settings/lkgp
 export {
   type CacheTrendPoint,
   getCacheMetrics,
-  updateCacheMetrics,
   getCacheTrend,
   resetCacheMetrics,
 } from "./settings/cacheMetrics";
-export { getCachedSettings } from "./readCache";

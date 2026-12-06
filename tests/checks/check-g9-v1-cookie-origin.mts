@@ -20,6 +20,17 @@ const check = (name: string, ok: boolean, detail = "") => {
 process.env.JWT_SECRET = "made-up-" + randomUUID();
 process.env.API_KEY_SECRET ||= "made-up-" + "check-secret-" + randomUUID();
 delete process.env.INITIAL_PASSWORD;
+// The setup-complete write starts a loopback readiness probe on the dashboard port (20017 by
+// default, the port of a real gateway): point it at a port that was free a moment ago instead.
+{
+  const net = await import("node:net");
+  const probe = net.createServer();
+  await new Promise<void>((done) => probe.listen(0, "127.0.0.1", () => done()));
+  const { port } = probe.address() as { port: number };
+  await new Promise<void>((done) => probe.close(() => done()));
+  process.env.DASHBOARD_PORT = String(port);
+  delete process.env.TROUTEAI_PORT;
+}
 delete process.env.TROUTEAI_TRUST_PROXY;
 
 const { runAuthzPipeline } = await import("../../src/server/authz/pipeline.ts");

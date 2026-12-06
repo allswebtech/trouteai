@@ -184,7 +184,12 @@ export default function ProxyLogDetail({ log, onClose }) {
                 Proxy Configuration
               </div>
               <pre className="text-xs font-mono text-text-primary bg-black/20 rounded-lg p-3 overflow-x-auto">
-                {JSON.stringify(log.proxy, null, 2)}
+                {/* The sign-in of a proxy is a secret: it is redacted everywhere else too. */}
+                {JSON.stringify(
+                  { ...log.proxy, username: undefined, password: undefined, relayAuth: undefined },
+                  null,
+                  2
+                )}
               </pre>
             </div>
           )}

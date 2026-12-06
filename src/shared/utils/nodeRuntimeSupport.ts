@@ -95,18 +95,3 @@ export function getNodeRuntimeSupport(version: string = process.versions.node): 
     minimumSecureVersion: secureFloor ? `v${formatVersion(secureFloor)}` : null,
   };
 }
-
-export function getNodeRuntimeWarning(version: string = process.versions.node): string | null {
-  const support = getNodeRuntimeSupport(version);
-  if (support.nodeCompatible) return null;
-
-  if (support.reason === "below-security-floor" && support.minimumSecureVersion) {
-    return `Node.js ${support.nodeVersion} is below the patched minimum ${support.minimumSecureVersion} for this LTS line.`;
-  }
-
-  if (support.reason === "unreleased-major") {
-    return `Node.js ${support.nodeVersion} is outside the supported LTS lines. TRouteAI currently supports Node.js 22.x, 24.x, 25.x, and 26.x.`;
-  }
-
-  return `Node.js ${support.nodeVersion} is outside TRouteAI's approved secure runtime policy.`;
-}

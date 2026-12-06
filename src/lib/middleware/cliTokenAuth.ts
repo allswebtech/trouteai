@@ -9,11 +9,6 @@ type RequestWithPeer = Request & {
   socket?: { remoteAddress?: string };
 };
 
-export function isLoopback(ip: string): boolean {
-  const normalized = ip.replace(/^::ffff:/, "");
-  return normalized === "127.0.0.1" || normalized === "::1" || normalized === "localhost";
-}
-
 /**
  * Read a header value preferring the Request's own headers (works in any
  * context — App Router request handlers, unit tests, raw fetch) and falling

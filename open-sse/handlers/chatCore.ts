@@ -16,7 +16,7 @@ import {
 import { applyClientUsageBuffer } from "./chatCore/clientUsageBuffer.ts";
 import { noteMissingModel } from "../services/missingModel.ts";
 import { buildPostCallGuardrailContext } from "./chatCore/postCallGuardrailContext.ts";
-import { storeSemanticCacheResponse } from "./chatCore/semanticCacheStore.ts";
+import { semanticCacheParams, storeSemanticCacheResponse } from "./chatCore/semanticCacheStore.ts";
 import { buildNonStreamingResponseHeaders } from "./chatCore/nonStreamingResponseHeaders.ts";
 import { buildNonStreamingJsonResponse } from "./chatCore/nonStreamingJsonResponse.ts";
 import { enforceOutputTokenBudget } from "./chatCore/outputTokenBudget.ts";
@@ -1085,9 +1085,16 @@ export async function handleChatCore({
   log?.debug?.("FORMAT", `${sourceFormat} → ${targetFormat} | stream=${stream}`);
 
   // ── Phase 9.1: Semantic cache check (temp=0, any streaming mode) ──
+  // Taken once here: later steps rewrite token fields and tools, and the store must use the
+  // same key as this read.
+  const semanticCacheParamsKey =
+    semanticCacheEnabled && (body as { temperature?: unknown })?.temperature === 0
+      ? semanticCacheParams(body)
+      : undefined;
   const cacheHit = await checkSemanticCache({
     semanticCacheEnabled,
     body,
+    cacheParams: semanticCacheParamsKey,
     clientRawRequest,
     model,
     provider,
@@ -4745,6 +4752,7 @@ export async function handleChatCore({
     storeSemanticCacheResponse({
       enabled: semanticCacheEnabled,
       body,
+      cacheParams: semanticCacheParamsKey,
       headers: clientRawRequest?.headers,
       translatedResponse,
       model,
@@ -5128,6 +5136,7 @@ export async function handleChatCore({
       streamStatus,
       streamResponseBody,
       body,
+      cacheParams: semanticCacheParamsKey,
       headers: clientRawRequest?.headers,
       model,
       apiKeyId: apiKeyInfo?.id ?? undefined,

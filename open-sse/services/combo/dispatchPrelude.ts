@@ -72,6 +72,10 @@ type PreludeBaseOptionArgs = {
   apiKeyAllowedConnections?: string[] | null;
   // The request's queue priority, so a nested combo's queue ranks it the same way.
   priority?: string | null;
+  // Whose request it is (its conversation and API key), so a nested combo's queue takes turns
+  // by them as the combo the client named does.
+  conversationKey?: string | null;
+  clientKey?: string | null;
 };
 
 /** Rebuild handleComboChat's option bag verbatim for a recursive dispatch. */
@@ -88,6 +92,8 @@ function buildBaseOptions(a: PreludeBaseOptionArgs): HandleComboChatOptions {
     signal: a.signal,
     apiKeyAllowedConnections: a.apiKeyAllowedConnections,
     priority: a.priority,
+    conversationKey: a.conversationKey,
+    clientKey: a.clientKey,
   };
 }
 
@@ -346,6 +352,8 @@ export async function tryFusionDispatch(args: {
   signal?: AbortSignal | null;
   apiKeyAllowedConnections?: string[] | null;
   priority?: string | null;
+  conversationKey?: string | null;
+  clientKey?: string | null;
   runCombo: RunCombo;
 }): Promise<Response | null> {
   const { cfg, combo, config, strategy, log } = args;
@@ -540,6 +548,8 @@ export async function tryRuntimeUnitDispatch(args: {
   signal?: AbortSignal | null;
   apiKeyAllowedConnections?: string[] | null;
   priority?: string | null;
+  conversationKey?: string | null;
+  clientKey?: string | null;
   runCombo: RunCombo;
 }): Promise<Response | null> {
   const { body, combo, config, strategy, allCombos, log, settings } = args;

@@ -13,7 +13,12 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 
-const FIT_VIEW_OPTIONS = { padding: 0.22, duration: 250 } as const;
+// React Flow 13 reads a bare number as pixels. "9.0164%" gives the same pixels at every canvas
+// size as the 0.22 that React Flow 12 used, so the graph keeps its fitted size.
+const FIT_VIEW_OPTIONS = { padding: "9.0164%", duration: 250 } as const;
+// The fit button used React Flow 12's default padding 0.1; 13's default is "5%". "4.5455%" gives
+// the pixels 0.1 gave, so the button fits the graph as before.
+const CONTROLS_FIT_VIEW_OPTIONS = { padding: "4.5455%" } as const;
 const MIN_ZOOM = 0.08;
 const MAX_ZOOM = 2;
 const REFIT_DELAY_MS = 60;
@@ -132,6 +137,9 @@ export function FlowCanvas({
         minZoom={MIN_ZOOM}
         maxZoom={MAX_ZOOM}
         onInit={onInit}
+        // React Flow 13 follows the system colour scheme unless forced; 12 always drew the light
+        // canvas (a transparent background under our own colours), so keep that.
+        forceColorMode="light"
         proOptions={{ hideAttribution: true }}
         panOnDrag
         zoomOnScroll
@@ -142,7 +150,7 @@ export function FlowCanvas({
         nodesConnectable={false}
         elementsSelectable={interactive}
       >
-        <Controls showInteractive={false} />
+        <Controls showInteractive={false} fitViewOptions={CONTROLS_FIT_VIEW_OPTIONS} />
         {children}
       </ReactFlow>
     </div>

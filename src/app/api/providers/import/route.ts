@@ -236,9 +236,6 @@ export async function POST(request: Request) {
     }
   }
 
-  if (created.length > 0) {
-  }
-
   logAuditEvent({
     action: "provider.credentials.bulk_created",
     actor: "admin",

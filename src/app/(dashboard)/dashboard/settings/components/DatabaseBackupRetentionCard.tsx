@@ -126,7 +126,8 @@ export default function DatabaseBackupRetentionCard({
         {number(t("storageBackupKeepLatest"), 1, 200, backupCleanupOptions.keepLatest, (parsed) =>
           setBackupCleanupOptions((prev) => ({
             ...prev,
-            keepLatest: Number.isFinite(parsed) ? Math.max(1, parsed) : 1,
+            // The route refuses a value above the field's maximum, so both ends are clamped.
+            keepLatest: Number.isFinite(parsed) ? Math.min(200, Math.max(1, parsed)) : 1,
           }))
         )}
         {number(
@@ -137,7 +138,7 @@ export default function DatabaseBackupRetentionCard({
           (parsed) =>
             setBackupCleanupOptions((prev) => ({
               ...prev,
-              retentionDays: Number.isFinite(parsed) ? Math.max(0, parsed) : 0,
+              retentionDays: Number.isFinite(parsed) ? Math.min(3650, Math.max(0, parsed)) : 0,
             }))
         )}
         <div data-easy="row" className="flex flex-wrap gap-2 px-4 py-3">

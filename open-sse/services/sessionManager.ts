@@ -199,9 +199,19 @@ export function getSessionInfo(sessionId: string | null): SessionEntry | null {
   if (!entry) return null;
   if (Date.now() - entry.lastActive > SESSION_TTL_MS) {
     sessions.delete(sessionId);
+    // The sweep only clears key counts for sessions it still finds: an expired session removed
+    // here must leave its key's count too, or a key with a session limit stays refused.
+    forgetSessionForKeys(sessionId);
     return null;
   }
   return { ...entry };
+}
+
+function forgetSessionForKeys(sessionId: string): void {
+  for (const [apiKeyId, sessionSet] of activeSessionsByKey) {
+    sessionSet.delete(sessionId);
+    if (sessionSet.size === 0) activeSessionsByKey.delete(apiKeyId);
+  }
 }
 
 /**

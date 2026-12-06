@@ -1477,7 +1477,9 @@ export function checkFallbackError(
     const resetTime = parseResetFromHeaders(headers);
     if (resetTime) {
       const waitMs = Math.max(resetTime - Date.now(), 0);
-      if (waitMs > 0) return waitMs;
+      // Held to the ceiling of the text hints below: an absurd header (an epoch time in
+      // milliseconds as Retry-After) locked a model for millennia, or past the last date.
+      if (waitMs > 0) return Math.min(waitMs, MAX_PROVIDER_COOLDOWN_MS);
     }
 
     const retryFromErrorText = parseRetryFromErrorText(errorStr);

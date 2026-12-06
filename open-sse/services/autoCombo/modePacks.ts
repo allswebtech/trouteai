@@ -116,10 +116,3 @@ export const MODE_PACKS: Record<string, ScoringWeights> = {
 export function getModePack(name: string): ScoringWeights | undefined {
   return MODE_PACKS[name];
 }
-
-/**
- * Get all available mode pack names.
- */
-export function getModePackNames(): string[] {
-  return Object.keys(MODE_PACKS);
-}

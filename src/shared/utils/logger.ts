@@ -238,7 +238,6 @@ function buildLogger(): pino.Logger {
     });
   }
 
-  if (isDev) return pino(baseConfig);
   return pino(
     { ...baseConfig, level: terminalLevel },
     pino.multistream([{ level: terminalLevel as pino.Level, stream: terminalStream }])

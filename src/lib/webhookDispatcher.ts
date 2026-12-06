@@ -51,6 +51,9 @@ async function deliverRaw(
         headers: { "Content-Type": "application/json", "User-Agent": "TRouteAI-Webhook/1.0" },
         body: JSON.stringify(body),
         signal: controller.signal,
+        // The URL guard above checks only this address; a followed redirect could reach one it
+        // refuses, so a 3xx answer is the delivery result.
+        redirect: "manual",
       });
       return { success: res.ok, status: res.status, latencyMs: Date.now() - start };
     } finally {
@@ -103,6 +106,8 @@ export async function deliverWebhook(
           headers,
           body,
           signal: controller.signal,
+          // As in deliverRaw: never follow a redirect past the URL guard.
+          redirect: "manual",
         });
       } finally {
         // Clear the abort timer on every path — a non-timeout fetch error previously skipped

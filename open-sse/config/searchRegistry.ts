@@ -276,7 +276,7 @@ export const SEARCH_CREDENTIAL_FALLBACKS: Record<string, string> = {
  * Get search provider config by ID
  */
 export function getSearchProvider(providerId: string): SearchProviderConfig | null {
-  return SEARCH_PROVIDERS[providerId] || null;
+  return Object.hasOwn(SEARCH_PROVIDERS, providerId) ? SEARCH_PROVIDERS[providerId] : null;
 }
 
 export function supportsSearchType(
@@ -314,7 +314,7 @@ export function selectProvider(
   searchType?: string
 ): SearchProviderConfig | null {
   if (explicitProvider) {
-    const provider = SEARCH_PROVIDERS[explicitProvider] || null;
+    const provider = getSearchProvider(explicitProvider);
     if (!provider) return null;
     if (searchType && !supportsSearchType(provider, searchType)) return null;
     return provider;

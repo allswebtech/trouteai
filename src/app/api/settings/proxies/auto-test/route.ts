@@ -2,9 +2,10 @@ import { z } from "zod";
 import { deleteProxyById, listProxies, updateProxy } from "@/lib/localDb";
 import { createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
-import { createProxyDispatcher } from "@trouteai/open-sse/utils/proxyDispatcher";
+import { createProxyDispatcher, proxyConfigToUrl } from "@trouteai/open-sse/utils/proxyDispatcher";
 import { fetch as undiciFetch } from "undici";
 import { resolveHealthCheckStatusWrite } from "@/lib/proxyHealth/statusPolicy";
+import { isRelayProxyType } from "@/lib/db/proxies/mappers";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { createErrorResponse } from "@/lib/api/errorResponse";
 
@@ -33,13 +34,23 @@ async function testSingleProxy(proxy: {
   type: string;
   host: string;
   port: number;
+  username?: string;
+  password?: string;
 }): Promise<TestResult> {
-  const proxyUrl = `${proxy.type}://${proxy.host}:${proxy.port}`;
   const start = Date.now();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), TEST_TIMEOUT_MS);
 
   try {
+    // The probe goes through the proxy with its stored login, as requests do.
+    const proxyUrl = proxyConfigToUrl({
+      type: proxy.type,
+      host: proxy.host,
+      port: proxy.port,
+      username: proxy.username || "",
+      password: proxy.password || "",
+    });
+    if (!proxyUrl) throw new Error("Invalid proxy configuration");
     const dispatcher = createProxyDispatcher(proxyUrl);
     const resp = await undiciFetch(TEST_URL, {
       method: "HEAD",
@@ -99,8 +110,11 @@ export async function POST(request: Request) {
   const { ids: specificIds, autoRemove } = validation.data;
 
   try {
-    const result = await listProxies({ includeSecrets: false });
-    const allProxies = result.items;
+    // Secrets are read for the probe's login only; the answer carries no login.
+    const result = await listProxies({ includeSecrets: true });
+    // A relay (Vercel, Deno, Cloudflare) is no HTTP proxy: this probe cannot test it, so it is
+    // left out rather than reported dead and removed.
+    const allProxies = result.items.filter((p) => !isRelayProxyType(p.type));
     const proxiesToTest = specificIds
       ? allProxies.filter((p) => specificIds.includes(p.id))
       : allProxies;

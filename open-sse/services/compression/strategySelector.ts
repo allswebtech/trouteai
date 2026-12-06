@@ -530,8 +530,10 @@ async function runCompressionAsync(
     return adapter.adapted ? { ...result, body: adapter.restore(result.body) } : result;
   }
   // Ultra's optional SLM (model) tier is async — route it here when a model is configured.
+  // The async entry guards hold no risk gate (stacked and the sync modes add their own), so
+  // ultra takes it here; without it the spans the gate names reached the compressor.
   if (mode === "ultra") {
-    return applyUltraAsync(body, options);
+    return withRiskGateAsync(body, resolveRiskGate(options), (b) => applyUltraAsync(b, options));
   }
   return applyCompression(body, mode, options);
 }

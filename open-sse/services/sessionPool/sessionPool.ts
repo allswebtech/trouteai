@@ -128,6 +128,11 @@ export class SessionPool {
       }
     }
 
+    // A dead session never serves again; at the cap, drop the dead ones so their slots refill.
+    if (this.sessions.length >= this.config.maxSessions) {
+      this.sessions = this.sessions.filter((s) => s.status !== "dead");
+    }
+
     // No ready sessions — try to create a new one if under max
     if (this.sessions.length < this.config.maxSessions) {
       const session = this.createSession();

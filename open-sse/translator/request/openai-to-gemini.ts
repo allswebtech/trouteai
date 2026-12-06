@@ -588,7 +588,9 @@ function openaiToGeminiBase(
   });
 
   // Support for Google Search grounding if requested via 'google_search' tool
+  // An entry that is no object is skipped here as buildGeminiTools skips it (a null entry threw).
   const hasGoogleSearch = bodyTools?.some((t) => {
+    if (!t || typeof t !== "object") return false;
     const fn = t.function as { name?: string } | undefined;
     return t.type === "function" && (fn?.name === "google_search" || fn?.name === "googleSearch");
   });

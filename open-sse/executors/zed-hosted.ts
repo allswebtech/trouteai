@@ -44,6 +44,7 @@ import {
   type ZedCredentials,
 } from "../shared/zedAuth.ts";
 import { resolveSuppressThinkClose, THINKING_MARKER_HEADER } from "../utils/thinkCloseMarker.ts";
+import { sanitizeErrorMessage } from "../utils/error.ts";
 
 const ZED_PROVIDER = {
   anthropic: "Anthropic",
@@ -109,16 +110,6 @@ function convertProviderEvent(
   if (provider === ZED_PROVIDER.google) return geminiToOpenAIResponse(event, state);
   if (provider === ZED_PROVIDER.openai) return openaiResponsesToOpenAIResponse(event, state);
   return event;
-}
-
-function createErrorChunk(model: string, message: string): Record<string, unknown> {
-  return {
-    id: `chatcmpl-zed-error-${Date.now()}`,
-    object: "chat.completion.chunk",
-    created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [{ index: 0, delta: { content: `[Zed error] ${message}` }, finish_reason: "stop" }],
-  };
 }
 
 /**
@@ -224,7 +215,7 @@ function wrapZedCompletionStream(
     done = true;
   };
 
-  const processLine = (line: string, controller: SseEnqueueTarget) => {
+  const processLine = (line: string, controller: TransformStreamDefaultController<Uint8Array>) => {
     if (done) return;
     const payload = unwrapZedLine(line);
     if (!payload) return;
@@ -237,8 +228,10 @@ function wrapZedCompletionStream(
       if (status?.type === "failed" || status?.failed) {
         const failed = (status.failed as Record<string, unknown>) || status;
         const message = String(failed.message || failed.error || failed.code || "request failed");
-        enqueueSseObject(controller, encoder, createErrorChunk(model, message));
-        finish(controller);
+        // An answer that fails inside the stream stays an error: as text with a stop finish,
+        // a coding agent would take half an answer as a whole one.
+        done = true;
+        controller.error(new Error(sanitizeErrorMessage(`Zed error: ${message}`)));
       } else if (status?.type === "stream_ended" || status === ("stream_ended" as unknown)) {
         finish(controller);
       }

@@ -9,6 +9,7 @@ import { getImageProvider } from "@trouteai/open-sse/config/imageRegistry.ts";
 import * as log from "@/sse/utils/logger";
 import { toJsonErrorPayload } from "@/shared/utils/upstreamError";
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
+import { keyAllowedConnections } from "@/app/api/v1/_helpers/apiKeyScope";
 import { v1ImageGenerationSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
@@ -71,7 +72,11 @@ export async function POST(request, { params }) {
     );
   }
 
-  const credentials = await getProviderCredentialsWithQuotaPreflight(rawProvider);
+  const credentials = await getProviderCredentialsWithQuotaPreflight(
+    rawProvider,
+    null,
+    keyAllowedConnections(policy.apiKeyInfo)
+  );
   if (!credentials) {
     return errorResponse(
       HTTP_STATUS.BAD_REQUEST,

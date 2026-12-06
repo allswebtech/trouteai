@@ -16,7 +16,8 @@ export interface UseStreamMetrics {
   start: () => void;
   onFirstChunk: () => void;
   onChunk: (tokensInThisChunk: number) => void;
-  finish: (usage?: { prompt_tokens?: number; completion_tokens?: number }) => void;
+  /** Also returns the final metrics: `metrics` in the caller's render is not updated yet. */
+  finish: (usage?: { prompt_tokens?: number; completion_tokens?: number }) => StreamMetrics;
   reset: () => void;
 }
 
@@ -99,7 +100,7 @@ export function useStreamMetrics(modelPricing?: {
     // call setMetrics themselves or use a throttled update strategy.
   }
 
-  function finish(usage?: { prompt_tokens?: number; completion_tokens?: number }): void {
+  function finish(usage?: { prompt_tokens?: number; completion_tokens?: number }): StreamMetrics {
     const now = Date.now();
     refs.current.finishedAt = now;
     if (usage != null) {
@@ -110,12 +111,12 @@ export function useStreamMetrics(modelPricing?: {
         refs.current.tokensOut = usage.completion_tokens;
       }
     }
-    setMetrics(
-      computeMetrics({
-        ...refs.current,
-        pricing: modelPricing ? { ...modelPricing, estimated: true } : undefined,
-      })
-    );
+    const final = computeMetrics({
+      ...refs.current,
+      pricing: modelPricing ? { ...modelPricing, estimated: true } : undefined,
+    });
+    setMetrics(final);
+    return final;
   }
 
   function reset(): void {

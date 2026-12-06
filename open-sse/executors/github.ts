@@ -107,9 +107,18 @@ export class GithubExecutor extends BaseExecutor {
 
     const systemIdx = messages.findIndex((m) => m.role === "system");
     if (systemIdx >= 0) {
-      return messages.map((m, i: number) =>
-        i === systemIdx ? { ...m, content: `${m.content}\n\n${formatInstruction}` } : m
-      );
+      return messages.map((m, i: number) => {
+        if (i !== systemIdx) return m;
+        // A system message of parts keeps its parts; written into a template string, the
+        // list would become "[object Object]" and the client's system text would be lost.
+        if (Array.isArray(m.content)) {
+          return {
+            ...m,
+            content: [...m.content, { type: "text", text: `\n\n${formatInstruction}` }],
+          };
+        }
+        return { ...m, content: `${m.content}\n\n${formatInstruction}` };
+      });
     }
 
     return [{ role: "system", content: formatInstruction }, ...messages];

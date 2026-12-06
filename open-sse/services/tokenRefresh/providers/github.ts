@@ -22,7 +22,11 @@ export async function refreshGitHubToken(refreshToken, log, proxyConfig: unknown
         client_secret: PROVIDERS.github.clientSecret,
       }),
     })
-  );
+  ).catch((error) => {
+    log?.error?.("TOKEN_REFRESH", `Network error refreshing GitHub token: ${error.message}`);
+    return null;
+  });
+  if (!response) return null;
 
   if (!response.ok) {
     const errorText = await response.text();

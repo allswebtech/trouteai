@@ -27,6 +27,7 @@
  */
 
 import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error";
+import { appendToolCallArgumentDelta } from "@trouteai/open-sse/utils/toolCallArguments";
 
 /** Map OpenAI finish_reason → Gemini finishReason */
 export const OPENAI_TO_GEMINI_FINISH_REASON: Record<string, string> = {
@@ -68,6 +69,32 @@ interface OpenAIStreamChunk {
   choices?: OpenAIChoice[];
   usage?: OpenAIUsage | null;
   model?: string;
+  error?: unknown;
+}
+
+/**
+ * A chunk that carries an error (the stream pipeline's frame for an answer that failed inside the
+ * stream) as Gemini's error object, or null for any other chunk. Gemini clients read
+ * `{error: {code, message, status}}` as a failed request; a candidate with finishReason STOP
+ * would read as a whole answer.
+ */
+function geminiStreamError(
+  parsed: OpenAIStreamChunk
+): { error: { code: number; message: string; status: string } } | null {
+  const error = parsed.error as { type?: unknown; code?: unknown; message?: unknown } | undefined;
+  if (!error || typeof error !== "object") return null;
+  const code =
+    error.type === "rate_limit_error" || error.code === "rate_limit_exceeded"
+      ? 429
+      : error.type === "invalid_request_error" || error.code === "context_length_exceeded"
+        ? 400
+        : 500;
+  const status =
+    code === 429 ? "RESOURCE_EXHAUSTED" : code === 400 ? "INVALID_ARGUMENT" : "INTERNAL";
+  const message = sanitizeErrorMessage(
+    typeof error.message === "string" && error.message ? error.message : "Upstream stream failed."
+  );
+  return { error: { code, message, status } };
 }
 
 interface GeminiFunctionCall {
@@ -152,7 +179,10 @@ export function openAIChunkToGeminiChunk(
       const entry = (accum[idx] ??= { id: "", name: "", arguments: "" });
       if (tc.id) entry.id = tc.id;
       if (tc.function?.name) entry.name += tc.function.name;
-      if (tc.function?.arguments) entry.arguments += tc.function.arguments;
+      // Deltas, snapshots of all so far, or an object: the one rule of the other writers.
+      if (tc.function?.arguments) {
+        entry.arguments = appendToolCallArgumentDelta(entry.arguments, tc.function.arguments);
+      }
     }
   }
 
@@ -229,6 +259,20 @@ export function transformOpenAISSEToGeminiSSE(upstreamResponse: Response, model:
 
   // Per-stream tool-call accumulator (shared across transform + flush).
   const toolCallState: GeminiToolCallState = {};
+  // After an error object nothing more is written: the request failed.
+  let failed = false;
+  /** True when `parsed` was an error (written once) or came after one. */
+  const takeError = (
+    parsed: OpenAIStreamChunk,
+    controller: TransformStreamDefaultController<Uint8Array>
+  ) => {
+    if (failed) return true;
+    const errorChunk = geminiStreamError(parsed);
+    if (!errorChunk) return false;
+    failed = true;
+    controller.enqueue(encoder.encode("data: " + JSON.stringify(errorChunk) + "\r\n\r\n"));
+    return true;
+  };
 
   const transform = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
@@ -253,6 +297,7 @@ export function transformOpenAISSEToGeminiSSE(upstreamResponse: Response, model:
         } catch {
           continue;
         }
+        if (takeError(parsed, controller)) continue;
 
         const geminiChunk = openAIChunkToGeminiChunk(parsed, model, toolCallState);
         if (!geminiChunk) continue;
@@ -274,6 +319,7 @@ export function transformOpenAISSEToGeminiSSE(upstreamResponse: Response, model:
       } catch {
         return;
       }
+      if (takeError(parsed, controller)) return;
       const geminiChunk = openAIChunkToGeminiChunk(parsed, model, toolCallState);
       if (!geminiChunk) return;
       controller.enqueue(encoder.encode("data: " + JSON.stringify(geminiChunk) + "\r\n\r\n"));

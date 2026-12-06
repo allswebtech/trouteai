@@ -25,10 +25,17 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   }
 
   const filename = file.filename || id;
+  // A header value cannot carry a character outside bytes 0-255 or a line break, and a quote
+  // would end the parameter. Such a name goes out as a safe name plus the full name in
+  // filename* (as in the /v1 twin of this route); a plain name keeps its header as it was.
+  const needsEncoding = /[^\x20-\x7e]|["\\]/.test(filename);
+  const disposition = needsEncoding
+    ? `attachment; filename="${filename.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+    : `attachment; filename="${filename}"`;
   return new Response(content as unknown as BodyInit, {
     headers: {
       "Content-Type": file.mimeType || "application/octet-stream",
-      "Content-Disposition": `attachment; filename="${filename}"`,
+      "Content-Disposition": disposition,
     },
   });
 }

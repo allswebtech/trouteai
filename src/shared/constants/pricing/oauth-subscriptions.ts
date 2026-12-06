@@ -3,6 +3,11 @@
  * Pure data; merged by default-pricing.ts via spread (god-file decomposition; semantic split).
  */
 import {
+  CLAUDE_FABLE_5_1_PRICING,
+  CLAUDE_FABLE_5_2_PRICING,
+  CLAUDE_HAIKU_5_5_PRICING,
+  CLAUDE_OPUS_5_5_PRICING,
+  CLAUDE_SONNET_5_5_PRICING,
   CLAUDE_OPUS_5_PRICING,
   GPT_5_3_CODEX_PRICING,
   GPT_5_5_PRICING,
@@ -13,6 +18,11 @@ import {
 
 export const DEFAULT_PRICING_OAUTH = {
   cc: {
+    "claude-fable-5-2": CLAUDE_FABLE_5_2_PRICING,
+    "claude-fable-5-1": CLAUDE_FABLE_5_1_PRICING,
+    "claude-opus-5-5": CLAUDE_OPUS_5_5_PRICING,
+    "claude-sonnet-5-5": CLAUDE_SONNET_5_5_PRICING,
+    "claude-haiku-5-5": CLAUDE_HAIKU_5_5_PRICING,
     "claude-fable-5": {
       input: 10.0,
       output: 50.0,

@@ -435,6 +435,12 @@ export async function createProviderConnection(data: JsonRecord) {
       _updateConnectionRow(db, existingId, encryptConnectionFields(persistence));
     })();
     backupDbFile("pre-write");
+    // A given priority renumbers the provider's accounts, as updateProviderConnection does.
+    const existingProvider = toStringOrNull(existing.provider);
+    if (data.priority !== undefined && existingProvider) {
+      _reorderConnections(db, existingProvider);
+    }
+    invalidateDbCache("connections"); // Bust connections read cache, as the insert path does
     return withNullableRateLimitOverrides(
       withNullableQuotaWindowThresholds(
         withNullableMaxConcurrent(cleanNulls(merged), merged),
@@ -924,10 +930,19 @@ export async function deleteProviderConnections(ids: string[]): Promise<number> 
 
   const deletedCount = db.transaction(() => {
     const placeholders = ids.map(() => "?").join(",");
+    const providers = db
+      .prepare(`SELECT DISTINCT provider FROM provider_connections WHERE id IN (${placeholders})`)
+      .all(...ids) as Array<{ provider?: unknown }>;
     db.prepare(`DELETE FROM quota_snapshots WHERE connection_id IN (${placeholders})`).run(...ids);
     const result = db
       .prepare(`DELETE FROM provider_connections WHERE id IN (${placeholders})`)
       .run(...ids);
+    // Renumber the accounts left behind, as deleteProviderConnection does for one.
+    for (const row of providers) {
+      if (typeof row.provider === "string") {
+        _reorderConnections(db as unknown as DbLike, row.provider);
+      }
+    }
     return result.changes ?? 0;
   })();
 
@@ -991,16 +1006,6 @@ function _reorderConnections(db: DbLike, providerId: string) {
 
 export async function cleanupProviderConnections() {
   return 0;
-}
-
-export async function getDistinctGroups(): Promise<string[]> {
-  const db = getDbInstance() as unknown as DbLike;
-  const rows = db
-    .prepare(
-      'SELECT DISTINCT "group" FROM provider_connections WHERE "group" IS NOT NULL ORDER BY "group"'
-    )
-    .all() as Array<{ group?: string }>;
-  return rows.map((r) => String(r.group ?? "")).filter(Boolean);
 }
 
 export { autoMigrateLegacyEncryptedConnections, getGheCopilotHosts } from "./providers/migrations";

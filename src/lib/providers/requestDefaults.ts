@@ -277,6 +277,9 @@ export function sanitizeProviderSpecificDataForResponse(value: unknown): JsonRec
   delete sanitized.ollamaCloudUsageCookie;
   delete sanitized.ollamaCloudCookie;
   delete sanitized.usageCookie;
+  // Stored by the GitHub Copilot and Kiro sign-ins; secret like the access and refresh tokens.
+  delete sanitized.copilotToken;
+  delete sanitized.clientSecret;
   return sanitized;
 }
 

@@ -9,6 +9,7 @@ import {
 } from "@/shared/constants/providers";
 import { parseBulkApiKeys } from "@/shared/utils/bulkApiKeyParser";
 import { providerHasFreeModels } from "@/shared/utils/freeModels";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import {
   isBaseUrlConfigurableProvider,
   getProviderBaseUrlDefault,
@@ -306,7 +307,7 @@ export default function AddApiKeyModal({
           isValid = !!data.valid;
           isUnsupported = !!data.unsupported;
           if (!isValid && data.error) {
-            validationError = data.error;
+            validationError = extractApiErrorMessage(data, credentialValidationFailedMessage);
           }
           setValidationResult(isValid ? "success" : isUnsupported ? "unsupported" : "failed");
         } catch {

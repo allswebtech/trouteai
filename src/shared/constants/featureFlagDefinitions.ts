@@ -41,7 +41,8 @@ export const FEATURE_FLAG_DEFINITIONS: FeatureFlagDefinition[] = [
     description: "Set the prompt injection guard mode",
     descriptionI18nKey: "featureFlagInjectionGuardModeDescription",
     category: "security",
-    defaultValue: "off",
+    // The mode the guard runs in when nothing is set (src/lib/guardrails/promptInjection.ts).
+    defaultValue: "warn",
     type: "enum",
     enumValues: ["off", "warn", "block", "redact"],
     requiresRestart: false,

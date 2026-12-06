@@ -257,7 +257,11 @@ function getProviderSettingString(
 }
 
 function resolveSearchBaseUrl(config: SearchProviderConfig, params: SearchRequestParams): string {
-  const override = getProviderSettingString(params, "baseUrl");
+  // With a stored key or token in the request, only the base URL the owner set counts: one the
+  // client names in provider_options would carry the owner's key to the client's address.
+  const override = params.token
+    ? getProviderSettingString({ providerSpecificData: params.providerSpecificData }, "baseUrl")
+    : getProviderSettingString(params, "baseUrl");
   return (override || config.baseUrl).replace(/\/+$/, "");
 }
 

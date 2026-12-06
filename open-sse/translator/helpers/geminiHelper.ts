@@ -341,13 +341,26 @@ function resolveLocalReference(root: unknown, ref: unknown): unknown | null {
   return current;
 }
 
+// Definitions that each refer to the next one more than once double with every level when they
+// are inlined: a 2 KB schema becomes megabytes and blocks the server for seconds. Past this many
+// copied values a further $ref is left open, as a cyclic one is.
+const MAX_INLINED_SCHEMA_VALUES = 20_000;
+
+function countSchemaValues(value: unknown): number {
+  if (!value || typeof value !== "object") return 1;
+  let count = 1;
+  for (const nested of Object.values(value)) count += countSchemaValues(nested);
+  return count;
+}
+
 function inlineLocalSchemaRefs(
   node: unknown,
   root: unknown,
-  activeRefs: Set<string> = new Set<string>()
+  activeRefs: Set<string> = new Set<string>(),
+  budget: { left: number } = { left: MAX_INLINED_SCHEMA_VALUES }
 ): unknown {
   if (Array.isArray(node)) {
-    return node.map((item) => inlineLocalSchemaRefs(item, root, activeRefs));
+    return node.map((item) => inlineLocalSchemaRefs(item, root, activeRefs, budget));
   }
 
   if (!node || typeof node !== "object") {
@@ -360,28 +373,29 @@ function inlineLocalSchemaRefs(
     const rest = { ...record };
     delete rest.$ref;
 
-    if (activeRefs.has(ref)) {
-      return inlineLocalSchemaRefs(rest, root, activeRefs);
+    if (activeRefs.has(ref) || budget.left <= 0) {
+      return inlineLocalSchemaRefs(rest, root, activeRefs, budget);
     }
 
     const resolved = resolveLocalReference(root, ref);
     if (!resolved || typeof resolved !== "object") {
-      return inlineLocalSchemaRefs(rest, root, activeRefs);
+      return inlineLocalSchemaRefs(rest, root, activeRefs, budget);
     }
 
+    budget.left -= countSchemaValues(resolved);
     activeRefs.add(ref);
     const merged = {
-      ...toRecord(inlineLocalSchemaRefs(cloneSchemaValue(resolved), root, activeRefs)),
+      ...toRecord(inlineLocalSchemaRefs(cloneSchemaValue(resolved), root, activeRefs, budget)),
       ...rest,
     };
     activeRefs.delete(ref);
-    return inlineLocalSchemaRefs(merged, root, activeRefs);
+    return inlineLocalSchemaRefs(merged, root, activeRefs, budget);
   }
 
   return Object.fromEntries(
     Object.entries(record).map(([key, value]) => [
       key,
-      inlineLocalSchemaRefs(value, root, activeRefs),
+      inlineLocalSchemaRefs(value, root, activeRefs, budget),
     ])
   );
 }

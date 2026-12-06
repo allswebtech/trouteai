@@ -29,6 +29,7 @@ type GeminiToOpenAIState = {
   textualReasoningTagBuffer?: string;
   activeTextualReasoningTag?: string;
   textualReasoningContentBuffer?: string;
+  textualReasoningContentTail?: string;
   usage?: {
     prompt_tokens: number;
     completion_tokens: number;
@@ -90,6 +91,23 @@ function getTrailingReasoningCloseTagPrefixStart(text: string, tagName: string):
   return `</${tagName.toLowerCase()}>`.startsWith(suffix) ? lastClose : -1;
 }
 
+/** The reasoning held for an open textual tag: its long part, then its last characters. */
+function heldTextualReasoning(state: GeminiToOpenAIState): string {
+  return `${state.textualReasoningContentBuffer || ""}${state.textualReasoningContentTail || ""}`;
+}
+
+/**
+ * Holds `text` after the long part of the held reasoning. Its last characters (as many as a close
+ * tag can begin with) stay apart, so a new chunk is searched with them alone: the long part is only
+ * joined to, never read, until it is written (reading a joined string copies all of it).
+ */
+function holdTextualReasoning(state: GeminiToOpenAIState, text: string, tagName: string): void {
+  const cut = Math.max(0, text.length - (tagName.length + 2));
+  const held = state.textualReasoningContentBuffer || "";
+  if (cut > 0) state.textualReasoningContentBuffer = `${held}${text.slice(0, cut)}`;
+  state.textualReasoningContentTail = text.slice(cut);
+}
+
 function consumeTextualReasoningTags(
   text: string,
   state: GeminiToOpenAIState,
@@ -104,9 +122,10 @@ function consumeTextualReasoningTags(
     const lowerCloseTag = closeTag.toLowerCase();
 
     if (lowerCombinedClose.startsWith(lowerCloseTag)) {
-      emitTextDelta(state.textualReasoningContentBuffer || "", state, results, "reasoning_content");
+      emitTextDelta(heldTextualReasoning(state), state, results, "reasoning_content");
       state.activeTextualReasoningTag = undefined;
       state.textualReasoningContentBuffer = undefined;
+      state.textualReasoningContentTail = undefined;
       state.textualReasoningTagBuffer = undefined;
       return combinedClose.slice(closeTag.length);
     }
@@ -122,33 +141,34 @@ function consumeTextualReasoningTags(
 
   while (remaining) {
     if (state.activeTextualReasoningTag) {
-      const bufferedReasoning = `${state.textualReasoningContentBuffer || ""}${remaining}`;
-      const closeRegex = getReasoningCloseTagRegex(state.activeTextualReasoningTag);
-      const closeMatch = closeRegex.exec(bufferedReasoning);
+      const tagName = state.activeTextualReasoningTag;
+      // The held reasoning has no close tag of its own, so one can only begin in its last
+      // characters: those and the new text are searched, not all of it again.
+      const searched = `${state.textualReasoningContentTail || ""}${remaining}`;
+      const closeRegex = getReasoningCloseTagRegex(tagName);
+      const closeMatch = closeRegex.exec(searched);
       if (!closeMatch || closeMatch.index < 0) {
-        const partialCloseStart = getTrailingReasoningCloseTagPrefixStart(
-          bufferedReasoning,
-          state.activeTextualReasoningTag
-        );
+        const partialCloseStart = getTrailingReasoningCloseTagPrefixStart(searched, tagName);
         if (partialCloseStart >= 0) {
-          state.textualReasoningContentBuffer = bufferedReasoning.slice(0, partialCloseStart);
-          state.textualReasoningTagBuffer = bufferedReasoning.slice(partialCloseStart);
+          holdTextualReasoning(state, searched.slice(0, partialCloseStart), tagName);
+          state.textualReasoningTagBuffer = searched.slice(partialCloseStart);
           return "";
         }
-        state.textualReasoningContentBuffer = bufferedReasoning;
+        holdTextualReasoning(state, searched, tagName);
         return "";
       }
 
       emitTextDelta(
-        bufferedReasoning.slice(0, closeMatch.index),
+        `${state.textualReasoningContentBuffer || ""}${searched.slice(0, closeMatch.index)}`,
         state,
         results,
         "reasoning_content"
       );
       state.activeTextualReasoningTag = undefined;
       state.textualReasoningContentBuffer = undefined;
-      const closeEnd = bufferedReasoning.indexOf(">", closeMatch.index);
-      remaining = bufferedReasoning.slice(
+      state.textualReasoningContentTail = undefined;
+      const closeEnd = searched.indexOf(">", closeMatch.index);
+      remaining = searched.slice(
         closeEnd >= 0 ? closeEnd + 1 : closeMatch.index + closeMatch[0].length
       );
       continue;
@@ -158,9 +178,15 @@ function consumeTextualReasoningTags(
     if (!openMatch || openMatch.index < 0) {
       const partialStart = getTrailingReasoningTagPrefixStart(remaining);
       if (partialStart >= 0) {
-        state.textualReasoningTagBuffer = remaining.slice(partialStart);
         const prefix = remaining.slice(0, partialStart);
-        return isIgnorableReasoningTagPrefix(prefix) ? "" : prefix;
+        // Whitespace in front of a possible tag is held with it: dropped if a tag follows,
+        // kept if the held text turns out to be the model's own text.
+        if (isIgnorableReasoningTagPrefix(prefix)) {
+          state.textualReasoningTagBuffer = remaining;
+          return "";
+        }
+        state.textualReasoningTagBuffer = remaining.slice(partialStart);
+        return prefix;
       }
       return remaining;
     }
@@ -177,7 +203,8 @@ function consumeTextualReasoningTags(
     const closeMatch = closeRegex.exec(afterOpen);
     if (!closeMatch || closeMatch.index < 0) {
       state.activeTextualReasoningTag = tagName;
-      state.textualReasoningContentBuffer = afterOpen;
+      state.textualReasoningContentBuffer = undefined;
+      holdTextualReasoning(state, afterOpen, tagName);
       return "";
     }
 
@@ -193,9 +220,10 @@ function flushOpenTextualReasoning(
   results: Array<Record<string, unknown>>
 ): void {
   if (!state.activeTextualReasoningTag && !state.textualReasoningContentBuffer) return;
-  emitTextDelta(state.textualReasoningContentBuffer || "", state, results, "reasoning_content");
+  emitTextDelta(heldTextualReasoning(state), state, results, "reasoning_content");
   state.activeTextualReasoningTag = undefined;
   state.textualReasoningContentBuffer = undefined;
+  state.textualReasoningContentTail = undefined;
   state.textualReasoningTagBuffer = undefined;
 }
 
@@ -694,6 +722,13 @@ export function geminiToOpenAIResponse(chunk, state) {
   if (candidate.finishReason) {
     if (parseTextualReasoningTags) {
       flushOpenTextualReasoning(state, results);
+      // A held "<" or "<thin" at the end of the answer never became a tag: it is text.
+      const heldText = state.textualReasoningTagBuffer;
+      state.textualReasoningTagBuffer = undefined;
+      if (heldText) {
+        if (state.textualToolCallBuffer) state.textualToolCallBuffer += heldText;
+        else emitTextDelta(heldText, state, results, "content");
+      }
     }
 
     if (state.textualToolCallBuffer) {

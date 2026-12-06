@@ -79,6 +79,12 @@ function stripKeys(value: unknown): unknown {
 
 /** How deep a `$ref` is followed (a recursive schema stops there, as an untyped value). */
 const MAX_REF_DEPTH = 8;
+/**
+ * How many `$ref`s one schema has inlined at most. A definition that refers to itself from
+ * several places grows with the power of that count within MAX_REF_DEPTH; past this many, a
+ * `$ref` stops as at the depth limit.
+ */
+const MAX_REF_INLINES = 2000;
 
 /** The local definition a `$ref` such as "#/$defs/Item" or "#/definitions/Item" points to. */
 function localDefinition(root: SchemaObject, ref: string): SchemaObject | null {
@@ -96,14 +102,23 @@ function localDefinition(root: SchemaObject, ref: string): SchemaObject | null {
  * optional field) becomes that one schema. Without this the model saw `{}` for a `$ref` and a
  * property without a type for an optional one, and could send any shape for them.
  */
-function inlineSchema(value: unknown, root: SchemaObject, depth = 0): unknown {
-  if (Array.isArray(value)) return value.map((v) => inlineSchema(v, root, depth));
+function inlineSchema(
+  value: unknown,
+  root: SchemaObject,
+  depth = 0,
+  budget = { left: MAX_REF_INLINES }
+): unknown {
+  if (Array.isArray(value)) return value.map((v) => inlineSchema(v, root, depth, budget));
   if (!isPlainObject(value)) return value;
   if (typeof value.$ref === "string") {
     const { $ref, ...rest } = value;
-    const target = depth < MAX_REF_DEPTH ? localDefinition(root, $ref as string) : null;
-    const siblings = inlineSchema(rest, root, depth) as SchemaObject;
-    return target ? { ...(inlineSchema(target, root, depth + 1) as SchemaObject), ...siblings } : siblings;
+    const target =
+      depth < MAX_REF_DEPTH && budget.left > 0 ? localDefinition(root, $ref as string) : null;
+    if (target) budget.left--;
+    const siblings = inlineSchema(rest, root, depth, budget) as SchemaObject;
+    return target
+      ? { ...(inlineSchema(target, root, depth + 1, budget) as SchemaObject), ...siblings }
+      : siblings;
   }
   for (const keyword of ["anyOf", "oneOf"] as const) {
     const branches = value[keyword];
@@ -113,20 +128,22 @@ function inlineSchema(value: unknown, root: SchemaObject, depth = 0): unknown {
     const rest = { ...value };
     delete rest[keyword];
     return {
-      ...(inlineSchema(others[0], root, depth) as SchemaObject),
-      ...(inlineSchema(rest, root, depth) as SchemaObject),
+      ...(inlineSchema(others[0], root, depth, budget) as SchemaObject),
+      ...(inlineSchema(rest, root, depth, budget) as SchemaObject),
     };
   }
   const out: SchemaObject = {};
   for (const [key, val] of Object.entries(value)) {
     if (NAME_MAP_KEYS.has(key) && isPlainObject(val)) {
       const entries: SchemaObject = {};
-      for (const [name, sub] of Object.entries(val)) entries[name] = inlineSchema(sub, root, depth);
+      for (const [name, sub] of Object.entries(val)) {
+        entries[name] = inlineSchema(sub, root, depth, budget);
+      }
       out[key] = entries;
     } else if (key === "$defs" || key === "definitions") {
       out[key] = val; // stripped later; inlined where used
     } else {
-      out[key] = inlineSchema(val, root, depth);
+      out[key] = inlineSchema(val, root, depth, budget);
     }
   }
   return out;

@@ -16,6 +16,7 @@
 import React, { useState } from "react";
 import type { ProviderMessageTranslator } from "../providerPageHelpers";
 import { useNotificationStore } from "@/store/notificationStore";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import { extractImportWarning } from "./modelImportWarning";
 
 type NotifyStore = ReturnType<typeof useNotificationStore>;
@@ -128,7 +129,7 @@ export function useModelImportHandlers({
           ...prev,
           phase: "error",
           status: t("failedFetchModels"),
-          error: data.error || t("failedImportModels"),
+          error: extractApiErrorMessage(data, t("failedImportModels")),
         }));
         return;
       }
@@ -286,7 +287,7 @@ export function useModelImportHandlers({
       });
       const data = await response.json();
       if (!response.ok) {
-        throw new Error(data.error || t("failedImportModels"));
+        throw new Error(extractApiErrorMessage(data, t("failedImportModels")));
       }
 
       if (data.freeFilterEmpty) {

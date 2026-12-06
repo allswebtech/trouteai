@@ -14,17 +14,6 @@ export interface RiskPattern {
   regex: RegExp;
 }
 
-/**
- * Categories whose single match is strong enough evidence on its own (no
- * corroborating second signal / short-section required).
- * `k8s_secret` and `db_migration` are promoted structurally in riskGate.ts.
- */
-export const SELF_EVIDENT: ReadonlySet<RiskCategory> = new Set<RiskCategory>([
-  "private_key",
-  "k8s_secret",
-  "db_migration",
-]);
-
 export const RISK_PATTERNS: RiskPattern[] = [
   {
     category: "private_key",

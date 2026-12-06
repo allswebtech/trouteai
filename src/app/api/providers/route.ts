@@ -126,7 +126,6 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "OpenAI Compatible node not found" }, { status: 404 });
       }
 
-      const existingConnections = await getProviderConnections({ provider });
       // Allow multiple connections for compatible nodes exactly like first-party providers
 
       providerSpecificData = {
@@ -152,7 +151,6 @@ export async function POST(request: Request) {
         );
       }
 
-      const existingConnections = await getProviderConnections({ provider });
       // Allow multiple connections for compatible nodes exactly like first-party providers
 
       providerSpecificData = {
@@ -330,7 +328,13 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  if (!Array.isArray(body.ids) || body.ids.length === 0) {
+  // Every id must be text: SQLite refuses an object (500) and the other ids were deleted anyway.
+  if (
+    !body ||
+    !Array.isArray(body.ids) ||
+    body.ids.length === 0 ||
+    !body.ids.every((id) => typeof id === "string")
+  ) {
     return NextResponse.json(
       { error: "ids must be a non-empty array of connection IDs" },
       { status: 400 }

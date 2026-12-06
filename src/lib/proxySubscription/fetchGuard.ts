@@ -52,9 +52,28 @@ export function isIpv4Blocked(ip: string): boolean {
   return BLOCKED_IPV4.some(([base, mask]) => (n & mask) >>> 0 === base >>> 0);
 }
 
-/** Blocked IPv6 addresses: loopback, unspecified, link-local, ULA. */
+/**
+ * The IPv4 address inside an IPv4-mapped IPv6 address, or null. URL parsing writes
+ * `[::ffff:127.0.0.1]` as `::ffff:7f00:1`; DNS answers use the dotted tail. A connection to
+ * either form reaches the IPv4 address, so it must meet the IPv4 block list.
+ */
+function mappedIpv4(h: string): string | null {
+  const m = /^(?:0{0,4}:){1,5}ffff:([0-9a-f.:]+)$/.exec(h);
+  if (!m) return null;
+  const tail = m[1];
+  if (isIpv4Literal(tail)) return tail;
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (!hex) return null;
+  const hi = parseInt(hex[1], 16);
+  const lo = parseInt(hex[2], 16);
+  return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+}
+
+/** Blocked IPv6 addresses: loopback, unspecified, link-local, ULA, mapped blocked IPv4. */
 export function isIpv6Blocked(ip: string): boolean {
   const h = ip.toLowerCase();
+  const v4 = mappedIpv4(h);
+  if (v4 !== null) return isIpv4Blocked(v4);
   if (h === "::1") return true; // loopback
   if (h === "::") return true; // unspecified
   if (h.startsWith("fe80")) return true; // link-local

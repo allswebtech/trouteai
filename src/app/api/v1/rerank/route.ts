@@ -8,6 +8,7 @@ import { parseRerankModel, getRerankProvider } from "@trouteai/open-sse/config/r
 import { errorResponse } from "@trouteai/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
+import { keyAllowedConnections } from "@/app/api/v1/_helpers/apiKeyScope";
 import { v1RerankSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { getCachedProviderNodes } from "@/lib/localDb";
@@ -105,7 +106,11 @@ async function postHandler(request, context) {
 
   if (provider) {
     // Cloud provider matched
-    const credentials = await getProviderCredentialsWithQuotaPreflight(provider);
+    const credentials = await getProviderCredentialsWithQuotaPreflight(
+      provider,
+      null,
+      keyAllowedConnections(policy.apiKeyInfo)
+    );
     if (!credentials) {
       return errorResponse(HTTP_STATUS.BAD_REQUEST, `No credentials for provider: ${provider}`);
     }
@@ -136,7 +141,11 @@ async function postHandler(request, context) {
     const localProvider = localProviders.find((p) => p.id === prefix);
 
     if (localProvider) {
-      const credentials = await getProviderCredentialsWithQuotaPreflight(localProvider.providerId);
+      const credentials = await getProviderCredentialsWithQuotaPreflight(
+        localProvider.providerId,
+        null,
+        keyAllowedConnections(policy.apiKeyInfo)
+      );
       if (!credentials) {
         return errorResponse(
           HTTP_STATUS.BAD_REQUEST,

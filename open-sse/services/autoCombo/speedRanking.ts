@@ -324,16 +324,3 @@ export function rankBySpeed(
 
   return ranked.sort((a, b) => b.score - a.score);
 }
-
-/**
- * Convenience selector — returns the top-ranked candidate or `null` when the
- * pool is empty.  Used by the runtime `LatencyStrategyImpl` and the MCP
- * `trouteai_pick_fastest_model` tool when only the winner is needed.
- */
-export function pickFastest(
-  candidates: ReadonlyArray<SpeedCandidate>,
-  weights: SpeedRankingWeights = DEFAULT_SPEED_WEIGHTS
-): SpeedRankedCandidate | null {
-  const ranked = rankBySpeed(candidates, weights);
-  return ranked.length > 0 ? ranked[0] : null;
-}

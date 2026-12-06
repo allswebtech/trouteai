@@ -1,5 +1,7 @@
 // Tool call helper functions for translator
 
+import { invalidRequestError } from "./claudeRequestParts.ts";
+
 const ALPHANUM9 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
 // Fallback streaming tool_call id when a provider response omits one (index optional).
@@ -28,6 +30,12 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
 
   const use9CharId = options?.use9CharId === true;
 
+  // This runs first on every path: a null message is refused here in plain words, not as a
+  // TypeError of the first helper that reads it.
+  if (body.messages.some((msg) => msg == null)) {
+    throw invalidRequestError("Invalid request: messages holds a null entry.");
+  }
+
   for (let i = 0; i < body.messages.length; i++) {
     const msg = body.messages[i];
     if (msg.role !== "assistant" || !msg.tool_calls || !Array.isArray(msg.tool_calls)) continue;
@@ -36,6 +44,7 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
     const newIdsInOrder: string[] = [];
 
     for (const tc of msg.tool_calls) {
+      if (tc == null) throw invalidRequestError("Invalid request: tool_calls holds a null entry.");
       if (!tc.type) {
         tc.type = "function";
       }
@@ -94,6 +103,9 @@ export function getToolCallIds(msg) {
   // Claude format: tool_use blocks in content
   if (Array.isArray(msg.content)) {
     for (const block of msg.content) {
+      if (block == null) {
+        throw invalidRequestError("Invalid request: a message's content holds a null entry.");
+      }
       if (block.type === "tool_use" && block.id) {
         ids.push(block.id);
       }
@@ -115,6 +127,9 @@ export function hasToolResults(msg, toolCallIds) {
   // Claude format: tool_result blocks in user message content
   if (msg.role === "user" && Array.isArray(msg.content)) {
     for (const block of msg.content) {
+      if (block == null) {
+        throw invalidRequestError("Invalid request: a message's content holds a null entry.");
+      }
       if (block.type === "tool_result" && toolCallIds.includes(block.tool_use_id)) {
         return true;
       }

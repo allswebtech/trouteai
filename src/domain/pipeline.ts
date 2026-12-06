@@ -133,8 +133,27 @@ export interface ReflectFail {
 
 export type ReflectResult = ReflectPass | ReflectFail;
 
-const JSON_BLOCK_RE = /```(?:json)?\s*([\s\S]*?)```/;
-const JSON_OBJECT_RE = /\{[\s\S]*\}/;
+// The reflect text is a model's answer: it is cut with index scans, not regular expressions,
+// because a backtracking match over a long answer of braces or backticks takes seconds and
+// holds the whole server. The scans pick the same text the old expressions matched.
+
+/** The text inside the first ``` block (a leading "json" dropped), or null without a closed block. */
+function fencedBlockText(text: string): string | null {
+  const open = text.indexOf("```");
+  if (open === -1) return null;
+  let start = open + 3;
+  const close = text.indexOf("```", start);
+  if (close === -1) return null;
+  if (text.startsWith("json", start)) start += 4;
+  return text.slice(start, close);
+}
+
+/** From the first "{" to the last "}" after it, or null. */
+function outerObjectText(text: string): string | null {
+  const first = text.indexOf("{");
+  const last = text.lastIndexOf("}");
+  return first !== -1 && last > first ? text.slice(first, last + 1) : null;
+}
 
 /**
  * Parse the reflect stage output as structured JSON.
@@ -146,14 +165,14 @@ export function parseReflectJson(text: string): ReflectResult | null {
   let jsonStr = text.trim();
 
   // Try extracting from markdown code block first
-  const blockMatch = jsonStr.match(JSON_BLOCK_RE);
-  if (blockMatch) {
-    jsonStr = blockMatch[1].trim();
+  const blockText = fencedBlockText(jsonStr);
+  if (blockText !== null) {
+    jsonStr = blockText.trim();
   } else {
     // Try extracting raw JSON object
-    const objectMatch = jsonStr.match(JSON_OBJECT_RE);
-    if (objectMatch) {
-      jsonStr = objectMatch[0];
+    const objectText = outerObjectText(jsonStr);
+    if (objectText !== null) {
+      jsonStr = objectText;
     }
   }
 
@@ -189,8 +208,10 @@ async function executeStage(
   context: Record<string, string>,
   executor: StageExecutor
 ): Promise<StageResult> {
+  // A task without a plan stage still renders the execute prompt: its plan line stays empty.
   const rendered = renderPrompt(stage.name, {
     original_request: request,
+    plan_context: "",
     ...context,
   });
 

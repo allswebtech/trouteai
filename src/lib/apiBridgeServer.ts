@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "http";
 import net from "net";
 import { getRuntimePorts } from "@/lib/runtime/ports";
 import { getApiBridgeTimeoutConfig } from "@/shared/utils/runtimeTimeouts";
+import { stampPeerIp } from "../../scripts/dev/peer-stamp.mjs";
 
 const API_BRIDGE_TIMEOUTS = getApiBridgeTimeoutConfig(process.env, (message) => {
   console.warn(`[API Bridge] ${message}`);
@@ -34,6 +35,13 @@ function getProxyTimeoutMs(req: IncomingMessage): number {
   if (!requestWantsStreaming(req)) return API_BRIDGE_TIMEOUTS.proxyTimeoutMs;
 
   return Math.max(API_BRIDGE_TIMEOUTS.proxyTimeoutMs, API_BRIDGE_TIMEOUTS.serverRequestTimeoutMs);
+}
+
+// The raw message ("connect ECONNREFUSED 127.0.0.1:<port>") names the dashboard's own address;
+// an error answer keeps only the error code.
+function bridgeErrorDetail(error: NodeJS.ErrnoException): string {
+  const code = typeof error?.code === "string" ? ` (${error.code})` : "";
+  return `The dashboard behind the API port did not answer${code}.`;
 }
 
 function proxyRequest(req: IncomingMessage, res: ServerResponse, dashboardPort: number): void {
@@ -79,7 +87,7 @@ function proxyRequest(req: IncomingMessage, res: ServerResponse, dashboardPort: 
     res.end(
       JSON.stringify({
         error: "api_bridge_unavailable",
-        detail: String(error.message || error),
+        detail: bridgeErrorDetail(error),
       })
     );
   });
@@ -150,7 +158,7 @@ function proxyUpgrade(
       502,
       JSON.stringify({
         error: "api_bridge_upgrade_failed",
-        detail: String(error.message || error),
+        detail: bridgeErrorDetail(error),
       })
     );
   });
@@ -191,6 +199,11 @@ export function initApiBridgeServer(): void {
       return;
     }
 
+    // The call below reaches the dashboard over loopback with a loopback Host, so the dashboard
+    // must judge it by this port's real caller: the stamp carries that peer and its Host verdict
+    // (peer-stamp.mjs), and the dashboard keeps a stamp made with its own token
+    // (stampPeerIpKeepingBridgeStamp in ws-peer-forward.mjs).
+    stampPeerIp(req);
     proxyRequest(req, res, dashboardPort);
   });
   server.requestTimeout = API_BRIDGE_TIMEOUTS.serverRequestTimeoutMs;

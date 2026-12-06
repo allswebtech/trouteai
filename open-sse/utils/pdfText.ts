@@ -16,6 +16,8 @@ const MAX_INFLATED_STREAM = 32 * 1024 * 1024;
 const MAX_INFLATED_TOTAL = 128 * 1024 * 1024;
 /** Entries one font's width table or ToUnicode map may hold. */
 const MAX_MAP_ENTRIES = 70_000;
+/** Writes into one such table: ranges may overlap, so the entry count alone does not bound them. */
+const MAX_MAP_WRITES = 4 * MAX_MAP_ENTRIES;
 /** Work time before the pages read so far are returned (the translator runs on the event loop). */
 const MAX_WORK_MS = 1500;
 
@@ -68,6 +70,9 @@ class PdfReader {
       if (!data || !Number.isFinite(first) || !Number.isFinite(n)) continue;
       const header = data.slice(0, first).trim().split(/\s+/).map(Number);
       for (let i = 0; i < n && i * 2 + 1 < header.length; i++) {
+        // Offsets rise in a valid stream; one that goes back would let objects overlap and
+        // the same bytes be read again for each of them.
+        if (i > 0 && !(header[i * 2 + 1] >= header[i * 2 - 1])) break;
         const objNum = header[i * 2];
         const off = first + header[i * 2 + 1];
         const next =
@@ -199,33 +204,74 @@ function utf16Hex(hex: string): string {
   return out;
 }
 
+/** The text between each `begin<name>` and the next `end<name>` (a linear scan). */
+function blocksOf(text: string, name: string): string[] {
+  const begin = `begin${name}`;
+  const end = `end${name}`;
+  const blocks: string[] = [];
+  let from = 0;
+  for (;;) {
+    const start = text.indexOf(begin, from);
+    if (start === -1) break;
+    const stop = text.indexOf(end, start + begin.length);
+    if (stop === -1) break;
+    blocks.push(text.slice(start + begin.length, stop));
+    from = stop + end.length;
+  }
+  return blocks;
+}
+
 function parseCMap(text: string): CMap {
   const map = new Map<number, string>();
+  let writes = 0;
   let bytes = 1;
   const cs = /begincodespacerange\s*<([0-9a-fA-F]+)>/.exec(text);
   if (cs) bytes = Math.max(1, Math.ceil(cs[1].length / 2));
-  for (const block of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-    for (const p of block[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]*)>/g)) {
-      if (map.size >= MAX_MAP_ENTRIES) break;
+  for (const block of blocksOf(text, "bfchar")) {
+    for (const p of block.matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]*)>/g)) {
+      if (map.size >= MAX_MAP_ENTRIES || writes >= MAX_MAP_WRITES) break;
       map.set(parseInt(p[1], 16), utf16Hex(p[2]));
+      writes++;
       bytes = Math.max(bytes, Math.ceil(p[1].length / 2));
     }
   }
-  for (const block of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    const re = /<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*(<[0-9a-fA-F]*>|\[[^\]]*\])/g;
+  for (const block of blocksOf(text, "bfrange")) {
+    const re = /<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*(<[0-9a-fA-F]*>|\[)/g;
+    // An array range ends at the next "]"; once none is left, no later array range can end.
+    let noClose = false;
     let p: RegExpExecArray | null;
-    while ((p = re.exec(block[1]))) {
+    while ((p = re.exec(block))) {
+      let items: string[] | null = null;
+      if (p[3] === "[") {
+        const close = noClose ? -1 : block.indexOf("]", re.lastIndex);
+        if (close === -1) {
+          noClose = true;
+          re.lastIndex = p.index + 1;
+          continue;
+        }
+        items = [...block.slice(re.lastIndex, close).matchAll(/<([0-9a-fA-F]*)>/g)].map((x) =>
+          utf16Hex(x[1])
+        );
+        re.lastIndex = close + 1;
+      }
       const lo = parseInt(p[1], 16);
       const hi = Math.min(parseInt(p[2], 16), lo + 65535);
       bytes = Math.max(bytes, Math.ceil(p[1].length / 2));
-      if (p[3].startsWith("[")) {
-        const items = [...p[3].matchAll(/<([0-9a-fA-F]*)>/g)].map((x) => utf16Hex(x[1]));
-        for (let c = lo; c <= hi && c - lo < items.length && map.size < MAX_MAP_ENTRIES; c++)
+      if (items) {
+        for (
+          let c = lo;
+          c <= hi && c - lo < items.length && map.size < MAX_MAP_ENTRIES && writes < MAX_MAP_WRITES;
+          c++, writes++
+        )
           map.set(c, items[c - lo]);
       } else {
         const base = utf16Hex(p[3].slice(1, -1));
         const last = base.charCodeAt(base.length - 1);
-        for (let c = lo; c <= hi && map.size < MAX_MAP_ENTRIES; c++)
+        for (
+          let c = lo;
+          c <= hi && map.size < MAX_MAP_ENTRIES && writes < MAX_MAP_WRITES;
+          c++, writes++
+        )
           map.set(c, base.slice(0, -1) + String.fromCharCode(last + (c - lo)));
       }
     }
@@ -305,6 +351,7 @@ function readWidths(
       (t) => t[0]
     );
     let i = 0;
+    let writes = 0;
     while (i < tokens.length) {
       const first = Number(tokens[i]);
       if (tokens[i + 1] === "[") {
@@ -319,7 +366,12 @@ function readWidths(
       } else if (i + 2 < tokens.length) {
         const last = Number(tokens[i + 1]);
         const width = Number(tokens[i + 2]);
-        for (let c = first; c <= last && widths.size < MAX_MAP_ENTRIES; c++) widths.set(c, width);
+        for (
+          let c = first;
+          c <= last && widths.size < MAX_MAP_ENTRIES && writes < MAX_MAP_WRITES;
+          c++, writes++
+        )
+          widths.set(c, width);
         i += 3;
       } else break;
     }
@@ -334,9 +386,15 @@ function readWidths(
   return { widths, dw, cid: false };
 }
 
-/** Text of one page's content stream(s). */
-function contentText(content: string, fonts: Map<string, FontInfo>): string {
+/** Text of one page's content stream(s); `cut` when the work time ran out inside it. */
+function contentText(
+  content: string,
+  fonts: Map<string, FontInfo>,
+  deadline: number
+): { text: string; cut: boolean } {
   let out = "";
+  let steps = 0;
+  let cut = false;
   let font: FontInfo | undefined;
   let fontSize = 12;
   let scale = 1;
@@ -365,8 +423,14 @@ function contentText(content: string, fonts: Map<string, FontInfo>): string {
     penX = x;
   };
   const s = content;
+  // No ">" after this index: an unclosed hex string in a TJ array is known without a search.
+  const lastGt = s.lastIndexOf(">");
   let i = 0;
   while (i < s.length && out.length < MAX_TEXT_CHARS) {
+    if ((++steps & 4095) === 0 && Date.now() > deadline) {
+      cut = true;
+      break;
+    }
     const c = s[i];
     if (c === "(") {
       const lit = literalBytes(s, i);
@@ -397,7 +461,7 @@ function contentText(content: string, fonts: Map<string, FontInfo>): string {
           parts.push(lit.bytes);
           i = lit.end;
         } else if (s[i] === "<") {
-          const close = s.indexOf(">", i);
+          const close = i > lastGt ? -1 : s.indexOf(">", i);
           if (close === -1) break;
           parts.push(hexToBytes(s.slice(i + 1, close)));
           i = close + 1;
@@ -476,7 +540,7 @@ function contentText(content: string, fonts: Map<string, FontInfo>): string {
     }
     i++;
   }
-  return out;
+  return { text: out, cut };
 }
 
 /**
@@ -562,16 +626,24 @@ function extract(raw: Buffer): PdfText | null {
   const { pdf, s, pages } = opened;
 
   const fontCache = new Map<number, FontInfo>();
+  // Parsed ToUnicode maps by stream object: many fonts may name the same stream.
+  const cmapCache = new Map<number, CMap | undefined>();
+  const cmapOf = (ref: number): CMap | undefined => {
+    if (!cmapCache.has(ref)) {
+      const text = pdf.stream(ref);
+      cmapCache.set(ref, text ? parseCMap(text) : undefined);
+    }
+    return cmapCache.get(ref);
+  };
   const fontInfo = (fontNum: number): FontInfo => {
     const cachedFont = fontCache.get(fontNum);
     if (cachedFont) return cachedFont;
     const dict = pdf.get(fontNum)?.dict || "";
     const ref = refsIn(valueOf(dict, "ToUnicode"))[0];
-    const text = ref !== undefined ? pdf.stream(ref) : null;
     const { widths, dw, cid } = readWidths(pdf, dict);
     const info: FontInfo = {
       bytes: cid ? 2 : 1,
-      cmap: text ? parseCMap(text) : undefined,
+      cmap: ref !== undefined ? cmapOf(ref) : undefined,
       widths,
       dw,
     };
@@ -599,13 +671,15 @@ function extract(raw: Buffer): PdfText | null {
     const contents = refsIn(valueOf(dict, "Contents"));
     const fonts = fontsOf(page.resources);
     const body = contents.map((c) => pdf.stream(c) || "").join("\n");
-    const text = contentText(body, fonts)
+    const read = contentText(body, fonts, started + MAX_WORK_MS);
+    const text = read.text
       .split("\n")
       .map((line) => line.replace(/\s+/g, " ").trim())
       .join("\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
-    texts.push(text);
+    const note = `[The rest of page ${texts.length + 1} was not read: time limit]`;
+    texts.push(read.cut ? (text ? `${text}\n${note}` : note) : text);
     pageChars.push(text.replace(/\s+/g, "").length);
     total += text.length;
     if (total > MAX_TEXT_CHARS) break;
@@ -844,14 +918,17 @@ function modelImage(
   let samples: Buffer | null = null;
   let bpc = imageMask ? 1 : numberIn(dict, "BitsPerComponent") || 8;
   if (filter === "/CCITTFaxDecode" || filter === "/CCF") {
+    // Only rows inside the image are used, and only data as wide as the image.
+    const columns = numberIn(parms, "Columns") || 1728;
+    if (columns !== width) return null;
     const fax = decodeCcitt(stored, {
       k: Number(/\/K\s+(-?\d+)/.exec(parms)?.[1] || 0),
-      columns: numberIn(parms, "Columns") || 1728,
-      rows: numberIn(parms, "Rows") || height,
+      columns,
+      rows: Math.min(numberIn(parms, "Rows") || height, height),
       blackIs1: /\/BlackIs1\s+true\b/.test(parms),
       byteAlign: /\/EncodedByteAlign\s+true\b/.test(parms),
     });
-    if (!fax || fax.columns !== width) return null;
+    if (!fax) return null;
     samples = fax.data;
     bpc = 1;
   } else if (filter === "/FlateDecode" || filter === "/Fl") {
@@ -873,16 +950,22 @@ function modelImage(
   } else if (predictor > 1) {
     return null; // TIFF predictor 2: rare, not handled
   }
-  if (samples.length < rowBytes * Math.min(height, 1)) return null;
+  // Predictor rows the stream did not carry read as 0, as before (see pngUnfilter).
+  const dataLength = predictor >= 10 ? rowBytes * height : samples.length;
+  if (dataLength < rowBytes * Math.min(height, 1)) return null;
   return {
     mediaType: "image/png",
-    bytes: pixelsToPng(samples, width, height, comps, bpc, cs, inverted, rowBytes),
+    bytes: pixelsToPng(samples, width, height, comps, bpc, cs, inverted, rowBytes, dataLength),
   };
 }
 
-/** Undo PNG row filters (Flate /Predictor 10-15): one filter byte before every row. */
+/**
+ * Undo PNG row filters (Flate /Predictor 10-15): one filter byte before every row. Only the rows
+ * the stream carries get a buffer (an image may say far more rows than its data holds); the
+ * caller reads the missing ones as 0.
+ */
 function pngUnfilter(data: Buffer, rowBytes: number, bpp: number, rows: number): Buffer | null {
-  const out = Buffer.alloc(rowBytes * rows);
+  const out = Buffer.alloc(rowBytes * Math.min(rows, Math.floor(data.length / (rowBytes + 1))));
   for (let y = 0; y < rows; y++) {
     const off = y * (rowBytes + 1);
     if (off + 1 + rowBytes > data.length) break; // a short stream: keep the rows that came
@@ -919,7 +1002,8 @@ function pixelsToPng(
   bpc: number,
   cs: ColorSpace,
   inverted: boolean,
-  rowBytes: number
+  rowBytes: number,
+  dataLength = samples.length
 ): Buffer {
   const outComps = cs.kind === "gray" ? 1 : 3;
   // Area average down to at most MAX_IMAGE_EDGE on the long side.
@@ -941,7 +1025,7 @@ function pixelsToPng(
   };
   for (let y = 0; y < height; y++) {
     const rowStart = y * rowBytes;
-    if (rowStart >= samples.length) break;
+    if (rowStart >= dataLength) break;
     const oy = Math.min(oh - 1, Math.floor((y * oh) / height));
     for (let x = 0; x < width; x++) {
       const o = oy * ow + colOf[x];
@@ -1178,9 +1262,11 @@ function decodeCcitt(data: Buffer, p: FaxParams): { data: Buffer; columns: numbe
     if (twoD) {
       let a0 = -1;
       let color = 0;
+      // a0 only moves right, so the first reference element past it is found from the last one.
+      let j = 0;
       while (a0 < columns) {
-        let i = 0;
-        while (i < ref.length && (ref[i] <= a0 || (i & 1) !== color)) i++;
+        while (j < ref.length && ref[j] <= a0) j++;
+        const i = (j & 1) === color ? j : j + 1;
         const b1 = i < ref.length ? ref[i] : columns;
         const b2 = i + 1 < ref.length ? ref[i + 1] : columns;
         const { m, d } = mode();

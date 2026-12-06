@@ -1117,7 +1117,14 @@ async function wsChat(
       }
     };
 
-    ws.onerror = () => fail("Meta AI WebSocket connection error");
+    // Keep the reason (e.g. "Unexpected server response: 401") so a refused session is
+    // reported as 401 with the cookie advice below, not as a bare 502.
+    ws.onerror = (event) =>
+      fail(
+        event?.message
+          ? `Meta AI WebSocket connection error: ${event.message}`
+          : "Meta AI WebSocket connection error"
+      );
     ws.onclose = () => {
       if (settled) return;
       finish({ content: accumulatedText, deltas: contentDeltas });

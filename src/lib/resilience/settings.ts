@@ -47,6 +47,13 @@ export const DEFAULT_REQUEST_QUEUE_MAX_DEPTH = (() => {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : 0;
 })();
 
+// A cooldown length from the environment; a value that is not a number keeps the default, since
+// NaN would make the cooldown never start and its entries never expire.
+function envCooldownMs(name: string, fallback: number): number {
+  const parsed = Number(process.env[name] || String(fallback));
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 export const DEFAULT_RESILIENCE_SETTINGS: ResilienceSettings = {
   requestQueue: {
     autoEnableApiKeyProviders: true,
@@ -112,8 +119,8 @@ export const DEFAULT_RESILIENCE_SETTINGS: ResilienceSettings = {
     enabled: true,
   },
   providerCooldown: {
-    minRetryCooldownMs: Number(process.env.PROVIDER_COOLDOWN_MIN_MS || "5000"),
-    maxRetryCooldownMs: Number(process.env.PROVIDER_COOLDOWN_MAX_MS || "300000"),
+    minRetryCooldownMs: envCooldownMs("PROVIDER_COOLDOWN_MIN_MS", 5000),
+    maxRetryCooldownMs: envCooldownMs("PROVIDER_COOLDOWN_MAX_MS", 300000),
     // Opt-in (default OFF): this global cross-request cooldown overlaps the
     // existing Connection Cooldown / Provider Circuit Breaker layers, so it is
     // disabled by default and must be explicitly enabled by the operator until

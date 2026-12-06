@@ -1,5 +1,5 @@
 {
-  "errors": 395,
+  "errors": 387,
   "files": {
     "open-sse/executors/azure-openai.ts": 1,
     "open-sse/executors/chatgpt-web.ts": 1,
@@ -35,7 +35,7 @@
     "open-sse/services/tokenLimitCounter.ts": 1,
     "open-sse/utils/progressTracker.ts": 1,
     "open-sse/utils/sseHeartbeat.ts": 1,
-    "open-sse/utils/stream.ts": 10,
+    "open-sse/utils/stream.ts": 9,
     "src/app/(dashboard)/dashboard/combos/page.tsx": 23,
     "src/app/(dashboard)/dashboard/costs/quota-share/components/StackedAllocationBar.tsx": 1,
     "src/app/(dashboard)/dashboard/costs/quota-share/components/UsageLogCard.tsx": 2,
@@ -49,7 +49,7 @@
     "src/app/(dashboard)/dashboard/providers/[id]/components/modals/EditConnectionModal.tsx": 1,
     "src/app/(dashboard)/dashboard/providers/[id]/components/ProviderModalsPanel.tsx": 7,
     "src/app/(dashboard)/dashboard/providers/[id]/components/ProviderModelsSection.tsx": 1,
-    "src/app/(dashboard)/dashboard/providers/[id]/components/ProviderParamFilterSection.tsx": 6,
+    "src/app/(dashboard)/dashboard/providers/[id]/components/ProviderParamFilterSection.tsx": 1,
     "src/app/(dashboard)/dashboard/providers/[id]/components/ProviderPlaygroundPanel.tsx": 1,
     "src/app/(dashboard)/dashboard/providers/[id]/hooks/useModelImportHandlers.ts": 1,
     "src/app/(dashboard)/dashboard/providers/[id]/hooks/useModelVisibilityHandlers.ts": 15,
@@ -79,7 +79,7 @@
     "src/app/api/playground/presets/[id]/route.ts": 3,
     "src/app/api/provider-nodes/validate/route.ts": 2,
     "src/app/api/providers/[id]/login/route.ts": 1,
-    "src/app/api/providers/[id]/models/route.ts": 10,
+    "src/app/api/providers/[id]/models/route.ts": 8,
     "src/app/api/providers/[id]/refresh/route.ts": 2,
     "src/app/api/providers/[id]/sync-models/route.ts": 1,
     "src/app/api/providers/[id]/test/route.ts": 2,

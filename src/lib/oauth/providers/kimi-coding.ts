@@ -98,11 +98,13 @@ export const kimiCoding = {
       }),
     });
 
+    // Read the body once: after a failed response.json() the body is used up and
+    // response.text() throws, so a non-JSON answer ended the poll with a 500.
+    const text = await response.text();
     let data;
     try {
-      data = await response.json();
-    } catch (e) {
-      const text = await response.text();
+      data = JSON.parse(text);
+    } catch {
       data = { error: "invalid_response", error_description: text };
     }
 

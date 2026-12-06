@@ -26,6 +26,13 @@ function getRetentionSettings() {
   return getUserDatabaseSettings().retention;
 }
 
+// One row per engine of a stacked compression run (compressionAnalytics.ts), created lazily.
+const ENGINE_BREAKDOWN_TARGET: DeleteByPeriodTarget = {
+  table: "compression_engine_breakdown",
+  column: "timestamp",
+  cutoff: "iso",
+};
+
 /**
  * Clean up old quota_snapshots based on retention settings.
  */
@@ -151,6 +158,8 @@ export async function cleanupCompressionAnalytics(): Promise<CleanupResult> {
     const stmt = db.prepare("DELETE FROM compression_analytics WHERE timestamp < ?");
     const runResult = stmt.run(cutoffISO);
     result.deleted = runResult.changes;
+    // The per-engine rows of a stacked run carry the run's ISO timestamp and go with it.
+    deleteFromTableBefore(ENGINE_BREAKDOWN_TARGET, cutoffISO);
 
     console.log(
       `[Cleanup] Deleted ${result.deleted} compression_analytics older than ${retentionDays} days`
@@ -285,15 +294,16 @@ export async function cleanupCompressionCacheStats(): Promise<CleanupResult> {
   const retention = getRetentionSettings();
 
   const retentionDays = retention.compressionCacheStats;
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - retentionDays);
-  const cutoffISO = cutoffDate.toISOString();
 
   const result: CleanupResult = { deleted: 0, errors: 0 };
 
   try {
-    const stmt = db.prepare("DELETE FROM compression_cache_stats WHERE created_at < ?");
-    const runResult = stmt.run(cutoffISO);
+    // created_at is SQLite CURRENT_TIMESTAMP text: "YYYY-MM-DD HH:MM:SS". An ISO cut-off
+    // compared as text would sort every row of the cut-off day before it.
+    const stmt = db.prepare(
+      "DELETE FROM compression_cache_stats WHERE created_at < datetime('now', ?)"
+    );
+    const runResult = stmt.run(`-${retentionDays} days`);
     result.deleted = runResult.changes;
 
     console.log(
@@ -339,14 +349,14 @@ export async function cleanupXpAuditLog(): Promise<CleanupResult> {
 
 /**
  * Clean up old compression_run_telemetry based on retention settings.
- * Uses unix-epoch `timestamp` column (INTEGER).
+ * Its `timestamp` column holds Date.now() milliseconds (INTEGER), so the cut-off is in ms too.
  */
 export async function cleanupCompressionRunTelemetry(): Promise<CleanupResult> {
   const db = getDbInstance();
   const retention = getRetentionSettings();
 
   const retentionDays = retention.compressionRunTelemetry;
-  const cutoffEpoch = Math.floor(Date.now() / 1000) - retentionDays * 86_400;
+  const cutoffMs = Date.now() - retentionDays * 86_400_000;
 
   const result: CleanupResult = { deleted: 0, errors: 0 };
 
@@ -357,7 +367,7 @@ export async function cleanupCompressionRunTelemetry(): Promise<CleanupResult> {
       .get("compression_run_telemetry");
     if (!exists) return result;
     const stmt = db.prepare("DELETE FROM compression_run_telemetry WHERE timestamp < ?");
-    const runResult = stmt.run(cutoffEpoch);
+    const runResult = stmt.run(cutoffMs);
     result.deleted = runResult.changes;
 
     console.log(
@@ -634,6 +644,8 @@ export async function resetUsageHistory(period: string): Promise<ResetUsageHisto
         for (const target of RESET_TARGETS) {
           (result[target.resultKey] as number) = deleteAllFromTable(target.table);
         }
+        // Engine rows of the compression runs removed above; not added to the reported counts.
+        deleteAllFromTable(ENGINE_BREAKDOWN_TARGET.table);
         return;
       }
 
@@ -642,6 +654,7 @@ export async function resetUsageHistory(period: string): Promise<ResetUsageHisto
       for (const target of RESET_TARGETS) {
         (result[target.resultKey] as number) = deleteFromTableBefore(target, cutoffIso);
       }
+      deleteFromTableBefore(ENGINE_BREAKDOWN_TARGET, cutoffIso);
     });
 
     runReset();

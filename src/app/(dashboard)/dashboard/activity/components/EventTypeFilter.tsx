@@ -26,7 +26,7 @@ const CATEGORY_PREFIXES: Record<EventCategory, string[]> = {
   providers: ["provider."],
   combos: ["combo."],
   apikeys: ["apikey."],
-  settings: ["setting."],
+  settings: ["settings."],
   quota: ["quota.", "budget."],
   auth: ["auth."],
   system: ["update.", "deploy.", "skill.", "cloud_agent.", "mcp.", "webhook."],

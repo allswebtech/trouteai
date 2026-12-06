@@ -13,8 +13,10 @@ import { scoreSentences } from "./scorer.ts";
 // prose sentence — gating on it would force-preserve everything and make the engine a
 // permanent no-op (the same trap UNIT_PRESERVE_RE avoids). Anchor on real signals:
 // digits, URLs, error prefixes, code fences, stack `at`-frames, multi-segment paths, key=value.
+// The key=value part is `\w=\S`: one word character before "=" gives the same answer as
+// `\w+=\S`, which rescanned a long word of the client's from every letter (quadratic time).
 const SENTENCE_PRESERVE_RE =
-  /\d|https?:\/\/|(?:Error|Exception|TypeError|RangeError|SyntaxError|ReferenceError|Traceback):|```|^\s*at\s|\/[\w.-]+\/|\w+=\S/i;
+  /\d|https?:\/\/|(?:Error|Exception|TypeError|RangeError|SyntaxError|ReferenceError|Traceback):|```|^\s*at\s|\/[\w.-]+\/|\w=\S/i;
 
 // Split AFTER the sentence-final punctuation + its trailing whitespace, keeping that
 // whitespace attached to the preceding sentence so a rejoin with "" preserves the

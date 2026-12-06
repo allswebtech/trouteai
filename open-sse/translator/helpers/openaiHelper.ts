@@ -1,5 +1,7 @@
 // OpenAI helper functions for translator
 
+import { invalidRequestError } from "./claudeRequestParts.ts";
+
 // Valid OpenAI content block types
 // `input_audio` / `audio_url` so audio
 // parts survive `filterToOpenAIFormat()` on OpenAI-target passthrough routes.
@@ -12,19 +14,6 @@ export const VALID_OPENAI_CONTENT_TYPES = [
   "document",
   "input_audio",
   "audio_url",
-];
-export const VALID_OPENAI_MESSAGE_TYPES = [
-  "text",
-  "image_url",
-  "image",
-  "file_url",
-  "file",
-  "document",
-  "image",
-  "input_audio",
-  "audio_url",
-  "tool_calls",
-  "tool_result",
 ];
 const CLAUDE_TOOL_CHOICE_REQUIRED = "an" + "y";
 
@@ -86,6 +75,9 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
       let thinkingText = null;
 
       for (const block of msg.content) {
+        if (block == null) {
+          throw invalidRequestError("Invalid request: a message's content holds a null entry.");
+        }
         // Extract thinking blocks as reasoning_content (OpenAI extended thinking)
         if (block.type === "thinking") {
           thinkingText = block.thinking || block.text || "";
@@ -209,6 +201,7 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
   if (body.tools && Array.isArray(body.tools) && body.tools.length > 0) {
     body.tools = body.tools
       .map((tool) => {
+        if (tool == null) throw invalidRequestError("Invalid request: tools holds a null entry.");
         // Already OpenAI format
         if (tool.type === "function" && tool.function) return tool;
 

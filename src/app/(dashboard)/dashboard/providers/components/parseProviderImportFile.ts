@@ -52,7 +52,8 @@ type PriorityParseResult = { ok: true; priority: number | undefined } | { ok: fa
 function parseOptionalPriority(raw: unknown): PriorityParseResult {
   if (raw === undefined || raw === null || raw === "") return { ok: true, priority: undefined };
   const n = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isFinite(n) || n < 1 || n > 100) return { ok: false };
+  // Whole numbers only, as bulkImportProviderSchema (`.int()`) checks the whole batch at once.
+  if (!Number.isInteger(n) || n < 1 || n > 100) return { ok: false };
   return { ok: true, priority: n };
 }
 

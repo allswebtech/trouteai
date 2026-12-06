@@ -598,26 +598,24 @@ export default function ApiTab(_props: ApiTabProps) {
             </div>
           )}
 
-          {!isSearchEndpoint && (
-            <div className="shrink-0">
-              {loading ? (
-                <Button icon="stop" variant="secondary" onClick={handleCancel}>
-                  {t("cancel")}
-                </Button>
-              ) : (
-                <Button
-                  icon="send"
-                  onClick={() => void handleSend()}
-                  disabled={
-                    (!requestBody.trim() && !isTranscriptionEndpoint) ||
-                    (!selectedModel && !isTranscriptionEndpoint)
-                  }
-                >
-                  {t("send")}
-                </Button>
-              )}
-            </div>
-          )}
+          <div className="shrink-0">
+            {loading ? (
+              <Button icon="stop" variant="secondary" onClick={handleCancel}>
+                {t("cancel")}
+              </Button>
+            ) : (
+              <Button
+                icon="send"
+                onClick={() => void handleSend()}
+                disabled={
+                  (!requestBody.trim() && !isTranscriptionEndpoint) ||
+                  (!selectedModel && !isTranscriptionEndpoint && !isSearchEndpoint)
+                }
+              >
+                {t("send")}
+              </Button>
+            )}
+          </div>
         </div>
       </Card>
 

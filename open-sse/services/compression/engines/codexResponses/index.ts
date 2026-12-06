@@ -27,7 +27,11 @@ const SUPPORTED_TYPES = new Set([
 
 const DIFF_HUNK_RE =
   /^@@{1,2}\s+-\d+(?:,\d+)?(?:\s+-\d+(?:,\d+)?)*\s+\+\d+(?:,\d+)?(?:,\d+)?\s+@@{1,2}/m;
-const SEARCH_LINE_RE = /^\s*(?:[\w./-]+:\d+(?::\d+)?:|\d+(?::\d+)?[-:])\s*\S/m;
+// The output is the client's and is split on "\n" only, so a lone "\r", U+2028 or U+2029 is a
+// line start inside a line. Only same-line whitespace follows the line start: a `\s*` there
+// rescanned a long whitespace run from each of those starts. The answer is the same, since the
+// last line start before the search text is followed by same-line whitespace only.
+const SEARCH_LINE_RE = /^[^\S\n\r\u2028\u2029]*(?:[\w./-]+:\d+(?::\d+)?:|\d+(?::\d+)?[-:])\s*\S/m;
 const IMPORTANT_LOG_RE =
   /(?:^|\b)(?:error|warning|warn|failed|failure|fatal|panic|exception|traceback|assertion|exit\s+code)\b/i;
 const BUILD_RE =

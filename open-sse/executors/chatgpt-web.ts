@@ -21,6 +21,7 @@ import { prepareToolMessages } from "../translator/webTools.ts";
 import { buildToolModeResponse } from "./chatgptWebTools.ts";
 import { createHash, randomUUID, randomBytes } from "node:crypto";
 import { sha3_512Hex } from "../utils/sha3-512.ts";
+import { sanitizeErrorMessage } from "../utils/error.ts";
 import {
   tlsFetchChatGpt,
   TlsClientUnavailableError,
@@ -308,7 +309,9 @@ async function exchangeSession(
     throw new SessionAuthError("Session response missing accessToken — cookie likely expired");
   }
 
-  const expiresAt = data.expires ? new Date(data.expires).getTime() : Date.now() + TOKEN_TTL_MS;
+  // An `expires` that is not a date gave NaN, and a NaN expiry never ran out.
+  const parsedExpiry = data.expires ? new Date(data.expires).getTime() : NaN;
+  const expiresAt = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + TOKEN_TTL_MS;
   const entry: TokenEntry = {
     accessToken: data.accessToken,
     accountId: data.user?.id ?? null,
@@ -1800,7 +1803,20 @@ function buildStreamingResponse(
                   })
                 )
               );
-              break;
+              // The answer failed: it ends as an error, never with a normal finish reason.
+              controller.enqueue(
+                encoder.encode(
+                  sseChunk({
+                    error: {
+                      message: sanitizeErrorMessage(chunk.error),
+                      type: "upstream_error",
+                      code: "CHATGPT_ERROR",
+                    },
+                  })
+                )
+              );
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              return;
             }
 
             if (chunk.done) {
@@ -1984,10 +2000,22 @@ function buildStreamingResponse(
                     delta: {
                       content: `[Stream error: ${err instanceof Error ? err.message : String(err)}]`,
                     },
-                    finish_reason: "stop",
+                    finish_reason: null,
                     logprobs: null,
                   },
                 ],
+              })
+            )
+          );
+          // The answer failed: it ends as an error, never with a normal finish reason.
+          controller.enqueue(
+            encoder.encode(
+              sseChunk({
+                error: {
+                  message: sanitizeErrorMessage(err instanceof Error ? err.message : String(err)),
+                  type: "upstream_error",
+                  code: "CHATGPT_STREAM_ERROR",
+                },
               })
             )
           );
@@ -2317,6 +2345,16 @@ async function fetchDownloadUrl(endpoint: string, ctx: ResolverContext): Promise
  */
 const IMAGE_DOWNLOAD_MAX_BYTES = 8 * 1024 * 1024;
 
+function isChatGptHost(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    const host = url.hostname.toLowerCase();
+    return url.protocol === "https:" && (host === "chatgpt.com" || host.endsWith(".chatgpt.com"));
+  } catch {
+    return false;
+  }
+}
+
 async function imageUrlToCachedImageUrl(
   signedUrl: string,
   ctx: ResolverContext,
@@ -2325,10 +2363,14 @@ async function imageUrlToCachedImageUrl(
   const headers: Record<string, string> = {
     ...browserHeaders(),
     Accept: "image/*,*/*;q=0.8",
-    Authorization: `Bearer ${ctx.accessToken}`,
-    Cookie: buildSessionCookieHeader(ctx.cookie),
   };
-  if (ctx.accountId) headers["chatgpt-account-id"] = ctx.accountId;
+  // The address comes from ChatGPT's answer: the session cookie and token go only to
+  // chatgpt.com, as a browser sends them. Signed storage links need neither.
+  if (isChatGptHost(signedUrl)) {
+    headers.Authorization = `Bearer ${ctx.accessToken}`;
+    headers.Cookie = buildSessionCookieHeader(ctx.cookie);
+    if (ctx.accountId) headers["chatgpt-account-id"] = ctx.accountId;
+  }
 
   let response: TlsFetchResult;
   try {
@@ -2866,7 +2908,7 @@ export class ChatGptWebExecutor extends BaseExecutor {
       return {
         response: errorResponse(
           502,
-          `ChatGPT session exchange failed: ${err instanceof Error ? err.message : String(err)}`
+          `ChatGPT session exchange failed: ${sanitizeErrorMessage(err instanceof Error ? err.message : String(err))}`
         ),
         url: SESSION_URL,
         headers: {},
@@ -2974,7 +3016,7 @@ export class ChatGptWebExecutor extends BaseExecutor {
       return {
         response: errorResponse(
           502,
-          `ChatGPT sentinel failed: ${err instanceof Error ? err.message : String(err)}`
+          `ChatGPT sentinel failed: ${sanitizeErrorMessage(err instanceof Error ? err.message : String(err))}`
         ),
         url: SENTINEL_PREPARE_URL,
         headers: {},
@@ -3083,7 +3125,7 @@ export class ChatGptWebExecutor extends BaseExecutor {
       return {
         response: errorResponse(
           502,
-          `ChatGPT connection failed: ${err instanceof Error ? err.message : String(err)}`,
+          `ChatGPT connection failed: ${sanitizeErrorMessage(err instanceof Error ? err.message : String(err))}`,
           code
         ),
         url: CONV_URL,

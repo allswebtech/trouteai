@@ -17,6 +17,7 @@
 import { buildErrorBody, sanitizeErrorMessage } from "@trouteai/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import { extractApiKey, isValidApiKey } from "@/sse/services/auth";
+import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import {
   ImprovePromptRequestSchema,
   buildImproveChatBody,
@@ -64,13 +65,16 @@ export async function POST(request: Request): Promise<Response> {
   const body = parsed.data;
 
   // 3. Optional auth (mirrors /v1/web/fetch pattern)
+  // Without a key, the Playground page's dashboard session is accepted in place of one (as in
+  // ../presets/route.ts); the call to our own /v1 below then carries that session.
   const apiKeyRaw = extractApiKey(request);
-  if (isRequireApiKeyEnabled() && !apiKeyRaw) {
-    return errorResp(HTTP_STATUS.UNAUTHORIZED, "Authentication required");
-  }
   if (apiKeyRaw && !(await isValidApiKey(apiKeyRaw))) {
     return errorResp(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
   }
+  if (!apiKeyRaw && isRequireApiKeyEnabled() && (await requireManagementAuth(request))) {
+    return errorResp(HTTP_STATUS.UNAUTHORIZED, "Authentication required");
+  }
+  const sessionCookie = apiKeyRaw ? null : request.headers.get("cookie");
 
   // 4. Build the meta-prompt chat body
   const chatBody = buildImproveChatBody(body);
@@ -87,6 +91,7 @@ export async function POST(request: Request): Promise<Response> {
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKeyRaw ?? ""}`,
+        ...(sessionCookie ? { Cookie: sessionCookie } : {}),
       },
       body: JSON.stringify(chatBody),
     });

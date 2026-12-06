@@ -27,6 +27,7 @@ import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { QuotaPreviewQuerySchema } from "@/shared/schemas/quota";
 import { getPool } from "@/lib/localDb";
 import { enforceQuotaShare } from "@/lib/quota/enforce";
+import { resolveConnectionProvider } from "@/lib/quota/connectionProvider";
 
 export const dynamic = "force-dynamic";
 
@@ -58,11 +59,15 @@ export async function GET(request: Request): Promise<Response> {
       return NextResponse.json(buildErrorBody(404, "Pool not found"), { status: 404 });
     }
 
+    // The pool carries only the connection id: resolve its provider as the chat path has it,
+    // so a catalog plan applies here too (an empty name found no plan and always allowed).
+    const provider = await resolveConnectionProvider(pool.connectionId);
+
     // Dry-run enforcement — enforceQuotaShare only peeks (does not consume)
     const decision = await enforceQuotaShare({
       apiKeyId,
       connectionId: pool.connectionId,
-      provider: "", // Unknown at this level; planResolver will handle catalog/empty fallback
+      provider,
       estimatedCost: {
         tokens: estimatedTokens,
         usd: estimatedUsd,

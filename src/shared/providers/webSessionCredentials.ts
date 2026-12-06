@@ -98,8 +98,9 @@ export const WEB_SESSION_CREDENTIAL_REQUIREMENTS = {
   },
   "muse-spark-web": {
     kind: "cookie",
-    credentialName: "abra_sess",
-    placeholder: "abra_sess=...; other=value",
+    // Meta renamed the session cookie abra_sess to ecto_1_sess; the old key stays readable below.
+    credentialName: "ecto_1_sess",
+    placeholder: "ecto_1_sess=...; other=value",
     acceptsFullCookieHeader: true,
     storageKeys: ["cookie", "abra_sess"],
   },
@@ -360,14 +361,15 @@ export function hasUsableWebSessionCredential(
  * connections were never recognized. Return the credential for token-kind so the
  * import stores it where those readers look.
  *
- * `cookie`-kind providers keep `apiKey` null — their executors read the full
- * cookie from `providerSpecificData.cookie`.
+ * `cookie`-kind providers need it there too: their executors (Poe, ChatGPT Web,
+ * Claude Web, …) read the cookie from `apiKey`, as the one-by-one add form
+ * stores it, so an import that left it null sent every request without its cookie.
  */
 export function resolveWebSessionImportApiKey(
   requirement: WebSessionCredentialRequirement | null,
   credential: string
 ): string | null {
-  if (!requirement || requirement.kind !== "token") return null;
+  if (!requirement || requirement.kind === "none") return null;
   const trimmed = typeof credential === "string" ? credential.trim() : "";
   return trimmed.length > 0 ? trimmed : null;
 }

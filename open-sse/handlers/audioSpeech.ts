@@ -26,6 +26,7 @@ import { handleEdgeTtsSpeech } from "../executors/edgeTts.ts";
 import { GttsUpstreamError, normalizeGttsLang, synthesizeGtts } from "../executors/gtts.ts";
 import { errorResponse } from "../utils/error.ts";
 import { audioStreamResponse, upstreamErrorResponse } from "../utils/audioResponse.ts";
+import { fetchRemoteImage } from "@/shared/network/remoteImageFetch";
 import {
   getKieCallbackUrl,
   getKieErrorMessage,
@@ -122,7 +123,9 @@ function findKieAudioUrl(recordData: unknown): string | null {
  * Returns true if safe, false if it contains traversal sequences.
  */
 function isValidPathSegment(segment: string): boolean {
-  return !segment.includes("..") && !segment.includes("//");
+  // The URL parser reads %2e as a dot and drops tabs and newlines, so ".%2e" or ".<tab>."
+  // also climbs out of the provider path.
+  return !segment.includes("..") && !segment.includes("//") && !/%2e|[\t\n\r]/i.test(segment);
 }
 
 function getStringValue(value): string | null {
@@ -465,6 +468,28 @@ async function handlePlayHtSpeech(providerConfig, body, modelId, token) {
   return audioStreamResponse(res);
 }
 
+// Kie names the finished audio by URL. The answer decides that address, so it is downloaded
+// through the outbound guard (every redirect hop checked, a size and time limit), and a failed
+// download is an error, not audio.
+const KIE_AUDIO_MAX_BYTES = 50 * 1024 * 1024;
+const KIE_AUDIO_DOWNLOAD_TIMEOUT_MS = 60_000;
+
+async function fetchKieAudio(url: string): Promise<Response> {
+  try {
+    const audio = await fetchRemoteImage(url, {
+      maxBytes: KIE_AUDIO_MAX_BYTES,
+      timeoutMs: KIE_AUDIO_DOWNLOAD_TIMEOUT_MS,
+    });
+    // The download helper names a missing type octet-stream; keep the audio/mpeg default.
+    const headers =
+      audio.contentType === "application/octet-stream" ? {} : { "content-type": audio.contentType };
+    return audioStreamResponse(new Response(audio.buffer, { headers }));
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "download failed";
+    return errorResponse(502, `Kie audio download failed: ${reason}`);
+  }
+}
+
 /**
  * Handle Kie.ai TTS
  * Kie.ai has model-specific endpoints or uses unified jobs API.
@@ -517,8 +542,7 @@ async function handleKieAudioSpeech(providerConfig, body, modelId, token) {
 
   const audioUrl = findKieAudioUrl(data);
   if (typeof audioUrl === "string" && audioUrl.length > 0) {
-    const audioRes = await fetch(audioUrl);
-    return audioStreamResponse(audioRes);
+    return fetchKieAudio(audioUrl);
   }
 
   return errorResponse(
@@ -545,8 +569,7 @@ async function pollKieAudioResult(baseUrl, modelId, taskId, token) {
     if (state === "success") {
       const url = findKieAudioUrl(data);
       if (url) {
-        const audioRes = await fetch(url);
-        return audioStreamResponse(audioRes);
+        return fetchKieAudio(url);
       }
       return errorResponse(502, "Kie audio task completed without audio URL");
     }
@@ -838,71 +861,71 @@ export async function handleAudioSpeech({
     }
 
     if (providerConfig.format === "hyperbolic") {
-      return handleHyperbolicSpeech(providerConfig, body, token);
+      return await handleHyperbolicSpeech(providerConfig, body, token);
     }
 
     if (providerConfig.format === "deepgram") {
-      return handleDeepgramSpeech(providerConfig, body, modelId, token);
+      return await handleDeepgramSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "elevenlabs") {
-      return handleElevenLabsSpeech(providerConfig, body, modelId, token);
+      return await handleElevenLabsSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "nvidia-tts") {
-      return handleNvidiaTtsSpeech(providerConfig, body, modelId, token);
+      return await handleNvidiaTtsSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "huggingface-tts") {
-      return handleHuggingFaceTtsSpeech(providerConfig, body, modelId, token);
+      return await handleHuggingFaceTtsSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "inworld") {
-      return handleInworldSpeech(providerConfig, body, modelId, token);
+      return await handleInworldSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "cartesia") {
-      return handleCartesiaSpeech(providerConfig, body, modelId, token);
+      return await handleCartesiaSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "fishaudio") {
-      return handleFishAudioSpeech(providerConfig, body, modelId, token);
+      return await handleFishAudioSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "playht") {
-      return handlePlayHtSpeech(providerConfig, body, modelId, token);
+      return await handlePlayHtSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "kie-audio") {
-      return handleKieAudioSpeech(providerConfig, body, modelId, token);
+      return await handleKieAudioSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "aws-polly") {
-      return handleAwsPollySpeech(providerConfig, body, modelId, token, credentials);
+      return await handleAwsPollySpeech(providerConfig, body, modelId, token, credentials);
     }
 
     if (providerConfig.format === "edgetts") {
-      return handleEdgeTtsSpeech(body, clientIp);
+      return await handleEdgeTtsSpeech(body, clientIp);
     }
 
     if (providerConfig.format === "gtts") {
-      return handleGttsSpeech(body);
+      return await handleGttsSpeech(body);
     }
 
     if (providerConfig.format === "xiaomi-mimo-tts") {
-      return handleXiaomiMimoSpeech(providerConfig, body, modelId, token, credentials);
+      return await handleXiaomiMimoSpeech(providerConfig, body, modelId, token, credentials);
     }
 
     if (providerConfig.format === "minimax-tts") {
-      return handleMinimaxSpeech(providerConfig, body, modelId, token);
+      return await handleMinimaxSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "coqui") {
-      return handleCoquiSpeech(providerConfig, body);
+      return await handleCoquiSpeech(providerConfig, body);
     }
 
     if (providerConfig.format === "tortoise") {
-      return handleTortoiseSpeech(providerConfig, body);
+      return await handleTortoiseSpeech(providerConfig, body);
     }
 
     // Default: OpenAI-compatible JSON → audio stream proxy (also used by Qwen3)

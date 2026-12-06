@@ -282,12 +282,18 @@ export async function promoteFreeProxyToPool(
   const now = new Date().toISOString();
   const newRegistryId = randomUUID();
 
+  let wrote = false;
   const result = db.transaction(() => {
     const exists = db
-      .prepare("SELECT id, in_pool FROM free_proxies WHERE id = ? LIMIT 1")
-      .get(freeProxyId) as { id?: string; in_pool?: number } | undefined;
+      .prepare("SELECT id, in_pool, pool_proxy_id FROM free_proxies WHERE id = ? LIMIT 1")
+      .get(freeProxyId) as
+      { id?: string; in_pool?: number; pool_proxy_id?: string | null } | undefined;
     if (!exists?.id) return null;
+    // The routes look at "in pool" before a connectivity test of seconds, so a second click on
+    // the same proxy arrives here after the first one promoted it: answer with that entry.
+    if (exists.in_pool === 1 && exists.pool_proxy_id) return String(exists.pool_proxy_id);
 
+    wrote = true;
     db.prepare(
       `INSERT INTO proxy_registry
         (id, name, type, host, port, username, password, region, notes, status, source, created_at, updated_at)
@@ -310,7 +316,7 @@ export async function promoteFreeProxyToPool(
     return newRegistryId;
   })();
 
-  if (result) backupDbFile("pre-write");
+  if (result && wrote) backupDbFile("pre-write");
   return result;
 }
 

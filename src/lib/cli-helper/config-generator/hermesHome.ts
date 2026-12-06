@@ -29,12 +29,3 @@ export function getHermesHome(): string {
   const override = (process.env.HERMES_HOME || "").trim();
   return override || path.join(os.homedir(), ".hermes");
 }
-
-/**
- * Returns the canonical path to the Hermes Agent `config.yaml`.
- * Always delegates to `getHermesHome()` so it picks up `HERMES_HOME` at
- * call-time.
- */
-export function getHermesConfigPath(): string {
-  return path.join(getHermesHome(), "config.yaml");
-}

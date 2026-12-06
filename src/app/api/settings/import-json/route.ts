@@ -54,9 +54,22 @@ export async function POST(request: Request) {
       );
     }
 
-    // 🔒 Zero-Trust: strip authentication config before migration
+    // 🔒 Zero-Trust: strip authentication config before migration. The OIDC sign-in and the
+    // local-only bypass need the current password on the settings page, so a backup file must
+    // not change them either.
     if (data.settings) {
-      const { password: _pw, requireLogin: _rl, ...safeSettings } = data.settings;
+      const {
+        password: _pw,
+        requireLogin: _rl,
+        oidcEnabled: _oe,
+        oidcIssuer: _oi,
+        oidcClientId: _oc,
+        oidcClientSecret: _os,
+        oidcAllowedSubjects: _oa,
+        localOnlyManageScopeBypassEnabled: _be,
+        localOnlyManageScopeBypassPrefixes: _bp,
+        ...safeSettings
+      } = data.settings;
       data = { ...data, settings: safeSettings };
     }
 

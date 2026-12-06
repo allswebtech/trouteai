@@ -4,95 +4,11 @@ export { SIDEBAR_SECTIONS, LEGACY_PAGE_SECTIONS, ALL_PAGE_SECTIONS } from "./sid
 import { HIDEABLE_SIDEBAR_ITEM_IDS } from "./sidebarVisibility/types";
 import type {
   HideableSidebarItemId,
-  SidebarItemId,
   SidebarSectionId,
   SidebarItemDefinition,
   SidebarSectionChild,
   SidebarSectionDefinition,
 } from "./sidebarVisibility/types";
-
-export const SIDEBAR_ICON_ACCENTS: Partial<Record<SidebarItemId, string>> = {
-  home: "#60A5FA",
-  "api-manager": "#F59E0B",
-  endpoints: "#38BDF8",
-  providers: "#818CF8",
-  combos: "#A855F7",
-  quota: "#F472B6",
-  proxy: "#A3E635",
-  analytics: "#06B6D4",
-  "analytics-combo-health": "#34D399",
-  "analytics-utilization": "#FBBF24",
-  costs: "#FB923C",
-  cache: "#84CC16",
-  logs: "#CBD5E1",
-  "logs-proxy": "#A3E635",
-  "logs-console": "#FACC15",
-  "logs-timeline": "#F472B6",
-  health: "#EF4444",
-  runtime: "#F59E0B",
-  "costs-pricing": "#FB923C",
-  "costs-budget": "#22C55E",
-  "costs-quota-share": "#06B6D4",
-  audit: "#F43F5E",
-  playground: "#EAB308",
-  "settings-general": "#64748B",
-  settings: "#64748B",
-  "settings-appearance": "#D946EF",
-  "settings-ai": "#A78BFA",
-  "settings-routing": "#06B6D4",
-  "settings-resilience": "#22C55E",
-  "settings-advanced": "#F97316",
-  "settings-security": "#EF4444",
-  "settings-feature-flags": "#FACC15",
-  "settings-cache": "#84CC16",
-  "settings-sidebar": "#38BDF8",
-};
-
-export const SIDEBAR_SUBITEM_ICON_ACCENTS: Record<string, string> = {};
-
-function getDeterministicIconAccent(id: string): string {
-  let hash = 0;
-  for (let index = 0; index < id.length; index += 1) {
-    hash = (hash * 31 + id.charCodeAt(index)) >>> 0;
-  }
-  const hue = hash % 360;
-  const saturation = 72;
-  const lightness = 56;
-  const chroma = (1 - Math.abs((2 * lightness) / 100 - 1)) * (saturation / 100);
-  const huePrime = hue / 60;
-  const x = chroma * (1 - Math.abs((huePrime % 2) - 1));
-  const match = lightness / 100 - chroma / 2;
-  const [red, green, blue] =
-    huePrime < 1
-      ? [chroma, x, 0]
-      : huePrime < 2
-        ? [x, chroma, 0]
-        : huePrime < 3
-          ? [0, chroma, x]
-          : huePrime < 4
-            ? [0, x, chroma]
-            : huePrime < 5
-              ? [x, 0, chroma]
-              : [chroma, 0, x];
-
-  return [red, green, blue]
-    .map((channel) =>
-      Math.round((channel + match) * 255)
-        .toString(16)
-        .padStart(2, "0")
-        .toUpperCase()
-    )
-    .join("")
-    .replace(/^/, "#");
-}
-
-export function getSidebarIconAccent(id: string): string {
-  return (
-    SIDEBAR_ICON_ACCENTS[id as SidebarItemId] ||
-    SIDEBAR_SUBITEM_ICON_ACCENTS[id] ||
-    getDeterministicIconAccent(id)
-  );
-}
 
 export function getSectionItems(
   section: SidebarSectionDefinition | { children: readonly SidebarSectionChild[] }

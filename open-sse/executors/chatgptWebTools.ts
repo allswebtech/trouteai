@@ -113,6 +113,9 @@ export async function buildToolModeResponse(
   stream: boolean,
   meta: { cid: string; created: number; model: string; idSeed?: string }
 ): Promise<Response> {
+  // An upstream error stays an error with its status: replayed as a stream it became an
+  // empty answer with finish_reason "stop".
+  if (!bufferedJson.ok) return bufferedJson;
   const jsonResponse = await applyToolCallsToJsonResponse(
     bufferedJson,
     requestedTools,

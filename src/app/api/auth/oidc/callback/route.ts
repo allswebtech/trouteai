@@ -56,17 +56,21 @@ export async function GET(request: Request) {
   // Validate state from cookie (via seam so tests can capture)
   const cookieStore = await oidcCallbackInternals.getCookieStore();
   const storedState = cookieStore.get("oidc_state")?.value;
-  if (!storedState || storedState !== returnedState) {
+  const storedNonce = cookieStore.get("oidc_nonce")?.value;
+  const codeVerifier = cookieStore.get("oidc_verifier")?.value;
+  if (!storedState || storedState !== returnedState || !storedNonce || !codeVerifier) {
     return NextResponse.redirect(new URL("/login?oidc_error=invalid_state", reqUrlEarly));
   }
 
-  // Clear state cookie
-  cookieStore.set("oidc_state", "", {
-    httpOnly: true,
-    sameSite: "lax",
-    path: "/",
-    maxAge: 0,
-  });
+  // Clear the sign-in cookies: each start of a sign-in is good for one answer.
+  for (const name of ["oidc_state", "oidc_nonce", "oidc_verifier"]) {
+    cookieStore.set(name, "", {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: 0,
+    });
+  }
 
   const settings = await getCachedSettings();
 
@@ -122,6 +126,7 @@ export async function GET(request: Request) {
     redirect_uri: redirectUri,
     client_id: clientId,
     client_secret: clientSecret,
+    code_verifier: codeVerifier,
   });
 
   let tokenResp: Response;
@@ -164,24 +169,28 @@ export async function GET(request: Request) {
       issuer,
       audience: clientId,
     });
+    // The nonce sent at the start must come back: an ID token from another sign-in has another.
+    if (payload.nonce !== storedNonce) {
+      return NextResponse.redirect(new URL("/login?oidc_error=id_token_invalid", reqUrlEarly));
+    }
 
-    // Optional subject / email whitelist
+    // Subject / email allow list. Switching OIDC on asks for one entry (PATCH /api/settings), and
+    // an empty list lets nobody in: a list emptied later must not open the dashboard to every
+    // account of the provider.
     const allowed = Array.isArray(settings.oidcAllowedSubjects) ? settings.oidcAllowedSubjects : [];
-    if (allowed.length > 0) {
-      const sub = typeof payload.sub === "string" ? payload.sub : "";
-      const emailVerified = (payload as Record<string, unknown>).email_verified === true;
-      const email =
-        emailVerified && typeof (payload as Record<string, unknown>).email === "string"
-          ? ((payload as Record<string, unknown>).email as string).toLowerCase()
-          : "";
-      const ok = allowed.some((v: unknown) => {
-        if (typeof v !== "string") return false;
-        if (v === sub) return true;
-        return email !== "" && v.toLowerCase() === email;
-      });
-      if (!ok) {
-        return NextResponse.redirect(new URL("/login?oidc_error=subject_not_allowed", reqUrlEarly));
-      }
+    const sub = typeof payload.sub === "string" ? payload.sub : "";
+    const emailVerified = (payload as Record<string, unknown>).email_verified === true;
+    const email =
+      emailVerified && typeof (payload as Record<string, unknown>).email === "string"
+        ? ((payload as Record<string, unknown>).email as string).toLowerCase()
+        : "";
+    const ok = allowed.some((v: unknown) => {
+      if (typeof v !== "string") return false;
+      if (v === sub) return true;
+      return email !== "" && v.toLowerCase() === email;
+    });
+    if (!ok) {
+      return NextResponse.redirect(new URL("/login?oidc_error=subject_not_allowed", reqUrlEarly));
     }
   } catch {
     return NextResponse.redirect(new URL("/login?oidc_error=id_token_invalid", reqUrlEarly));

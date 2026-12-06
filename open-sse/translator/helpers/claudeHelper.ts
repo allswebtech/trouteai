@@ -429,6 +429,9 @@ export function prepareClaudeRequest(
     // Also filter tool_result blocks with missing tool_use_id
     for (const msg of filtered) {
       if (Array.isArray(msg.content)) {
+        if (msg.content.some((b) => b.type === "tool_use" && b.name && typeof b.name !== "string")) {
+          throw invalidRequestError("Invalid request: the name of a tool_use block is not text.");
+        }
         msg.content = msg.content.filter(
           (block) => block.type !== "tool_use" || (block.name && block.name?.trim())
         );
@@ -470,6 +473,9 @@ export function prepareClaudeRequest(
 
     // Also filter top-level tool declarations with empty names
     if (body.tools && Array.isArray(body.tools)) {
+      if (body.tools.some((tool) => tool.name && typeof tool.name !== "string")) {
+        throw invalidRequestError("Invalid request: the name of a tool is not text.");
+      }
       body.tools = body.tools.filter((tool) => tool.name && tool.name?.trim());
     }
 

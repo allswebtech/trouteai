@@ -5,6 +5,12 @@ Offline tests for TRouteAI. They need no account, no real provider and no networ
 the process. Every run uses its own throwaway data folder (`mktemp -d`) and spare ports, so the
 default data folder (`~/.trouteai`) and the default port 20017 are never touched.
 
+`checks/run.sh` keeps every check offline: `checks/no-network.mjs` (loaded with `node --import`)
+refuses each connection and DNS lookup that leaves this computer and names it on stderr, and
+`checks/stand-ins.mts` answers the calls the gateway makes to the internet by itself (the egress-IP
+lookup of `src/lib/proxyEgress.ts`). A check that needs an upstream sets its fake `fetch` after its
+imports (`open-sse/utils/proxyFetch.ts` replaces `globalThis.fetch` when it loads).
+
 Build first (the server tests start the built app with `node app.cjs`):
 
 ```bash

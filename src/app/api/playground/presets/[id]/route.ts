@@ -13,6 +13,7 @@ import { z } from "zod";
 import { buildErrorBody, sanitizeErrorMessage } from "@trouteai/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import { extractApiKey, isValidApiKey } from "@/sse/services/auth";
+import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import {
   getPlaygroundPreset,
   updatePlaygroundPreset,
@@ -33,13 +34,20 @@ function errorResp(status: number, message: string): Response {
   });
 }
 
+// Same check as the list route (../route.ts): a presented API key must be valid; without one the
+// dashboard session of the Playground page is accepted in place of a key.
 async function checkAuth(request: Request): Promise<Response | null> {
   const apiKeyRaw = extractApiKey(request);
-  if (isRequireApiKeyEnabled() && !apiKeyRaw) {
-    return errorResp(HTTP_STATUS.UNAUTHORIZED, "Authentication required");
+  if (apiKeyRaw) {
+    if (!(await isValidApiKey(apiKeyRaw))) {
+      return errorResp(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
+    }
+    return null;
   }
-  if (apiKeyRaw && !(await isValidApiKey(apiKeyRaw))) {
-    return errorResp(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
+  const managementError = await requireManagementAuth(request);
+  if (!managementError) return null;
+  if (isRequireApiKeyEnabled()) {
+    return errorResp(HTTP_STATUS.UNAUTHORIZED, "Authentication required");
   }
   return null;
 }

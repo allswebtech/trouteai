@@ -121,7 +121,8 @@ export async function tinyfishFetch(opts: TinyFishFetchOptions): Promise<WebFetc
       },
     };
   } catch (err: unknown) {
-    if (err instanceof Error && err.name === "AbortError") {
+    // fetch rejects with the abort reason, which is the TimeoutError made above.
+    if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) {
       const body = buildErrorBody(504, "TinyFish request timed out");
       return { success: false, status: 504, error: body.error.message };
     }

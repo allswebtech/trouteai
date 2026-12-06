@@ -6,6 +6,7 @@ import Card from "@/shared/components/Card";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
 import { translateUsageOrFallback } from "../dashboard/usage/components/ProviderLimits/i18nFallback";
+import { formatAutoRefreshCountdown } from "../dashboard/usage/components/ProviderLimits/formatters";
 import { isProviderQuotaVisible } from "@/shared/utils/providerQuotaVisibility";
 
 type Connection = {
@@ -21,13 +22,6 @@ type QuotaData = Record<string, any>;
 
 interface ProviderQuotaWidgetProps {
   autoRefreshInterval?: number;
-}
-
-function formatAutoRefreshCountdown(ms: number): string {
-  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
 export function AutoRefreshButtonLabel({

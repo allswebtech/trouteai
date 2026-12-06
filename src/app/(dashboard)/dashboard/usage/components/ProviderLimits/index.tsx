@@ -32,6 +32,7 @@ import { translateUsageOrFallback, type UsageTranslationValues } from "./i18nFal
 import { compareTr } from "@/shared/utils/turkishText";
 import { fetchWithTimeout } from "@/shared/utils/fetchTimeout";
 import { isProviderQuotaVisible } from "@/shared/utils/providerQuotaVisibility";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 // Bound the two first-paint requests so a stalled connection cannot wedge
 // `initialLoading` on `true` and freeze the quota page on its skeleton forever
@@ -382,7 +383,7 @@ export default function ProviderLimits({
         const response = await fetch(`/api/usage/${connectionId}`);
         if (!response.ok) {
           const errorData = await response.json().catch(() => ({}));
-          const errorMsg = errorData.error || response.statusText;
+          const errorMsg = extractApiErrorMessage(errorData, response.statusText);
           if (response.status === 404) return;
           if (response.status === 401) {
             // The on-demand path already attempts a forced, serialized re-mint
@@ -459,7 +460,7 @@ export default function ProviderLimits({
       const response = await fetch("/api/usage/provider-limits", { method: "POST" });
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
-        const errorMsg = errorData.error || response.statusText;
+        const errorMsg = extractApiErrorMessage(errorData, response.statusText);
         throw new Error(errorMsg);
       }
 

@@ -130,20 +130,10 @@ export function getDefaultDispatcherConnectionLimit(
   return Math.min(Math.floor(parsed), MAX_PROXY_DISPATCHER_CONNECTIONS);
 }
 
-function getDefaultDispatcherOptions(env: Record<string, string | undefined> = process.env) {
-  const options = getDispatcherOptions();
-  // On the direct egress path, undici's default pipelining (1) let a long
-  // SSE stream monopolize the single pooled socket per origin. Keep the public
-  // connection-limit option here, but getDefaultDispatcher() fans it out across
-  // independent one-connection Agents; in production traces, one multi-connection
-  // Agent could still queue same-origin Codex streams behind prior trailers.
-  return {
-    ...options,
-    connections: getDefaultDispatcherConnectionLimit(env),
-    pipelining: 0,
-  };
-}
-
+// On the direct egress path, undici's default pipelining (1) let a long
+// SSE stream monopolize the single pooled socket per origin. getDefaultDispatcher() fans the
+// connection limit out across independent one-connection Agents; in production traces, one
+// multi-connection Agent could still queue same-origin Codex streams behind prior trailers.
 function createRoundRobinDirectDispatcher(connectionLimit: number): Dispatcher {
   const baseOptions = getDispatcherOptions();
   const perAgentOptions = {
@@ -407,28 +397,6 @@ function resolveDispatcherFamily(parsed: URL): 4 | 6 | null {
   return want;
 }
 
-/** Test-only accessor for the resolved family. */
-export function __resolveDispatcherFamilyForTest(proxyUrl: string): 4 | 6 | null {
-  return resolveDispatcherFamily(new URL(proxyUrl));
-}
-
-/** Test-only accessor for proxy dispatcher pool options. */
-export function __getProxyDispatcherOptionsForTest(
-  env: Record<string, string | undefined> = process.env
-) {
-  return getProxyDispatcherOptions(env);
-}
-
-export function __getDefaultDispatcherOptionsForTest(
-  env: Record<string, string | undefined> = process.env
-) {
-  return getDefaultDispatcherOptions(env);
-}
-
-export function __createRoundRobinDispatcherForTest(dispatchers: Dispatcher[]): Dispatcher {
-  return createRoundRobinDispatcher(dispatchers);
-}
-
 export function createProxyDispatcher(proxyUrl: string): Dispatcher {
   const normalizedUrl = normalizeProxyUrl(proxyUrl, "proxy dispatcher");
   const dispatcherCache = getDispatcherCache();
@@ -487,21 +455,4 @@ export function createProxyDispatcher(proxyUrl: string): Dispatcher {
 
   dispatcherCache.set(normalizedUrl, dispatcher);
   return dispatcher;
-}
-
-/** Test-only: returns the SOCKS dispatcher options that would be built for a URL. */
-export function __getSocksOptionsForTest(proxyUrl: string): SocksDispatcherOptions {
-  const normalizedUrl = normalizeProxyUrl(proxyUrl, "proxy dispatcher");
-  const parsed = new URL(normalizedUrl);
-  parsed.searchParams.delete("family");
-  const explicitPort = extractExplicitPort(normalizedUrl);
-  const port = explicitPort || normalizePort(parsed.port, parsed.protocol);
-  const socksOptions: SocksDispatcherOptions = {
-    type: 5,
-    host: stripIpv6Brackets(parsed.hostname),
-    port: Number(port),
-  };
-  if (parsed.username) socksOptions.userId = decodeURIComponent(parsed.username);
-  if (parsed.password) socksOptions.password = decodeURIComponent(parsed.password);
-  return socksOptions;
 }

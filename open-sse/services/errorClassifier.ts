@@ -92,7 +92,9 @@ export const CONTEXT_OVERFLOW_SIGNALS = [
   "token limit",
   "too many tokens",
   "context length",
-  "exceed.*context",
+  // Bounded: the text is the upstream's error body, of any size. An unbounded ".*" here took
+  // seconds on a long body with many "exceed" and no "context".
+  "exceed.{0,1000}context",
   "messages exceed",
 ];
 

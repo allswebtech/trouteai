@@ -17,6 +17,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
 import { useNotificationStore } from "@/store/notificationStore";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import Toggle from "@/shared/components/Toggle";
 
 interface ProviderInterceptionSectionProps {
@@ -44,7 +45,7 @@ async function fetchInterceptionToggles(providerId: string): Promise<Interceptio
 async function throwOnErrorResponse(res: Response): Promise<void> {
   if (res.ok) return;
   const errData = await res.json().catch(() => ({}));
-  throw new Error(errData.error || `HTTP ${res.status}`);
+  throw new Error(extractApiErrorMessage(errData, `HTTP ${res.status}`));
 }
 
 async function putInterceptionToggles(

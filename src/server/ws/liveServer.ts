@@ -262,8 +262,14 @@ function handleMessage(clientId: string, raw: string): void {
 
   client.lastActivity = now;
 
+  // JSON that is not a message object, or a subscribe without a list of channels, is ignored
+  // like an unknown type: it threw out of the socket's message listener, and the connection
+  // then read no further frames.
+  if (!msg || typeof msg !== "object") return;
+
   switch (msg.type) {
     case "subscribe": {
+      if (!Array.isArray(msg.channels)) break;
       client.subscribedChannels = new Set(msg.channels);
 
       // Send buffered events that match subscribed channels

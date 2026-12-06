@@ -167,6 +167,9 @@ export class DevinCliExecutor extends BaseExecutor {
 
         child.on("error", (err) => {
           spawnError = err;
+          // The "close" event that follows must not finish the closed stream a second time.
+          if (finished) return;
+          finished = true;
           const msg =
             err.message.includes("ENOENT") || err.message.includes("not found")
               ? `Devin CLI not found: ${devinBin}. Install via https://cli.devin.ai or set CLI_DEVIN_BIN env var.`
@@ -256,9 +259,12 @@ export class DevinCliExecutor extends BaseExecutor {
 
         // ── stdout reader (NDJSON) ──────────────────────────────────────────
         let buffer = "";
+        // One decoder for the whole output: a character whose bytes fall into two chunks
+        // stays whole.
+        const stdoutDecoder = new TextDecoder();
 
         child.stdout.on("data", (chunk: Buffer) => {
-          buffer += chunk.toString("utf8");
+          buffer += stdoutDecoder.decode(chunk, { stream: true });
           let nl: number;
           // Each ACP message is a newline-terminated JSON line
           while ((nl = buffer.indexOf("\n")) !== -1) {

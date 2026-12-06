@@ -46,17 +46,6 @@ export const CLI_COMPAT_OMITTED_PROVIDER_IDS = [
   "kimi-coding",
 ] as const;
 
-/**
- * Provider IDs toggled in Settings -> CLI Fingerprint.
- *
- * Source of truth:
- * - expose only providers with an implemented `CLI_FINGERPRINTS` entry
- * - keep legacy-compatible display IDs such as `copilot` while persisting normalized provider IDs
- */
-export const CLI_COMPAT_PROVIDER_IDS = Array.from(
-  new Set([...IMPLEMENTED_CLI_FINGERPRINT_PROVIDER_IDS])
-);
-
 export const CLI_COMPAT_TOGGLE_IDS = Array.from(new Set(CLI_COMPAT_DISPLAY_PROVIDER_IDS));
 
 export const CLI_COMPAT_PROVIDER_DISPLAY: Record<

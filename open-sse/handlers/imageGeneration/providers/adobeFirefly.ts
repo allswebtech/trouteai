@@ -11,6 +11,7 @@
 // See web_providers/adobe_atach_images.txt for live captures.
 
 import { sanitizeErrorMessage } from "../../../utils/error.ts";
+import { boundPollTimeoutMs } from "../../../utils/pollBounds.ts";
 import { saveImageErrorResult, saveImageSuccessResult } from "../../imageGeneration.ts";
 import {
   AdobeFireflyError,
@@ -69,7 +70,8 @@ export async function handleAdobeFireflyImageGeneration({
 
   try {
     const accessToken = await resolveAdobeAccessToken(credentials, fetchImpl);
-    const timeoutMs = normalizePositiveNumber(body.timeout_ms, 180_000);
+    // The wait comes from the request: the same bound as the other media task polls.
+    const timeoutMs = boundPollTimeoutMs(normalizePositiveNumber(body.timeout_ms, 180_000));
     const seed =
       typeof body.seed === "number"
         ? body.seed

@@ -55,7 +55,11 @@ function sanitizeGrokBuildFunctionCallOutput(output: unknown): string {
     try {
       return JSON.stringify(JSON.parse(repaired));
     } catch {
-      return repaired.replace(/[\uD800-\uDFFF]/g, "\uFFFD");
+      // Only a lone half of a surrogate pair is replaced; a whole pair (an emoji) is kept.
+      return repaired.replace(
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+        "\uFFFD"
+      );
     }
   }
   if (Array.isArray(output)) {

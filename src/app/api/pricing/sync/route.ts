@@ -10,6 +10,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { pricingSyncRequestSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
+import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error";
 
 export async function POST(request: NextRequest) {
   const authError = await requireManagementAuth(request);
@@ -40,7 +41,9 @@ export async function POST(request: NextRequest) {
     const { syncPricingFromSources } = await import("@/lib/pricingSync");
     const result = await syncPricingFromSources({ sources, dryRun });
 
-    return NextResponse.json(result, { status: result.success ? 200 : 502 });
+    // The reason of a failed sync is an internal error text: it goes out sanitized.
+    const answer = result.error ? { ...result, error: sanitizeErrorMessage(result.error) } : result;
+    return NextResponse.json(answer, { status: result.success ? 200 : 502 });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return NextResponse.json({ error: message }, { status: 500 });

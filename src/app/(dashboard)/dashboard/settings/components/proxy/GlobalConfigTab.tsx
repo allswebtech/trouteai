@@ -3,6 +3,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { Card, Button, ProxyConfigModal } from "@/shared/components";
 import { Rows, Row, SwitchRow } from "@/shared/components/easy";
 import { useTranslations } from "next-intl";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 type GlobalProxyConfig = { type: string; host: string; port: number } | null;
 
@@ -96,7 +97,7 @@ export default function GlobalConfigTab() {
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: "Request failed" }));
-        setError(err.error || `HTTP ${res.status}`);
+        setError(extractApiErrorMessage(err, `HTTP ${res.status}`));
         return;
       }
 

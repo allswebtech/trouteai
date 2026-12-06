@@ -68,6 +68,11 @@ function getEffectiveTokenExpiryMs(conn: any): number {
 
 const TOKEN_EXPIRY_BUFFER = 5 * 60 * 1000; // 5 minutes
 
+// Retries of a connection parked as expired that can still heal (see checkConnection): at most
+// three, the first after 5 minutes, each next one twice as late.
+const EXPIRED_RETRY_MAX = 3;
+const EXPIRED_RETRY_BACKOFF_MIN = 5;
+
 function getCopilotTokenExpiryMs(expiresAt: unknown): number {
   if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
     return expiresAt < 1e12 ? expiresAt * 1000 : expiresAt;

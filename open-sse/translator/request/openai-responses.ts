@@ -201,7 +201,6 @@ export function openaiResponsesToOpenAIRequest(
 
   // Group items by conversation turn
   let currentAssistantMsg: JsonRecord | null = null;
-  let pendingToolResults: JsonRecord[] = [];
 
   // Upstream providers reject messages:[] with "400: at least one message is required".
   // When the client sends input:[] (empty), inject a placeholder user message — mirrors
@@ -222,14 +221,6 @@ export function openaiResponsesToOpenAIRequest(
       if (currentAssistantMsg) {
         messages.push(currentAssistantMsg);
         currentAssistantMsg = null;
-      }
-
-      // Flush pending tool results
-      if (pendingToolResults.length > 0) {
-        for (const toolResult of pendingToolResults) {
-          messages.push(toolResult);
-        }
-        pendingToolResults = [];
       }
 
       // Convert content: input_text -> text, output_text -> text
@@ -319,14 +310,6 @@ export function openaiResponsesToOpenAIRequest(
         currentAssistantMsg = null;
       }
 
-      // Flush pending tool results first
-      if (pendingToolResults.length > 0) {
-        for (const toolResult of pendingToolResults) {
-          messages.push(toolResult);
-        }
-        pendingToolResults = [];
-      }
-
       // Add tool result immediately
       messages.push({
         role: "tool",
@@ -372,12 +355,6 @@ export function openaiResponsesToOpenAIRequest(
       if (currentAssistantMsg) {
         messages.push(currentAssistantMsg);
         currentAssistantMsg = null;
-      }
-      if (pendingToolResults.length > 0) {
-        for (const toolResult of pendingToolResults) {
-          messages.push(toolResult);
-        }
-        pendingToolResults = [];
       }
       // Unwrap JSON-wrapped output {"output":"...","metadata":{...}} → plain string.
       // Handle content-part arrays that may contain input_image without
@@ -427,11 +404,6 @@ export function openaiResponsesToOpenAIRequest(
   // Flush remainder
   if (currentAssistantMsg) {
     messages.push(currentAssistantMsg);
-  }
-  if (pendingToolResults.length > 0) {
-    for (const toolResult of pendingToolResults) {
-      messages.push(toolResult);
-    }
   }
 
   // Convert tools format

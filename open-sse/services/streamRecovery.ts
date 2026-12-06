@@ -356,6 +356,7 @@ export function createRecoverableStream(
   let emittedTerminal = false;
   let emittedToolCall = false;
   let emittedParsedOpenAi = false;
+  let openEventEnd = ""; // what closes the event a cut left open, before stitched text
 
   // Enqueue to the client and, when continuation is enabled, fold the chunk into the
   // running scan so a later continuation can be prefilled with exactly what was sent.
@@ -375,6 +376,24 @@ export function createRecoverableStream(
     if (scan.terminal) emittedTerminal = true;
     if (scan.sawToolCall) emittedToolCall = true;
     if (scan.parsedOpenAi) emittedParsedOpenAi = true;
+  };
+
+  // At a cut, the client's line-based reader has already read every whole line of the
+  // unscanned tail, so count those before deciding to continue; a partial last line is
+  // broken and its text never reached the client.
+  const settleTail = (): void => {
+    // A cut inside a multi-byte character leaves bytes in the decoder; flushed here they
+    // stay in the broken line instead of spoiling the start of the stitched event.
+    emittedTail += trackDecoder.decode();
+    if (!emittedTail) return;
+    const lineEnd = emittedTail.lastIndexOf("\n");
+    const scan = scanOpenAiSseText(emittedTail.slice(0, lineEnd + 1));
+    emittedText += scan.text;
+    if (scan.terminal) emittedTerminal = true;
+    if (scan.sawToolCall) emittedToolCall = true;
+    if (scan.parsedOpenAi) emittedParsedOpenAi = true;
+    openEventEnd = lineEnd === emittedTail.length - 1 ? "\n" : "\n\n";
+    emittedTail = "";
   };
 
   const flushHeld = (controller: ReadableStreamDefaultController<Uint8Array>) => {
@@ -404,6 +423,7 @@ export function createRecoverableStream(
   const tryContinue = async (
     controller: ReadableStreamDefaultController<Uint8Array>
   ): Promise<boolean> => {
+    if (continueEnabled) settleTail();
     if (!canContinue()) return false;
     continuations += 1;
     options.onContinue?.(continuations, emittedText);
@@ -434,6 +454,12 @@ export function createRecoverableStream(
 
     const scan = scanOpenAiSseText(raw);
     const suffix = trimContinuationOverlap(emittedText, scan.text);
+    // Close the event the cut left open, so the stitched text starts a fresh one instead
+    // of joining a broken line the client drops.
+    if (openEventEnd) {
+      controller.enqueue(encoder.encode(openEventEnd));
+      openEventEnd = "";
+    }
     if (suffix) {
       emit(
         controller,

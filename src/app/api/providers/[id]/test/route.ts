@@ -733,10 +733,6 @@ export async function testSingleConnection(
   // Update status in db
   await updateProviderConnection(connectionId, updateData);
 
-  // Sync to cloud if token was refreshed
-  if (result.refreshed) {
-  }
-
   // Log to Logger tab (call_logs table); background sweeps skip it to avoid noise
   try {
     if (!background) {

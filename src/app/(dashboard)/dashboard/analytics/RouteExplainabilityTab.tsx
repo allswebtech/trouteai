@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
 import Badge from "@/shared/components/Badge";
 import Card from "@/shared/components/Card";
@@ -544,11 +544,6 @@ export default function RouteExplainabilityTab({
     }
   }, [selectedId]);
 
-  const selectedLog = useMemo(
-    () => logs.find((log) => log.id === selectedId) || null,
-    [logs, selectedId]
-  );
-
   return (
     <div className="flex min-w-0 max-w-full flex-col gap-6 [overflow-wrap:anywhere]">
       <section>
@@ -589,7 +584,9 @@ export default function RouteExplainabilityTab({
             <div className="text-sm text-text-muted">{error}</div>
             <button
               type="button"
-              onClick={() => fetchLogs()}
+              onClick={() =>
+                logs.length > 0 && selectedId ? fetchExplanation(selectedId) : fetchLogs()
+              }
               className="inline-flex items-center gap-2 rounded-control bg-primary px-4 py-2 text-sm font-medium text-on-primary hover:bg-primary-hover"
             >
               <span className="material-symbols-outlined text-[18px]">refresh</span>

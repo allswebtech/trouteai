@@ -596,10 +596,15 @@ function parseAudioModel(
 ): { provider: string | null; model: string | null } {
   if (!modelStr) return { provider: null, model: null };
 
-  // Phase 1: prefix match in hardcoded registry
-  for (const [providerId] of Object.entries(registry)) {
+  // Phase 1: prefix match in hardcoded registry. An id the provider itself lists with its own
+  // prefix (nvidia/fastpitch) is sent as listed; any other id loses the provider prefix.
+  for (const [providerId, config] of Object.entries(registry)) {
     if (modelStr.startsWith(providerId + "/")) {
-      return { provider: providerId, model: modelStr.slice(providerId.length + 1) };
+      const listed = config.models.some((m) => m.id === modelStr);
+      return {
+        provider: providerId,
+        model: listed ? modelStr : modelStr.slice(providerId.length + 1),
+      };
     }
   }
 

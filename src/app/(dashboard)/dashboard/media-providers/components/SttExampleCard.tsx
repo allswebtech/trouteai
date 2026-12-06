@@ -108,7 +108,6 @@ export function SttExampleCard({ providerId }: Props) {
       const res = await fetch(ENDPOINT_PATH, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${apiKey}`,
           "x-connection-id": providerId,
         },
         body: formData,

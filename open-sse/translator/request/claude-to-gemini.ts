@@ -1,14 +1,19 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
-import {
-  DEFAULT_SAFETY_SETTINGS,
-  tryParseJSON,
-  cleanJSONSchemaForAntigravity,
-} from "../helpers/geminiHelper.ts";
+import { DEFAULT_SAFETY_SETTINGS, tryParseJSON } from "../helpers/geminiHelper.ts";
 import { DEFAULT_THINKING_GEMINI_SIGNATURE } from "../../config/defaultThinkingSignature.ts";
+import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import { buildGeminiTools, sanitizeGeminiToolName } from "../helpers/geminiToolsSanitizer.ts";
 import { capMaxOutputTokens, capThinkingBudget } from "../../../src/lib/modelCapabilities.ts";
 import { getModelSpec } from "../../../src/shared/constants/modelSpecs.ts";
+
+/** A tool_use block's name; one that is not text is refused in plain words. */
+function toolUseName(block): string {
+  if (typeof block.name !== "string") {
+    throw invalidRequestError("Invalid request: the name of a tool_use block is not text.");
+  }
+  return block.name;
+}
 
 /**
  * Direct Claude → Gemini request translator.
@@ -69,6 +74,9 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
   if (body.system) {
     let systemText;
     if (Array.isArray(body.system)) {
+      if (body.system.some((s) => s == null)) {
+        throw invalidRequestError("Invalid request: system holds a null entry.");
+      }
       systemText = body.system.map((s) => s.text || "").join("\n");
     } else {
       systemText = String(body.system);
@@ -88,7 +96,7 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
       if (msg.role === "assistant" && Array.isArray(msg.content)) {
         for (const block of msg.content) {
           if (block.type === "tool_use" && block.id && block.name) {
-            toolUseNames[block.id] = sanitizeToolName(block.name);
+            toolUseNames[block.id] = sanitizeToolName(toolUseName(block));
           }
         }
       }
@@ -102,6 +110,9 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
 
       if (Array.isArray(msg.content)) {
         for (const block of msg.content) {
+          if (block == null) {
+            throw invalidRequestError("Invalid request: a message's content holds a null entry.");
+          }
           switch (block.type) {
             case "text":
               if (block.text) parts.push({ text: block.text });
@@ -118,7 +129,7 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
               parts.push({
                 functionCall: {
                   ...(stripFunctionCallId ? {} : { id: block.id }),
-                  name: sanitizeToolName(block.name),
+                  name: sanitizeToolName(toolUseName(block)),
                   args: block.input || {},
                 },
               });
@@ -127,6 +138,11 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
             case "tool_result": {
               let content = block.content;
               if (Array.isArray(content)) {
+                if (content.some((c) => c == null)) {
+                  throw invalidRequestError(
+                    "Invalid request: the content of a tool_result holds a null entry."
+                  );
+                }
                 content = content
                   .map((c) => (c.type === "text" ? c.text : JSON.stringify(c)))
                   .join("\n");

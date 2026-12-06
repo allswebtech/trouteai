@@ -31,6 +31,7 @@ export function getAntigravityLoadCodeAssistUrls(): string[] {
 
 /** Per-token memoization cache (lives for the process lifetime). */
 const projectCache = new Map<string, string>();
+const MAX_PROJECT_CACHE_ENTRIES = 500;
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -129,6 +130,12 @@ export async function ensureAntigravityProjectAssigned(
   const projectId = await tryLoadCodeAssist(accessToken, fetchImpl, clientProfile, signal);
 
   if (projectId) {
+    // Keyed by the access token, which changes at every refresh: keep the most recent ones
+    // only, so old tokens are not held in memory for the life of the server.
+    if (projectCache.size >= MAX_PROJECT_CACHE_ENTRIES) {
+      const oldest = projectCache.keys().next().value;
+      if (oldest !== undefined) projectCache.delete(oldest);
+    }
     projectCache.set(cacheKey, projectId);
     return projectId;
   }

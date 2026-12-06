@@ -21,11 +21,14 @@ interface OpenAIToolDef {
   };
 }
 
-const TOOL_BLOCK_RE = /<tool>\s*([\s\S]*?)\s*<\/tool>/g;
+// The body is trimmed after the match (`.trim()` takes the same characters as `\s`). Spaces
+// matched by `\s*` on both sides of a lazy body made an answer that opens a block and never
+// closes it take cubic time on the server's only thread (3000 spaces: about 10 s).
+const TOOL_BLOCK_RE = /<tool>([\s\S]*?)<\/tool>/g;
 // Some web-cookie models (e.g. ds-web) wrap calls as `<tool_call name="...">{json}</tool_call>`
 // instead of the canonical `<tool>{json}</tool>`. Capture the JSON body — the real tool name
 // lives there, never in the tag's `name="..."` attribute.
-const TOOL_CALL_TAG_RE = /<tool_call(?:\s+[^>]*)?\s*>\s*([\s\S]*?)\s*<\/tool_call>/g;
+const TOOL_CALL_TAG_RE = /<tool_call(?:\s[^>]*)?>([\s\S]*?)<\/tool_call>/g;
 
 interface ToolParseCandidate {
   raw: string;
@@ -127,11 +130,11 @@ export function resolveRequestedToolName(
 }
 
 function stripCodeFence(value: string): string {
-  return value
-    .trim()
-    .replace(/^```(?:json|javascript|js|python)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
+  const opened = value.trim().replace(/^```(?:json|javascript|js|python)?\s*/i, "");
+  // A closing fence is cut by an end check, not by `\s*```$`: that pattern tried every start
+  // in a long run of spaces (quadratic; 40000 spaces took about 2 s). The trim below takes the
+  // whitespace before the fence, as `\s*` did.
+  return (opened.endsWith("```") ? opened.slice(0, -3) : opened).trim();
 }
 
 function convertSingleQuotedStrings(value: string): string {

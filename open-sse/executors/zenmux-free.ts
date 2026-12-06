@@ -10,7 +10,11 @@
  */
 import { randomUUID } from "crypto";
 import { BaseExecutor, type ExecuteInput } from "./base.ts";
-import { makeExecutorErrorResult as makeErrorResult, normalizeCookie } from "../utils/error.ts";
+import {
+  makeExecutorErrorResult as makeErrorResult,
+  normalizeCookie,
+  sanitizeErrorMessage,
+} from "../utils/error.ts";
 
 const CHAT_URL = "https://zenmux.ai/api/anthropic/v1/messages";
 const USER_AGENT =
@@ -19,6 +23,12 @@ const USER_AGENT =
 function extractCtoken(cookieStr: string): string {
   const m = cookieStr.match(/ctoken=([^;]+)/);
   return m ? m[1] : "";
+}
+
+/** The message of an Anthropic `error` event ({ type: "error", error: { type, message } }). */
+function anthropicErrorText(event: Record<string, unknown>): string {
+  const error = event.error as Record<string, unknown> | undefined;
+  return String(error?.message || error?.type || "upstream error");
 }
 
 export class ZenmuxFreeExecutor extends BaseExecutor {
@@ -121,7 +131,10 @@ export class ZenmuxFreeExecutor extends BaseExecutor {
 
     if (!wantStream) {
       // Collect SSE text from the Anthropic-format stream
-      const txt = await collectText(upstream.body);
+      const { text: txt, error: upstreamError } = await collectText(upstream.body);
+      if (upstreamError) {
+        return makeErrorResult(502, `ZenMux Free error: ${upstreamError}`, body, CHAT_URL);
+      }
       return {
         response: new Response(
           JSON.stringify({
@@ -173,6 +186,8 @@ export class ZenmuxFreeExecutor extends BaseExecutor {
           )
         );
         let buffer = "";
+        let upstreamError: string | null = null;
+        let ended = false;
         try {
           while (true) {
             const { done, value } = await reader.read();
@@ -190,6 +205,10 @@ export class ZenmuxFreeExecutor extends BaseExecutor {
               }
               try {
                 const d = JSON.parse(raw) as Record<string, unknown>;
+                if (d.type === "error") {
+                  upstreamError = anthropicErrorText(d);
+                  break;
+                }
                 const delta = d.delta as Record<string, unknown> | undefined;
                 if (d.type === "content_block_delta" && delta) {
                   const text = (delta.text as string) || (delta.thinking as string) || "";
@@ -229,12 +248,24 @@ export class ZenmuxFreeExecutor extends BaseExecutor {
                 // malformed SSE chunk — skip silently
               }
             }
+            if (upstreamError) break;
+          }
+          if (upstreamError) {
+            // An error event ends the answer as an error: with [DONE] after it, a coding agent
+            // would take half an answer as a whole one.
+            await reader.cancel().catch(() => {});
+            ended = true;
+            controller.error(
+              new Error(sanitizeErrorMessage(`ZenMux Free error: ${upstreamError}`))
+            );
           }
         } catch (err) {
           if (!signal?.aborted) controller.error(err);
         } finally {
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-          controller.close();
+          if (!ended) {
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          }
         }
       },
     });
@@ -254,9 +285,11 @@ export class ZenmuxFreeExecutor extends BaseExecutor {
   }
 }
 
-/** Collect text from an Anthropic-format SSE stream body. */
-async function collectText(body: ReadableStream<Uint8Array> | null): Promise<string> {
-  if (!body) return "";
+/** Collect text from an Anthropic-format SSE stream body; an `error` event ends it as an error. */
+async function collectText(
+  body: ReadableStream<Uint8Array> | null
+): Promise<{ text: string; error: string | null }> {
+  if (!body) return { text: "", error: null };
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -272,6 +305,10 @@ async function collectText(body: ReadableStream<Uint8Array> | null): Promise<str
       if (!t.startsWith("data: ")) continue;
       try {
         const d = JSON.parse(t.slice(6)) as Record<string, unknown>;
+        if (d.type === "error") {
+          await reader.cancel().catch(() => {});
+          return { text: txt, error: anthropicErrorText(d) };
+        }
         const delta = d.delta as Record<string, unknown> | undefined;
         if (d.type === "content_block_delta" && delta) {
           txt += (delta.text as string) || (delta.thinking as string) || "";
@@ -281,5 +318,5 @@ async function collectText(body: ReadableStream<Uint8Array> | null): Promise<str
       }
     }
   }
-  return txt;
+  return { text: txt, error: null };
 }

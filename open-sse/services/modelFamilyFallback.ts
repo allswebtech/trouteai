@@ -235,15 +235,6 @@ export function getNextFamilyFallback(
 }
 
 /**
- * Check if a model belongs to any registered family.
- */
-export function isInModelFamily(model: string): boolean {
-  const parsed = parseModel(model);
-  const bareModel = parsed.model || model;
-  return bareModel in MODEL_FAMILIES;
-}
-
-/**
  * Get all members of a model's family (including itself).
  */
 export function getModelFamily(model: string): string[] {

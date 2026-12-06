@@ -33,6 +33,8 @@ export interface QuotaShareSlotOptions {
   queueTimeoutMs: number;
   /** Max queued waiters before the gate fails open instead of queueing more. */
   maxQueueSize: number;
+  /** The client's signal: a client that leaves stops waiting at once. */
+  signal?: AbortSignal | null;
 }
 
 interface SlotLogger {
@@ -57,10 +59,34 @@ export async function acquireQuotaShareConcurrencySlot(
   const connectionId = target?.connectionId ?? "";
   if (!connectionId || cap === null || cap <= 0) return null;
   try {
-    return await semaphore.acquire(quotaShareConcurrencyKey(connectionId), {
+    const waiting = semaphore.acquire(quotaShareConcurrencyKey(connectionId), {
       maxConcurrency: cap,
       timeoutMs: opts.queueTimeoutMs,
       maxQueueSize: opts.maxQueueSize,
+    });
+    const signal = opts.signal;
+    if (!signal) return await waiting;
+    // A client that leaves stops waiting now; the slot, once granted, is handed on at once.
+    return await new Promise<(() => void) | null>((resolve, reject) => {
+      const onLeave = () => {
+        waiting.then(
+          (release) => release(),
+          () => {}
+        );
+        resolve(null);
+      };
+      if (signal.aborted) return onLeave();
+      signal.addEventListener("abort", onLeave, { once: true });
+      waiting.then(
+        (release) => {
+          signal.removeEventListener("abort", onLeave);
+          resolve(release);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onLeave);
+          reject(err);
+        }
+      );
     });
   } catch {
     // Fail-open: a saturated queue / timeout must never worsen availability —

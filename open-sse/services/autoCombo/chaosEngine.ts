@@ -133,16 +133,9 @@ function chatChunk(id: string, model: string, content: string, finishReason = "s
 }
 
 /**
- * Run the chaos panel. Returns the ordered parts plus a recommended "primary"
- * part (highest index of a successful model, or the first success) that callers
- * can use as the canonical response body for non-aware clients.
- *
+ * Shared per-model dispatch: wraps a single chaos panel call with timeout + abort.
  * Each panel call gets its own AbortController; `withTimeout` aborts it on
  * timeout so the underlying request is cancelled, not merely superseded.
- */
-/**
- * Shared per-model dispatch: wraps a single chaos panel call with timeout + abort.
- * Used by both runChaosPanel and handleChaosChat to avoid code duplication.
  */
 function dispatchOnePanelModel(opts: {
   body: Body;
@@ -167,7 +160,10 @@ function dispatchOnePanelModel(opts: {
         log?.info?.(
           `CHAOS panel ${index} (${model}) ok=${res.ok} status=${res.status} textLen=${text.length}`
         );
-        const part: ChaosPart = { model, index, ok: true, text };
+        // An error answer is a failed part: its error text must never become the panel's answer.
+        const part: ChaosPart = res.ok
+          ? { model, index, ok: true, text }
+          : { model, index, ok: false, text: "", error: `HTTP ${res.status}` };
         await onResult?.(part);
         return part;
       } catch (err) {
@@ -182,47 +178,6 @@ function dispatchOnePanelModel(opts: {
     { model, index, ok: false, text: "", error: "chaos-panel-timeout" } as ChaosPart,
     () => ctrl.abort()
   );
-}
-
-export async function runChaosPanel(opts: {
-  body: Body;
-  models: string[];
-  handleSingleModel: HandleSingleModel;
-  log?: { info?: (...a: unknown[]) => void; warn?: (...a: unknown[]) => void };
-  tuning?: ChaosTuning | null;
-}): Promise<{ parts: ChaosPart[]; primary: ChaosPart | null }> {
-  const { body, models, handleSingleModel, log, tuning } = opts;
-  const panel = Array.isArray(models) ? models.filter(Boolean) : [];
-  const hardTimeout = tuning?.panelHardTimeoutMs ?? CHAOS_DEFAULTS.panelHardTimeoutMs;
-
-  if (panel.length === 0) {
-    return { parts: [], primary: null };
-  }
-
-  const controllers = panel.map(() => new AbortController());
-  const calls = panel.map((model, index) =>
-    dispatchOnePanelModel({
-      body,
-      model,
-      index,
-      handleSingleModel,
-      ctrl: controllers[index],
-      hardTimeout,
-      log,
-    })
-  );
-
-  const parts = await Promise.all(calls);
-  // Release all abort controllers (those not already aborted by timeout).
-  for (const ac of controllers) {
-    if (!ac.signal.aborted) ac.abort();
-  }
-
-  const successes = parts.filter((p) => p.ok);
-  const primary = successes.length > 0 ? successes[successes.length - 1] : null;
-
-  log?.info?.(`CHAOS panel complete: ${successes.length}/${parts.length} succeeded`);
-  return { parts, primary };
 }
 
 /**

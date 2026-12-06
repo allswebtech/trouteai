@@ -22,7 +22,7 @@ import { getComboModelString, isComboStepDisabled } from "@/lib/combos/steps";
 import { getCustomModels, getModelIsHidden } from "@/lib/db/models";
 import { getProviderConnections } from "@/lib/db/providers";
 import { executeWebSearch } from "@/lib/search/executeWebSearch";
-import { safeOutboundFetch } from "@/shared/network/safeOutboundFetch";
+import { SafeOutboundFetchError, safeOutboundFetch } from "@/shared/network/safeOutboundFetch";
 import { isPrivateHost } from "@/shared/network/outboundUrlGuard";
 import { getModelsByProviderId } from "@trouteai/open-sse/config/providerModels.ts";
 import { freeWebSearch } from "@trouteai/open-sse/services/freeWebSearch.ts";
@@ -252,6 +252,55 @@ function removeSpans(html: string, tags: string[]): string {
   return out;
 }
 
+/**
+ * The same as `html.replace(/<[^>]{0,2000}>/g, " ")` in one pass: that pattern read up to 2000
+ * signs from every "<", so a page of "<" signs with no ">" held the event loop for seconds.
+ */
+function replaceShortTags(html: string): string {
+  let out = "";
+  let from = 0;
+  let gt = -2;
+  let i = html.indexOf("<");
+  while (i !== -1) {
+    if (gt !== -1 && gt <= i) gt = html.indexOf(">", i + 1);
+    if (gt === -1) break;
+    if (gt - i - 1 <= 2000) {
+      out += `${html.slice(from, i)} `;
+      from = gt + 1;
+      i = html.indexOf("<", from);
+    } else {
+      i = html.indexOf("<", i + 1);
+    }
+  }
+  return out + html.slice(from);
+}
+
+/**
+ * The same as `html.replace(/<\/?(p|div|...)\b[^>]{0,500}>/gi, "\n")` with the ">" found by
+ * indexOf: that pattern read up to 500 signs from every "<p", so a page of "<p" with no ">" held
+ * the event loop for more than a second.
+ */
+function replaceBlockTags(html: string): string {
+  const head = /<\/?(?:p|div|br|li|ul|ol|h[1-6]|tr|table|section|article|pre|blockquote)\b/gi;
+  let out = "";
+  let from = 0;
+  let gt = -2;
+  let m: RegExpExecArray | null;
+  while ((m = head.exec(html))) {
+    const end = m.index + m[0].length;
+    if (gt !== -1 && gt < end) gt = html.indexOf(">", end);
+    if (gt === -1) break;
+    if (gt - end <= 500) {
+      out += `${html.slice(from, m.index)}\n`;
+      from = gt + 1;
+      head.lastIndex = from;
+    } else {
+      head.lastIndex = m.index + 1;
+    }
+  }
+  return out + html.slice(from);
+}
+
 function htmlToText(html: string): string {
   let s = html.slice(0, PAGE_MAX_BYTES);
   const lower = s.toLowerCase();
@@ -275,11 +324,8 @@ function htmlToText(html: string): string {
     "form",
     "head",
   ]);
-  s = s.replace(
-    /<\/?(p|div|br|li|ul|ol|h[1-6]|tr|table|section|article|pre|blockquote)\b[^>]{0,500}>/gi,
-    "\n"
-  );
-  s = s.replace(/<[^>]{0,2000}>/g, " ");
+  s = replaceBlockTags(s);
+  s = replaceShortTags(s);
   s = s
     .replace(/&nbsp;/gi, " ")
     .replace(/&lt;/gi, "<")
@@ -321,8 +367,19 @@ async function fetchUrl(
         retry: false,
         headers: { "User-Agent": BROWSER_UA, Accept: accept },
       });
-    } catch {
-      return null;
+    } catch (error) {
+      // With allowRedirect off, a redirect comes back as a REDIRECT_BLOCKED error that carries
+      // its location; the next hop is asked here, checked as public like the first address.
+      if (!(error instanceof SafeOutboundFetchError) || error.code !== "REDIRECT_BLOCKED") {
+        return null;
+      }
+      if (!error.location) return null;
+      try {
+        current = new URL(error.location, current).href;
+      } catch {
+        return null;
+      }
+      continue;
     }
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
@@ -426,7 +483,11 @@ const URL_IN_TEXT = /https?:\/\/[^\s"'<>`{}|\\^[\]]+/gi;
 
 function normalizeUrl(raw: string): string {
   try {
-    const u = new URL(raw.replace(/[.,;:!?)]+$/, ""));
+    // End punctuation is cut by a walk back from the end: the pattern /[.,;:!?)]+$/ took time
+    // growing with the square of a run of these signs inside the URL, with the event loop held.
+    let end = raw.length;
+    while (end > 0 && ".,;:!?)".includes(raw[end - 1])) end--;
+    const u = new URL(raw.slice(0, end));
     u.hash = "";
     let s = u.href;
     if (s.endsWith("/") && u.pathname !== "/") s = s.slice(0, -1);

@@ -212,7 +212,9 @@ export function ActivityHeatmap({ activityMap }) {
     weeks.forEach((week, weekIdx) => {
       const firstDay = week.find((d) => d !== null);
       if (firstDay) {
-        const m = new Date(firstDay.date).getMonth();
+        // The key is a local "YYYY-MM-DD"; new Date(key) would read it as UTC midnight,
+        // which is the day before west of UTC.
+        const m = Number(firstDay.date.slice(5, 7)) - 1;
         if (m !== lastMonth) {
           labels.push({ weekIdx, label: monthFormatter.format(new Date(2024, m, 1)) });
           lastMonth = m;
@@ -722,33 +724,6 @@ export function ServiceTierBreakdown({ byServiceTier, summary }) {
             </div>
           );
         })}
-      </div>
-    </Card>
-  );
-}
-
-// ── UsageDetail ────────────────────────────────────────────────────────────
-
-export function UsageDetail({ summary }) {
-  const t = useTranslations("analytics");
-  const items = [
-    { label: t("chartInput"), value: summary?.promptTokens, color: "text-text-muted" },
-    { label: t("chartCacheRead"), value: 0, color: "text-text-muted" },
-    { label: t("chartOutput"), value: summary?.completionTokens, color: "text-text-muted" },
-  ];
-
-  return (
-    <Card className="p-4 flex-1">
-      <h3 className="text-sm font-semibold text-text-main mb-3">{t("chartUsageDetail")}</h3>
-      <div className="flex flex-col gap-2">
-        {items.map((item, i) => (
-          <div key={i} className="flex items-center justify-between">
-            <span className={`text-sm ${item.color}`}>{item.label}</span>
-            <span className="font-mono tabular-nums font-medium text-sm text-text-main">
-              {fmtFull(item.value)}
-            </span>
-          </div>
-        ))}
       </div>
     </Card>
   );

@@ -460,13 +460,26 @@ function transformYuanbaoStream(
         }
       } catch (err) {
         log?.error?.("YUANBAO-WEB", `Stream error: ${err}`);
-      } finally {
-        ensureRole();
-        emit({}, "stop");
-        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-        controller.close();
-        reader.releaseLock();
+        // A body that breaks off is an error, not a normal finish: with a stop finish a
+        // coding agent would take half an answer as a whole one. A client that left reads
+        // nothing more, so its stream only ends as before.
+        if (!signal?.aborted) {
+          reader.releaseLock();
+          controller.error(
+            new Error(
+              sanitizeErrorMessage(
+                `Yuanbao stream error: ${err instanceof Error ? err.message : String(err)}`
+              )
+            )
+          );
+          return;
+        }
       }
+      ensureRole();
+      emit({}, "stop");
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+      reader.releaseLock();
     },
   });
 }

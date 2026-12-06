@@ -62,12 +62,21 @@ export function addProviderAliasScopedCandidates(
   }
 }
 
-export function modelPatternMatches(pattern: string, candidates: string[]): boolean {
+export function modelPatternMatches(
+  pattern: string,
+  candidates: string[],
+  sameProviderOnly = false
+): boolean {
   for (const candidate of candidates) {
     if (pattern === candidate) return true;
     if (pattern.endsWith("/*")) {
       const prefix = pattern.slice(0, -2);
-      if (candidate.startsWith(prefix + "/") || candidate.startsWith(prefix)) {
+      // A bare model name (no provider written) may start with the provider's letters. In an
+      // allow list a name that carries a provider must carry this one: "xai/*" is not
+      // "xai-oauth/…", which is another provider and another account.
+      const byLetters =
+        candidate.startsWith(prefix) && (!sameProviderOnly || !candidate.includes("/"));
+      if (candidate.startsWith(prefix + "/") || byLetters) {
         return true;
       }
     }

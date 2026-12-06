@@ -34,6 +34,7 @@ export default function ModelRoutingSection({ combos: externalCombos }: { combos
   const [adding, setAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [hidePaidModels, setHidePaidModels] = useState(false);
+  const [saving, setSaving] = useState(false);
   const combos = externalCombos || internalCombos;
 
   // Form state
@@ -112,8 +113,10 @@ export default function ModelRoutingSection({ combos: externalCombos }: { combos
   };
 
   const handleSave = async () => {
-    if (!pattern.trim() || !comboId) return;
+    if (saving || !pattern.trim() || !comboId) return;
 
+    // A second press while the first save runs would store the rule twice.
+    setSaving(true);
     try {
       if (editingId) {
         const res = await fetch(`/api/model-combo-mappings/${editingId}`, {
@@ -131,6 +134,7 @@ export default function ModelRoutingSection({ combos: externalCombos }: { combos
         if (res.ok) await refetchMappings();
       }
     } catch {}
+    setSaving(false);
     resetForm();
   };
 
@@ -146,8 +150,9 @@ export default function ModelRoutingSection({ combos: externalCombos }: { combos
   const handleDelete = async (id: string) => {
     if (!(await confirmDialog({ message: t("deleteRoutingRule") }))) return;
     try {
-      await fetch(`/api/model-combo-mappings/${id}`, { method: "DELETE" });
-      setMappings((prev) => prev.filter((m) => m.id !== id));
+      const res = await fetch(`/api/model-combo-mappings/${id}`, { method: "DELETE" });
+      // Only a rule the server no longer has leaves the list (404: already gone).
+      if (res.ok || res.status === 404) setMappings((prev) => prev.filter((m) => m.id !== id));
     } catch {}
   };
 
@@ -229,7 +234,7 @@ export default function ModelRoutingSection({ combos: externalCombos }: { combos
               <Button
                 variant="primary"
                 onClick={handleSave}
-                disabled={!pattern.trim() || !comboId || patternIsPaidOnly}
+                disabled={saving || !pattern.trim() || !comboId || patternIsPaidOnly}
               >
                 {editingId ? t("update") : t("save")}
               </Button>

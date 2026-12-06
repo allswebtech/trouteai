@@ -15,6 +15,94 @@ export interface CredentialPattern {
   name: string;
   regex: RegExp;
   replacement: string;
+  /** Finds the same matches as `regex` (start, end) in linear time; used in its place. */
+  find?: (text: string) => Array<[number, number]>;
+}
+
+// \w of a regular expression: [A-Za-z0-9_]. A token segment adds "-".
+function isWordCode(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function segmentEnd(text: string, i: number): number {
+  while (i < text.length && (isWordCode(text.charCodeAt(i)) || text.charCodeAt(i) === 45)) i++;
+  return i;
+}
+
+/** End of ".<segment>.<segment>" after a first segment that ends at `at`, or -1. */
+function jwtTailEnd(text: string, at: number): number {
+  if (text.charCodeAt(at) !== 46) return -1;
+  const second = segmentEnd(text, at + 1);
+  if (second - (at + 1) < 10 || text.charCodeAt(second) !== 46) return -1;
+  const start = second + 1;
+  // The last segment gives back characters until a word boundary (\b), as the expression does.
+  for (let end = segmentEnd(text, start); end >= start + 10; end--) {
+    if (isWordCode(text.charCodeAt(end - 1)) !== isWordCode(text.charCodeAt(end))) return end;
+  }
+  return -1;
+}
+
+/**
+ * The matches of the jwt expression, in linear time. The expression scanned to the end of the
+ * segment again from every "eyJ" inside one long run of segment characters.
+ */
+function findJwts(text: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  let from = 0;
+  for (let p = text.indexOf("eyJ", from); p >= 0; p = text.indexOf("eyJ", from)) {
+    if (p > 0 && isWordCode(text.charCodeAt(p - 1))) {
+      from = p + 1;
+      continue;
+    }
+    const first = segmentEnd(text, p + 3);
+    const end = first - (p + 3) >= 10 ? jwtTailEnd(text, first) : -1;
+    if (end < 0) {
+      // A later "eyJ" in this run ends its first segment at the same place, so it fails too.
+      from = first;
+      continue;
+    }
+    spans.push([p, end]);
+    from = end;
+  }
+  return spans;
+}
+
+const KEY_TYPES = ["RSA ", "EC ", "DSA ", "OPENSSH ", "PGP ", ""];
+
+/** End of a key line that starts with `word` at `at` ("<word><type>PRIVATE KEY-----"), or -1. */
+function keyLineEnd(text: string, at: number, word: string): number {
+  const typeAt = at + word.length;
+  for (const type of KEY_TYPES) {
+    const rest = type + "PRIVATE KEY-----";
+    if (text.startsWith(rest, typeAt)) return typeAt + rest.length;
+  }
+  return -1;
+}
+
+/**
+ * The matches of the private_key expression (a BEGIN line up to the nearest END line), in linear
+ * time. The expression scanned the rest of the text again from every BEGIN line with no END line.
+ */
+function findPrivateKeys(text: string): Array<[number, number]> {
+  const begin = "-----BEGIN ";
+  const close = "-----END ";
+  const spans: Array<[number, number]> = [];
+  let from = 0;
+  for (let p = text.indexOf(begin, from); p >= 0; p = text.indexOf(begin, from)) {
+    const body = keyLineEnd(text, p, begin);
+    if (body < 0) {
+      from = p + 1;
+      continue;
+    }
+    let q = text.indexOf(close, body);
+    let end = -1;
+    while (q >= 0 && (end = keyLineEnd(text, q, close)) < 0) q = text.indexOf(close, q + 1);
+    // No END line after this BEGIN line means none after a later one either.
+    if (q < 0) break;
+    spans.push([p, end]);
+    from = end;
+  }
+  return spans;
 }
 
 export const CREDENTIAL_PATTERNS: CredentialPattern[] = [
@@ -72,11 +160,13 @@ export const CREDENTIAL_PATTERNS: CredentialPattern[] = [
     regex:
       /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g,
     replacement: "[REDACTED:private_key]",
+    find: findPrivateKeys,
   },
   {
     name: "jwt",
     regex: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
     replacement: "[REDACTED:jwt]",
+    find: findJwts,
   },
   // ── Connection strings (creds embedded in URI) ─────────────────────────
   {
@@ -104,6 +194,20 @@ export function redactCredentials(text: string): CredentialRedactionResult {
   let result = text;
   const detections: Array<{ type: string; count: number }> = [];
   for (const p of CREDENTIAL_PATTERNS) {
+    if (p.find) {
+      const spans = p.find(result);
+      if (spans.length > 0) {
+        let next = "";
+        let at = 0;
+        for (const [start, end] of spans) {
+          next += result.slice(at, start) + p.replacement;
+          at = end;
+        }
+        result = next + result.slice(at);
+        detections.push({ type: p.name, count: spans.length });
+      }
+      continue;
+    }
     p.regex.lastIndex = 0;
     const matches = result.match(p.regex);
     if (matches && matches.length > 0) {

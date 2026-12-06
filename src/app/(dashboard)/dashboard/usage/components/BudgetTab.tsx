@@ -382,7 +382,7 @@ export default function BudgetTab() {
       }
       setSaving(true);
       try {
-        await Promise.all(
+        const responses = await Promise.all(
           Array.from(selectedIds).map((id) =>
             fetch("/api/usage/budget", {
               method: "POST",
@@ -399,6 +399,8 @@ export default function BudgetTab() {
             })
           )
         );
+        // A refused save (signed out, a value the route refuses) is not "applied".
+        if (!responses.every((res) => res.ok)) throw new Error("template not saved for every key");
         notify.success(
           t("budgetTemplateApplied", {
             template: templateName(template),

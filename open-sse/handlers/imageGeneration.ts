@@ -2331,6 +2331,8 @@ export function extractImageGenerationCalls(
 // The image_generation hosted tool accepts { "auto" | "low" | "medium" | "high" }
 // for `quality`. Legacy image clients often send "standard" / "hd". Map those values
 // so OpenWebUI's quality dropdown doesn't silently get rejected upstream.
+const CODEX_IMAGE_N_MAX = 10;
+
 function mapLegacyImageQualityToImageTool(value: string): string {
   const normalized = value.toLowerCase();
   if (normalized === "standard") return "medium";
@@ -2364,6 +2366,18 @@ async function handleCodexImageGeneration({
 
   const requestedCount =
     Number.isInteger(body.n) && (body.n as number) > 0 ? (body.n as number) : 1;
+  // Each image is its own upstream call on the owner's ChatGPT account, all in parallel: n stays
+  // inside the OpenAI image API's own limit, so one request cannot start hundreds of calls.
+  if (requestedCount > CODEX_IMAGE_N_MAX) {
+    return saveImageErrorResult({
+      provider,
+      model,
+      status: 400,
+      startTime,
+      error: `n must be at most ${CODEX_IMAGE_N_MAX} for Codex image generation`,
+      path: logPath,
+    });
+  }
   if (log && requestedCount > 1) {
     log.warn(
       "IMAGE",

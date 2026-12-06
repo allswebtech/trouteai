@@ -1,6 +1,7 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
+import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 
 // Convert Gemini request to OpenAI format
 export function geminiToOpenAIRequest(model, body, stream) {
@@ -46,6 +47,9 @@ export function geminiToOpenAIRequest(model, body, stream) {
 
   // Convert contents to messages
   if (body.contents && Array.isArray(body.contents)) {
+    if (body.contents.some((content) => content == null)) {
+      throw invalidRequestError("Invalid request: contents holds a null entry.");
+    }
     for (const content of splitCoLocatedFunctionResponses(body.contents)) {
       const converted = convertGeminiContentWithReasoning(content);
       if (converted) {
@@ -58,8 +62,12 @@ export function geminiToOpenAIRequest(model, body, stream) {
   if (body.tools && Array.isArray(body.tools)) {
     result.tools = [];
     for (const tool of body.tools) {
+      if (tool == null) throw invalidRequestError("Invalid request: tools holds a null entry.");
       if (tool.functionDeclarations) {
         for (const func of tool.functionDeclarations) {
+          if (func == null) {
+            throw invalidRequestError("Invalid request: functionDeclarations holds a null entry.");
+          }
           result.tools.push({
             type: "function",
             function: {
@@ -120,6 +128,7 @@ function convertGeminiContent(content) {
   const toolCalls = [];
 
   for (const part of content.parts) {
+    if (part == null) throw invalidRequestError("Invalid request: parts holds a null entry.");
     if (part.text !== undefined) {
       parts.push({ type: "text", text: part.text });
     }
@@ -228,6 +237,9 @@ function convertGeminiContentWithReasoning(content) {
 function extractGeminiText(content) {
   if (typeof content === "string") return content;
   if (content.parts && Array.isArray(content.parts)) {
+    if (content.parts.some((p) => p == null)) {
+      throw invalidRequestError("Invalid request: parts holds a null entry.");
+    }
     return content.parts.map((p) => p.text || "").join("");
   }
   return "";

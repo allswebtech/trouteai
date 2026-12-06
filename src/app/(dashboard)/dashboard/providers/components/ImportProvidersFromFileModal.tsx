@@ -182,6 +182,12 @@ export function ImportProvidersFromFileModal({
           </div>
         )}
 
+        {s.importError && (
+          <div className="px-3 py-2 rounded border border-error/30 bg-error/10 text-sm text-error">
+            {`${t("importFailed")}: ${s.importError}`}
+          </div>
+        )}
+
         <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
           <Button size="sm" variant="secondary" onClick={() => s.handleClose(onClose)}>
             {t("cancel")}

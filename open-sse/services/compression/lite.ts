@@ -183,7 +183,13 @@ export function removeRedundantContent(
       continue;
     }
     const contentStr = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
+    // A tool result answers its own call and an assistant turn may carry its own calls: equal
+    // text does not make them repeats, and dropping one loses that result or call.
+    const tiedToToolCall =
+      msg.tool_call_id !== undefined ||
+      (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0);
     if (
+      !tiedToToolCall &&
       i > 0 &&
       body.messages[i - 1].role === msg.role &&
       typeof body.messages[i - 1].content === "string" &&
@@ -226,7 +232,14 @@ export function replaceImageUrls(
         );
         if (url.startsWith("data:image/")) {
           applied = true;
-          const format = url.slice(url.indexOf("/") + 1, url.indexOf(";")) || "unknown";
+          // The media type ends at the first ";" (parameters, base64) or "," (the data);
+          // an address without ";" (plain svg) must not put its whole picture in the text.
+          const typeStart = url.indexOf("/") + 1;
+          const ends = [url.indexOf(";", typeStart), url.indexOf(",", typeStart)].filter(
+            (index) => index !== -1
+          );
+          const typeEnd = ends.length ? Math.min(...ends) : url.length;
+          const format = url.slice(typeStart, typeEnd) || "unknown";
           return { type: "text", text: `[image: ${format}]` };
         }
       }

@@ -32,25 +32,21 @@ export interface DedupResult<T> {
 
 const inflight = new Map<string, Promise<unknown>>();
 
+// Fields that do not change the answer. Every other field is part of the hash: a field left
+// out (a Responses `input`, a Claude `system`, Gemini `contents`, `stop`) let two different
+// questions share one answer, so one client got the answer to another client's question.
+const HASH_EXCLUDED_FIELDS = new Set(["stream", "user", "metadata"]);
+
 /**
- * Compute a deterministic hash for a request body.
- * Includes: model, messages, temperature, tools, tool_choice, max_tokens, response_format
- * Excludes: stream, user, metadata (don't affect LLM output)
+ * Compute a deterministic hash for a request body: every field except stream, user and
+ * metadata, in sorted key order.
  */
 export function computeRequestHash(requestBody: unknown): string {
-  const body = requestBody as Record<string, unknown>;
-  const canonical = {
-    model: body.model ?? null,
-    messages: body.messages ?? null,
-    temperature: typeof body.temperature === "number" ? body.temperature : 1.0,
-    tools: body.tools ?? null,
-    tool_choice: body.tool_choice ?? null,
-    max_tokens: body.max_tokens ?? null,
-    response_format: body.response_format ?? null,
-    top_p: body.top_p ?? null,
-    frequency_penalty: body.frequency_penalty ?? null,
-    presence_penalty: body.presence_penalty ?? null,
-  };
+  const body = (requestBody ?? {}) as Record<string, unknown>;
+  const canonical: Record<string, unknown> = {};
+  for (const key of Object.keys(body).sort()) {
+    if (!HASH_EXCLUDED_FIELDS.has(key)) canonical[key] = body[key];
+  }
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 16);
 }
 

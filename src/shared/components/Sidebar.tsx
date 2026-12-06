@@ -31,8 +31,6 @@ import {
   type SidebarItemOrder,
 } from "@/shared/constants/sidebarVisibility";
 
-const isE2EMode = process.env.NEXT_PUBLIC_TROUTEAI_E2E_MODE === "1";
-
 /** The wide menu: the ten items of the gateway, in groups that are always open. On a phone the bar and
     the More page take its place (see BottomBar and the More page). */
 export default function Sidebar() {

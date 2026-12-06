@@ -35,6 +35,60 @@ interface PIIPattern {
   regex: RegExp;
   replacement: string;
   severity: "high" | "medium" | "low";
+  // A linear-time search used instead of regex.exec, with the same matches.
+  find?: (text: string, from: number) => { index: number; end: number } | null;
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiAlnum(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57);
+}
+
+// [A-Za-z0-9._%+-]
+function isEmailLocalCode(code: number): boolean {
+  return (
+    isAsciiAlnum(code) || code === 46 || code === 95 || code === 37 || code === 43 || code === 45
+  );
+}
+
+// [A-Za-z0-9.-]
+function isEmailDomainCode(code: number): boolean {
+  return isAsciiAlnum(code) || code === 46 || code === 45;
+}
+
+// Where the domain that starts at `from` ends, as `[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?=$|[^A-Za-z0-9])`
+// takes it: the last "." of the run of domain characters that two or more letters follow, with
+// no letter or digit after them. -1 when there is none.
+function emailDomainEnd(text: string, from: number): number {
+  let runEnd = from;
+  while (runEnd < text.length && isEmailDomainCode(text.charCodeAt(runEnd))) runEnd++;
+  for (let dot = runEnd - 1; dot > from; dot--) {
+    if (text.charCodeAt(dot) !== 46) continue;
+    let end = dot + 1;
+    while (end < runEnd && isAsciiLetter(text.charCodeAt(end))) end++;
+    if (end - dot > 2 && (end === text.length || !isAsciiAlnum(text.charCodeAt(end)))) return end;
+  }
+  return -1;
+}
+
+// The next match of the e-mail pattern at or after `from`, the one its global search finds. The
+// search tried every start in a long run such as "a.a.a…" and read the run to its end each time,
+// which took quadratic time; here every "@" and every character around it is read about once.
+function findEmail(text: string, from: number): { index: number; end: number } | null {
+  for (let at = text.indexOf("@", from); at !== -1; at = text.indexOf("@", at + 1)) {
+    // The local part is the run of its characters right before the "@" (from `from` on), and it
+    // starts at the first place that does not follow a letter or digit.
+    let start = at;
+    while (start > from && isEmailLocalCode(text.charCodeAt(start - 1))) start--;
+    while (start < at && start > 0 && isAsciiAlnum(text.charCodeAt(start - 1))) start++;
+    if (start === at) continue;
+    const end = emailDomainEnd(text, at + 1);
+    if (end !== -1) return { index: start, end };
+  }
+  return null;
 }
 
 const PII_PATTERNS: PIIPattern[] = [
@@ -43,6 +97,7 @@ const PII_PATTERNS: PIIPattern[] = [
     regex: /(?<=^|[^A-Za-z0-9])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?=$|[^A-Za-z0-9])/g,
     replacement: "[EMAIL_REDACTED]",
     severity: "medium",
+    find: findEmail,
   },
   {
     name: "ssn",
@@ -109,6 +164,15 @@ const PII_PATTERNS: PIIPattern[] = [
     severity: "high",
   },
 ];
+
+// regex.exec of a pattern, or its linear-time search where it has one: the same match, and the
+// same lastIndex after it.
+function execPattern(pattern: PIIPattern, text: string): { index: number; 0: string } | null {
+  if (!pattern.find) return pattern.regex.exec(text);
+  const found = pattern.find(text, pattern.regex.lastIndex);
+  pattern.regex.lastIndex = found ? found.end : 0;
+  return found ? { index: found.index, 0: text.slice(found.index, found.end) } : null;
+}
 
 // ── Public API ──
 
@@ -181,7 +245,7 @@ export function sanitizePII(text: string, isStreaming = false): SanitizeResult {
   for (const pattern of PII_PATTERNS) {
     pattern.regex.lastIndex = 0;
     let match;
-    while ((match = pattern.regex.exec(cleanText)) !== null) {
+    while ((match = execPattern(pattern, cleanText)) !== null) {
       const cleanStart = match.index;
       const cleanEnd = cleanStart + match[0].length;
       const start = cleanToOrig[cleanStart];
@@ -272,9 +336,28 @@ export function sanitizePII(text: string, isStreaming = false): SanitizeResult {
       }
     }
 
+    // The same text as replacing the ranges one by one from the right, put together in one pass:
+    // rebuilding the whole text for every range took quadratic time on an answer with many
+    // matches. The text so far is text[0, kept) followed by the pieces in `tail` (last piece
+    // first). A range always starts at or before `kept`; one that ends after `kept` (it overlaps
+    // the one replaced before it) cuts its end off the front of the pieces, as the old slice did.
+    const tail: string[] = [];
+    let kept = text.length;
     for (const range of mergedRanges) {
-      sanitized = sanitized.slice(0, range.start) + range.replacement + sanitized.slice(range.end);
+      if (range.end <= kept) {
+        if (range.end < kept) tail.push(text.slice(range.end, kept));
+      } else {
+        let drop = range.end - kept;
+        while (drop > 0 && tail.length > 0) {
+          const piece = tail.pop() as string;
+          if (piece.length > drop) tail.push(piece.slice(drop));
+          drop -= Math.min(drop, piece.length);
+        }
+      }
+      tail.push(range.replacement);
+      kept = range.start;
     }
+    sanitized = text.slice(0, kept) + tail.reverse().join("");
   }
 
   return {

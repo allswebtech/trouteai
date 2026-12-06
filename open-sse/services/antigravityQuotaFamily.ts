@@ -1,5 +1,3 @@
-const ANTIGRAVITY_PROVIDER_ID = "antigravity";
-
 export type AntigravityQuotaFamily = "gemini" | "claude" | "other";
 
 function normalizeModelId(model: string | null | undefined): string {

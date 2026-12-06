@@ -464,7 +464,8 @@ export default function ProvidersPage() {
       });
       if (data?.summary) {
         const { passed, failed, total } = data.summary;
-        if (failed === 0) notify.success(t("allTestsPassed", { total }));
+        if (total === 0) notify.warning(t("noConnectionsToTest"));
+        else if (failed === 0) notify.success(t("allTestsPassed", { total }));
         else notify.warning(t("testSummary", { passed, failed, total }));
       }
     } catch (error: any) {

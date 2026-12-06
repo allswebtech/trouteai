@@ -144,7 +144,9 @@ export default function ComboDefaultsTab() {
       fetch("/api/settings").then((res) => res.json()),
       fetch("/api/providers")
         .then((res) => res.json())
-        .then((providers: any[]) => {
+        .then((data: { connections?: any[] }) => {
+          // The route answers { connections, total }, not a bare list.
+          const providers = Array.isArray(data?.connections) ? data.connections : [];
           // Filter: include a provider only if at least one of its connections is active.
           // Disabled providers (all connections inactive) are excluded.
           const byProvider = new Map<string, any[]>();

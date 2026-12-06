@@ -545,11 +545,8 @@ function createStreamResponse(
           }
           if (buffer.trim()) emitEvent(parseStreamLine(buffer));
           if (!closed) {
-            if (!sentRole)
-              controller.enqueue(sse(chatCompletionChunk(id, model, { role: "assistant" })));
-            controller.enqueue(sse(chatCompletionChunk(id, model, {}, state.finishReason)));
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-            controller.close();
+            // The stream ended before its finish event: the answer is cut off, not finished.
+            throw new Error("Command Code stream ended before the answer was complete");
           }
         } catch (error) {
           controller.error(error);
@@ -597,6 +594,7 @@ async function createJsonResponse(
     finishReason: "stop",
     usage: null,
   };
+  let finished = false;
 
   try {
     for (;;) {
@@ -610,12 +608,16 @@ async function createJsonResponse(
         const event = parseStreamLine(line);
         if (!isRecord(event)) continue;
         applyEventToAggregateOrThrow(event, state);
+        if (event.type === "finish") finished = true;
       }
     }
     if (buffer.trim()) {
       const event = parseStreamLine(buffer);
       if (isRecord(event)) applyEventToAggregateOrThrow(event, state);
+      if (isRecord(event) && event.type === "finish") finished = true;
     }
+    // The stream ended before its finish event: the answer is cut off, not finished.
+    if (!finished) throw new Error("Command Code stream ended before the answer was complete");
   } finally {
     try {
       await reader.cancel();

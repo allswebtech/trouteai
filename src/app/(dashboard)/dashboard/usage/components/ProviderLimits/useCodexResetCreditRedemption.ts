@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useState } from "react";
 
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import { useNotificationStore } from "@/store/notificationStore";
 import { parseQuotaData } from "./utils";
 import type { UsageTranslationValues } from "./i18nFallback";
@@ -72,7 +73,7 @@ function useOpenCodexResetCredits(
           { cache: "no-store" }
         );
         const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || response.statusText);
+        if (!response.ok) throw new Error(extractApiErrorMessage(data, response.statusText));
         idempotencyKeysRef.current = {};
         setResetCreditPicker({
           connectionId,
@@ -128,7 +129,7 @@ function useRedeemCodexResetCredit(state: ResetCreditRequestState) {
           }),
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || response.statusText);
+        if (!response.ok) throw new Error(extractApiErrorMessage(data, response.statusText));
         const usage = data.usage || {};
         state.setQuotaData((prev) => ({
           ...prev,

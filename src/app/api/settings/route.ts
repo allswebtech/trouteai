@@ -32,10 +32,23 @@ async function ownedProviderIds(): Promise<Set<string>> {
   }
 }
 
-/** The settings as the dashboard shows them: keyless providers not switched on read as blocked. */
+/**
+ * The settings as the dashboard shows them: keyless providers not switched on read as blocked,
+ * and the quota store Redis URL (it holds the Redis password) reads as null, as in
+ * GET /api/settings/quota-store.
+ */
 async function withShownBlockedProviders<T extends Record<string, unknown>>(settings: T) {
+  const quotaStore = settings.quotaStore;
+  const shownQuotaStore =
+    quotaStore &&
+    typeof quotaStore === "object" &&
+    !Array.isArray(quotaStore) &&
+    "redisUrl" in quotaStore
+      ? { quotaStore: { ...quotaStore, redisUrl: null } }
+      : {};
   return {
     ...settings,
+    ...shownQuotaStore,
     blockedProviders: effectiveBlockedProviders(
       settings.blockedProviders,
       settings.enabledNoAuthProviders,
@@ -123,6 +136,11 @@ const SECURITY_IMPACTING_KEYS = [
   "newPassword",
   "oidcEnabled",
   "oidcClientSecret",
+  // Who may sign in with OIDC: a new issuer, client id or subject list gives a lasting sign-in
+  // (and a new issuer receives the client secret), so they are gated like the secret.
+  "oidcIssuer",
+  "oidcClientId",
+  "oidcAllowedSubjects",
 ] as const;
 
 /**
@@ -450,6 +468,21 @@ export async function PATCH(request: Request) {
       }
     }
     delete body.enableNoAuthProvider;
+
+    // The CLIProxyAPI address is checked before the write: the executor reads cliproxyapi_url
+    // from the settings, so a refused address must not be saved.
+    const cpaUrl = rawBody.cliproxyapi_url as string | undefined;
+    if (cpaUrl && typeof cpaUrl === "string") {
+      const urlValidation = validateProxyUrl(cpaUrl);
+      if (urlValidation.valid === false) {
+        emitSettingsFailureAudit(request, actor, "CLIPROXY_URL_INVALID", attemptedKeys);
+        return NextResponse.json(
+          { error: `Invalid CLIProxyAPI URL: ${urlValidation.error}` },
+          { status: 400 }
+        );
+      }
+    }
+
     let settings: Awaited<ReturnType<typeof getSettings>>;
     try {
       settings = await updateSettings(body, { expectedRevision });
@@ -471,17 +504,8 @@ export async function PATCH(request: Request) {
     }
 
     // Sync CLIProxyAPI settings to upstream_proxy_config table
-    const cpaUrl = rawBody.cliproxyapi_url as string | undefined;
     const cpaFallback = rawBody.cliproxyapi_fallback_enabled as boolean | undefined;
     if (cpaUrl && typeof cpaUrl === "string") {
-      const urlValidation = validateProxyUrl(cpaUrl);
-      if (urlValidation.valid === false) {
-        emitSettingsFailureAudit(request, actor, "CLIPROXY_URL_INVALID", attemptedKeys);
-        return NextResponse.json(
-          { error: `Invalid CLIProxyAPI URL: ${urlValidation.error}` },
-          { status: 400 }
-        );
-      }
       // Invalidate the executor's URL cache so it picks up the new URL immediately
       clearCliproxyapiUrlCache();
     }

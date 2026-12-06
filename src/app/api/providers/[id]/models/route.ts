@@ -120,6 +120,20 @@ import {
   fetchCodexGithubCatalogModels,
 } from "./discovery/codex";
 
+// Some providers take the API key in the query of the models URL (Gemini, a Vertex express key:
+// ?key=...). An error text that names that URL shows it without its query.
+function withoutUrlQuery(message: string, rawUrl: string): string {
+  if (!rawUrl) return message;
+  let shown = "<url>";
+  try {
+    const parsed = new URL(rawUrl);
+    shown = `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    // Not a URL: name it only as <url>.
+  }
+  return message.split(rawUrl).join(shown);
+}
+
 function toLiveModel(item: Record<string, unknown>): { id: string; name: string } | null {
   const itemId = typeof item.id === "string" ? item.id.trim() : "";
   if (!itemId) return null;
@@ -1416,10 +1430,16 @@ export async function GET(
         if (innerAiEmail) innerAiHeaders["USER-EMAIL"] = innerAiEmail;
         if (innerAiDeviceId) innerAiHeaders["DEVICE-ID"] = innerAiDeviceId;
 
+        // safeOutboundFetch takes one options object: the guard, the provider proxy and the
+        // model-list timeout go in it, as for the other model lists.
         const modelsResp = await safeOutboundFetch(
           "https://platformapi.innerai.com/api/v1/ai_models",
-          { headers: innerAiHeaders },
-          getProviderOutboundGuard(provider)
+          {
+            ...SAFE_OUTBOUND_FETCH_PRESETS.modelsDiscovery,
+            guard: getProviderOutboundGuard(),
+            proxyConfig: proxy,
+            headers: innerAiHeaders,
+          }
         );
         if (!modelsResp.ok) {
           throw new Error(`Inner.ai models API returned HTTP ${modelsResp.status}`);
@@ -1665,10 +1685,19 @@ export async function GET(
       const copilotApiUrl =
         toNonEmptyString(psd.copilotApiUrl) || toNonEmptyString(psd.copilotProxyUrl) || null;
 
+      // copilotApiUrl comes from the GHE token endpoint's answer, not from the owner: the
+      // bearer goes out through the provider guard (an enterprise host on the LAN stays allowed,
+      // a cloud-metadata address does not).
       const models = await fetchGheCopilotModels({
         apiUrl: copilotApiUrl,
         token: copilotToken,
-        fetchImpl: (url, init) => fetch(url as string, init as RequestInit),
+        fetchImpl: (url, init) =>
+          safeOutboundFetch(url as string, {
+            ...SAFE_OUTBOUND_FETCH_PRESETS.modelsDiscovery,
+            guard: getProviderValidationGuard(),
+            proxyConfig: proxy,
+            ...(init as Record<string, unknown>),
+          }),
       });
 
       if (models.length > 0) {
@@ -2234,7 +2263,10 @@ export async function GET(
 
     const status = getSafeOutboundFetchErrorStatus(error);
     if (status) {
-      const message = error instanceof Error ? error.message : "Failed to fetch models";
+      const message =
+        error instanceof SafeOutboundFetchError
+          ? sanitizeErrorMessage(withoutUrlQuery(error.message, error.url))
+          : "Failed to fetch models";
       return NextResponse.json({ error: message }, { status });
     }
     console.log("Error fetching provider models:", error);

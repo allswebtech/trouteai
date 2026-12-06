@@ -51,6 +51,17 @@ export function getAppLogRotationCheckInterval(): number {
   );
 }
 
+/**
+ * True only for a copy rotateIfNeeded made (<base>.YYYY-MM-DD_HHmmss<ext>). The log folder can be
+ * one the operator shares (APP_LOG_FILE_PATH), so another file that merely starts with the same
+ * name is never deleted.
+ */
+function isRotatedLogName(file: string, base: string, ext: string): boolean {
+  if (!file.startsWith(base + ".") || !file.endsWith(ext)) return false;
+  const stamp = file.slice(base.length + 1, file.length - ext.length);
+  return /^\d{4}-\d{2}-\d{2}_\d{6}$/.test(stamp);
+}
+
 /** Module-level timer handle — cleared by closeLogRotation(). */
 let rotationTimer: (() => void) | null = null;
 
@@ -120,7 +131,7 @@ export function cleanupOldLogs(logFilePath: string, retentionDays: number): void
 
     for (const file of files) {
       // Match rotated files like app.2026-02-19_030000.log
-      if (file.startsWith(base + ".") && file.endsWith(ext) && file !== basename(logFilePath)) {
+      if (isRotatedLogName(file, base, ext) && file !== basename(logFilePath)) {
         const filePath = join(dir, file);
         try {
           const stats = statSync(filePath);
@@ -148,10 +159,7 @@ export function cleanupOverflowLogs(logFilePath: string, maxFiles: number): void
     const ext = extname(logFilePath);
     const base = basename(logFilePath, ext);
     const rotatedFiles = readdirSync(dir)
-      .filter(
-        (file) =>
-          file !== basename(logFilePath) && file.startsWith(base + ".") && file.endsWith(ext)
-      )
+      .filter((file) => file !== basename(logFilePath) && isRotatedLogName(file, base, ext))
       .map((file) => {
         const filePath = join(dir, file);
         try {

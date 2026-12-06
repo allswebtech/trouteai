@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getCachedSettings } from "@/lib/localDb";
 import { shouldUseSecureCookie } from "@/server/origin/publicOrigin";
@@ -74,18 +75,33 @@ export async function GET(request: Request) {
   url.searchParams.set("client_id", clientId);
   url.searchParams.set("redirect_uri", redirectUri);
   url.searchParams.set("scope", scope);
+  // The provider hands the state back to the callback, which refuses an answer without it.
+  url.searchParams.set("state", state);
+  // The ID token must carry this nonce back, and only this browser holds the PKCE verifier, so a
+  // code or token taken from another sign-in cannot be used here.
+  const nonce = randomBytes(32).toString("base64url");
+  const codeVerifier = randomBytes(32).toString("base64url");
+  url.searchParams.set("nonce", nonce);
+  url.searchParams.set(
+    "code_challenge",
+    createHash("sha256").update(codeVerifier).digest("base64url")
+  );
+  url.searchParams.set("code_challenge_method", "S256");
   // Cookie Secure flag via the shared helper (trusts X-Forwarded-Proto only
   // behind a configured proxy hop). The redirect_uri scheme above is OIDC flow
   // construction, a separate concern, and keeps using `scheme`.
   const useSecureCookie = shouldUseSecureCookie(request);
 
   const res = NextResponse.redirect(url.toString());
-  res.cookies.set("oidc_state", state, {
+  const flowCookie = {
     httpOnly: true,
-    sameSite: "lax",
+    sameSite: "lax" as const,
     path: "/",
     maxAge: 60 * 10,
     secure: useSecureCookie,
-  });
+  };
+  res.cookies.set("oidc_state", state, flowCookie);
+  res.cookies.set("oidc_nonce", nonce, flowCookie);
+  res.cookies.set("oidc_verifier", codeVerifier, flowCookie);
   return res;
 }

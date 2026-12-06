@@ -339,7 +339,8 @@ function buildPythonSnippet(state: PlaygroundState): string {
     `    "Content-Type": "application/json",`,
     `}`,
     ``,
-    `data = json.loads("""`,
+    // A raw string: Python must not turn the escapes of the JSON text into characters first.
+    `data = json.loads(r"""`,
     bodyJson,
     `""")`,
     ``,

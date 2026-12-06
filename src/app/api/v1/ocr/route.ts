@@ -8,6 +8,7 @@ import { parseOcrModel } from "@trouteai/open-sse/config/ocrRegistry.ts";
 import { errorResponse } from "@trouteai/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
+import { keyAllowedConnections } from "@/app/api/v1/_helpers/apiKeyScope";
 import { v1OcrSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import {
@@ -55,7 +56,11 @@ async function postHandler(request, context) {
 
   // Default to mistral if no provider prefix
   const resolvedProvider = provider || "mistral";
-  const credentials = await getProviderCredentialsWithQuotaPreflight(resolvedProvider);
+  const credentials = await getProviderCredentialsWithQuotaPreflight(
+    resolvedProvider,
+    null,
+    keyAllowedConnections(policy.apiKeyInfo)
+  );
   if (!credentials) {
     return errorResponse(
       HTTP_STATUS.BAD_REQUEST,

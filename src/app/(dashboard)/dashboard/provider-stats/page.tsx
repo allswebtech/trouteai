@@ -489,7 +489,7 @@ export default function ProviderStatsPage() {
                   <dd className="text-end tabular-nums">{formatLatency(m.avgTtft ?? m.ttftMs ?? null)}</dd>
                   <dt className="text-text-muted">{t("avgTotal")}</dt>
                   <dd className="text-end tabular-nums">
-                    {formatLatency(m.avgLatency ?? m.avgTotalMs ?? null)}
+                    {formatLatency(m.avgLatencyMs ?? m.avgLatency ?? m.avgTotalMs ?? null)}
                   </dd>
                   <dt className="text-text-muted">{t("success")}</dt>
                   <dd className="text-end tabular-nums">
@@ -532,7 +532,7 @@ export default function ProviderStatsPage() {
                       {formatLatency(m.avgTtft ?? m.ttftMs ?? null)}
                     </td>
                     <td className="py-2 px-3 text-right tabular-nums text-text-main">
-                      {formatLatency(m.avgLatency ?? m.avgTotalMs ?? null)}
+                      {formatLatency(m.avgLatencyMs ?? m.avgLatency ?? m.avgTotalMs ?? null)}
                     </td>
                     <td className="py-2 px-3 text-right tabular-nums text-text-main">
                       {typeof m.successRate === "number" ? `${m.successRate.toFixed(1)}%` : "—"}

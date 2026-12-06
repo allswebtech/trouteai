@@ -259,6 +259,11 @@ export function buildCompatibleNodeRequest(input: CreateCompatibleProviderNodeIn
   return parseOrThrow(createProviderNodeSchema, body, "Compatible provider data is invalid");
 }
 
+/** Takes out a compatible server again, for a wizard run whose account step failed. */
+export async function removeCompatibleProviderNode(nodeId: string): Promise<void> {
+  await fetch(`/api/provider-nodes/${encodeURIComponent(nodeId)}`, { method: "DELETE" });
+}
+
 export async function createCompatibleProviderNode(
   input: CreateCompatibleProviderNodeInput
 ): Promise<CompatibleProviderNode> {

@@ -480,10 +480,10 @@ export function resetComboMetrics(comboName: string): void {
 }
 
 /**
- * Reset all combo metrics.
+ * Reset all combo metrics. The hourly sweep keeps running: it drops what is recorded after the
+ * reset once it is unused for an hour.
  */
 export function resetAllComboMetrics(): void {
-  _metricsCleanupTimer();
   metrics.clear();
   shadowMetrics.clear();
 }

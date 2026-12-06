@@ -499,13 +499,14 @@ function enqueueChunkMaybeEof(
   chunk: Buffer,
   eofSymbol: string
 ): boolean {
-  const text = chunk.toString("utf8");
-  if (!text.includes(eofSymbol)) {
+  // Found in the bytes, not in decoded text: a piece can begin inside a character cut at the
+  // end of the piece before, and decoding it would turn those bytes into U+FFFD.
+  const at = chunk.indexOf(eofSymbol, 0, "utf8");
+  if (at === -1) {
     controller.enqueue(Buffer.from(chunk));
     return false;
   }
-  const beforeEof = text.substring(0, text.indexOf(eofSymbol));
-  if (beforeEof) controller.enqueue(Buffer.from(beforeEof, "utf8"));
+  if (at > 0) controller.enqueue(Buffer.from(chunk.subarray(0, at)));
   controller.close();
   return true;
 }

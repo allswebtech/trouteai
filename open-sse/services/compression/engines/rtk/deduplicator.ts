@@ -30,7 +30,11 @@ export function deduplicateRepeatedLines(
       continue;
     }
 
-    output.push(line);
+    // Not folded, so no shorter part of this run is folded either: the whole run goes out as it
+    // is. Moving on by one line scanned the rest of the run again from each of its lines, which
+    // took quadratic time on a long run of blank lines from the client.
+    for (let copy = 0; copy < runLength; copy++) output.push(line);
+    index += runLength - 1;
   }
 
   return { text: output.join("\n"), collapsed };

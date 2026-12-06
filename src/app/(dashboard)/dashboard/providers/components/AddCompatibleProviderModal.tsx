@@ -8,6 +8,7 @@ import {
   CLIENT_IDENTITY_PROFILE_OPTIONS,
   getClientIdentityProfileHeaders,
 } from "@/shared/constants/clientIdentityProfiles";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 type CompatibleMode = "openai" | "anthropic" | "cc";
 type CompatibleProviderNode = { id: string } & Record<string, unknown>;
@@ -240,7 +241,7 @@ export default function AddCompatibleProviderModal({
       const data = await res.json();
       setValidationResult({
         valid: !!data.valid,
-        error: data.error ?? null,
+        error: data.error ? extractApiErrorMessage(data, t("invalid")) : null,
         method: data.method ?? null,
       });
     } catch {

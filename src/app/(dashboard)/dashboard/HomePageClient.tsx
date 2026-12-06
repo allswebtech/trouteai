@@ -6,8 +6,7 @@ import { useState, useEffect, useMemo, useCallback, useRef, Suspense } from "rea
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { CardSkeleton, Button, Modal } from "@/shared/components";
-import ProviderIcon from "@/shared/components/ProviderIcon";
+import { CardSkeleton } from "@/shared/components";
 import { AI_PROVIDERS, NOAUTH_PROVIDERS, OAUTH_PROVIDERS } from "@/shared/constants/providers";
 import { useDisplayBaseUrl } from "@/shared/hooks";
 import {
@@ -15,7 +14,6 @@ import {
   isProviderConnectionErrored,
 } from "@/shared/utils/providerConnectionStatus";
 import { useNotificationStore } from "@/store/notificationStore";
-import { copyToClipboard } from "@/shared/utils/clipboard";
 import { getProviderDisplayLabel } from "@/shared/utils/providerDisplayLabel";
 import { HomeProviderTopologySection } from "./HomeProviderTopologySection";
 import { shouldShowProviderTopologyOnHome } from "./homeAppearance";
@@ -31,22 +29,6 @@ type HomePageClientProps = {
   machineId?: string;
 };
 
-type ProviderSummaryItem = {
-  id: string;
-  provider: {
-    id: string;
-    name: string;
-    color?: string;
-    textIcon?: string;
-    alias?: string;
-  };
-  total: number;
-  connected: number;
-  errors: number;
-  modelCount: number;
-  authType: "free" | "oauth" | "apikey" | string;
-};
-
 type ProviderMetricSummary = {
   totalRequests?: number;
   totalSuccesses?: number;
@@ -56,12 +38,6 @@ type ProviderMetricSummary = {
   lastErrorAt?: string | null;
   lastStatus?: number | null;
   lastErrorStatus?: number | null;
-};
-
-type ProviderModelSummary = {
-  fullModel: string;
-  alias?: string;
-  model?: string;
 };
 
 const PROVIDER_ALIAS_TO_ID = new Map(
@@ -90,7 +66,6 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
   const [loading, setLoading] = useState(true);
   const displayBaseUrl = useDisplayBaseUrl();
   const [setupStatus, setSetupStatus] = useState(EMPTY_SETUP_STATUS);
-  const [selectedProvider, setSelectedProvider] = useState(null);
   const [providerMetrics, setProviderMetrics] = useState<Record<string, ProviderMetricSummary>>({});
   const [providerTopology, setProviderTopology] = useState({ lastProvider: "", errorProvider: "" });
   const [providerNodes, setProviderNodes] = useState<
@@ -349,14 +324,6 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
     });
   }, [providerConnections, models]);
 
-  const selectedProviderModels = useMemo(() => {
-    if (!selectedProvider) return [];
-    const providerKeys = new Set(
-      [selectedProvider.id, selectedProvider.provider?.alias].filter(Boolean)
-    );
-    return models.filter((m) => providerKeys.has(m.provider));
-  }, [selectedProvider, models]);
-
   const topologyProviders = useMemo(() => {
     type ProviderHealth = "active" | "error" | "idle";
     const byProvider = new Map<
@@ -489,200 +456,6 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
           enabled={showTopology}
         />
       )}
-
-      {/* Provider Models Modal */}
-      {selectedProvider && (
-        <ProviderModelsModal
-          provider={selectedProvider}
-          models={selectedProviderModels}
-          onClose={() => setSelectedProvider(null)}
-        />
-      )}
     </div>
-  );
-}
-
-function ProviderOverviewCard({
-  item,
-  metrics,
-  onClick,
-}: {
-  item: ProviderSummaryItem;
-  metrics?: ProviderMetricSummary;
-  onClick: () => void;
-}) {
-  const t = useTranslations("home");
-  const tc = useTranslations("common");
-
-  const statusVariant =
-    item.errors > 0 ? "text-error" : item.connected > 0 ? "text-success" : "text-text-muted";
-
-  const authTypeConfig = {
-    "no-auth": { color: "bg-text-muted", label: "No Auth" },
-    free: { color: "bg-success", label: tc("free") },
-    oauth: { color: "bg-primary", label: t("oauthLabel") },
-    apikey: { color: "bg-warning", label: t("apiKeyLabel") },
-  };
-  const authInfo = authTypeConfig[item.authType] || authTypeConfig.apikey;
-
-  return (
-    <button
-      onClick={onClick}
-      className="w-full cursor-pointer rounded-card border border-border bg-surface p-3 text-left transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
-    >
-      <div className="flex items-center gap-2.5">
-        <div
-          className="size-8 rounded-control flex items-center justify-center shrink-0"
-          style={{ backgroundColor: `${item.provider.color || "#888"}15` }}
-        >
-          <ProviderIcon providerId={item.provider.id} size={26} type="color" />
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <p className="text-sm font-semibold truncate">{item.provider.name}</p>
-            <span
-              className={`size-2 rounded-full ${authInfo.color} shrink-0`}
-              title={authInfo.label}
-            />
-          </div>
-          <p className={`text-xs ${statusVariant}`}>
-            {item.total === 0
-              ? tc("notConfigured")
-              : t("activeError", { active: item.connected, errors: item.errors })}
-          </p>
-          {metrics && metrics.totalRequests > 0 && (
-            <div className="flex items-center gap-2 mt-0.5">
-              <span className="text-[10px] text-text-muted">
-                <span className="text-success tabular-nums">{metrics.totalSuccesses}</span>/
-                {t("requestsShort", { count: metrics.totalRequests })}
-              </span>
-              <span className="text-[10px] text-text-muted tabular-nums">
-                {metrics.successRate}%
-              </span>
-              <span className="text-[10px] text-text-muted tabular-nums">
-                ~{metrics.avgLatencyMs}ms
-              </span>
-            </div>
-          )}
-        </div>
-
-        <div className="text-right shrink-0">
-          <p className="text-xs font-medium text-text-main tabular-nums">{item.modelCount}</p>
-          <p className="text-[10px] text-text-muted">{tc("models")}</p>
-        </div>
-      </div>
-    </button>
-  );
-}
-
-function ProviderModelsModal({
-  provider,
-  models,
-  onClose,
-}: {
-  provider: ProviderSummaryItem;
-  models: ProviderModelSummary[];
-  onClose: () => void;
-}) {
-  const [copiedModel, setCopiedModel] = useState(null);
-  const notify = useNotificationStore();
-  const router = useRouter();
-  const t = useTranslations("home");
-  const tc = useTranslations("common");
-  const ts = useTranslations("sidebar");
-
-  const navigateTo = (path) => {
-    onClose();
-    router.push(path);
-  };
-
-  const handleCopy = async (text) => {
-    await copyToClipboard(text);
-    setCopiedModel(text);
-    notify.success(t("copiedModel", { model: text }));
-    setTimeout(() => setCopiedModel(null), 2000);
-  };
-
-  return (
-    <Modal
-      isOpen={true}
-      title={t("providerModelsTitle", { provider: provider.provider.name })}
-      onClose={onClose}
-    >
-      <div className="flex flex-col gap-3">
-        {/* Summary */}
-        <div className="flex items-center gap-2 text-sm text-text-muted">
-          <span className="material-symbols-outlined text-[16px]">token</span>
-          {models.length === 1
-            ? t("modelAvailable", { count: models.length })
-            : t("modelsAvailable", { count: models.length })}
-          {provider.total > 0 && (
-            <span className="ml-auto text-xs text-success">
-              ●{" "}
-              {provider.connected === 1
-                ? t("connectionsActive", { count: provider.connected })
-                : t("connectionsActivePlural", { count: provider.connected })}
-            </span>
-          )}
-        </div>
-
-        {models.length === 0 ? (
-          <div className="text-center py-6">
-            <span className="material-symbols-outlined text-[32px] text-text-muted mb-2">
-              search_off
-            </span>
-            <p className="text-sm text-text-muted">{t("noModelsAvailable")}</p>
-            <p className="text-xs text-text-muted mt-1">
-              {t("configureFirst", { providers: ts("providers") })}
-            </p>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-1 max-h-[400px] overflow-y-auto">
-            {models.map((m) => (
-              <div
-                key={m.fullModel}
-                className="group flex min-h-10 py-1.5 items-center justify-between rounded-control px-3 transition-colors hover:bg-surface-2"
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="font-mono text-sm text-text-main truncate">{m.fullModel}</p>
-                  {m.alias !== m.model && (
-                    <p className="text-[10px] text-text-muted">
-                      {t("aliasLabel")}: {m.alias}
-                    </p>
-                  )}
-                </div>
-                <button
-                  onClick={() => handleCopy(m.fullModel)}
-                  className="ml-2 shrink-0 rounded-control p-1.5 text-text-muted opacity-0 transition-colors hover:bg-bg hover:text-text-main focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 group-hover:opacity-100"
-                  title={t("copyModelName")}
-                >
-                  <span className="material-symbols-outlined text-[14px]">
-                    {copiedModel === m.fullModel ? "check" : "content_copy"}
-                  </span>
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* Actions */}
-        <div className="flex gap-2 pt-2 border-t border-border">
-          <Button
-            variant="secondary"
-            fullWidth
-            size="sm"
-            onClick={() => navigateTo(`/dashboard/providers/${provider.id}`)}
-            className="flex-1"
-          >
-            <span className="material-symbols-outlined text-[14px] mr-1">settings</span>
-            {t("configureProvider")}
-          </Button>
-          <Button variant="ghost" size="sm" onClick={onClose}>
-            {tc("close")}
-          </Button>
-        </div>
-      </div>
-    </Modal>
   );
 }

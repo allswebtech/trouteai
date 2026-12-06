@@ -457,13 +457,19 @@ export class AuggieExecutor extends BaseExecutor {
     const responseId = `chatcmpl-auggie-${Date.now()}`;
     const created = Math.floor(Date.now() / 1000);
 
+    let stopOnCancel: (() => void) | null = null;
     const sseStream = new ReadableStream<Uint8Array>({
       start(controller) {
         const enc = new TextEncoder();
-        const emit = (data: string) => controller.enqueue(enc.encode(data));
         let closed = false;
         let roleEmitted = false;
         let finished = false;
+        // The CLI can still print after an abort or a cancelled stream; that output is
+        // dropped (writing into the closed stream threw inside the child's output handler).
+        const emit = (data: string) => {
+          if (finished) return;
+          controller.enqueue(enc.encode(data));
+        };
 
         const finish = () => {
           if (finished) return;
@@ -553,6 +559,11 @@ export class AuggieExecutor extends BaseExecutor {
           /* ignore — error/close handlers below surface failures */
         }
 
+        stopOnCancel = () => {
+          if (!child.killed) child.kill("SIGTERM");
+          finish();
+        };
+
         if (signal) {
           signal.addEventListener("abort", () => {
             if (!child.killed) child.kill("SIGTERM");
@@ -568,8 +579,10 @@ export class AuggieExecutor extends BaseExecutor {
         });
 
         let stderrTail = "";
-        child.stdout?.on("data", (chunk: Buffer) => {
-          emitDelta(chunk.toString("utf8"));
+        // A character whose bytes arrive in two pieces stays whole.
+        child.stdout?.setEncoding("utf8");
+        child.stdout?.on("data", (chunk: string) => {
+          emitDelta(chunk);
         });
 
         child.stderr?.on("data", (chunk: Buffer) => {
@@ -591,8 +604,8 @@ export class AuggieExecutor extends BaseExecutor {
         });
       },
       cancel() {
-        // Stream cancelled by the consumer — nothing extra to clean up here;
-        // the abort-signal listener above (if provided) handles process kill.
+        // Stream cancelled by the consumer: stop the CLI, as on an abort.
+        stopOnCancel?.();
       },
     });
 
@@ -644,8 +657,10 @@ export class AuggieExecutor extends BaseExecutor {
         });
       }
 
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
+      // A character whose bytes arrive in two pieces stays whole.
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => {
+        stdout += chunk;
       });
       child.stderr?.on("data", (chunk: Buffer) => {
         stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);

@@ -94,8 +94,17 @@ interface BudgetSummary {
 const VALID_RESET_INTERVALS = new Set<BudgetResetInterval>(["daily", "weekly", "monthly"]);
 const RESET_TIME_REGEX = /^(\d{2}):(\d{2})$/;
 
-/** @type {Map<string, NormalizedBudgetConfig>} In-memory cache for budgets */
-const budgets = new Map<string, NormalizedBudgetConfig>();
+declare global {
+  var __trouteaiBudgetCache: Map<string, NormalizedBudgetConfig> | undefined;
+}
+
+/**
+ * In-memory cache for budgets. The build can load this module once per route bundle: the
+ * dashboard's budget route and the request path must share one cache, or a changed limit is
+ * never seen by requests until a restart. So it lives on globalThis, as in quotaCache.ts.
+ */
+const budgets: Map<string, NormalizedBudgetConfig> = (globalThis.__trouteaiBudgetCache ??=
+  new Map<string, NormalizedBudgetConfig>());
 
 function toNumber(value: unknown, fallback = 0): number {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -514,26 +523,6 @@ export function checkBudget(apiKeyId: string, additionalCost = 0) {
     lastBudgetResetAt: window.periodStartAt,
     periodStartAt: window.periodStartAt,
   };
-}
-
-/**
- * Get daily total cost for an API key.
- *
- * @param {string} apiKeyId
- * @returns {number} Total cost today in USD
- */
-export function getDailyTotal(apiKeyId: string): number {
-  const todayStart = new Date();
-  todayStart.setHours(0, 0, 0, 0);
-
-  try {
-    return (
-      sumEntries(toCostEntries(loadCostEntries(apiKeyId, todayStart.getTime()))) +
-      spendBatchWriter.getPendingCostTotal(apiKeyId, todayStart.getTime())
-    );
-  } catch {
-    return 0;
-  }
 }
 
 /**

@@ -269,7 +269,8 @@ export class CircuitBreaker {
       );
     }
 
-    if (this.state === STATE.HALF_OPEN) {
+    const probing = this.state === STATE.HALF_OPEN;
+    if (probing) {
       this.halfOpenAllowed--;
     }
 
@@ -288,6 +289,10 @@ export class CircuitBreaker {
           }
         }
         this._onFailure(kind);
+      } else if (probing && this.state === STATE.HALF_OPEN) {
+        // An error that is not counted leaves the probe without an answer: its slot goes back,
+        // or the breaker would stay HALF_OPEN with no probe left and refuse every request.
+        this.halfOpenAllowed = Math.min(this.halfOpenAllowed + 1, this.halfOpenRequests);
       }
       throw error;
     }

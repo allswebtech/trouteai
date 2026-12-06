@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { type CommandCodeAuthFlowState } from "../providerPageHelpers";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 export type UseCommandCodeAuthParams = {
   providerId: string;
@@ -74,7 +75,7 @@ export function useCommandCodeAuth({
         const data = await res.json().catch(() => ({}));
 
         if (!res.ok) {
-          const errorMessage = data.error || "Failed to apply Command Code auth";
+          const errorMessage = extractApiErrorMessage(data, "Failed to apply Command Code auth");
           setCommandCodeAuthState((current) => ({
             ...current,
             phase: "error",
@@ -135,7 +136,7 @@ export function useCommandCodeAuth({
       const data = await res.json().catch(() => ({}));
 
       if (!res.ok || !data.state || !data.authUrl) {
-        const errorMessage = data.error || "Failed to start Command Code auth";
+        const errorMessage = extractApiErrorMessage(data, "Failed to start Command Code auth");
         setCommandCodeAuthState((current) => ({
           ...current,
           phase: "error",

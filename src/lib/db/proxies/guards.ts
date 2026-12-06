@@ -1,5 +1,10 @@
 import { getDbInstance } from "../core";
 
+// A proxy is "alive" for resolution unless it has been explicitly marked dead
+// (by an operator or a health check). Conservative: active/null/unknown stay
+// usable so a working proxy is never stranded; only known-dead states are
+// excluded so a dead proxy stops being handed out (every request would
+// otherwise pay the timeout or leak out the host IP).
 export const PROXY_ALIVE_PREDICATE =
   "(p.status IS NULL OR LOWER(p.status) NOT IN ('inactive','error','disabled','dead','down'))";
 

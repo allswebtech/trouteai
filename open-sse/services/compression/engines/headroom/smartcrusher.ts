@@ -26,8 +26,30 @@ import { encodeToonBlock, wrapToon } from "./toon.ts";
 /** Default minimum number of rows to trigger compaction. */
 export const DEFAULT_MIN_ROWS = 8;
 
-/** The fenced block marker we look for to compact json arrays inline. */
-const JSON_FENCE_RE = /```json\n([\s\S]*?)\n```/g;
+const JSON_FENCE_OPEN = "```json\n";
+const JSON_FENCE_CLOSE = "\n```";
+
+/**
+ * Every ```json fenced block in `text`, the same blocks `/```json\n([\s\S]*?)\n```/g` finds, in
+ * linear time: the text is the client's, and that expression rescanned the rest of the text
+ * from every opening when no closing fence followed. When an opening has no closing fence
+ * after it, no later opening has one either, so the search ends there.
+ */
+function findJsonFences(text: string): Array<{ index: number; end: number; inner: string }> {
+  const fences: Array<{ index: number; end: number; inner: string }> = [];
+  let from = 0;
+  while (true) {
+    const index = text.indexOf(JSON_FENCE_OPEN, from);
+    if (index === -1) break;
+    const innerStart = index + JSON_FENCE_OPEN.length;
+    const close = text.indexOf(JSON_FENCE_CLOSE, innerStart);
+    if (close === -1) break;
+    const end = close + JSON_FENCE_CLOSE.length;
+    fences.push({ index, end, inner: text.slice(innerStart, close) });
+    from = end;
+  }
+  return fences;
+}
 
 /**
  * Checks whether an array of values is homogeneous (all entries are plain objects
@@ -155,9 +177,7 @@ export function collectCompactableArrays(
   const scanText = (text: string) => {
     const trimmed = text.trimStart();
     if (trimmed.startsWith("[")) pushIfCompactable(text.trim());
-    const regex = new RegExp(JSON_FENCE_RE.source, "g");
-    let m: RegExpExecArray | null;
-    while ((m = regex.exec(text)) !== null) pushIfCompactable(m[1].trim());
+    for (const fence of findJsonFences(text)) pushIfCompactable(fence.inner.trim());
   };
   for (const msg of messages) {
     if (msg.role === "system" || msg.role === "developer") continue;
@@ -189,18 +209,15 @@ export function crushText(text: string, minRows: number = DEFAULT_MIN_ROWS): str
   // 2. Try to compact ```json fenced blocks inside the text
   let result = text;
   let offset = 0;
-  const regex = new RegExp(JSON_FENCE_RE.source, "g");
-  let match: RegExpExecArray | null;
 
-  while ((match = regex.exec(text)) !== null) {
-    const fullMatch = match[0]; // ```json\n...\n```
-    const innerJson = match[1];
-    const compacted = tryCompactJson(innerJson.trim(), minRows);
+  for (const fence of findJsonFences(text)) {
+    const fullLength = fence.end - fence.index; // ```json\n...\n```
+    const compacted = tryCompactJson(fence.inner.trim(), minRows);
     if (compacted !== null) {
-      const start = match.index + offset;
-      const end = start + fullMatch.length;
+      const start = fence.index + offset;
+      const end = start + fullLength;
       result = result.slice(0, start) + compacted + result.slice(end);
-      offset += compacted.length - fullMatch.length;
+      offset += compacted.length - fullLength;
     }
   }
 

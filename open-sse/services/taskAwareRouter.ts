@@ -286,7 +286,11 @@ function extractText(content: unknown): string {
   if (Array.isArray(content)) {
     return content
       .map((part: any) =>
-        typeof part === "string" ? part.toLowerCase() : part?.text?.toLowerCase() || ""
+        typeof part === "string"
+          ? part.toLowerCase()
+          : typeof part?.text === "string"
+            ? part.text.toLowerCase()
+            : ""
       )
       .join(" ");
   }

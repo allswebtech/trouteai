@@ -1,5 +1,6 @@
 import { createRequire } from "module";
 import { getTlsClientTimeoutConfig } from "@/shared/utils/runtimeTimeouts";
+import { proxyUrlForLogs } from "./proxyDispatcher.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -22,7 +23,7 @@ try {
  * Get proxy URL from environment variables.
  * Priority: HTTPS_PROXY > HTTP_PROXY > ALL_PROXY
  */
-function getProxyFromEnv(): string | undefined {
+export function getProxyFromEnv(): string | undefined {
   return (
     process.env.HTTPS_PROXY ||
     process.env.https_proxy ||
@@ -156,7 +157,14 @@ class TlsClient {
     };
     if (proxy) {
       sessionOpts.proxy = proxy;
-      console.log(`[TlsClient] Using proxy: ${proxy}`);
+      // The address only: a proxy URL can carry a user name and password.
+      let proxyLabel = "(environment proxy)";
+      try {
+        proxyLabel = proxyUrlForLogs(proxy);
+      } catch {
+        // An address the URL parser refuses is still not printed.
+      }
+      console.log(`[TlsClient] Using proxy: ${proxyLabel}`);
     }
 
     this.session = await createSessionFn(sessionOpts);

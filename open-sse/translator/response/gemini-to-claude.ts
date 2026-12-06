@@ -160,8 +160,10 @@ export function geminiToClaudeResponse(chunk, state) {
     const cachedTokens =
       typeof usageMeta.cachedContentTokenCount === "number" ? usageMeta.cachedContentTokenCount : null;
 
+    // promptTokenCount holds the cached part; the Messages API's input_tokens leaves the cache
+    // reads out (as the non-streamed translation does), so they are not counted twice.
     state.usage = {
-      input_tokens: inputTokens,
+      input_tokens: Math.max(0, inputTokens - (cachedTokens ?? 0)),
       output_tokens: candidatesTokens + thoughtsTokens,
       cache_creation_input_tokens: null,
       cache_read_input_tokens: cachedTokens,

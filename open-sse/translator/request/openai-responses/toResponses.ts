@@ -107,7 +107,13 @@ export function openaiToOpenAIResponsesRequest(
 
     if (role === "system" || role === "developer") {
       if (!hasSystemMessage) {
-        result.instructions = typeof msg.content === "string" ? msg.content : "";
+        // A system prompt sent as text parts is the instructions too, its parts joined.
+        result.instructions =
+          typeof msg.content === "string"
+            ? msg.content
+            : buildResponsesTextParts(msg.content)
+                .map((part) => toString(toRecord(part).text))
+                .join("\n");
         hasSystemMessage = true;
         continue;
       }

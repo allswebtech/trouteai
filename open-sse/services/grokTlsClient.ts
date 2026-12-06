@@ -506,6 +506,24 @@ function tailFile(
       let finished = false;
       let aborted = false;
       let upstreamError: Error | null = null;
+      // The native library writes the EOF symbol after the whole body. A symbol with more
+      // bytes after it is part of the answer (an answer may contain "[DONE]") and goes out as
+      // read; only the bytes at the end that could start the symbol wait for the next read.
+      // A symbol at the start of a line (NDJSON text never has a raw newline inside a string)
+      // closes at once, as before, even if the request itself is slow to settle.
+      const marker = Buffer.from(eofSymbol, "utf8");
+      let held = Buffer.alloc(0);
+      let lastSent = 0x0a;
+      const push = (chunk: Buffer) => {
+        const data = held.length > 0 ? Buffer.concat([held, chunk]) : chunk;
+        const keep = markerPrefixAtEnd(data, marker);
+        if (data.length > keep) {
+          controller.enqueue(Buffer.from(data.subarray(0, data.length - keep)));
+          lastSent = data[data.length - keep - 1];
+        }
+        held = Buffer.from(data.subarray(data.length - keep));
+      };
+      const atLineEndMarker = () => held.equals(marker) && lastSent === 0x0a;
 
       // Track request settlement, capturing both fulfillment and rejection.
       // Without the rejection branch, a mid-stream tls-client-node error
@@ -535,50 +553,32 @@ function tailFile(
         while (!aborted) {
           const { bytesRead } = await fd.read(buf, 0, buf.length, offset);
           if (bytesRead > 0) {
-            const chunk = buf.subarray(0, bytesRead);
             offset += bytesRead;
-            const text = chunk.toString("utf8");
-
-            // Check for EOF symbol in the chunk.
-            if (text.includes(eofSymbol)) {
-              const beforeEof = text.substring(0, text.indexOf(eofSymbol));
-              if (beforeEof) {
-                controller.enqueue(Buffer.from(beforeEof, "utf8"));
-              }
+            push(buf.subarray(0, bytesRead));
+            if (atLineEndMarker()) {
               controller.close();
               return;
             }
-
-            controller.enqueue(Buffer.from(chunk));
           }
 
           if (finished) {
-            // Request finished — read any remaining bytes then close.
+            // Request finished — read any remaining bytes, drop the EOF symbol the library
+            // wrote after the body, then close.
             while (true) {
               const { bytesRead } = await fd.read(buf, 0, buf.length, offset);
               if (bytesRead === 0) break;
-              const chunk = buf.subarray(0, bytesRead);
               offset += bytesRead;
-              const text = chunk.toString("utf8");
-
-              if (text.includes(eofSymbol)) {
-                const beforeEof = text.substring(0, text.indexOf(eofSymbol));
-                if (beforeEof) {
-                  controller.enqueue(Buffer.from(beforeEof, "utf8"));
-                }
-                controller.close();
-                return;
-              }
-
-              controller.enqueue(Buffer.from(chunk));
+              push(buf.subarray(0, bytesRead));
             }
 
             if (upstreamError && !errored) {
+              if (held.length > 0) controller.enqueue(held);
               errored = true;
               controller.error(upstreamError);
               return;
             }
 
+            if (held.length > 0 && !held.equals(marker)) controller.enqueue(held);
             controller.close();
             return;
           }
@@ -598,6 +598,14 @@ function tailFile(
       }
     },
   });
+}
+
+/** How many bytes at the end of `data` are the start of `marker` (all of it included). */
+function markerPrefixAtEnd(data: Buffer, marker: Buffer): number {
+  for (let k = Math.min(marker.length, data.length); k > 0; k--) {
+    if (data.subarray(data.length - k).equals(marker.subarray(0, k))) return k;
+  }
+  return 0;
 }
 
 function sleep(ms: number): Promise<void> {

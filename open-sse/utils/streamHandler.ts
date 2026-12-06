@@ -704,6 +704,7 @@ export function pipeWithDisconnect(
   };
   const armStall = () => {
     clearStall();
+    if (streamController.signal?.aborted) return;
     stallTimer = setTimeout(() => {
       stallTimer = null;
       stallFired = true;
@@ -730,6 +731,9 @@ export function pipeWithDisconnect(
       }
     }, stallTimeoutMs);
   };
+  // The client's abort signal reaches the inner controller's handleDisconnect, not the wrapped
+  // one below: without this the timer kept the ended stream for the whole stall budget.
+  streamController.signal?.addEventListener?.("abort", clearStall, { once: true });
 
   // Wrap controller so every termination path clears the stall timer.
   // Without this, abort/complete/error/disconnect paths leave the timer armed

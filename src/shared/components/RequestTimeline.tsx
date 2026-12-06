@@ -363,7 +363,7 @@ export default function RequestTimeline({
       } catch {
         // ignore navigation errors
       }
-      fetch(`/api/logs/${log.id}`, { cache: "no-store" })
+      fetch(`/api/logs/${encodeURIComponent(log.id)}`, { cache: "no-store" })
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           if (data) setDetailData(data);
@@ -392,7 +392,8 @@ export default function RequestTimeline({
   const openById = useCallback(async (id: string) => {
     setDetailLoading(true);
     try {
-      const res = await fetch(`/api/logs/${id}`, { cache: "no-store" });
+      // The id comes from ?id= in a link: keep it one path segment.
+      const res = await fetch(`/api/logs/${encodeURIComponent(id)}`, { cache: "no-store" });
       const data = res.ok ? await res.json() : null;
       if (data) {
         setSelectedLog({

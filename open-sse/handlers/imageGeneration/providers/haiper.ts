@@ -3,6 +3,7 @@
 // Ref: see open-sse/handlers/imageGeneration.ts top-of-file comment for split rationale
 
 import { saveCallLog } from "@/lib/usageDb";
+import { fetchRemoteImage } from "@/shared/network/remoteImageFetch";
 import { sleep } from "../../../utils/sleep.ts";
 import { sanitizeErrorMessage } from "../../../utils/error.ts";
 
@@ -50,15 +51,9 @@ export async function handleHaiperImageGeneration({
       if (status.status === "completed" || status.status === "succeeded") {
         const imgUrl = status.creation_url || status.output?.image_url;
         if (imgUrl) {
-          const imgRes = await fetch(imgUrl);
-          if (!imgRes.ok) {
-            return {
-              success: false,
-              status: imgRes.status,
-              error: `Failed to download image: ${imgRes.status}`,
-            };
-          }
-          const buf = await imgRes.arrayBuffer();
+          // The URL comes from the answer: downloaded through the outbound guard (public
+          // addresses only, every redirect checked, size capped); a failure lands in the catch.
+          const image = await fetchRemoteImage(imgUrl);
           saveCallLog({
             method: "POST",
             path: "/v1/images/generations",
@@ -71,7 +66,7 @@ export async function handleHaiperImageGeneration({
             success: true,
             data: {
               created: Math.floor(Date.now() / 1000),
-              data: [{ b64_json: Buffer.from(buf).toString("base64") }],
+              data: [{ b64_json: image.buffer.toString("base64") }],
             },
           };
         }

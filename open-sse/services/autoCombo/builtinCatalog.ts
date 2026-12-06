@@ -78,19 +78,6 @@ export function resolveAutoVariant(modelStr: string, suffix: string): ResolvedAu
 }
 
 /**
- * Recognize any built-in `auto/*` id: a flat-variant template (legacy) OR a
- * `auto/<category>[:<tier>]` suffix. Used by the chat handler to
- * decide whether an `auto/` model is a valid built-in before materializing it.
- */
-export function isRecognizedBuiltinAuto(modelStr: string, suffix: string): boolean {
-  return (
-    resolveAutoVariant(modelStr, suffix).recognized ||
-    parseAutoSuffix(suffix).valid ||
-    isValidModelFamily(suffix)
-  );
-}
-
-/**
  * Recognize built-in `auto/*` ids whose
  * intent is paid-tier only, so callers can REMOVE — not just hide — them from
  * advertised catalogs when the operator opts into `hidePaidModels`.

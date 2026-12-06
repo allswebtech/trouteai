@@ -20,6 +20,7 @@
 
 import { createHash } from "node:crypto";
 import { setIdleAwareInterval } from "@/lib/idleState";
+import { AUTHZ_HEADER_CLIENT_IP } from "@/server/authz/headers";
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 1000;
@@ -185,9 +186,12 @@ function ensureCleanupTimer(): void {
 ensureCleanupTimer();
 
 /**
- * Extract the client IP from a header source. Mirrors the priority order
- * already used across `open-sse/` (`cf-connecting-ip` → `x-real-ip` →
- * `x-forwarded-for`, first hop only). Returns "unknown" when absent.
+ * Extract the client IP from a header source. The address the authz pipeline stamps comes
+ * first: the pipeline strips a client's own copy and sets it from the real TCP peer (or the
+ * forwarded client behind a trusted proxy), so a caller cannot make one client look like many
+ * devices by writing forwarding headers. Without a stamp (a path with no socket) the old order
+ * is kept (`cf-connecting-ip` → `x-real-ip` → `x-forwarded-for`, first hop only). Returns
+ * "unknown" when absent.
  */
 export function extractIpFromHeaders(
   headers: Record<string, unknown> | Headers | null | undefined
@@ -203,6 +207,9 @@ export function extractIpFromHeaders(
     }
     return null;
   };
+
+  const stampedIp = getHeader(AUTHZ_HEADER_CLIENT_IP);
+  if (stampedIp) return stampedIp;
 
   const edgeIp =
     getHeader("cf-connecting-ip") || getHeader("x-real-ip") || getHeader("fastly-client-ip");

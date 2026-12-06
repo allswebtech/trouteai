@@ -119,6 +119,11 @@ function normalizeSuccessRate(value: unknown): number {
   return Math.round(rate);
 }
 
+/** A rate the combo metrics already give in percent (0..100): 1 is 1 %, not a fraction. */
+function metricPercent(value: unknown): number {
+  return Math.round(toNumber(value, 0));
+}
+
 function getMetricRequests(metrics?: ComboControlCenterMetrics | null): number {
   return toNumber(metrics?.totalRequests, 0);
 }
@@ -203,10 +208,10 @@ export function summarizeComboControlCenter(
   const successRate =
     healthRequests > 0
       ? normalizeSuccessRate(health?.performance?.successRate)
-      : normalizeSuccessRate(metrics?.successRate);
+      : metricPercent(metrics?.successRate);
   const avgLatencyMs =
     toNumber(health?.performance?.avgLatencyMs, 0) || toNumber(metrics?.avgLatencyMs, 0);
-  const fallbackRate = normalizeSuccessRate(metrics?.fallbackRate);
+  const fallbackRate = metricPercent(metrics?.fallbackRate);
   const worstQuotaRemainingPct =
     typeof health?.quotaHealth?.worstRemainingPct === "number"
       ? health.quotaHealth.worstRemainingPct

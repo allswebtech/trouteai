@@ -28,7 +28,11 @@ export async function refreshGoogleToken(
         client_secret: clientSecret,
       }),
     })
-  );
+  ).catch((error) => {
+    log?.error?.("TOKEN_REFRESH", `Network error refreshing Google token: ${error.message}`);
+    return null;
+  });
+  if (!response) return null;
 
   if (!response.ok) {
     const errorText = await response.text();

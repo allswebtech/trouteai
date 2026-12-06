@@ -1,0 +1,82 @@
+// Provider stats page (/dashboard/provider-stats), "Combo metrics": the "Avg total" column shows the
+// average time of a combo's requests. GET /api/provider-stats sends it as avgLatencyMs. The page's
+// own block and its format helpers are read from the file, compiled with esbuild and rendered with
+// the real answer of the route, in-process. No server.
+// Run from the repository root:
+//   sh tests/checks/run.sh check-w2-combo-stats.mts
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { createElement, Fragment, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { transformSync } from "esbuild";
+
+const write = (line: string) => process.stdout.write(line + "\n");
+for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
+let failed = 0;
+const check = (name: string, ok: boolean, detail = "") => {
+  if (!ok) failed++;
+  write(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
+};
+
+const { recordComboRequest } = await import("../../open-sse/services/comboMetrics.ts");
+const statsRoute = await import("../../src/app/api/provider-stats/route.ts");
+
+// Two requests through the combo "shop": 1 s and 2 s, so the average is 1.5 s.
+recordComboRequest("shop", "openai/gpt-4o", { success: true, latencyMs: 1000 });
+recordComboRequest("shop", "openai/gpt-4o", { success: true, latencyMs: 2000 });
+const data = await (await statsRoute.GET()).json();
+const shop = data?.comboMetrics?.shop;
+check(
+  "the route sends the combo with its average time",
+  shop?.totalRequests === 2 && shop?.avgLatencyMs === 1500,
+  JSON.stringify({ totalRequests: shop?.totalRequests, avgLatencyMs: shop?.avgLatencyMs })
+);
+
+// The page's format helpers and its combo metrics block.
+const PAGE = "src/app/(dashboard)/dashboard/provider-stats/page.tsx";
+const source = fs.readFileSync(PAGE, "utf8");
+const helpersAt = source.indexOf("function formatNumber");
+const componentAt = source.indexOf("export default function ProviderStatsPage");
+const blockAt = source.indexOf("{/* In-Memory Metrics */}");
+const blockEnd = source.indexOf("{/* Telemetry Phase Breakdown */}");
+check(
+  "the page's helpers and combo block are found",
+  helpersAt > 0 && componentAt > helpersAt && blockAt > componentAt && blockEnd > blockAt
+);
+const moduleText = `${source.slice(helpersAt, componentAt)}
+export function renderCombo(h, Fragment, data, t, GroupHead, Rows, ScrollX) {
+  return <>${source.slice(blockAt, blockEnd)}</>;
+}`;
+const { code } = transformSync(moduleText, {
+  loader: "tsx",
+  format: "esm",
+  jsx: "transform",
+  jsxFactory: "h",
+  jsxFragment: "Fragment",
+});
+const moduleFile = path.join(process.env.DATA_DIR || os.tmpdir(), "combo-stats-block.mjs");
+fs.writeFileSync(moduleFile, code);
+const { renderCombo } = await import(pathToFileURL(moduleFile).href);
+
+// Plain stand-ins for the page's layout parts; t gives the message key.
+const Box = ({ children }: { children?: ReactNode }) => createElement("div", null, children);
+const GroupHead = ({ title }: { title: string }) => createElement("h2", null, title);
+const t = (key: string) => key;
+const html = renderToStaticMarkup(
+  createElement(() => renderCombo(createElement, Fragment, data, t, GroupHead, Box, Box))
+);
+check(
+  "the combo block is shown for the combo",
+  html.includes("shop") && html.includes("comboMetrics")
+);
+const shown = html.split("1.5s").length - 1;
+check(
+  "the phone rows and the table show the average time 1.5s",
+  shown === 2,
+  `"1.5s" ${shown} times; dashes ${html.split("—").length - 1}`
+);
+
+write(failed ? `\n${failed} FAILED` : "\nall passed");
+process.exit(failed ? 1 : 0);

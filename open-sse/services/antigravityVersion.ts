@@ -67,7 +67,8 @@ async function fetchJsonWithTimeout(fetchImpl: FetchLike, url: string): Promise<
       throw new Error(`Version source ${url} returned ${response.status}`);
     }
 
-    return response.json();
+    // Awaited here so the time limit also covers the body, not only the headers.
+    return await response.json();
   } finally {
     clearTimeout(timeoutId);
   }

@@ -12,6 +12,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { useNotificationStore } from "@/store/notificationStore";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 interface ProviderParamFilterSectionProps {
   providerId: string;
@@ -53,7 +54,7 @@ async function fetchParamFilterConfig(providerId: string): Promise<ParamFilterCo
 async function throwOnErrorResponse(res: Response): Promise<void> {
   if (res.ok) return;
   const errData = await res.json().catch(() => ({}));
-  throw new Error(errData.error || `HTTP ${res.status}`);
+  throw new Error(extractApiErrorMessage(errData, `HTTP ${res.status}`));
 }
 
 async function putParamFilterConfig(providerId: string, body: ParamFilterConfig): Promise<void> {
@@ -115,7 +116,7 @@ function useProviderParamFilterConfig(providerId: string, t: Translate) {
       setAllowTextState(formatCommaList(cfg.allow));
       setAutoLearnState(cfg.autoLearn);
     } catch (err) {
-      notify.notify(t("paramFiltersLoadError", { error: errorMessage(err) }), "error");
+      notify.error(t("paramFiltersLoadError", { error: errorMessage(err) }));
     } finally {
       setLoading(false);
     }
@@ -136,9 +137,9 @@ function useProviderParamFilterConfig(providerId: string, t: Translate) {
       await putParamFilterConfig(providerId, body);
       setConfig(body);
       setDirty(false);
-      notify.notify(t("paramFiltersSaveSuccess"), "success");
+      notify.success(t("paramFiltersSaveSuccess"));
     } catch (err) {
-      notify.notify(t("paramFiltersSaveError", { error: errorMessage(err) }), "error");
+      notify.error(t("paramFiltersSaveError", { error: errorMessage(err) }));
     } finally {
       setSaving(false);
     }
@@ -153,9 +154,9 @@ function useProviderParamFilterConfig(providerId: string, t: Translate) {
       setAllowTextState("");
       setAutoLearnState(false);
       setDirty(false);
-      notify.notify(t("paramFiltersResetSuccess"), "success");
+      notify.success(t("paramFiltersResetSuccess"));
     } catch (err) {
-      notify.notify(t("paramFiltersResetError", { error: errorMessage(err) }), "error");
+      notify.error(t("paramFiltersResetError", { error: errorMessage(err) }));
     } finally {
       setSaving(false);
     }

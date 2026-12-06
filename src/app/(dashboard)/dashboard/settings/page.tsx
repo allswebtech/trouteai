@@ -23,6 +23,11 @@ export default async function SettingsPage({ searchParams }: SettingsPageProps) 
   const params = searchParams ? await searchParams : {};
   const tab = Array.isArray(params.tab) ? params.tab[0] : params.tab;
   // Without ?tab the page is the list of settings; any ?tab= goes to its page as before.
-  if (tab) redirect(LEGACY_TAB_ROUTES[tab] || "/dashboard/settings/general");
+  // Only the table's own names: toString or __proto__ would otherwise become the address.
+  if (tab) {
+    redirect(
+      Object.hasOwn(LEGACY_TAB_ROUTES, tab) ? LEGACY_TAB_ROUTES[tab] : "/dashboard/settings/general"
+    );
+  }
   return <SettingsListClient />;
 }

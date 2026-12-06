@@ -17,6 +17,12 @@ type ResolvedModelTarget = {
   model: string | null;
 };
 
+// Own entries only: a client's model name such as "constructor" or "__proto__" must not read
+// a function or an object from Object.prototype out of a lookup table.
+function ownEntry<T>(table: Record<string, T> | null | undefined, key: string): T | undefined {
+  return table && Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined;
+}
+
 // Derive alias→provider mapping from the single source of truth (PROVIDER_ID_TO_ALIAS)
 // This prevents the two maps from drifting out of sync
 const ALIAS_TO_PROVIDER_ID: Record<string, string> = {};
@@ -152,7 +158,7 @@ export function resolveProviderAlias(aliasOrId: string | null | undefined): stri
   let current = aliasOrId;
   const seen = new Set<string>();
   for (let i = 0; i < 10; i++) {
-    const next = ALIAS_TO_PROVIDER_ID[current];
+    const next = ownEntry(ALIAS_TO_PROVIDER_ID, current);
     if (!next || next === current) return current;
     if (next in PROVIDER_ID_TO_ALIAS) return next;
     if (seen.has(next)) return next;
@@ -226,7 +232,8 @@ export function normalizeCrossProxyModelId(modelId: unknown): {
   }
 
   const normalized =
-    CROSS_PROXY_MODEL_ALIASES[modelId] || CROSS_PROXY_MODEL_ALIASES_LOWER[modelId.toLowerCase()];
+    ownEntry(CROSS_PROXY_MODEL_ALIASES, modelId) ||
+    ownEntry(CROSS_PROXY_MODEL_ALIASES_LOWER, modelId.toLowerCase());
 
   if (!normalized || normalized === modelId) {
     return { modelId, applied: false, original: null };
@@ -246,10 +253,10 @@ function resolveProviderModelAlias(
   if (!modelId || typeof modelId !== "string") return modelId;
   const providerId = resolveProviderAlias(providerOrAlias);
   if (typeof providerId !== "string") return modelId;
-  const aliases = PROVIDER_MODEL_ALIASES[providerId];
-  if (aliases?.[modelId]) return aliases[modelId];
+  const alias = ownEntry(ownEntry(PROVIDER_MODEL_ALIASES, providerId), modelId);
+  if (alias) return alias;
   if (isRetiredModelSuccessorsEnabled()) {
-    const successor = PROVIDER_MODEL_SUCCESSORS[providerId]?.[modelId];
+    const successor = ownEntry(ownEntry(PROVIDER_MODEL_SUCCESSORS, providerId), modelId);
     if (successor) return successor;
   }
   return modelId;
@@ -265,7 +272,7 @@ function hasKnownProviderModel(providerOrAlias: string | null | undefined, model
 
   if (models.some((entry) => entry?.id === modelId)) return true;
 
-  const aliases = PROVIDER_MODEL_ALIASES[providerId];
+  const aliases = ownEntry(PROVIDER_MODEL_ALIASES, providerId);
   if (aliases && Object.prototype.hasOwnProperty.call(aliases, modelId)) return true;
 
   const canonicalModel = resolveProviderModelAlias(providerId, modelId);

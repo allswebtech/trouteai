@@ -10,6 +10,7 @@ import { BaseExecutor } from "./base.ts";
 import { PROVIDERS } from "../config/constants.ts";
 import { buildBedrockNativeConverseUrl, resolveBedrockRegion } from "../config/bedrock.ts";
 import * as prl from "../utils/providerRequestLogging.ts";
+import { sanitizeErrorMessage } from "../utils/error.ts";
 
 const encoder = new TextEncoder();
 
@@ -472,7 +473,10 @@ function statusFromError(error) {
 function errorBody(error, fallback = "Bedrock request failed") {
   const status = statusFromError(error);
   const code = typeof error?.name === "string" ? error.name : `HTTP_${status}`;
-  const message = typeof error?.message === "string" && error.message ? error.message : fallback;
+  const message =
+    typeof error?.message === "string" && error.message
+      ? sanitizeErrorMessage(error.message)
+      : fallback;
   return {
     error: {
       message,
@@ -532,7 +536,10 @@ function createOpenAIStreamFromBedrock(stream, model) {
                 },
               })
             );
-            break;
+            // The answer failed: it ends as an error, never with a normal finish reason.
+            controller.enqueue(done());
+            controller.close();
+            return;
           }
 
           if (event.contentBlockStart?.start?.toolUse) {

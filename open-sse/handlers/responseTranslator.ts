@@ -12,6 +12,7 @@ import { containsTextualToolCallMarker } from "../utils/textualToolCall.ts";
 import { getAnyReasoningValue } from "../utils/reasoningFields.ts";
 import { newResponseId } from "../utils/responseId.ts";
 import { claudeCacheFields } from "../utils/cacheReport.ts";
+import { matchTextualToolCall } from "./sseParser/geminiResponse.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -61,13 +62,12 @@ function parseTextualToolCall(text: unknown): { name: string; args: unknown } | 
   // variations, e.g. a leading "(empty)" marker or zero-width chars inserted
   // into argument strings. Normalize those variants before parsing so the
   // response is still surfaced as a structured OpenAI tool call.
+  // One linear pass (the old expression backtracked over long runs of spaces in an answer).
   const normalized = text.replace(/[\u200B-\u200D\uFEFF]/g, "");
-  const match = normalized.match(
-    /^[\s\S]*?\[Tool call:\s*([^\]\n]+)\]\s*\nArguments:\s*([\s\S]+?)\s*$/
-  );
+  const match = matchTextualToolCall(normalized);
   if (!match) return null;
-  const name = match[1]?.trim();
-  const rawArgs = match[2]?.trim();
+  const name = match.name;
+  const rawArgs = match.rawArgs;
   if (!name || !rawArgs) return null;
   try {
     let args = JSON.parse(rawArgs);

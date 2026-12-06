@@ -81,19 +81,6 @@ export async function createBackup(toolId: string, filePath: string) {
 }
 
 /**
- * Create backups for multiple files in one operation (e.g. Codex config.toml + auth.json).
- * Returns an array of backup paths.
- */
-export async function createMultiBackup(toolId: string, filePaths: string[]) {
-  const results: (string | null)[] = [];
-  for (const filePath of filePaths) {
-    const result = await createBackup(toolId, filePath);
-    results.push(result);
-  }
-  return results;
-}
-
-/**
  * List all backups for a tool (sorted newest first).
  */
 export async function listBackups(toolId: string) {
@@ -142,46 +129,6 @@ export async function listBackups(toolId: string) {
   // Sort newest first
   backups.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   return backups;
-}
-
-/**
- * Restore a backup by its id (filename).
- */
-export async function restoreBackup(toolId: string, backupId: string) {
-  const dir = getToolBackupDir(toolId);
-  // Anchor backupId within the tool dir — prevent path traversal via backupId
-  const backupPath = safePath(toolId, backupId);
-  const metaPath = backupPath + ".meta.json";
-
-  // Read metadata to find original path
-  let meta;
-  try {
-    const raw = await fs.readFile(metaPath, "utf-8");
-    meta = JSON.parse(raw);
-  } catch {
-    throw new Error(`Backup metadata not found: ${backupId}`);
-  }
-
-  // Verify actual backup file exists
-  try {
-    await fs.access(backupPath);
-  } catch {
-    throw new Error(`Backup file not found: ${backupId}`);
-  }
-
-  // Before restoring, back up the current file (so restore is reversible)
-  await createBackup(toolId, meta.originalPath);
-
-  // Copy backup over the original
-  const targetDir = path.dirname(meta.originalPath);
-  await fs.mkdir(targetDir, { recursive: true });
-  await fs.copyFile(backupPath, meta.originalPath);
-
-  return {
-    restored: true,
-    backupId,
-    originalPath: meta.originalPath,
-  };
 }
 
 /**

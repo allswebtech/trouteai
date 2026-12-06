@@ -167,15 +167,10 @@ export {
   BACKOFF_CONFIG,
   COOLDOWN_MS,
   DEFAULT_ERROR_MESSAGES,
-  ERROR_RULES,
   ERROR_TYPES,
   TRANSIENT_COOLDOWN_MS,
-  calculateBackoffCooldown,
-  findMatchingErrorRule,
   getDefaultErrorMessage,
   getErrorInfo,
-  matchErrorRuleByStatus,
-  matchErrorRuleByText,
 } from "./errorConfig.ts";
 
 // Configurable backoff steps for rate limits (Phase 1 — enhanced rate limiting)
@@ -265,35 +260,6 @@ export const SKIP_PATTERNS = ["Please write a 5-10 word title for the following 
 
 // Default maximum number of tools allowed in a request (OpenAI default)
 export const MAX_TOOLS_LIMIT = 128;
-
-// ── Credential Health Check ────────────────────────────────────────
-
-/**
- * Interval (ms) for the background credential health check scheduler.
- * Default: 300000 (5 minutes). Minimum: 10000 (10 seconds).
- */
-export const CREDENTIAL_HEALTH_CHECK_INTERVAL = (() => {
-  const raw = process.env.CREDENTIAL_HEALTH_CHECK_INTERVAL;
-  if (raw) {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed >= 10_000) return parsed;
-  }
-  return 300_000;
-})();
-
-/**
- * TTL (ms) for cached credential health status.
- * After this time, the cache entry expires and the next request will
- * re-check. Default: 300000 (5 minutes).
- */
-export const CREDENTIAL_HEALTH_CACHE_TTL = (() => {
-  const raw = process.env.CREDENTIAL_HEALTH_CACHE_TTL;
-  if (raw) {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed >= 10_000) return parsed;
-  }
-  return 300_000;
-})();
 
 /**
  * Stream-recovery tuning (opt-in, see ResilienceSettings.streamRecovery).

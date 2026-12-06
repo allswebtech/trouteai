@@ -286,7 +286,15 @@ export function parseStreamResponse(raw: string): string {
       const responseArray = inner?.[4]?.[0]?.[1];
       if (!Array.isArray(responseArray)) continue;
       const chunkText = responseArray.filter((c: unknown) => typeof c === "string").join("");
-      if (chunkText) textChunks.push(chunkText);
+      if (!chunkText) continue;
+      // A frame of this endpoint usually carries the whole answer so far (gemini-web.ts keeps
+      // the last one): a frame that starts with the text so far replaces it. Any other frame
+      // is new text and is joined on, as before.
+      const soFar = textChunks.join("");
+      if (soFar && chunkText.startsWith(soFar)) {
+        textChunks.length = 0;
+      }
+      textChunks.push(chunkText);
     } catch {
       // Skip unparseable lines (binary chunks, etc.)
     }

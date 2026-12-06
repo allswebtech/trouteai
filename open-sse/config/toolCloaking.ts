@@ -22,7 +22,13 @@ export function stripEnumDescriptions(schema: unknown): unknown {
   const result: JsonRecord = {};
   for (const [key, value] of Object.entries(schema as JsonRecord)) {
     if (key !== "enumDescriptions") {
-      result[key] = stripEnumDescriptions(value);
+      // defineProperty keeps a key named "__proto__" as an own field of the copy.
+      Object.defineProperty(result, key, {
+        value: stripEnumDescriptions(value),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
 

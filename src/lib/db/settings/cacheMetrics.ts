@@ -168,12 +168,6 @@ export async function getCacheMetrics() {
   }
 }
 
-export async function updateCacheMetrics(_metrics: Record<string, unknown>) {
-  // No-op: metrics are now computed from usage_history on-the-fly
-  // The usage_history table is the single source of truth
-  return getCacheMetrics();
-}
-
 export interface CacheTrendPoint {
   timestamp: string;
   requests: number;
@@ -198,7 +192,7 @@ export async function getCacheTrend(hours = 24): Promise<CacheTrendPoint[]> {
           SUM(tokens_cache_read) as cachedTokens,
           SUM(tokens_cache_creation) as cacheCreationTokens
         FROM usage_history
-        WHERE timestamp >= datetime('now', ?)
+        WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)
         GROUP BY hour
         ORDER BY hour ASC
       `

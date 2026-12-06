@@ -33,9 +33,25 @@ function toRecord(value: unknown): Record<string, unknown> {
 
 const BLOCKED_HOSTNAMES = ["metadata.google.internal", "169.254.169.254", "metadata.aws.internal"];
 
-function isPrivateHost(hostname: string): boolean {
+// URL keeps an IPv6 host in brackets and writes an IPv4 address inside IPv6 in hex
+// ("[::ffff:a9fe:a9fe]"); that address is checked as the IPv4 address it holds.
+function toPlainHost(hostname: string): string {
+  const bare = hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(bare);
+  if (!mapped) return bare;
+  const hi = parseInt(mapped[1], 16);
+  const lo = parseInt(mapped[2], 16);
+  return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+}
+
+function isPrivateHost(rawHostname: string): boolean {
+  const hostname = toPlainHost(rawHostname);
   // CLIProxyAPI runs on localhost:8317 — allow loopback explicitly
   if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1") return false;
+  if (hostname.includes(":")) {
+    // IPv6: unique-local (fc00::/7), link-local (fe80::/10), unspecified.
+    return /^f[cd]/.test(hostname) || /^fe[89ab]/.test(hostname) || /^[0:]+$/.test(hostname);
+  }
   if (BLOCKED_HOSTNAMES.includes(hostname)) return true;
   if (
     /^10\./.test(hostname) ||

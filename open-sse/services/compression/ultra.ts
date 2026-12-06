@@ -47,6 +47,22 @@ async function mapTextContentAsync(
  * (`b)`, `{`, `+`, …) inside code blocks, corrupting them while leaving the fence
  * markers intact — output that looks like valid code but isn't (B-ULTRA-CODE).
  */
+/**
+ * `pruneByScore` trims its text. Between kept blocks the prose keeps its own edge whitespace,
+ * so a fence stays at the start of its line and a word is not glued to a URL or inline code.
+ * Plain loops, not `/\s*$/`, which is slow on long whitespace runs.
+ */
+function pruneKeepingEdges(part: string, rate: number, minScore: number): string {
+  let start = 0;
+  while (start < part.length && /\s/.test(part[start])) start++;
+  if (start === part.length) return part;
+  let end = part.length;
+  while (end > start && /\s/.test(part[end - 1])) end--;
+  return (
+    part.slice(0, start) + pruneByScore(part.slice(start, end), rate, minScore) + part.slice(end)
+  );
+}
+
 function pruneProseOnly(text: string, rate: number, minScore: number): string {
   const { text: withPlaceholders, blocks } = extractPreservedBlocks(text);
   if (blocks.length === 0) return pruneByScore(text, rate, minScore);
@@ -61,7 +77,7 @@ function pruneProseOnly(text: string, rate: number, minScore: number): string {
       if (!part) return "";
       const preserved = placeholderToContent.get(part);
       if (preserved !== undefined) return preserved; // verbatim — never pruned
-      return pruneByScore(part, rate, minScore); // prose only
+      return pruneKeepingEdges(part, rate, minScore); // prose only
     })
     .join("");
 }

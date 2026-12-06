@@ -130,26 +130,10 @@ function buildStreamingResponse(
             if (chunk.backendUuid) respBackendUuid = chunk.backendUuid;
 
             if (chunk.error) {
-              controller.enqueue(
-                encoder.encode(
-                  sseChunk({
-                    id: cid,
-                    object: "chat.completion.chunk",
-                    created,
-                    model,
-                    system_fingerprint: null,
-                    choices: [
-                      {
-                        index: 0,
-                        delta: { content: `[Error: ${chunk.error}]` },
-                        finish_reason: null,
-                        logprobs: null,
-                      },
-                    ],
-                  })
-                )
-              );
-              break;
+              // An answer that fails inside the stream stays an error: as text with a stop
+              // finish, a coding agent would take half an answer as a whole one.
+              controller.error(new Error(sanitizeErrorMessage(`Perplexity error: ${chunk.error}`)));
+              return;
             }
 
             if (chunk.thinking) {
@@ -220,28 +204,17 @@ function buildStreamingResponse(
 
           sessionStore(history, currentMsg, cleanResponse(fullAnswer), respBackendUuid);
         } catch (err) {
-          controller.enqueue(
-            encoder.encode(
-              sseChunk({
-                id: cid,
-                object: "chat.completion.chunk",
-                created,
-                model,
-                system_fingerprint: null,
-                choices: [
-                  {
-                    index: 0,
-                    delta: {
-                      content: `[Stream error: ${err instanceof Error ? err.message : String(err)}]`,
-                    },
-                    finish_reason: "stop",
-                    logprobs: null,
-                  },
-                ],
-              })
-            )
-          );
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          // A body that breaks off is an error too, not a normal finish. A client that left
+          // reads nothing more, so its stream is only closed.
+          if (!signal?.aborted) {
+            controller.error(
+              new Error(
+                sanitizeErrorMessage(
+                  `Perplexity stream error: ${err instanceof Error ? err.message : String(err)}`
+                )
+              )
+            );
+          }
         } finally {
           try {
             controller.close();

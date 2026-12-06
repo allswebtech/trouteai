@@ -1,6 +1,7 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
+import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import { fixToolPairs } from "../../services/contextManager.ts";
 import { normalizeEffort } from "@/shared/reasoning/effortStandardization";
 
@@ -81,6 +82,9 @@ export function antigravityToOpenAIRequest(model, body, stream) {
   // Convert contents to messages
   if (req.contents && Array.isArray(req.contents)) {
     for (const content of req.contents) {
+      if (content == null) {
+        throw invalidRequestError("Invalid request: contents holds a null entry.");
+      }
       const converted = convertContent(content);
       if (converted) {
         if (Array.isArray(converted)) {
@@ -96,8 +100,12 @@ export function antigravityToOpenAIRequest(model, body, stream) {
   if (req.tools && Array.isArray(req.tools)) {
     result.tools = [];
     for (const tool of req.tools) {
+      if (tool == null) throw invalidRequestError("Invalid request: tools holds a null entry.");
       if (tool.functionDeclarations) {
         for (const func of tool.functionDeclarations) {
+          if (func == null) {
+            throw invalidRequestError("Invalid request: functionDeclarations holds a null entry.");
+          }
           result.tools.push({
             type: "function",
             function: {
@@ -257,6 +265,7 @@ function convertContent(content) {
   let reasoningContent = "";
 
   for (const part of content.parts) {
+    if (part == null) throw invalidRequestError("Invalid request: parts holds a null entry.");
     // Thinking content (thought: true)
     if (part.thought === true && part.text) {
       reasoningContent += part.text;
@@ -366,6 +375,9 @@ function convertContent(content) {
 function extractText(instruction) {
   if (typeof instruction === "string") return instruction;
   if (instruction.parts && Array.isArray(instruction.parts)) {
+    if (instruction.parts.some((p) => p == null)) {
+      throw invalidRequestError("Invalid request: parts holds a null entry.");
+    }
     return instruction.parts.map((p) => p.text || "").join("");
   }
   return "";

@@ -103,8 +103,10 @@ export class Categorizer {
   assignCategoriesAndFitness(assessment: ModelAssessment): ModelAssessment {
     const categories = this.categorizeModel(assessment);
     const tier = this.assignTier(assessment);
+    // Score with the tier just assigned, not the placeholder the assessor stored.
+    const tiered = { ...assessment, tier };
     const fitnessScores = categories.reduce(
-      (acc, cat) => ({ ...acc, [cat]: this.calculateFitness(assessment, cat) }),
+      (acc, cat) => ({ ...acc, [cat]: this.calculateFitness(tiered, cat) }),
       {} as Record<string, number>
     );
 

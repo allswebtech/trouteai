@@ -386,8 +386,8 @@ export default function ConnectionsListPanel({
                 isLast={index === pageConnections.length - 1}
                 isSelected={selectedIds.has(conn.id)}
                 onToggleSelect={() => handleToggleSelectOne(conn.id)}
-                onMoveUp={() => handleSwapPriority(conn, sorted[index - 1])}
-                onMoveDown={() => handleSwapPriority(conn, sorted[index + 1])}
+                onMoveUp={() => handleSwapPriority(conn, sorted[sorted.indexOf(conn) - 1])}
+                onMoveDown={() => handleSwapPriority(conn, sorted[sorted.indexOf(conn) + 1])}
                 onToggleActive={(isActive) => handleUpdateConnectionStatus(conn.id, isActive)}
                 onToggleRateLimit={(enabled) => handleToggleRateLimit(conn.id, enabled)}
                 onToggleQuotaVisibility={quotaVisibilityHandler(

@@ -9,6 +9,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getCombos } from "@/lib/db/combos";
 import { getProviderConnections } from "@/lib/db/providers";
+import { resolveNestedComboTargets } from "@trouteai/open-sse/services/combo.ts";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 
 interface SimulateRequest {
@@ -129,8 +130,14 @@ function estimateContextWindow(model: string): number {
 }
 
 export async function POST(request: Request) {
+  // A body that is not JSON is the caller's mistake: 400, without the parser's own text.
+  let rawBody: unknown;
   try {
-    const rawBody = await request.json();
+    rawBody = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+  try {
     const validation = validateBody(simulateRequestSchema, rawBody);
     if (isValidationFailure(validation)) {
       return NextResponse.json({ error: validation.error }, { status: 400 });
@@ -152,8 +159,20 @@ export async function POST(request: Request) {
         errors.push(`Combo "${body.comboId}" not found.`);
         return NextResponse.json({ error: "Combo not found" }, { status: 404 });
       }
-      const targets = typeof combo.targets === "string" ? JSON.parse(combo.targets) : combo.targets;
-      comboInfo = { name: combo.name, strategy: combo.strategy, targets };
+      // Saved combos keep their steps in `models`; resolve them the way the combo test does.
+      const targets =
+        combo.targets !== undefined
+          ? typeof combo.targets === "string"
+            ? JSON.parse(combo.targets)
+            : combo.targets
+          : resolveNestedComboTargets(combo, combos).map((target) => ({
+              provider: target.provider,
+              model: target.modelStr.startsWith(`${target.provider}/`)
+                ? target.modelStr.slice(target.provider.length + 1)
+                : target.modelStr,
+              weight: target.weight,
+            }));
+      comboInfo = { name: combo.name, strategy: combo.strategy || "priority", targets };
     } else if (body.combo) {
       comboInfo = body.combo;
     } else {
@@ -171,9 +190,15 @@ export async function POST(request: Request) {
 
     for (let i = 0; i < comboInfo.targets.length; i++) {
       const t = comboInfo.targets[i];
-      const conn = connections.find(
-        (c: any) => c.id === t.provider || c.name === t.provider || c.displayName === t.provider
-      );
+      // A target from a saved combo names a provider id, not an account: then take an
+      // active account of that provider.
+      const sameProvider = connections.filter((c: any) => c.provider === t.provider);
+      const conn =
+        connections.find(
+          (c: any) => c.id === t.provider || c.name === t.provider || c.displayName === t.provider
+        ) ||
+        sameProvider.find((c: any) => c.isActive) ||
+        sameProvider[0];
       const cost = estimateCost(t.model, promptTokens);
       const latency = estimateLatency(t.model);
       totalCost += cost;

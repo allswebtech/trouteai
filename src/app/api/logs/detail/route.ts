@@ -33,8 +33,14 @@ export async function POST(req: NextRequest) {
   const authError = await requireManagementAuth(req);
   if (authError) return authError;
 
-  const body = await req.json();
-  const enabled = body.enabled === true || body.enabled === "1";
+  // A body that is not JSON is the caller's mistake: 400, and nothing changes.
+  let body: { enabled?: unknown } | null;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+  const enabled = body?.enabled === true || body?.enabled === "1";
 
   await updateSettings({ call_log_pipeline_enabled: enabled });
   const databaseSettings = getUserDatabaseSettings();

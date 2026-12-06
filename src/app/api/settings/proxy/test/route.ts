@@ -74,11 +74,13 @@ export async function POST(request: Request) {
     if (proxyId) {
       const dbProxy = await getProxyById(proxyId, { includeSecrets: true });
       if (dbProxy) {
+        // The stored login is only ever sent to the stored address: an address in the body
+        // would send it (or a relay's stored auth) wherever the caller names.
         proxy = {
           ...proxy,
-          host: proxy.host || dbProxy.host,
-          port: proxy.port || String(dbProxy.port),
-          type: proxy.type || dbProxy.type,
+          host: dbProxy.host,
+          port: String(dbProxy.port),
+          type: dbProxy.type,
           username: dbProxy.username,
           password: dbProxy.password,
         };

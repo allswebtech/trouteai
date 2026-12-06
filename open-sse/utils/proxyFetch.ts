@@ -1,6 +1,7 @@
 // @ts-nocheck
 import "./setupPolyfill.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isIP } from "node:net";
 import { fetch as undiciFetch } from "undici";
 import {
   buildVercelRelayHeaders,
@@ -12,7 +13,7 @@ import {
   proxyConfigToUrl,
   proxyUrlForLogs,
 } from "./proxyDispatcher.ts";
-import tlsClient from "./tlsClient.ts";
+import tlsClient, { getProxyFromEnv } from "./tlsClient.ts";
 import { isProxyReachable } from "@/lib/proxyHealth";
 import {
   isControlPlaneProxyDirectFallbackEnabled,
@@ -274,12 +275,15 @@ function isLocalAddress(hostname: string): boolean {
   if (host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".internal")) return true;
   // RFC1918 + loopback + link-local (169.254, incl. cloud metadata 169.254.169.254)
   // + CGNAT (100.64/10). 127/8 covers all loopback, not just 127.0.0.1.
-  if (host.startsWith("192.168.")) return true;
-  if (host.startsWith("10.")) return true;
-  if (host.startsWith("127.")) return true;
-  if (host.startsWith("169.254.")) return true;
-  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(host)) return true;
-  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)) return true;
+  // Only for an IPv4 address: a host name such as 10.example.com is public and keeps its proxy.
+  if (isIP(host) === 4) {
+    if (host.startsWith("192.168.")) return true;
+    if (host.startsWith("10.")) return true;
+    if (host.startsWith("127.")) return true;
+    if (host.startsWith("169.254.")) return true;
+    if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(host)) return true;
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)) return true;
+  }
   // IPv6 ULA (fc00::/7 → fc/fd prefix) and link-local (fe80::/10)
   if (/^f[cd][0-9a-f]*:/i.test(host) || host.startsWith("fe80:")) return true;
   return false;
@@ -491,8 +495,10 @@ async function patchedFetch(
   const { source, proxyUrl } = resolved;
 
   if (!proxyUrl) {
-    // TLS fingerprint spoofing for direct connections (no proxy configured)
-    if (isTlsFingerprintEnabled() && tlsClient.available) {
+    // TLS fingerprint spoofing for direct connections (no proxy configured). The TLS client's
+    // one session goes through the environment proxy whenever one is set, so a target this
+    // request sends direct (a local address, a NO_PROXY match) keeps the plain direct path.
+    if (isTlsFingerprintEnabled() && tlsClient.available && !getProxyFromEnv()) {
       try {
         const store = tlsFingerprintContext.getStore();
         if (store) store.used = true;

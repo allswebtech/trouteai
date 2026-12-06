@@ -681,11 +681,15 @@ export default function ResilienceTab() {
         if (!mounted) return;
         setData(toResilienceResponse(json));
       } catch (error) {
-        notify.error(
-          error instanceof Error
-            ? error.message
-            : tx("failedLoadResilience", "Failed to load resilience settings")
-        );
+        // Read from the store here: `notify` is a new object after every toast, and as a
+        // dependency it loaded the settings again each time (a failed load without end).
+        useNotificationStore
+          .getState()
+          .error(
+            error instanceof Error
+              ? error.message
+              : tx("failedLoadResilience", "Failed to load resilience settings")
+          );
       } finally {
         if (mounted) setLoading(false);
       }
@@ -695,7 +699,7 @@ export default function ResilienceTab() {
     return () => {
       mounted = false;
     };
-  }, [notify, tx]);
+  }, [tx]);
 
   const savePatch = async (section: string, payload: Record<string, unknown>) => {
     setSavingSection(section);

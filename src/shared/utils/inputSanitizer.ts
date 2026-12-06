@@ -76,7 +76,9 @@ export const MAX_INJECTION_SCAN_BYTES = 16 * 1024;
 const PII_PATTERNS = [
   {
     name: "email",
-    pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g,
+    // Bounded by the address limits (64 before the @, 253 for the domain, 63 for a label):
+    // unbounded runs made a crafted text of 40 KB take seconds, its square in time.
+    pattern: /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Z|a-z]{2,63}\b/g,
     replacement: "[EMAIL_REDACTED]",
   },
   {
@@ -148,7 +150,12 @@ function extractMessageContents(body) {
     : messageSource === undefined || messageSource === null
       ? []
       : [messageSource];
-  for (const msg of messages) {
+  // An input list next to messages is what /v1/responses sends on (its translator drops messages).
+  const items =
+    body.messages !== undefined && Array.isArray(body.input)
+      ? [...messages, ...body.input]
+      : messages;
+  for (const msg of items) {
     if (typeof msg === "string") {
       contents.push(msg);
     } else if (msg && typeof msg.content === "string") {
@@ -157,7 +164,7 @@ function extractMessageContents(body) {
       for (const part of msg.content) {
         if (typeof part === "string") {
           contents.push(part);
-        } else if (part.text) {
+        } else if (part && part.text) {
           contents.push(part.text);
         }
       }
@@ -170,11 +177,12 @@ function extractMessageContents(body) {
   } else if (Array.isArray(body.system)) {
     for (const s of body.system) {
       if (typeof s === "string") contents.push(s);
-      else if (s.text) contents.push(s.text);
+      else if (s && s.text) contents.push(s.text);
     }
   }
 
-  if (typeof body.input === "string") contents.push(body.input);
+  // A string input was already read above as the message source when there are no messages.
+  if (typeof body.input === "string" && body.messages !== undefined) contents.push(body.input);
   if (typeof body.prompt === "string") contents.push(body.prompt);
   else if (Array.isArray(body.prompt))
     for (const p of body.prompt) {

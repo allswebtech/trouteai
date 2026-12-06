@@ -1,5 +1,6 @@
 import { CORS_HEADERS } from "../utils/cors.ts";
 import { Buffer } from "node:buffer";
+import { randomBytes } from "node:crypto";
 /**
  * Audio Transcription Handler
  *
@@ -66,7 +67,9 @@ export function upstreamErrorResponse(res, errText) {
  * Validate a path segment to prevent path traversal / SSRF.
  */
 function isValidPathSegment(segment: string): boolean {
-  return !segment.includes("..") && !segment.includes("//");
+  // The URL parser reads %2e as a dot and drops tabs and newlines, so ".%2e" or ".<tab>."
+  // also climbs out of the provider path.
+  return !segment.includes("..") && !segment.includes("//") && !/%2e|[\t\n\r]/i.test(segment);
 }
 
 function getUploadedFileName(file: Blob & { name?: unknown }): string {
@@ -83,7 +86,8 @@ export async function buildMultipartBody(
   fields: Record<string, string>,
   fileFieldName = "file"
 ): Promise<{ body: Uint8Array<ArrayBuffer>; contentType: string }> {
-  const boundary = "----TRouteAIAudioBoundary" + Date.now().toString(36);
+  // Random, so a form value or the audio bytes of a client cannot name it and add parts.
+  const boundary = "----TRouteAIAudioBoundary" + randomBytes(16).toString("hex");
   const parts: Uint8Array[] = [];
   const encoder = new TextEncoder();
 
@@ -275,6 +279,17 @@ async function handleAssemblyAITranscription(providerConfig, file, modelId, toke
   return errorResponse(504, "AssemblyAI transcription timed out after 120s");
 }
 
+// The answer names the poll address and the key header goes with each poll, so only an
+// address on the provider's own origin is polled.
+function isSameOrigin(candidate: unknown, base: string): boolean {
+  if (typeof candidate !== "string") return false;
+  try {
+    return new URL(candidate).origin === new URL(base).origin;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Handle Gladia transcription (async: upload file → submit pre-recorded job → poll result_url)
  */
@@ -309,6 +324,9 @@ async function handleGladiaTranscription(providerConfig, file, modelId, token) {
   const { result_url: resultUrl } = await submitRes.json();
   if (!resultUrl) {
     return errorResponse(502, "Gladia did not return a result_url");
+  }
+  if (!isSameOrigin(resultUrl, providerConfig.baseUrl)) {
+    return errorResponse(502, "Gladia returned a result_url outside its API");
   }
 
   // Step 3: Poll for completion (max 120s)
@@ -723,40 +741,47 @@ export async function handleAudioTranscription({
     }
   }
 
-  if (providerConfig.format === "deepgram") {
-    return handleDeepgramTranscription(providerConfig, file, modelId, token, formData);
-  }
+  // A network error in a provider handler is answered like the default path below, not
+  // left as a rejection the route does not catch.
+  try {
+    if (providerConfig.format === "deepgram") {
+      return await handleDeepgramTranscription(providerConfig, file, modelId, token, formData);
+    }
 
-  if (providerConfig.format === "assemblyai") {
-    return handleAssemblyAITranscription(providerConfig, file, modelId, token);
-  }
+    if (providerConfig.format === "assemblyai") {
+      return await handleAssemblyAITranscription(providerConfig, file, modelId, token);
+    }
 
-  if (providerConfig.format === "gladia") {
-    return handleGladiaTranscription(providerConfig, file, modelId, token);
-  }
+    if (providerConfig.format === "gladia") {
+      return await handleGladiaTranscription(providerConfig, file, modelId, token);
+    }
 
-  if (providerConfig.format === "nvidia-asr") {
-    return handleNvidiaTranscription(providerConfig, file, modelId, token);
-  }
+    if (providerConfig.format === "nvidia-asr") {
+      return await handleNvidiaTranscription(providerConfig, file, modelId, token);
+    }
 
-  if (providerConfig.format === "huggingface-asr") {
-    return handleHuggingFaceTranscription(providerConfig, file, modelId, token);
-  }
+    if (providerConfig.format === "huggingface-asr") {
+      return await handleHuggingFaceTranscription(providerConfig, file, modelId, token);
+    }
 
-  if (providerConfig.format === "kie-audio") {
-    return handleKieAudioTranscription(providerConfig, file, modelId, token);
-  }
+    if (providerConfig.format === "kie-audio") {
+      return await handleKieAudioTranscription(providerConfig, file, modelId, token);
+    }
 
-  if (providerConfig.format === "rev-ai") {
-    return handleRevAiTranscription(providerConfig, file, modelId, token);
-  }
+    if (providerConfig.format === "rev-ai") {
+      return await handleRevAiTranscription(providerConfig, file, modelId, token);
+    }
 
-  if (providerConfig.format === "speechmatics") {
-    return handleSpeechmaticsTranscription(providerConfig, file, modelId, token);
-  }
+    if (providerConfig.format === "speechmatics") {
+      return await handleSpeechmaticsTranscription(providerConfig, file, modelId, token);
+    }
 
-  if (providerConfig.format === "openrouter-stt") {
-    return handleOpenRouterTranscription(providerConfig, file, modelId, token, formData);
+    if (providerConfig.format === "openrouter-stt") {
+      return await handleOpenRouterTranscription(providerConfig, file, modelId, token, formData);
+    }
+  } catch (err) {
+    const error = err instanceof Error ? err : new Error(String(err));
+    return errorResponse(500, `Transcription request failed: ${error.message}`);
   }
 
   // Default: OpenAI/Groq/Qwen3-compatible multipart proxy

@@ -432,6 +432,10 @@ export const databaseSettingsSchema = z
       callLogs: z.number().int().min(1).max(3650),
       usageHistory: z.number().int().min(1).max(3650),
       memoryEntries: z.number().int().min(1).max(3650),
+      // Read by the cleanup (src/lib/db/cleanup.ts); optional so a save without them still passes.
+      domainCostHistory: z.number().int().min(1).max(3650).optional(),
+      compressionCacheStats: z.number().int().min(1).max(3650).optional(),
+      compressionRunTelemetry: z.number().int().min(1).max(3650).optional(),
       xpAuditLog: z.number().int().min(1).max(365),
       autoCleanupEnabled: z.boolean(),
     }),

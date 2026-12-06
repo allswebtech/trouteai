@@ -136,7 +136,6 @@ export function ImageExampleCard({ providerId }: Props) {
       const res = await fetch(ENDPOINT_PATH, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
           "x-connection-id": providerId,
         },

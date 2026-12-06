@@ -21,7 +21,7 @@ const ENDPOINT_PATH = "/api/v1/web/fetch";
 const FORMAT_OPTIONS = ["markdown", "html", "links", "screenshot"] as const;
 type FetchFormat = (typeof FORMAT_OPTIONS)[number];
 
-const DEPTH_OPTIONS = [0, 1, 2, 3];
+const DEPTH_OPTIONS = [0, 1, 2];
 
 function extractError(data: unknown): string | null {
   if (!data || typeof data !== "object") return null;
@@ -65,7 +65,6 @@ export function WebFetchExampleCard({ providerId }: Props) {
       const res = await fetch(ENDPOINT_PATH, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
           "x-connection-id": providerId,
         },

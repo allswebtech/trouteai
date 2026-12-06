@@ -223,18 +223,3 @@ export function resolvePublicCred(key: EmbeddedDefaultKey, envName?: string): st
   }
   return decodePublicCredBytes(EMBEDDED_DEFAULTS[key]);
 }
-
-/**
- * Resolve with multiple env-var aliases (first non-empty wins). Useful for
- * providers that support both legacy and new env names.
- */
-export function resolvePublicCredMulti(
-  key: EmbeddedDefaultKey,
-  envNames: readonly string[]
-): string {
-  for (const name of envNames) {
-    const v = process.env[name];
-    if (v && v.trim()) return decodePublicCred(v.trim());
-  }
-  return decodePublicCredBytes(EMBEDDED_DEFAULTS[key]);
-}

@@ -629,11 +629,20 @@ export function parseClientToolCallMarkup(
 ): OpenAIToolCall[] | null {
   if (!toolRegistry.enabled || !text.includes("<tool_call>")) return null;
   const calls: OpenAIToolCall[] = [];
-  const re = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
-  for (const match of text.matchAll(re)) {
+  // The blocks /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g found, in linear time: that
+  // expression took cubic time on an opening tag, a long run of spaces and no closing tag.
+  // Each block ends at the first closing tag after its opening; trim() drops what \s matched.
+  const blocks: string[] = [];
+  for (let start = text.indexOf("<tool_call>"); start >= 0;) {
+    const end = text.indexOf("</tool_call>", start + "<tool_call>".length);
+    if (end < 0) break;
+    blocks.push(text.slice(start + "<tool_call>".length, end).trim());
+    start = text.indexOf("<tool_call>", end + "</tool_call>".length);
+  }
+  for (const block of blocks) {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(match[1]);
+      parsed = JSON.parse(block);
     } catch {
       continue;
     }

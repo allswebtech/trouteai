@@ -10,6 +10,7 @@
 
 import { boundPollIntervalMs, boundPollTimeoutMs } from "../../../utils/pollBounds.ts";
 import { saveCallLog } from "@/lib/usageDb";
+import { fetchRemoteImage } from "@/shared/network/remoteImageFetch";
 import { sleep } from "../../../utils/sleep.ts";
 import { sanitizeErrorMessage } from "../../../utils/error.ts";
 
@@ -117,16 +118,19 @@ async function pollMysticTask(params: {
 async function downloadGeneratedImage(
   imageUrl: string
 ): Promise<{ state: "ok"; b64: string } | { state: "failed"; status: number; error: string }> {
-  const imgRes = await fetch(imageUrl);
-  if (!imgRes.ok) {
-    return {
-      state: "failed",
-      status: imgRes.status,
-      error: `Failed to download image: ${imgRes.status}`,
-    };
+  // The URL comes from the answer: downloaded through the outbound guard (public addresses only,
+  // every redirect checked, size capped). A request can ask for a resolution above the 1k default,
+  // so the limit is above the 20 MB default.
+  try {
+    const image = await fetchRemoteImage(imageUrl, {
+      maxBytes: 50 * 1024 * 1024,
+      timeoutMs: 60_000,
+    });
+    return { state: "ok", b64: image.buffer.toString("base64") };
+  } catch (err) {
+    const reason = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+    return { state: "failed", status: 502, error: `Failed to download image: ${reason}` };
   }
-  const buf = await imgRes.arrayBuffer();
-  return { state: "ok", b64: Buffer.from(buf).toString("base64") };
 }
 
 async function resolveCompletedResult(params: {

@@ -1232,7 +1232,9 @@ export function createSSEStream(options: StreamOptions = {}) {
         const text = decoder.decode(chunk, { stream: true });
         buffer += text;
         reqLogger?.appendProviderChunk?.(text);
-        const nlIdx = buffer.lastIndexOf("\n");
+        // The kept buffer never holds a line end, so a chunk without one only lengthens the open
+        // line. Searching the whole open line again for each such chunk cost time in its square.
+        const nlIdx = text.includes("\n") ? buffer.lastIndexOf("\n") : -1;
         const lines = nlIdx >= 0 ? buffer.slice(0, nlIdx).split("\n") : [];
         if (nlIdx >= 0) buffer = buffer.slice(nlIdx + 1);
 
@@ -1449,10 +1451,16 @@ export function createSSEStream(options: StreamOptions = {}) {
                           const responseToolCallEvents =
                             buildResponsesFunctionCallEvents(collectedToolCall);
                           output = formatSSEDataEvents(responseToolCallEvents);
-                          clientPayloadCollector.push(...responseToolCallEvents);
+                          for (const event of responseToolCallEvents) {
+                            clientPayloadCollector.push(event);
+                          }
                           reqLogger?.appendConvertedChunk?.(output);
                           controller.enqueue(encoder.encode(output));
-                          injectedUsage = true;
+                          // Sent whole here: the shared send below would send the call a second
+                          // time, behind the upstream's event line for the text delta.
+                          passthroughBufferedTextualToolCallContent = "";
+                          clearPendingPassthroughEvent();
+                          continue;
                         } else {
                           output = `data: ${JSON.stringify(parsed)}\n\n`;
                           injectedUsage = true;

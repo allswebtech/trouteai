@@ -6,7 +6,11 @@ export function normalizeWatsonxBaseUrl(value: string | null | undefined): strin
   const normalized = normalizeBaseUrl(value || WATSONX_DEFAULT_BASE_URL);
   if (!normalized) return WATSONX_DEFAULT_BASE_URL;
 
-  const stripped = normalized.replace(
+  // Drop a query or fragment first, so a pasted endpoint address loses its endpoint part too.
+  // A plain search for the first "?" or "#" takes linear time on any input; /[?#].*$/ backtracked.
+  const cut = normalized.search(/[?#]/);
+  const noQuery = cut < 0 ? normalized : normalized.slice(0, cut);
+  const stripped = stripTrailingSlashes(noQuery).replace(
     /\/(?:chat\/completions|completions|embeddings|models)$/i,
     ""
   );

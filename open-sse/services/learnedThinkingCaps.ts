@@ -99,10 +99,10 @@ export function recordLearnedThinkingCap(
  */
 export function parseThinkingBudgetMax(errText: unknown): number | null {
   if (typeof errText !== "string" || !errText) return null;
+  // Bounded gaps: the text is the upstream's error body, of any size. Unbounded gaps took
+  // seconds on a long body with many "range" and no "[".
   const match =
-    /thinking_?budget[^\d-]*(?:must be in the range|range)[^\d-]*\[\s*-?\d+\s*,\s*(\d+)\s*\]/i.exec(
-      errText
-    );
+    /thinking_?budget[^\d-]{0,200}?range[^\d-]{0,200}?\[\s*-?\d+\s*,\s*(\d+)\s*\]/i.exec(errText);
   if (!match) return null;
   const max = Number(match[1]);
   return Number.isFinite(max) ? max : null;

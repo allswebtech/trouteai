@@ -1,7 +1,11 @@
 import { isIP } from "node:net";
 import dns from "node:dns";
 import { runWithProxyContext, getOriginalFetch } from "@trouteai/open-sse/utils/proxyFetch.ts";
-import { FetchTimeoutError, fetchWithTimeout } from "@/shared/utils/fetchTimeout";
+import {
+  FetchTimeoutError,
+  fetchWithTimeout,
+  getConfiguredTimeout,
+} from "@/shared/utils/fetchTimeout";
 import {
   CLOUD_METADATA_BLOCKED_MESSAGE,
   isCloudMetadataHost,
@@ -263,6 +267,59 @@ async function assertResolvedIpsAllowed(targetUrl: URL, guard: SafeOutboundFetch
   }
 }
 
+// The redirect rules of fetch itself, kept for the hops followed below.
+const MAX_REDIRECTS = 20;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const REQUEST_BODY_HEADERS = [
+  "content-encoding",
+  "content-language",
+  "content-location",
+  "content-type",
+];
+const CROSS_ORIGIN_DROPPED_HEADERS = ["authorization", "proxy-authorization", "cookie", "host"];
+
+/**
+ * fetch follows a redirect to any address, so a guarded request that allows redirects follows
+ * them here instead: every hop passes the same guard and DNS check as the first address.
+ */
+async function followGuardedRedirects(
+  firstUrl: URL,
+  first: RequestInit,
+  guard: SafeOutboundFetchGuard,
+  fetchOnce: (url: URL, init: RequestInit) => Promise<Response>
+): Promise<Response> {
+  let url = firstUrl;
+  let hop = first;
+  for (let redirects = 0; ; redirects++) {
+    const response = await fetchOnce(url, hop);
+    const location = REDIRECT_STATUSES.has(response.status)
+      ? response.headers.get("location")
+      : null;
+    if (location === null) return response;
+    await cancelResponseBody(response);
+    if (redirects >= MAX_REDIRECTS) throw new TypeError("redirect count exceeded");
+
+    const next = new URL(location, url);
+    const method = hop.method || "GET";
+    applyUrlGuard(next, guard, method);
+    await assertResolvedIpsAllowed(next, guard);
+
+    const headers = new Headers(hop.headers);
+    if (
+      ((response.status === 301 || response.status === 302) && method === "POST") ||
+      (response.status === 303 && method !== "GET" && method !== "HEAD")
+    ) {
+      hop = { ...hop, method: "GET", body: undefined };
+      for (const name of REQUEST_BODY_HEADERS) headers.delete(name);
+    }
+    if (next.origin !== url.origin) {
+      for (const name of CROSS_ORIGIN_DROPPED_HEADERS) headers.delete(name);
+    }
+    hop = { ...hop, headers };
+    url = next;
+  }
+}
+
 function getRetryConfig(retry: SafeOutboundFetchRetryOptions | false | undefined, method: string) {
   if (retry === false) {
     return {
@@ -367,19 +424,38 @@ export async function safeOutboundFetch(url: string | URL, options: SafeOutbound
 
   const retryConfig = getRetryConfig(retry, method);
   const redirect = allowRedirect ? (fetchOptions.redirect ?? "follow") : "manual";
+  const guardHops = redirect === "follow" && guard !== "none";
 
   for (let attempt = 1; attempt <= retryConfig.attempts; attempt++) {
     try {
-      const executeFetch = () =>
-        fetchWithTimeout(targetUrl.toString(), {
+      const fetchOnce = (url: URL, init: RequestInit, hopSignal = signal) =>
+        fetchWithTimeout(url.toString(), {
           ...fetchOptions,
-          method,
-          redirect,
-          signal,
+          ...init,
+          redirect: guardHops ? "manual" : redirect,
+          signal: hopSignal,
           timeoutMs,
           // When bypassing the proxy patch, use the original native fetch directly.
           fetchFn: bypassProxyPatch ? getOriginalFetch() : undefined,
         });
+      const executeFetch = async () => {
+        if (!guardHops) return fetchOnce(targetUrl, { method });
+        // The chain of hops stays inside one time bound up to the last answer's headers, as one
+        // followed fetch did; the bound ends there, so reading that answer's body is not cut.
+        const chain = new AbortController();
+        const chainTimer = setTimeout(() => chain.abort(), timeoutMs ?? getConfiguredTimeout());
+        const chainSignal = signal ? AbortSignal.any([signal, chain.signal]) : chain.signal;
+        try {
+          return await followGuardedRedirects(
+            targetUrl,
+            { method, headers: fetchOptions.headers, body: fetchOptions.body },
+            guard,
+            (url, init) => fetchOnce(url, init, chainSignal)
+          );
+        } finally {
+          clearTimeout(chainTimer);
+        }
+      };
 
       const response = bypassProxyPatch
         ? await executeFetch()

@@ -151,62 +151,6 @@ function CostTooltip({
   );
 }
 
-// ── WeeklyPattern (Recharts) ───────────────────────────────────────────────
-
-function WeeklyPattern({ weeklyPattern }) {
-  const t = useTranslations("analytics");
-  const chartData = useMemo(() => {
-    return (weeklyPattern || []).map((w) => ({
-      day: w.day.slice(0, 3),
-      Tokens: w.totalTokens,
-    }));
-  }, [weeklyPattern]);
-
-  return <WeeklyPatternBody chartData={chartData} title={t("chartWeekly")} />;
-}
-
-function WeeklyPatternBody({ chartData, title }) {
-  const recharts = useRecharts();
-
-  if (!recharts) {
-    return (
-      <Card className="px-4 py-3">
-        <h3 className="text-sm font-semibold text-text-main mb-2">{title}</h3>
-        <div className="h-12" />
-      </Card>
-    );
-  }
-
-  const { ResponsiveContainer, BarChart, XAxis, Tooltip, Bar } = recharts;
-
-  return (
-    <Card className="px-4 py-3">
-      <h3 className="text-sm font-semibold text-text-main mb-2">{title}</h3>
-      <ResponsiveContainer width="100%" height={48}>
-        <BarChart data={chartData} margin={{ top: 0, right: 0, left: 0, bottom: 0 }}>
-          <XAxis
-            dataKey="day"
-            tick={{ fontSize: 9, fill: "var(--color-text-muted)" }}
-            axisLine={false}
-            tickLine={false}
-          />
-          <Tooltip
-            content={<DarkTooltip formatter={fmt} />}
-            cursor={{ fill: "var(--color-surface-2)" }}
-          />
-          <Bar
-            dataKey="Tokens"
-            fill="var(--color-text-muted)"
-            opacity={0.3}
-            radius={[3, 3, 0, 0]}
-            animationDuration={400}
-          />
-        </BarChart>
-      </ResponsiveContainer>
-    </Card>
-  );
-}
-
 // ── MostActiveDay7d ────────────────────────────────────────────────────────
 
 export function ModelOverTimeChart({ dailyByModel, modelNames }) {

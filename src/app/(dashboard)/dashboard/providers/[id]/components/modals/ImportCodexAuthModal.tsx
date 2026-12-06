@@ -23,7 +23,10 @@ function extractEmailFromJwtLocal(idToken: string): string | null {
   try {
     const parts = idToken.split(".");
     if (parts.length !== 3) return null;
-    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    // atob, not Buffer: this runs in the browser, where Buffer has no "base64url" or is absent.
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const payload = JSON.parse(new TextDecoder().decode(bytes));
     return typeof payload.email === "string" ? payload.email : null;
   } catch {
     return null;

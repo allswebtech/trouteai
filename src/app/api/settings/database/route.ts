@@ -24,8 +24,15 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  // A body that is not JSON is the client's error, not a failed update.
+  let rawBody: unknown;
   try {
-    const rawBody = await request.json();
+    rawBody = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  try {
     const validation = validateBody(databaseSettingsPatchSchema, rawBody);
 
     if (isValidationFailure(validation)) {

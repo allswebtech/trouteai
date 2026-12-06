@@ -94,36 +94,3 @@ function determineStrategyModifier(
   if (level === "simple" || level === "trivial") return "prefer-free";
   return "default";
 }
-
-export function getTargetTier(target: ResolvedComboTarget): TierAssignment {
-  return classifyTier(target.provider, target.modelStr);
-}
-
-export function estimateRequestCost(
-  target: ResolvedComboTarget,
-  inputTokens: number,
-  estimatedOutputTokens: number
-): number {
-  const pricing = getTargetTier(target);
-  const inputCost = (inputTokens / 1_000_000) * pricing.costPer1MInput;
-  const outputCost = (estimatedOutputTokens / 1_000_000) * pricing.costPer1MOutput;
-  return inputCost + outputCost;
-}
-
-export function compareByCostEffectiveness(
-  a: ResolvedComboTarget,
-  b: ResolvedComboTarget,
-  hint: RoutingHint
-): number {
-  const aTier = getTargetTier(a);
-  const bTier = getTargetTier(b);
-  const tierOrder: ProviderTier[] = ["free", "cheap", "premium"];
-
-  const aEligible = tierOrder.indexOf(aTier.tier) >= tierOrder.indexOf(hint.recommendedMinTier);
-  const bEligible = tierOrder.indexOf(bTier.tier) >= tierOrder.indexOf(hint.recommendedMinTier);
-
-  if (aEligible && !bEligible) return -1;
-  if (!aEligible && bEligible) return 1;
-
-  return tierOrder.indexOf(aTier.tier) - tierOrder.indexOf(bTier.tier);
-}

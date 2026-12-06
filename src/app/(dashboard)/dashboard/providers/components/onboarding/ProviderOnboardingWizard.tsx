@@ -33,6 +33,7 @@ import {
   createOnboardingConnection,
   fetchOnboardingConnections,
   fetchOnboardingProviderNodes,
+  removeCompatibleProviderNode,
   testOnboardingConnection,
   validateOnboardingApiKey,
   type CompatibleNodeMode,
@@ -585,9 +586,12 @@ export default function ProviderOnboardingWizard() {
     setSubmitting(true);
     setError(null);
     setTestResult(null);
+    // Set while the server exists but its account does not yet.
+    let serverWithoutAccount: string | null = null;
     try {
       setStatus(text("onboardingAddingServer", "Adding your server…"));
       const node = await createCompatibleProviderNode(customForm);
+      serverWithoutAccount = node.id;
       setStatus(text("onboardingSavingConnection", "Saving provider connection…"));
       const providerName =
         node.name || text("onboardingCustomProviderFallbackName", "Custom provider");
@@ -597,10 +601,16 @@ export default function ProviderOnboardingWizard() {
         apiKey: customForm.apiKey.trim() || undefined,
         testStatus: "unknown",
       });
+      serverWithoutAccount = null;
       setCreatedConnection(connection);
       await runConnectionTest(connection);
       setStep("result");
     } catch (submitError) {
+      // The account was not added: take the server out again, so a new try with the same
+      // Short ID is not refused as already used.
+      if (serverWithoutAccount) {
+        await removeCompatibleProviderNode(serverWithoutAccount).catch(() => {});
+      }
       setError(
         submitError instanceof Error
           ? submitError.message

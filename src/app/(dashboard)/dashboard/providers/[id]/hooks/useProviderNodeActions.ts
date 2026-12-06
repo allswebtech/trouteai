@@ -1,4 +1,5 @@
 // Encapsulates handleUpdateNode and handleUpdateConnection async handlers.
+import { useNotificationStore } from "@/store/notificationStore";
 import type { ProviderMessageTranslator } from "../providerPageHelpers";
 
 interface UseProviderNodeActionsParams {
@@ -27,14 +28,27 @@ export function useProviderNodeActions({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(formData),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setProviderNode(data.node);
         await fetchConnections();
         setShowEditNodeModal(false);
+        return;
       }
+      // A refused save (for example a prefix another provider uses) says why; the dialog stays open.
+      const error = data?.error;
+      const detail = Array.isArray(error?.details) ? error.details[0]?.message : undefined;
+      useNotificationStore
+        .getState()
+        .error(
+          (typeof detail === "string" && detail) ||
+            (typeof error === "string" && error) ||
+            (typeof error?.message === "string" && error.message) ||
+            "Failed to save provider node"
+        );
     } catch (error) {
       console.log("Error updating provider node:", error);
+      useNotificationStore.getState().error("Failed to save provider node");
     }
   };
 

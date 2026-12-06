@@ -72,7 +72,7 @@ export function WebSearchExampleCard({ providerId }: Props) {
   const [result, setResult] = useState<{ data: unknown; latencyMs: number } | undefined>();
   const [error, setError] = useState<string | null>(null);
 
-  const buildBody = () => ({ query, max_results: numResults });
+  const buildBody = () => ({ query, max_results: numResults, provider: providerId });
 
   const curlSnippet = buildCurl({
     endpoint:
@@ -94,7 +94,6 @@ export function WebSearchExampleCard({ providerId }: Props) {
       const res = await fetch(ENDPOINT_PATH, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
           "x-connection-id": providerId,
         },

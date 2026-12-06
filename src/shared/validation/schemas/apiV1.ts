@@ -14,10 +14,6 @@ import {
 } from "@/shared/constants/upstreamHeaders";
 import { MAX_TIMER_TIMEOUT_MS } from "@/shared/utils/runtimeTimeouts";
 import { parseAndValidatePublicUrl } from "@/shared/network/outboundUrlGuard";
-import {
-  effortRequestSchema,
-  thinkingRequestSchema,
-} from "@/shared/reasoning/effortStandardization";
 
 import { modelIdSchema, nonEmptyStringSchema } from "./misc.ts";
 
@@ -137,13 +133,6 @@ export const embeddingInputSchema = z.union([
 
 export type EmbeddingMultimodalItem = z.infer<typeof embeddingMultimodalItemSchema>;
 
-export const chatMessageSchema = z
-  .object({
-    role: z.string().trim().min(1, "messages[].role is required"),
-    content: z.union([nonEmptyStringSchema, z.array(z.unknown()).min(1), z.null()]).optional(),
-  })
-  .catchall(z.unknown());
-
 export const countTokensMessageSchema = z
   .object({
     content: z.union([
@@ -230,33 +219,6 @@ export const v1RerankSchema = z
   })
   .catchall(z.unknown());
 
-export const providerChatCompletionSchema = z
-  .object({
-    model: modelIdSchema,
-    messages: z.array(chatMessageSchema).min(1).optional(),
-    input: z.union([nonEmptyStringSchema, z.array(z.unknown()).min(1)]).optional(),
-    prompt: nonEmptyStringSchema.optional(),
-    // Canonical, provider-agnostic reasoning controls. `effort` reuses the shared
-    // none/low/medium/high/xhigh vocabulary (UI tiers extra/max collapse onto xhigh);
-    // `thinking` is a simple boolean toggle. Both are optional and normalized onto the
-    // per-provider reasoning fields (reasoning_effort / reasoning.effort / thinking) by
-    // normalizeReasoningRequest before translation — an explicit client reasoning_effort /
-    // reasoning / object-shaped thinking always wins. See
-    // @/shared/reasoning/effortStandardization.
-    effort: effortRequestSchema.optional(),
-    thinking: thinkingRequestSchema.optional(),
-  })
-  .catchall(z.unknown())
-  .superRefine((value, ctx) => {
-    if (value.messages === undefined && value.input === undefined && value.prompt === undefined) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "messages, input or prompt is required",
-        path: [],
-      });
-    }
-  });
-
 export const v1CountTokensSchema = z
   .object({
     messages: z.array(countTokensMessageSchema).min(1, "messages must contain at least one item"),
@@ -338,43 +300,6 @@ export const v1SearchSchema = z
     strict_filters: z.boolean().default(false),
   })
   .catchall(z.unknown());
-
-export const searchResultSchema = z.object({
-  title: z.string(),
-  url: z.string(),
-  display_url: z.string().optional(),
-  snippet: z.string(),
-  position: z.number().int().positive(),
-  score: z.number().min(0).max(1).nullable().optional(),
-  published_at: z.string().nullable().optional(),
-  favicon_url: z.string().nullable().optional(),
-  content: z
-    .object({
-      format: z.enum(["text", "markdown"]).optional(),
-      text: z.string().optional(),
-      length: z.number().int().optional(),
-    })
-    .nullable()
-    .optional(),
-  metadata: z
-    .object({
-      author: z.string().nullable().optional(),
-      language: z.string().nullable().optional(),
-      source_type: z
-        .enum(["article", "blog", "forum", "video", "academic", "news", "other"])
-        .nullable()
-        .optional(),
-      image_url: z.string().nullable().optional(),
-    })
-    .nullable()
-    .optional(),
-  citation: z.object({
-    provider: z.string(),
-    retrieved_at: z.string(),
-    rank: z.number().int().positive(),
-  }),
-  provider_raw: z.record(z.string(), z.unknown()).nullable().optional(),
-});
 
 export const v1BatchCreateSchema = z.object({
   input_file_id: z.string().min(1),

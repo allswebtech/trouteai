@@ -542,7 +542,10 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, { initialSelectedId?: 
       setDetailLoading(true);
       setDetailData(null);
       try {
-        const res = await fetch(`/api/logs/${logEntry.id}`, { cache: "no-store" });
+        // The id can come from ?id= in a link: keep it one path segment.
+        const res = await fetch(`/api/logs/${encodeURIComponent(logEntry.id)}`, {
+          cache: "no-store",
+        });
         if (res.ok) {
           const data = await res.json();
           if (!isCurrentDetailRequest()) return;
@@ -647,7 +650,9 @@ const RequestLoggerV2 = forwardRef<RequestLoggerV2Handle, { initialSelectedId?: 
       const interval = setInterval(async () => {
         if (document.visibilityState !== "visible") return;
         try {
-          const res = await fetch(`/api/logs/${selectedLog.id}`, { cache: "no-store" });
+          const res = await fetch(`/api/logs/${encodeURIComponent(selectedLog.id)}`, {
+            cache: "no-store",
+          });
           if (cancelled) return;
           if (res.status === 404) {
             if (isActive) return;

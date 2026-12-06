@@ -335,6 +335,11 @@ export async function handlePipelineCombo({
     }
   }
 
+  // No stage gave any text (every call failed or came back empty): the pipeline has no answer of
+  // its own. The combo routes the request the standard way, so the client hears the real error
+  // instead of an empty 200.
+  if (!result.text) throw new Error("PIPELINE_EMPTY");
+
   // ── Return result ─────────────────────────────────────────────────────────
   // Check if the last stage has a streaming Response
   const lastStage = result.stages[result.stages.length - 1];

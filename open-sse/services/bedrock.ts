@@ -96,6 +96,8 @@ async function fetchBedrockJson(
   return body;
 }
 
+const MAX_INFERENCE_PROFILE_PAGES = 50;
+
 async function fetchInferenceProfiles(
   fetcher: BedrockNativeFetch,
   region: string,
@@ -103,6 +105,10 @@ async function fetchInferenceProfiles(
 ): Promise<{ inferenceProfileSummaries: unknown[] }> {
   const summaries: unknown[] = [];
   let nextToken: string | null = null;
+  // The answer decides whether there is a next page: a token seen before, or more pages than
+  // any real account has (100 profiles each), ends the loop instead of running without end.
+  const seenTokens = new Set<string>();
+  let pages = 0;
 
   do {
     const data = await fetchBedrockJson(
@@ -116,6 +122,9 @@ async function fetchInferenceProfiles(
       : [];
     summaries.push(...pageSummaries);
     nextToken = typeof record.nextToken === "string" && record.nextToken ? record.nextToken : null;
+    pages++;
+    if (nextToken && (seenTokens.has(nextToken) || pages >= MAX_INFERENCE_PROFILE_PAGES)) break;
+    if (nextToken) seenTokens.add(nextToken);
   } while (nextToken);
 
   return { inferenceProfileSummaries: summaries };

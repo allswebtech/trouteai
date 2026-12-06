@@ -15,7 +15,11 @@ const check = (name: string, ok: boolean, detail = "") => {
 
 const dataDir = process.env.DATA_DIR || "";
 if (!dataDir || process.platform === "win32") {
-  write(process.platform === "win32" ? "PASS  Windows: modes are left to Windows" : "FAIL  DATA_DIR is not set");
+  write(
+    process.platform === "win32"
+      ? "PASS  Windows: modes are left to Windows"
+      : "FAIL  DATA_DIR is not set"
+  );
   process.exit(dataDir || process.platform === "win32" ? 0 : 1);
 }
 // An existing folder with the common wide modes, and the process's usual umask.
@@ -23,7 +27,17 @@ fs.mkdirSync(dataDir, { recursive: true });
 fs.chmodSync(dataDir, 0o755);
 process.umask(0o022);
 
-globalThis.fetch = (async (input: unknown, init: { body?: string } = {}) => {
+const { createProviderConnection } = await import("../../src/lib/db/providers.ts");
+const { POST: messagesPost } = await import("../../src/app/api/v1/messages/route.ts");
+const { backupDbFile } = await import("../../src/lib/db/backup.ts").catch(() => ({
+  backupDbFile: null as any,
+}));
+
+// Set after the imports: proxyFetch.ts replaces globalThis.fetch when it loads, so a fake set
+// before them is lost and the request goes to the real provider.
+let upstreamCalls = 0;
+const fakeFetch = (async (input: unknown, init: { body?: string } = {}) => {
+  upstreamCalls++;
   const body = JSON.parse(String(init.body || "{}"));
   return new Response(
     JSON.stringify({
@@ -39,21 +53,33 @@ globalThis.fetch = (async (input: unknown, init: { body?: string } = {}) => {
     { headers: { "content-type": "application/json" } }
   );
 }) as never;
+globalThis.fetch = fakeFetch;
 
-const { createProviderConnection } = await import("../../src/lib/db/providers.ts");
-const { POST: messagesPost } = await import("../../src/app/api/v1/messages/route.ts");
-const { backupDbFile } = await import("../../src/lib/db/backup.ts").catch(() => ({ backupDbFile: null as any }));
-
-await createProviderConnection({ provider: "anthropic", authType: "apikey", name: "p", apiKey: "sk-ant-api03-fake-perm", isActive: true });
+await createProviderConnection({
+  provider: "anthropic",
+  authType: "apikey",
+  name: "p",
+  apiKey: "sk-ant-api03-fake-perm",
+  isActive: true,
+});
 const res = await messagesPost(
   new Request("http://localhost/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-    body: JSON.stringify({ model: "anthropic/claude-opus-5-5", max_tokens: 8, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({
+      model: "anthropic/claude-opus-5-5",
+      max_tokens: 8,
+      messages: [{ role: "user", content: "hi" }],
+    }),
   }),
   {}
 );
 await res.text();
+check(
+  "the chat was answered by the stand-in, not a real provider",
+  upstreamCalls > 0 && res.status === 200,
+  `${res.status}, ${upstreamCalls} calls`
+);
 if (typeof backupDbFile === "function") {
   try {
     await backupDbFile("check");
@@ -85,7 +111,11 @@ walk(dataDir);
 write(`INFO  files: ${seen.join(", ")}`);
 const top = fs.statSync(dataDir).mode & 0o777;
 check("the existing data folder is made 0700", top === 0o700, top.toString(8));
-check("the database is there", seen.some((s) => /\.(sqlite|db)\b/.test(s)), seen.join(","));
+check(
+  "the database is there",
+  seen.some((s) => /\.(sqlite|db)\b/.test(s)),
+  seen.join(",")
+);
 check("every file and folder in it is for the owner only", wide.length === 0, wide.join(", "));
 
 write(failed ? `\n${failed} FAILED` : "\nall passed");

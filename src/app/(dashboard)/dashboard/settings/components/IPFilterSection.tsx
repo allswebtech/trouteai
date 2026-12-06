@@ -60,9 +60,10 @@ export default function IPFilterSection({ children }: { children?: ReactNode }) 
     }
   };
 
-  const addIP = () => {
+  // A button passes its own list: the state it sets is read only on the next render.
+  const addIP = (target = listTarget) => {
     if (!newIP.trim()) return;
-    const key = listTarget === "blacklist" ? "addBlacklist" : "addWhitelist";
+    const key = target === "blacklist" ? "addBlacklist" : "addWhitelist";
     updateConfig({ [key]: newIP.trim() });
     setNewIP("");
   };
@@ -162,7 +163,7 @@ export default function IPFilterSection({ children }: { children?: ReactNode }) 
                 className="flex-1"
                 onClick={() => {
                   setListTarget("blacklist");
-                  if (newIP.trim()) addIP();
+                  if (newIP.trim()) addIP("blacklist");
                 }}
               >
                 {t("block")}
@@ -172,7 +173,7 @@ export default function IPFilterSection({ children }: { children?: ReactNode }) 
                 className="flex-1"
                 onClick={() => {
                   setListTarget("whitelist");
-                  if (newIP.trim()) addIP();
+                  if (newIP.trim()) addIP("whitelist");
                 }}
               >
                 {t("allow")}

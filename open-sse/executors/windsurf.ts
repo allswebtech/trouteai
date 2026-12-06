@@ -635,6 +635,20 @@ export class WindsurfExecutor extends BaseExecutor {
           }
           drainFrames();
 
+          // A gRPC error can come "trailers-only": its status is in the HTTP headers and the
+          // body is empty. Read as a body, it was an empty answer with a normal finish.
+          const headerStatus = upstream.headers.get("grpc-status");
+          if (!hadError && headerStatus && headerStatus.trim() !== "0") {
+            const headerMessage = upstream.headers.get("grpc-message");
+            hadError = headerMessage
+              ? decodeURIComponent(headerMessage.trim())
+              : `gRPC status ${headerStatus.trim()}`;
+          }
+          // Bytes left over are a frame the body ended inside: half an answer, not a whole one.
+          if (!hadError && pending.length > 0) {
+            hadError = "Windsurf answer ended inside a frame";
+          }
+
           if (hadError) {
             emit(
               `data: ${JSON.stringify({

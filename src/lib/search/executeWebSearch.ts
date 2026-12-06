@@ -2,6 +2,11 @@ import { getProviderCredentials } from "@/sse/services/auth";
 import { recordCost } from "@/domain/costRules";
 import * as defaultLog from "@/sse/utils/logger";
 import {
+  parseAndValidateNonMetadataUrl,
+  parseAndValidatePublicUrl,
+} from "@/shared/network/outboundUrlGuard";
+import { getProviderValidationGuard } from "@/shared/network/outboundUrlGuardPolicy";
+import {
   getAllSearchProviders,
   getSearchProvider,
   selectProvider,
@@ -69,6 +74,29 @@ async function resolveSearchCredentials(providerId: string) {
   if (fallbackId)
     return getProviderCredentials(fallbackId, null, null, null, quiet).catch(() => null);
   return null;
+}
+
+// A caller's base URL stands in for a provider address typed in the dashboard, so it gets the
+// same check: local addresses by default, never a cloud metadata or link-local one.
+function assertCallerBaseUrlAllowed(value: string) {
+  const guard = getProviderValidationGuard();
+  if (guard === "none") return;
+  try {
+    if (guard === "block-metadata") parseAndValidateNonMetadataUrl(value);
+    else parseAndValidatePublicUrl(value);
+  } catch {
+    throw new WebSearchExecutionError("provider_options.baseUrl is not an allowed address", 400);
+  }
+}
+
+// The search address comes from the stored connection (or, for a no-key provider without one,
+// from the checked caller URL set into its credentials). A caller's baseUrl must never point a
+// stored connection, and its key, at another address.
+function withoutBaseUrl(options?: Record<string, unknown>) {
+  if (!options || !("baseUrl" in options)) return options;
+  const rest = { ...options };
+  delete rest.baseUrl;
+  return rest;
 }
 
 function buildDomainFilter(filters?: {
@@ -160,8 +188,10 @@ export async function executeWebSearch(
       typeof input.provider_options?.baseUrl === "string" &&
       input.provider_options.baseUrl.trim().length > 0
     ) {
+      const callerBaseUrl = input.provider_options.baseUrl.trim();
+      assertCallerBaseUrlAllowed(callerBaseUrl);
       credentials = {
-        providerSpecificData: { baseUrl: input.provider_options.baseUrl.trim() },
+        providerSpecificData: { baseUrl: callerBaseUrl },
       };
     }
     if (!credentials) {
@@ -247,7 +277,7 @@ export async function executeWebSearch(
       domainFilter: buildDomainFilter(input.filters),
       contentOptions: input.content,
       strictFilters: input.strict_filters,
-      providerOptions: input.provider_options,
+      providerOptions: withoutBaseUrl(input.provider_options),
       credentials,
       alternateProvider: alternateProviderId,
       alternateCredentials,

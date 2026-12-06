@@ -96,13 +96,15 @@ export function solveHashcash(parameter: string, difficulty: number): number | n
 export function extractAccessToken(credential: string): string | null {
   if (!credential) return null;
   // Direct token
-  if (credential.startsWith("ey") || credential.length > 100) return credential;
-  // Try parsing as cookie string — look for _EDGE_S or similar
+  if (credential.startsWith("ey")) return credential;
+  // Try parsing as cookie string — look for _EDGE_S or similar. A pasted cookie line is usually
+  // longer than 100 characters, so this runs before any length rule.
   const match = credential.match(/access_token=([^;]+)/);
   if (match) return match[1];
   // Try HAR-extracted bearer
   const bearerMatch = credential.match(/[Bb]earer\s+(.+)/);
   if (bearerMatch) return bearerMatch[1];
+  // Any other value (a long opaque token included) is used as it is.
   return credential;
 }
 
@@ -627,6 +629,9 @@ export class CopilotWebExecutor extends BaseExecutor {
         const decoder = new TextDecoder();
         let fullText = "";
         let reasoningText = "";
+        // An error the socket sends (or a socket that fails) arrives as an error line; it stays
+        // an error answer instead of a normal finish with no text.
+        let streamError = "";
 
         while (true) {
           const { done, value } = await reader.read();
@@ -638,6 +643,7 @@ export class CopilotWebExecutor extends BaseExecutor {
             if (data === "[DONE]") continue;
             try {
               const parsed = JSON.parse(data);
+              if (typeof parsed.error?.message === "string") streamError = parsed.error.message;
               const delta = parsed.choices?.[0]?.delta;
               if (delta?.content) fullText += delta.content;
               if (delta?.reasoning_content) reasoningText += delta.reasoning_content;
@@ -645,6 +651,18 @@ export class CopilotWebExecutor extends BaseExecutor {
               /* skip */
             }
           }
+        }
+
+        if (streamError) {
+          return {
+            response: new Response(
+              JSON.stringify({ error: { message: sanitizeErrorMessage(streamError) } }),
+              { status: 502, headers: { "Content-Type": "application/json" } }
+            ),
+            url: COPILOT_WS_URL,
+            headers: {},
+            transformedBody: { conversationId, mode },
+          };
         }
 
         const result = {

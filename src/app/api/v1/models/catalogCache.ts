@@ -156,10 +156,8 @@ function scheduleBackgroundRefresh(
       runBuilder(buildPayload, request)
         .then((payload) => resolve(storePayload(cacheKey, payload)))
         .catch((err) => {
-          console.error(
-            `[catalog] Background stale-while-revalidate refresh failed for key "${cacheKey}":`,
-            err
-          );
+          // The cache key holds the client's API key: it never goes into the log.
+          console.error("[catalog] Background stale-while-revalidate refresh failed:", err);
           reject(err);
         });
     }, 0);

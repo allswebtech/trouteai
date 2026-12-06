@@ -14,7 +14,9 @@ const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 function getTTL(): number {
   const env = process.env.OPENROUTER_CATALOG_TTL_MS;
-  return env ? parseInt(env, 10) : DEFAULT_TTL_MS;
+  const ttl = env ? parseInt(env, 10) : DEFAULT_TTL_MS;
+  // A value that is not a number keeps the default: as NaN, no cache was ever young enough.
+  return Number.isNaN(ttl) ? DEFAULT_TTL_MS : ttl;
 }
 
 function getCacheFilePath(): string {

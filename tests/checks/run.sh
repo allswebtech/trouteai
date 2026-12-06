@@ -19,7 +19,10 @@ fi
 FAILED=0
 for check in "$@"; do
   CHECK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/trouteai-check.XXXXXX")
-  OUT=$(DATA_DIR="$CHECK_DIR" npx --no-install tsx --tsconfig tsconfig.json "$HERE/$check" 2>&1)
+  # Offline: no-network.mjs refuses every connection that leaves this computer, stand-ins.mts
+  # answers the calls the gateway makes to the internet by itself (see tests/README.md).
+  OUT=$(DATA_DIR="$CHECK_DIR" NODE_OPTIONS="--import $HERE/no-network.mjs ${NODE_OPTIONS:-}" \
+    npx --no-install tsx --tsconfig tsconfig.json --import "$HERE/stand-ins.mts" "$HERE/$check" 2>&1)
   CODE=$?
   rm -rf "$CHECK_DIR"
   PASSES=$(printf "%s\n" "$OUT" | grep -c "^PASS")

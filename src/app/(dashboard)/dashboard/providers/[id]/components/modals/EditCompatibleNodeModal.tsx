@@ -2,6 +2,7 @@
 import { useState, useEffect } from "react";
 import { useTranslations } from "next-intl";
 import { Button, Badge, Input, Modal, Select } from "@/shared/components";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import { CC_COMPATIBLE_DEFAULT_CHAT_PATH } from "../../providerDetailConstants";
 interface EditCompatibleNodeModalNode {
   id?: string;
@@ -128,7 +129,7 @@ export default function EditCompatibleNodeModal({
       const data = await res.json();
       setValidationResult({
         valid: !!data.valid,
-        error: data.error ?? null,
+        error: extractApiErrorMessage(data, "") || null,
         method: data.method ?? null,
       });
     } catch {

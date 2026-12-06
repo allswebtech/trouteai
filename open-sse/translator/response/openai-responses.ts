@@ -37,30 +37,41 @@ export { normalizeUpstreamFailure } from "./openai-responses/pureHelpers.ts";
  * newlines (0x0A) instead of \n escapes inside tool call argument JSON.
  * Only escapes characters inside string contexts to avoid double-escaping
  * already-proper JSON or corrupting structural newlines.
+ * Arguments arrive in fragments cut anywhere, also inside a string or after a backslash, so the
+ * string state (`carried`) goes on from one fragment of a call to the next.
  */
-function escapeJsonStringValues(json: string): string {
+function escapeJsonStringValues(
+  json: string,
+  carried: { inString: boolean; afterBackslash: boolean }
+): string {
   let result = "";
-  let inString = false;
 
   for (let i = 0; i < json.length; i++) {
     const ch = json[i];
 
+    // The character after a backslash inside a string is part of its escape sequence
+    if (carried.afterBackslash) {
+      carried.afterBackslash = false;
+      result += ch;
+      continue;
+    }
+
     // Inside a string, skip over escape sequences
-    if (inString && ch === "\\") {
-      result += ch + (json[i + 1] ?? "");
-      i++;
+    if (carried.inString && ch === "\\") {
+      result += ch;
+      carried.afterBackslash = true;
       continue;
     }
 
     // Toggle string state on unescaped double quotes
     if (ch === '"') {
       result += ch;
-      inString = !inString;
+      carried.inString = !carried.inString;
       continue;
     }
 
     // Escape control characters only inside string values
-    if (inString && (ch === "\n" || ch === "\r" || ch === "\t")) {
+    if (carried.inString && (ch === "\n" || ch === "\r" || ch === "\t")) {
       result += ch === "\n" ? "\\n" : ch === "\r" ? "\\r" : "\\t";
       continue;
     }
@@ -468,6 +479,8 @@ function emitToolCall(state, emit, tc) {
     delete state.funcCallIds[tcIdx];
     delete state.funcNames[tcIdx];
     delete state.funcArgsBuf[tcIdx];
+    delete state.funcArgsRaw?.[tcIdx];
+    delete state.funcArgsEscape?.[tcIdx];
     delete state.funcArgsDone[tcIdx];
     delete state.funcItemAdded[tcIdx];
     delete state.funcItemDone[tcIdx];
@@ -516,11 +529,21 @@ function emitToolCall(state, emit, tc) {
 
   if (tc.function?.arguments) {
     const refCallId = state.funcCallIds[tcIdx] || newCallId;
-    const existingArgs = state.funcArgsBuf[tcIdx] || "";
-    const sanitized = escapeJsonStringValues(tc.function.arguments);
-    const nextArgs = appendToolCallArgumentDelta(existingArgs, sanitized);
-    const emittedDelta = nextArgs.slice(existingArgs.length);
-    state.funcArgsBuf[tcIdx] = nextArgs;
+    // The upstream's own text decides what is new (a delta or a snapshot of all so far); only
+    // that new part is escaped, from the string state the earlier fragments left.
+    if (!state.funcArgsRaw) state.funcArgsRaw = {};
+    if (!state.funcArgsEscape) state.funcArgsEscape = {};
+    if (!state.funcArgsEscape[tcIdx]) {
+      state.funcArgsEscape[tcIdx] = { inString: false, afterBackslash: false };
+    }
+    const existingRaw = state.funcArgsRaw[tcIdx] || "";
+    const nextRaw = appendToolCallArgumentDelta(existingRaw, tc.function.arguments);
+    state.funcArgsRaw[tcIdx] = nextRaw;
+    const emittedDelta = escapeJsonStringValues(
+      nextRaw.slice(existingRaw.length),
+      state.funcArgsEscape[tcIdx]
+    );
+    state.funcArgsBuf[tcIdx] = (state.funcArgsBuf[tcIdx] || "") + emittedDelta;
 
     if (refCallId && emittedDelta && !isCustomTool && state.funcItemAdded[tcIdx]) {
       emit("response.function_call_arguments.delta", {
@@ -1008,8 +1031,11 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     return null;
   }
 
-  // Response completed
-  if (eventType === "response.completed") {
+  // Response completed, or cut by the upstream (`response.incomplete`: max_output_tokens or the
+  // content filter). A cut answer ends "length" or "content_filter" with its usage, never a clean
+  // "stop": a coding agent would take half an answer for a whole one.
+  const incomplete = eventType === "response.incomplete";
+  if (eventType === "response.completed" || incomplete) {
     // Extract usage from response.completed event
     const responseUsage = data.response?.usage;
     if (responseUsage && typeof responseUsage === "object") {
@@ -1027,8 +1053,11 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
         responseUsage.reasoning_tokens ||
         0;
 
-      // prompt_tokens = input_tokens + cache_read + cache_creation (all prompt-side tokens)
-      const promptTokens = inputTokens + cacheReadTokens + cacheCreationTokens;
+      // prompt_tokens = all prompt-side tokens. OpenAI's input_tokens already holds its
+      // cached_tokens (input_tokens_details); only cache figures in the Messages API's shape
+      // (cache_read_input_tokens, cache_creation_input_tokens) come on top of input_tokens.
+      const promptTokens =
+        inputTokens + (responseUsage.cache_read_input_tokens || 0) + cacheCreationTokens;
 
       state.usage = {
         prompt_tokens: promptTokens,
@@ -1061,12 +1090,18 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     // providers that DO stream incrementally and also echo the same
     // function_call items here. See synthesizeCompletedToolCalls's own
     // doc-comment for the full rationale.
-    const synthesized = synthesizeCompletedToolCalls(state, data.response?.output);
+    const synthesized = incomplete
+      ? null
+      : synthesizeCompletedToolCalls(state, data.response?.output);
     if (synthesized) return synthesized;
 
     if (!state.finishReasonSent) {
       state.finishReasonSent = true;
-      const reason = computeFinishReason(state);
+      const reason = incomplete
+        ? data.response?.incomplete_details?.reason === "content_filter"
+          ? "content_filter"
+          : "length"
+        : computeFinishReason(state);
       state.finishReason = reason; // Mark for usage injection in stream.js
 
       const finalChunk: Record<string, unknown> = {

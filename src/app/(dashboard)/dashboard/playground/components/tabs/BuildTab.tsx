@@ -26,6 +26,8 @@ interface Message {
   role: "user" | "assistant" | "tool";
   content: string;
   toolCallId?: string;
+  /** The calls an assistant turn asked for, sent back with it so each tool result has its call. */
+  toolCalls?: ToolCall[];
 }
 
 interface ToolResultDraft {
@@ -75,6 +77,9 @@ export default function BuildTab({ configState }: BuildTabProps) {
               content: m.content,
               tool_call_id: m.toolCallId ?? "",
             };
+          }
+          if (m.toolCalls && m.toolCalls.length > 0) {
+            return { role: m.role, content: m.content, tool_calls: m.toolCalls };
           }
           return { role: m.role, content: m.content };
         }),
@@ -155,6 +160,7 @@ export default function BuildTab({ configState }: BuildTabProps) {
           {
             role: "assistant",
             content: assistantMsg.content ?? "(tool call)",
+            toolCalls: assistantMsg.tool_calls,
           },
         ]);
         // Initialize drafts

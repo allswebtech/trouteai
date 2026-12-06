@@ -453,20 +453,6 @@ export function loadCostEntriesInRange(
 }
 
 /**
- * Delete old cost entries (cleanup).
- * @param {number} olderThanTimestamp
- * @returns {number} deleted count
- */
-export function cleanOldCostEntries(olderThanTimestamp: number) {
-  ensureBudgetSchema();
-  const db = getDbInstance();
-  const info = db
-    .prepare("DELETE FROM domain_cost_history WHERE timestamp < ?")
-    .run(olderThanTimestamp);
-  return info.changes;
-}
-
-/**
  * Delete all cost data for an API key.
  * @param {string} apiKeyId
  */

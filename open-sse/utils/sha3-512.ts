@@ -157,8 +157,3 @@ export function sha3_512Hex(input: string | Uint8Array): string {
   }
   return sha3_512HexJs(data);
 }
-
-/** Test seam: force the native capability state (null = simulate BoringSSL, undefined = re-probe). */
-export function __setSha3NativeForTesting(state: NativeHasher | null | undefined): void {
-  nativeHasher = state;
-}

@@ -88,36 +88,37 @@ export default function Tooltip({
     const wrap = wrapperRef.current;
     const tt = tooltipRef.current;
     if (!wrap || !tt) return;
+    // The tooltip is position: fixed, so its top and left are window coordinates, the same
+    // ones getBoundingClientRect gives. Adding the page scroll would push it away from its
+    // trigger on every scrolled page.
     const rect = wrap.getBoundingClientRect();
     const tRect = tt.getBoundingClientRect();
-    const scrollY = window.scrollY;
-    const scrollX = window.scrollX;
     let top = 0;
     let left = 0;
     switch (position) {
       case "bottom":
-        top = rect.bottom + scrollY + 8;
-        left = rect.left + scrollX + rect.width / 2 - tRect.width / 2;
+        top = rect.bottom + 8;
+        left = rect.left + rect.width / 2 - tRect.width / 2;
         break;
       case "left":
-        top = rect.top + scrollY + rect.height / 2 - tRect.height / 2;
-        left = rect.left + scrollX - tRect.width - 8;
+        top = rect.top + rect.height / 2 - tRect.height / 2;
+        left = rect.left - tRect.width - 8;
         break;
       case "right":
-        top = rect.top + scrollY + rect.height / 2 - tRect.height / 2;
-        left = rect.right + scrollX + 8;
+        top = rect.top + rect.height / 2 - tRect.height / 2;
+        left = rect.right + 8;
         break;
       case "top":
       default:
-        top = rect.top + scrollY - tRect.height - 8;
-        left = rect.left + scrollX + rect.width / 2 - tRect.width / 2;
+        top = rect.top - tRect.height - 8;
+        left = rect.left + rect.width / 2 - tRect.width / 2;
         break;
     }
     // Clamp horizontally inside the viewport so a trigger near the right
     // edge does not produce a tooltip that bleeds off the screen.
     const margin = 8;
-    const maxLeft = window.innerWidth + scrollX - tRect.width - margin;
-    const minLeft = scrollX + margin;
+    const maxLeft = window.innerWidth - tRect.width - margin;
+    const minLeft = margin;
     if (left > maxLeft) left = maxLeft;
     if (left < minLeft) left = minLeft;
     tt.style.top = `${top}px`;

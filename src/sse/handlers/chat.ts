@@ -142,7 +142,7 @@ import { resolveRequestPriority } from "@trouteai/open-sse/services/combo/fairQu
 import { RequestTelemetry, recordTelemetry } from "../../shared/utils/requestTelemetry";
 import { generateRequestId } from "../../shared/utils/requestId";
 import { logAuditEvent } from "../../lib/compliance/index";
-import { enforceApiKeyPolicy } from "../../shared/utils/apiKeyPolicy";
+import { enforceApiKeyPolicy, validateApiKeyRoutingTarget } from "../../shared/utils/apiKeyPolicy";
 import { hasProviderQuotaBypassScope } from "../../shared/constants/apiKeyPolicyScopes";
 import { cloneBoundedForLog } from "@trouteai/open-sse/utils/requestLogger.ts";
 import { handleInternalUsageCommand } from "@/lib/usage/internalUsageCommand";
@@ -626,7 +626,17 @@ async function handleChatRequest(
   if (getTaskRoutingConfig().enabled) {
     telemetry.startPhase("task-route");
     const tr = applyTaskAwareRouting(modelStr, body);
-    if (tr.wasRouted) {
+    // The routed model must be one the key may use (as for reasoning routing); else the request
+    // keeps the model it asked for, which the key policy above already let in.
+    const trRefused =
+      tr.wasRouted &&
+      (await validateApiKeyRoutingTarget(request, policy.apiKey, apiKeyInfo, tr.model)) !== null;
+    if (trRefused) {
+      log.warn(
+        "T05",
+        `Task-Aware: ${tr.model} is not allowed for this API key; keeping ${modelStr}`
+      );
+    } else if (tr.wasRouted) {
       resolvedModelStr = tr.model;
       body = { ...body, model: tr.model };
       log.info(
@@ -636,7 +646,7 @@ async function handleChatRequest(
     } else if (tr.taskType !== "chat") {
       log.debug("T05", `Task-Aware: detected="${tr.taskType}" (no override configured)`);
     }
-    taskRouteInfo = { taskType: tr.taskType, wasRouted: tr.wasRouted };
+    taskRouteInfo = { taskType: tr.taskType, wasRouted: tr.wasRouted && !trRefused };
     telemetry.endPhase();
   }
 
@@ -648,7 +658,17 @@ async function handleChatRequest(
   if (hasNativeWebSearchTool(body)) {
     const wsSettings = await getCachedSettings().catch(() => ({}) as Record<string, unknown>);
     const wsRoute = resolveWebSearchRouteOverride(resolvedModelStr, body, wsSettings);
-    if (wsRoute.wasRouted) {
+    // As above: the route model must be one the key may use, else the request keeps its model.
+    const wsRefused =
+      wsRoute.wasRouted &&
+      (await validateApiKeyRoutingTarget(request, policy.apiKey, apiKeyInfo, wsRoute.model)) !==
+        null;
+    if (wsRefused) {
+      log.warn(
+        "WEBSEARCH-ROUTE",
+        `${wsRoute.model} is not allowed for this API key; keeping ${resolvedModelStr}`
+      );
+    } else if (wsRoute.wasRouted) {
       log.info(
         "WEBSEARCH-ROUTE",
         `web_search tool → model override: ${resolvedModelStr} → ${wsRoute.model}`

@@ -69,7 +69,8 @@ export function useReorderByAvailability({
           fetch(`/api/providers/${conn.id}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ priority: idx }),
+            // Priorities start at 1: the route refuses 0, which left the best account unsaved.
+            body: JSON.stringify({ priority: idx + 1 }),
           })
         )
       );

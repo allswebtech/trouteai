@@ -274,6 +274,12 @@ function processStreamReadinessLine(state: StreamReadinessSignalState, line: str
 }
 
 function appendStreamReadinessSignal(state: StreamReadinessSignalState, chunk: string): boolean {
+  // A chunk without a line end only lengthens the open line. Splitting the whole open line
+  // again for each such chunk made a long first line cost time in the square of its length.
+  if (!chunk.includes("\n")) {
+    state.pendingLine += chunk;
+    return false;
+  }
   const lines = `${state.pendingLine}${chunk}`.split(/\r?\n/);
   state.pendingLine = lines.pop() ?? "";
 

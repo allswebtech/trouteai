@@ -179,25 +179,3 @@ export async function getConsistentMachineId(salt = null) {
     return getRandomMachineFallbackId();
   }
 }
-
-/**
- * Get raw machine ID without hashing (for debugging purposes)
- * @returns {Promise<string>} Raw machine ID
- */
-export async function getRawMachineId() {
-  try {
-    return getMachineIdRaw();
-  } catch (error) {
-    console.log("Error getting raw machine ID:", error);
-    // Fall back to a random ID if the machine id cannot be read
-    return getRandomMachineFallbackId();
-  }
-}
-
-/**
- * Check if we're running in browser or server environment
- * @returns {boolean} True if in browser, false if in server
- */
-export function isBrowser() {
-  return typeof window !== "undefined";
-}

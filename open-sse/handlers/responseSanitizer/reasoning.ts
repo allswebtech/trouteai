@@ -26,8 +26,116 @@ export function collapseExcessiveNewlines(text: string): string {
   return text.replace(EXCESSIVE_NEWLINES, "\n\n");
 }
 
+// The functions below give what the expressions above give, in one pass: the expressions tried
+// every "<" again and scanned to the end of the text for a ">" or a closing tag, so an answer of
+// many open tags without one held the process for seconds.
+const WORD_CHAR = /[A-Za-z0-9_]/;
+const SPACE_CHAR = /\s/;
+
+// The expressions match the tag names in ASCII case only ("i" without "u").
+function asciiLower(text: string): string {
+  return text.replace(/[A-Z]+/g, (run) => run.toLowerCase());
+}
+
+// The next index of `needle` at or after `from`, for callers whose `from` only moves forward.
+function forwardFinder(haystack: string, needle: string): (from: number) => number {
+  let found = -2;
+  return (from) => {
+    if (found !== -1 && found < from) found = haystack.indexOf(needle, from);
+    return found;
+  };
+}
+
+// The reasoning tag name at `at`, followed by a word boundary (`(name)\b`).
+function reasoningTagNameAt(lower: string, at: number): string | null {
+  for (const name of REASONING_TAG_NAMES) {
+    if (!lower.startsWith(name, at)) continue;
+    const next = at + name.length;
+    if (next >= lower.length || !WORD_CHAR.test(lower[next])) return name;
+  }
+  return null;
+}
+
+// THINK_TAG_REGEX: removes complete blocks and collects their trimmed, non-empty inner text.
+function removeCompleteReasoningBlocks(text: string, parts: string[]): string | null {
+  const lower = asciiLower(text);
+  const nextGt = forwardFinder(lower, ">");
+  const closers = new Map<string, (from: number) => number>();
+  let out = "";
+  let copied = 0;
+  let found = false;
+  for (let p = lower.indexOf("<"); p !== -1; p = lower.indexOf("<", p + 1)) {
+    const name = reasoningTagNameAt(lower, p + 1);
+    if (!name) continue;
+    const openEnd = nextGt(p + 1 + name.length);
+    if (openEnd === -1) continue;
+    let findClose = closers.get(name);
+    if (!findClose) {
+      findClose = forwardFinder(lower, `</${name}>`);
+      closers.set(name, findClose);
+    }
+    const close = findClose(openEnd + 1);
+    if (close === -1) continue;
+    found = true;
+    const inner = text.slice(openEnd + 1, close).trim();
+    if (inner) parts.push(inner);
+    out += text.slice(copied, p);
+    copied = close + name.length + 3;
+    p = copied - 1;
+  }
+  return found ? out + text.slice(copied) : null;
+}
+
+// CONTENT_OPEN_TAG_REGEX: the index of the first `<content\b[^>]*>`, or -1.
+function findContentOpenTag(text: string): number {
+  const lower = asciiLower(text);
+  for (let p = lower.indexOf("<content"); p !== -1; p = lower.indexOf("<content", p + 1)) {
+    const after = p + "<content".length;
+    if (after < lower.length && WORD_CHAR.test(lower[after])) continue;
+    return lower.indexOf(">", after) === -1 ? -1 : p;
+  }
+  return -1;
+}
+
+// UNCLOSED_REASONING_TAG_REGEX: the index of the first match and its second group.
+function matchUnclosedReasoningTag(text: string): { index: number; reasoning: string } | null {
+  const lower = asciiLower(text);
+  const nextGt = forwardFinder(lower, ">");
+  const lastBreak = lower.lastIndexOf("\n");
+  for (let p = lower.indexOf("<"); p !== -1; p = lower.indexOf("<", p + 1)) {
+    const name = reasoningTagNameAt(lower, p + 1);
+    if (!name) continue;
+    const e = p + 1 + name.length;
+    if (e >= text.length) continue;
+    // `(?:\s[^>]*)?` first: up to the first ">" or, with none left, back to the last line break.
+    if (SPACE_CHAR.test(text[e])) {
+      const gt = nextGt(e + 1);
+      if (gt !== -1) return { index: p, reasoning: text.slice(gt + 1) };
+      if (lastBreak > e) return { index: p, reasoning: text.slice(lastBreak + 1) };
+    }
+    if (text[e] === ">" || text[e] === "\n") return { index: p, reasoning: text.slice(e + 1) };
+    if (text[e] === "\r" && text[e + 1] === "\n") return { index: p, reasoning: text.slice(e + 2) };
+  }
+  return null;
+}
+
 export function cleanReasoningFragment(text: string): string {
-  return text.replace(REASONING_TAG_FRAGMENT_REGEX, "").trim();
+  // REASONING_TAG_FRAGMENT_REGEX removed in one pass.
+  const lower = asciiLower(text);
+  const nextGt = forwardFinder(lower, ">");
+  let out = "";
+  let copied = 0;
+  for (let p = lower.indexOf("<"); p !== -1; p = lower.indexOf("<", p + 1)) {
+    const nameAt = lower[p + 1] === "/" ? p + 2 : p + 1;
+    const name = reasoningTagNameAt(lower, nameAt);
+    if (!name) continue;
+    const end = nextGt(nameAt + name.length);
+    if (end === -1) continue;
+    out += text.slice(copied, p);
+    copied = end + 1;
+    p = end;
+  }
+  return (out + text.slice(copied)).trim();
 }
 
 export function splitClosingOnlyReasoningPrefix(text: string): {
@@ -39,7 +147,7 @@ export function splitClosingOnlyReasoningPrefix(text: string): {
   const closeIndex = closeMatch.index;
 
   const suffix = text.slice(closeIndex + closeMatch[0].length);
-  if (!CONTENT_OPEN_TAG_REGEX.test(suffix)) return null;
+  if (findContentOpenTag(suffix) === -1) return null;
 
   const thinking = cleanReasoningFragment(text.slice(0, closeIndex));
   if (!thinking) return null;
@@ -50,9 +158,8 @@ export function movePrefixBeforeContentTagToThinking(
   cleaned: string,
   thinkingParts: string[]
 ): string {
-  const contentMatch = cleaned.match(CONTENT_OPEN_TAG_REGEX);
-  if (!contentMatch || contentMatch.index === undefined || contentMatch.index <= 0) return cleaned;
-  const contentIndex = contentMatch.index;
+  const contentIndex = findContentOpenTag(cleaned);
+  if (contentIndex <= 0) return cleaned;
 
   const prefix = cleanReasoningFragment(cleaned.slice(0, contentIndex));
   if (prefix) thinkingParts.unshift(prefix);
@@ -74,14 +181,9 @@ export function extractThinkingFromContent(text: string): {
   const thinkingParts: string[] = [];
   let hasThinkTags = false;
 
-  let cleaned = text.replace(THINK_TAG_REGEX, (_match, _tagName, thinkContent) => {
-    hasThinkTags = true;
-    const trimmed = thinkContent.trim();
-    if (trimmed) {
-      thinkingParts.push(trimmed);
-    }
-    return "";
-  });
+  const withoutBlocks = removeCompleteReasoningBlocks(text, thinkingParts);
+  if (withoutBlocks !== null) hasThinkTags = true;
+  let cleaned = withoutBlocks ?? text;
 
   if (!hasThinkTags) {
     const closingOnly = splitClosingOnlyReasoningPrefix(cleaned);
@@ -90,10 +192,10 @@ export function extractThinkingFromContent(text: string): {
     }
   }
 
-  const unclosedMatch = cleaned.match(UNCLOSED_REASONING_TAG_REGEX);
-  if (unclosedMatch?.index !== undefined) {
+  const unclosedMatch = matchUnclosedReasoningTag(cleaned);
+  if (unclosedMatch) {
     hasThinkTags = true;
-    const reasoning = String(unclosedMatch[2] || "").trim();
+    const reasoning = unclosedMatch.reasoning.trim();
     if (reasoning) thinkingParts.push(reasoning);
     const prefix = cleaned.slice(0, unclosedMatch.index);
     cleaned = /^(?:\s|§\d+§)*$/.test(prefix) ? "" : prefix;

@@ -170,6 +170,12 @@ export function getModelCatalogVersion() {
     : `${MODEL_METADATA_SCHEMA_VERSION}:static`;
 }
 
+// A header value takes Latin-1 without line breaks; the alias comes from the caller, so a name
+// outside that (CJK, Cyrillic, a newline) is sent percent-encoded instead of making the answer throw.
+function headerSafeValue(value: string): string {
+  return /[\0\r\n]|[^\x00-\xff]/.test(value) ? encodeURIComponent(value) : value;
+}
+
 export function getCatalogDiagnosticsHeaders(
   options: CatalogDiagnosticsOptions = {}
 ): Record<string, string> {
@@ -177,7 +183,9 @@ export function getCatalogDiagnosticsHeaders(
   return {
     "X-Request-Id": resolvedRequestId,
     "X-Model-Catalog-Version": getModelCatalogVersion(),
-    ...(options.resolvedAlias ? { "X-Model-Alias-Resolved": options.resolvedAlias } : {}),
+    ...(options.resolvedAlias
+      ? { "X-Model-Alias-Resolved": headerSafeValue(options.resolvedAlias) }
+      : {}),
   };
 }
 

@@ -33,7 +33,11 @@ export async function refreshQoderToken(refreshToken, log, proxyConfig: unknown 
         client_secret: PROVIDERS.qoder.clientSecret,
       }),
     })
-  );
+  ).catch((error) => {
+    log?.error?.("TOKEN_REFRESH", `Network error refreshing Qoder token: ${error.message}`);
+    return null;
+  });
+  if (!response) return null;
 
   if (!response.ok) {
     const errorText = await response.text();

@@ -40,6 +40,9 @@ export default function SystemPromptTab() {
       if (res.ok) {
         setStatus("saved");
         setTimeout(() => setStatus(""), 2000);
+      } else {
+        // A refused save (signed out, a value the route refuses) is not "saved".
+        setStatus("error");
       }
     } catch {
       setStatus("error");
@@ -64,7 +67,7 @@ export default function SystemPromptTab() {
       <Rows>
         <SwitchRow
           title={t("globalSystemPrompt")}
-          sub={status === "saved" ? t("saved") : undefined}
+          sub={status === "saved" ? t("saved") : status === "error" ? t("saveFailed") : undefined}
           checked={config.enabled}
           onChange={() => save({ enabled: !config.enabled })}
           disabled={loading}

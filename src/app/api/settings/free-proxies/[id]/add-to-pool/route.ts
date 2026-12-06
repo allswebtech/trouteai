@@ -18,7 +18,14 @@ async function testProxyConnectivity(
   port: number,
   type: string
 ): Promise<{ success: boolean; latencyMs: number; publicIp?: string }> {
-  const proxyUrl = proxyConfigToUrl({ type, host, port });
+  // A type the pool cannot use (socks4, or socks5 while it is turned off) makes the address
+  // builder throw: that is a failed test, not a server error.
+  let proxyUrl: string | null;
+  try {
+    proxyUrl = proxyConfigToUrl({ type, host, port });
+  } catch {
+    return { success: false, latencyMs: 0 };
+  }
   if (!proxyUrl) return { success: false, latencyMs: 0 };
 
   const dispatcher = createProxyDispatcher(proxyUrl);

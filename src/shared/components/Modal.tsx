@@ -13,6 +13,9 @@ export const TALL_MODAL_PROPS = {
   bodyClassName: "px-4 pb-6 pt-1.5 sm:px-6",
 };
 
+// The open sheets in the order they opened; the last one is on top.
+const openSheets: object[] = [];
+
 interface ModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -98,8 +101,11 @@ export default function Modal({
   useEffect(() => {
     if (!isOpen) return;
     openerRef.current = document.activeElement as HTMLElement | null;
+    // Only the sheet on top closes: a picker opened over a form must not close the form too.
+    const token = {};
+    openSheets.push(token);
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current();
+      if (e.key === "Escape" && openSheets[openSheets.length - 1] === token) onCloseRef.current();
     };
     document.addEventListener("keydown", handleEscape);
     const timer = setTimeout(() => {
@@ -115,6 +121,8 @@ export default function Modal({
       if (!dialog.contains(document.activeElement)) first?.focus();
     }, 50);
     return () => {
+      const at = openSheets.indexOf(token);
+      if (at !== -1) openSheets.splice(at, 1);
       document.removeEventListener("keydown", handleEscape);
       clearTimeout(timer);
       const opener = openerRef.current;

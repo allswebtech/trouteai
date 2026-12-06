@@ -122,7 +122,6 @@ function countMessages(body: Record<string, unknown>): number {
   return (
     (Array.isArray(body["messages"]) ? body["messages"].length : 0) +
     (Array.isArray(body["input"]) ? body["input"].length : 0) +
-    (Array.isArray(body["contents"]) ? (body["contents"] as unknown[]).length : 0) +
     (Array.isArray(contents) ? contents.length : 0)
   );
 }

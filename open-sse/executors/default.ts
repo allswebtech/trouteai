@@ -292,7 +292,9 @@ export class DefaultExecutor extends BaseExecutor {
       case "minimax-cn":
         return `${this.config.baseUrl}?beta=true`;
       case "gemini":
-        return `${this.config.baseUrl}/${model}:${stream ? "streamGenerateContent?alt=sse" : "generateContent"}`;
+        // The model name is one path segment: encoded, a "%2e%2e" or "/" in it cannot move the
+        // request off the models path of the Gemini host.
+        return `${this.config.baseUrl}/${encodeURIComponent(model)}:${stream ? "streamGenerateContent?alt=sse" : "generateContent"}`;
       default: {
         // Honor a user-supplied custom base URL (providerSpecificData.baseUrl) for
         // OpenAI-format providers (e.g. the built-in "openai" provider pointed at a
@@ -549,7 +551,9 @@ export class DefaultExecutor extends BaseExecutor {
       if (typeof sys.content === "string") {
         sys.content = `${sys.content}\n\n${prompt}`;
       } else if (Array.isArray(sys.content)) {
-        sys.content.push({ type: "text", text: `\n\n${prompt}` });
+        // A new array: the message copy above is shallow, and the client's own array must
+        // stay as it was for a retry of the same body.
+        sys.content = [...sys.content, { type: "text", text: `\n\n${prompt}` }];
       }
     } else {
       messages.unshift({ role: "system", content: prompt });

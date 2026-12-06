@@ -69,6 +69,7 @@ const KNOWN_ENGINE_IDS = [
   "llmlingua",
   "relevance",
   "codex-responses",
+  "omniglyph",
 ];
 
 function normalizePipeline(value: unknown): CompressionPipelineStep[] {
@@ -415,6 +416,7 @@ const ENGINE_STACK_PRIORITY: Record<string, number> = {
   llmlingua: 35,
   ultra: 40,
   "codex-responses": 12,
+  omniglyph: 90,
 };
 
 export function setEngineInDefaultCombo(

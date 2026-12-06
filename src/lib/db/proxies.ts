@@ -26,6 +26,7 @@ import {
   toLegacyProxyLevel,
   coerceProxyPayload,
   redactProxySecrets,
+  isRelayProxyType,
 } from "./proxies/mappers";
 import { isGlobalProxyEnabled, PROXY_ALIVE_PREDICATE } from "./proxies/guards";
 import { bumpProxyRegistryGeneration } from "./proxies/registryGeneration";
@@ -149,6 +150,31 @@ function insertProxyRow(
   );
 }
 
+// The page reads relay notes with the token masked ("***", redactProxySecrets); an edit that
+// sends them back keeps the stored token instead of saving the mask.
+function keepMaskedRelayAuth(type: unknown, incoming: unknown, stored: string | null): unknown {
+  if (!isRelayProxyType(type) || typeof incoming !== "string" || !stored) return incoming;
+  let next: unknown;
+  let prev: unknown;
+  try {
+    next = JSON.parse(incoming);
+    prev = JSON.parse(stored);
+  } catch {
+    return incoming;
+  }
+  if (!next || typeof next !== "object" || !prev || typeof prev !== "object") return incoming;
+  const nextRecord = next as JsonRecord;
+  const prevRecord = prev as JsonRecord;
+  let touched = false;
+  for (const key of ["relayAuth", "relayAuthEnc"]) {
+    if (nextRecord[key] === "***" && typeof prevRecord[key] === "string") {
+      nextRecord[key] = prevRecord[key];
+      touched = true;
+    }
+  }
+  return touched ? JSON.stringify(nextRecord) : incoming;
+}
+
 function updateProxyRow(
   db: ReturnType<typeof getDbInstance>,
   id: string,
@@ -173,6 +199,7 @@ function updateProxyRow(
       payload.subscriptionId === undefined ? existing.subscriptionId : payload.subscriptionId,
     updatedAt: now,
   };
+  merged.notes = keepMaskedRelayAuth(merged.type, merged.notes, existing.notes) as string | null;
 
   db.prepare(
     `UPDATE proxy_registry

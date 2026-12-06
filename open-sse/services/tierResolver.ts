@@ -3,11 +3,29 @@ import { PROVIDER_TIER } from "./tierTypes";
 import { getModelPricing } from "./providerCostData";
 import { isExplicitlyFree } from "./providerCostData";
 import { mergeTierConfig, DEFAULT_TIER_CONFIG } from "./tierConfig";
+import { loadTierConfigFromDb } from "@/lib/db/tierConfig";
 
 let dbPersistenceChecked = false;
 
 const tierCache = new Map<string, TierAssignment>();
 let currentConfig: TierConfig = DEFAULT_TIER_CONFIG;
+
+// The tier settings are saved in the database. They are read once, on first use, the same way
+// the settings route hands them over, so a tier set on the provider page holds after a restart.
+// A database error keeps the defaults.
+function loadSavedTierConfig(): TierConfig {
+  try {
+    return mergeTierConfig(loadTierConfigFromDb() ?? undefined);
+  } catch {
+    return DEFAULT_TIER_CONFIG;
+  }
+}
+
+function ensureSavedTierConfig(): void {
+  if (dbPersistenceChecked) return;
+  dbPersistenceChecked = true;
+  currentConfig = loadSavedTierConfig();
+}
 
 function cacheKey(provider: string, model: string): string {
   return `${provider}::${model}`;
@@ -19,6 +37,7 @@ function matchGlob(pattern: string, text: string): boolean {
 }
 
 export function classifyTier(provider: string, model: string): TierAssignment {
+  ensureSavedTierConfig();
   const key = cacheKey(provider, model);
 
   if (tierCache.has(key)) {
@@ -108,13 +127,9 @@ export function classifyTier(provider: string, model: string): TierAssignment {
 }
 
 export function setTierConfig(config?: Partial<TierConfig> | null): void {
+  dbPersistenceChecked = true;
   if (config === null || config === undefined) {
-    try {
-      const { loadTierConfig } = require("../../src/lib/db/tierConfig");
-      currentConfig = loadTierConfig();
-    } catch {
-      currentConfig = DEFAULT_TIER_CONFIG;
-    }
+    currentConfig = loadSavedTierConfig();
   } else {
     currentConfig = mergeTierConfig(config);
   }
@@ -122,6 +137,7 @@ export function setTierConfig(config?: Partial<TierConfig> | null): void {
 }
 
 export function getTierConfig(): TierConfig {
+  ensureSavedTierConfig();
   return { ...currentConfig };
 }
 

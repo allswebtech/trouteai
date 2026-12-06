@@ -642,11 +642,12 @@ export class DuckDuckGoWebExecutor extends BaseExecutor {
       if (pool && session) {
         pool.reportCooldown(session);
       }
-      cbRecordFailure();
 
       if (error instanceof DOMException && error.name === "AbortError") {
+        // A client that left is no DuckDuckGo failure: the breaker is shared by every user.
         return errorResponse(499, "Request cancelled");
       }
+      cbRecordFailure();
 
       return errorResponse(
         500,
