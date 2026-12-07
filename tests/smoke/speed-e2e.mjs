@@ -149,9 +149,22 @@ for (const stream of [false, true]) {
       // (a lock, a queue or a write that holds the others up): the last first byte must come
       // within ASSERT_FACTOR of CONC single requests, plus a flat allowance.
       const bound = Number(process.env.ASSERT_FACTOR ?? 1.25) * CONC * row.seq.median + 100;
-      const ok = row.conc.bad === 0 && row.conc.max <= bound;
+      // A shared CI runner can stall one burst: on 7 Dec 2026 one of about 50 CI bursts went
+      // 128 ms over the factor part (max 578 at a single-request median of 18, the burst median
+      // only 179), while 48 bursts on a quiet and a fully loaded 16-CPU machine stayed within
+      // 1.11 of CONC single requests. A lock or a queue slows every burst, a stall only one: a
+      // burst over the bound is sent again, at most twice, and the check fails only when all do.
+      let conc = row.conc;
+      for (let again = 0; again < 2 && !(conc.bad === 0 && conc.max <= bound); again++) {
+        console.log(
+          `again  ${shape}: last first byte ${f(conc.max)} > ${f(bound)}, bad ${conc.bad}`
+        );
+        const burst = await Promise.all(Array.from({ length: CONC }, () => gwCall(stream, big)));
+        conc = stats(burst.map((r) => r.ms));
+      }
+      const ok = conc.bad === 0 && conc.max <= bound;
       console.log(
-        `${ok ? "PASS" : "FAIL"}  ${shape}: ${CONC} at once, last first byte ${f(row.conc.max)} <= ${f(bound)}`
+        `${ok ? "PASS" : "FAIL"}  ${shape}: ${CONC} at once, last first byte ${f(conc.max)} <= ${f(bound)}`
       );
       if (!ok) failed++;
     }
