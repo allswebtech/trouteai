@@ -461,6 +461,15 @@ MIT. See [LICENSE](https://github.com/allswebtech/trouteai/blob/main/LICENSE).
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.1.10 (2026-12-07): Next.js 16.5.1 and the latest patch fixes
+
+Updating from 1.1.9 keeps your accounts, keys and combos. Nothing changes in how the gateway works.
+
+### Changed
+
+- **Next.js 16.5.1** (from 16.5.0), with its matching lint configuration.
+- **The latest patch fixes of next-intl (4.16.4), fflate (0.8.4) and js-yaml (5.5.1).**
+
 ## 1.1.9 (2026-12-07): honest backup import, a backup with its key, safer account and proxy writes
 
 Updating from 1.1.8 keeps your accounts, keys and combos. Import database now refuses a file whose
