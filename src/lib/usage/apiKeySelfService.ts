@@ -1,5 +1,6 @@
 import { hasSelfAccountQuotaScope, hasSelfUsageScope } from "@/shared/constants/selfServiceScopes";
 import { USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
+import { reasoningBesideOutputSql } from "./costCalculator";
 
 type JsonRecord = Record<string, unknown>;
 type DateLike = number | string | Date | null | undefined;
@@ -151,7 +152,8 @@ function aggregateTokens(db: DbLike, apiKeyId: string, periodStartAt: string): T
         COALESCE(SUM(tokens_output), 0) AS outputTokens,
         COALESCE(SUM(tokens_cache_read), 0) AS cacheReadTokens,
         COALESCE(SUM(tokens_cache_creation), 0) AS cacheCreationTokens,
-        COALESCE(SUM(tokens_reasoning), 0) AS reasoningTokens
+        COALESCE(SUM(tokens_reasoning), 0) AS reasoningTokens,
+        COALESCE(SUM(${reasoningBesideOutputSql()}), 0) AS reasoningBesideOutputTokens
       FROM usage_history
       WHERE api_key_id = ?
         AND timestamp >= ?
@@ -164,6 +166,7 @@ function aggregateTokens(db: DbLike, apiKeyId: string, periodStartAt: string): T
   const cacheReadTokens = toNumber(row?.cacheReadTokens);
   const cacheCreationTokens = toNumber(row?.cacheCreationTokens);
   const reasoningTokens = toNumber(row?.reasoningTokens);
+  const reasoningBesideOutputTokens = toNumber(row?.reasoningBesideOutputTokens);
 
   return {
     inputTokens,
@@ -172,8 +175,9 @@ function aggregateTokens(db: DbLike, apiKeyId: string, periodStartAt: string): T
     cacheCreationTokens,
     reasoningTokens,
     // Cached tokens are inside the input, so they are not added again. Reasoning tokens are
-    // added: xAI reports them beside its completion tokens, not inside them.
-    totalTokens: inputTokens + outputTokens + reasoningTokens,
+    // added only where the provider reports them beside the output (xAI, native Gemini); Kiro
+    // and the OpenAI format count them inside the output already.
+    totalTokens: inputTokens + outputTokens + reasoningBesideOutputTokens,
   };
 }
 

@@ -278,6 +278,22 @@ function effortFromBudget(budget: number): string {
   return "";
 }
 
+/**
+ * `thinking.budget_tokens` when it, not a named effort, sets how long the model thinks; on the
+ * Claude path through OpenAI chunks, the budget claude-to-openai carried (`_kiroThinkingBudget`).
+ */
+function clientThinkingBudget(body: Record<string, unknown>): number | undefined {
+  const carried = Number(body._kiroThinkingBudget);
+  if (carried > 0) return carried;
+  if (typeof body.reasoning_effort === "string" && body.reasoning_effort) return undefined;
+  const outputConfig = body.output_config as Record<string, unknown> | undefined;
+  if (typeof outputConfig?.effort === "string" && outputConfig.effort) return undefined;
+  const thinking = body.thinking as Record<string, unknown> | undefined;
+  if (thinking?.type !== "enabled") return undefined;
+  const budget = Number(thinking.budget_tokens);
+  return budget > 0 ? Math.floor(budget) : undefined;
+}
+
 function isKiroThinkingSwitchedOff(body: Record<string, unknown>): boolean {
   if (typeof body.reasoning_effort === "string") {
     return body.reasoning_effort.toLowerCase() === "none";
@@ -342,6 +358,7 @@ export function buildKiroPayload(model, body, stream, credentials) {
       toolChoice: openAIToolChoice(body.tool_choice),
       oneToolCall: body.parallel_tool_calls === false,
       effort: resolveKiroEffort(body),
+      thinkingBudget: clientThinkingBudget(body),
       thinkingOff: isKiroThinkingSwitchedOff(body),
       clientStop,
       clientMaxTokens: Number(body.max_tokens ?? body.max_completion_tokens),

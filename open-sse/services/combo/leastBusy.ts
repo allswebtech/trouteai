@@ -10,6 +10,36 @@
 import { getCachedProviderConnections } from "../../../src/lib/db/readCache";
 import * as semaphore from "../rateLimitSemaphore.ts";
 
+/**
+ * A request this large (estimated input tokens) counts as large: a new large conversation avoids
+ * an account that already serves a large request. Measured on one gateway (8 Dec 2026): a third
+ * of the requests over 200k started on an account that already served one while another account
+ * was idle, and three 333k requests at once on one account took 14 to 17 s to their first token
+ * against 12 s alone.
+ */
+export const LARGE_REQUEST_TOKENS = 200_000;
+
+// Large requests running now, per slot gate.
+const largeRunning = new Map<string, number>();
+
+/** Notes a large request that took a slot of this gate; the returned function ends it (once). */
+export function noteLargeStart(key: string): () => void {
+  largeRunning.set(key, (largeRunning.get(key) || 0) + 1);
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    const left = (largeRunning.get(key) || 0) - 1;
+    if (left > 0) largeRunning.set(key, left);
+    else largeRunning.delete(key);
+  };
+}
+
+/** Large requests running now on this gate. */
+export function largeRunningCount(key: string): number {
+  return largeRunning.get(key) || 0;
+}
+
 export interface StartCandidate {
   /** The combo slot gate of the target (`combo:<name>:<executionKey>`). */
   key: string;
@@ -38,17 +68,23 @@ export function isFirstTurn(messages: Array<{ role?: string; content?: unknown }
   );
 }
 
-/** Candidate indexes in the order a new conversation tries them: usable, least busy, least recently used. */
-export function rankStartCandidates(candidates: StartCandidate[]): number[] {
+/**
+ * Candidate indexes in the order a new conversation tries them: usable, least busy, least
+ * recently used. A large request (`large`) first avoids the accounts that serve a large request
+ * already; its later turns stay on the account it starts on.
+ */
+export function rankStartCandidates(candidates: StartCandidate[], large = false): number[] {
   const rows = candidates.map((candidate, index) => ({
     index,
     usable: candidate.usable,
+    large: large ? largeRunningCount(candidate.key) : 0,
     running: semaphore.runningCount(candidate.key),
     used: lastUsed.get(candidate.key) ?? -1,
   }));
   rows.sort(
     (a, b) =>
       Number(b.usable) - Number(a.usable) ||
+      a.large - b.large ||
       a.running - b.running ||
       a.used - b.used ||
       a.index - b.index
@@ -116,5 +152,6 @@ export async function readLimitedConnectionIds(providers: string[]): Promise<Set
 /** For tests only. */
 export function resetSlotUse(): void {
   lastUsed.clear();
+  largeRunning.clear();
   useSeq = 0;
 }

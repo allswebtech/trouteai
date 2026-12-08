@@ -152,10 +152,16 @@ const HTTP_ERRORS = {
     type: "ThrottlingException",
     message: "I am experiencing high traffic, please try again shortly.",
     reason: "INSUFFICIENT_MODEL_CAPACITY",
+  },  // Kiro's answer to a prompt over the model's window: the same on every account.
+  TOOLONG: {
+    status: 400,
+    type: "ValidationException",
+    message: "Input is too long.",
+    reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD",
   },
 };
 function httpErrorScript(content) {
-  const m = /MOCK-HTTP-(400|401|403|429|500|CAPACITY)-[a-z0-9]+/.exec(content);
+  const m = /MOCK-HTTP-(400|401|403|429|500|CAPACITY|TOOLONG)-[a-z0-9]+/.exec(content);
   if (!m) return null;
   const e = HTTP_ERRORS[m[1]];
   return {
@@ -200,6 +206,7 @@ const SCENARIO_NAMES = [
   "IMAGE",
   "COMPACT",
   "OVERFLOW",
+  "LATEOVER",
   "REFUSAL",
   "THROTTLE",
   "SLOW",
@@ -302,7 +309,11 @@ function claudeCodeScenario(body) {
     }
     case "COMPACT":
       return says(/AFTER-COMPACT/.test(cur) ? "AFTER-COMPACT-OK" : "COMPACT-TURN-OK");
-    case "OVERFLOW": {
+    // LATEOVER: the same, but the 400 comes only after KIRO_MOCK_LATE_MS (default 5 s), as Kiro's
+    // own refusal of a very large request can: by then the gateway has opened its keep-alive
+    // stream, so the client gets HTTP 200, pings and an error event.
+    case "OVERFLOW":
+    case "LATEOVER": {
       if (!overflowStart.has(marker)) overflowStart.set(marker, all.length);
       if (all.length <= overflowStart.get(marker) + OVERFLOW_GROWTH)
         return says(afterSummary ? "OVERFLOW-OK" : "OVERFLOW-TURN-OK");
@@ -314,6 +325,7 @@ function claudeCodeScenario(body) {
       return {
         status: 400,
         json: { message: "Input is too long.", reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD" },
+        waitMs: name === "LATEOVER" ? Number(process.env.KIRO_MOCK_LATE_MS) || 5_000 : 0,
       };
     }
     case "REFUSAL":
@@ -526,7 +538,7 @@ http
   .createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
+    req.on("end", async () => {
       let body = {};
       try {
         body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
@@ -595,6 +607,7 @@ http
         }
         const scripted = claudeCodeScenario(body);
         if (scripted?.status) {
+          if (scripted.waitMs) await new Promise((resolve) => setTimeout(resolve, scripted.waitMs));
           rec.status = scripted.status;
           res.writeHead(scripted.status, {
             "content-type": "application/json",

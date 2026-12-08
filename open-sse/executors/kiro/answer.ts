@@ -25,6 +25,9 @@ export type UsageSummary = {
   total_tokens: number;
   cache_read_input_tokens?: number;
   cache_creation_input_tokens?: number;
+  // The thinking part of completion_tokens, estimated from the thinking characters (Kiro sends
+  // no count of its own).
+  completion_tokens_details?: { reasoning_tokens: number };
 };
 
 export type KiroStreamState = {
@@ -57,6 +60,10 @@ export type KiroStreamState = {
   };
   hasReasoningContent?: boolean;
   reasoningChunkCount?: number;
+  // Characters of thinking written in this attempt (native frames and the inline split).
+  reasoningChars?: number;
+  // The longest wait between two chunks of Kiro's answer (ms), over every attempt. Log only.
+  maxChunkGapMs?: number;
   // Kiro's own stop reason from `metadataEvent` (END_TURN, MAX_TOKENS, CONTENT_FILTERED, ...).
   stopReason?: string;
   // Anthropic `stop_details` of a refusal (category, explanation), sent with the finish.
@@ -216,9 +223,35 @@ export const KIRO_CONTENT_EVENTS = new Set([
 export function ensureKiroUsage(state: KiroStreamState, model = "") {
   const metricsOutput = state.usage?.completion_tokens || 0;
   fillKiroUsage(state, model);
-  if (state.usage && state.usage.prompt_tokens > 0) return;
-  const fromMetadata = kiroUsageFromMetadata(state, metricsOutput);
-  if (fromMetadata) state.usage = fromMetadata;
+  if (!(state.usage && state.usage.prompt_tokens > 0)) {
+    const fromMetadata = kiroUsageFromMetadata(state, metricsOutput);
+    if (fromMetadata) state.usage = fromMetadata;
+  }
+  addKiroReasoningTokens(state, model);
+}
+
+/**
+ * The thinking part of the output, estimated from the thinking characters at the model's
+ * characters per token, never more than the output count. Before, every Kiro answer was recorded
+ * with 0 thinking tokens, so a request that thought long could not be told from one that did not.
+ */
+export function kiroReasoningTokens(reasoningChars: number, model: string): number {
+  if (!(reasoningChars > 0)) return 0;
+  const charsPerToken = claudeCharsPerToken(model);
+  return charsPerToken
+    ? Math.max(1, Math.ceil(reasoningChars / charsPerToken))
+    : estimateOutputTokens(reasoningChars);
+}
+
+function addKiroReasoningTokens(state: KiroStreamState, model: string) {
+  const usage = state.usage;
+  if (!usage) return;
+  const reasoning = Math.min(
+    kiroReasoningTokens(state.reasoningChars || 0, model),
+    usage.completion_tokens || 0
+  );
+  if (reasoning > 0) usage.completion_tokens_details = { reasoning_tokens: reasoning };
+  else delete usage.completion_tokens_details;
 }
 
 /**
@@ -347,6 +380,8 @@ export type KiroRefusalHook = (refusal: {
   category: string;
   explanation: string;
   shownThinking: boolean;
+  /** Characters of thinking the attempt showed: dropped when it is asked again. */
+  thinkingChars: number;
   signal: AbortSignal;
   /** Stops reading the refused attempt; called before another ask is made. */
   abandon: () => void;
@@ -388,6 +423,8 @@ export function kiroAnswerStream(
     signal?: AbortSignal | null;
     clientFormat?: string;
     inputEstimate?: () => number;
+    // Called for every refusal Kiro sends in this answer (each attempt), for the refusal counts.
+    onRefusalSeen?: ((category: string) => void) | null;
   },
   createWriter: KiroAnswerWriterFactory
 ): ReadableStream<Uint8Array> {
@@ -418,6 +455,8 @@ export function kiroAnswerStream(
     toolArgsBuffered: new Map(),
     hasReasoningContent: false,
     reasoningChunkCount: 0,
+    reasoningChars: 0,
+    maxChunkGapMs: 0,
     thinking: thinkingExpected ? { thinkingMode: false, pendingTag: "" } : undefined,
     contextWindowTokens: getModelContextLimit("kiro", model) || KIRO_DEFAULT_CONTEXT_WINDOW,
   };
@@ -512,6 +551,7 @@ export function kiroAnswerStream(
     releaseSignature();
     out().reasoning(text, false);
     state.reasoningChunkCount = (state.reasoningChunkCount ?? 0) + 1;
+    state.reasoningChars = (state.reasoningChars ?? 0) + text.length;
   };
   /**
    * Flush buffered tool arguments at finish boundaries.
@@ -554,11 +594,21 @@ export function kiroAnswerStream(
   // credits line names the model that did the work, after the ones that were refused.
   const attemptModels = [model];
   const logCredits = () => {
+    logStreamShape();
     if (state.credits === undefined) return;
     console.log(
       `[Kiro] ${attemptModels.join(" > ")} credits=${Math.round(state.credits * 10000) / 10000}`
     );
   };
+  // One line per finished answer: how long it thought and the longest wait between two chunks,
+  // so a slow or weak answer can be told apart afterwards (a long silence of Kiro, or a short
+  // thought).
+  function logStreamShape() {
+    console.log(
+      `[Kiro] ${attemptModels[attemptModels.length - 1]} stream: thinking ${state.reasoningChars || 0} chars` +
+        `, longest gap between chunks ${Math.round((state.maxChunkGapMs || 0) / 100) / 10}s`
+    );
+  }
   const finishEarly = (): true => {
     if (!state.finishEmitted) {
       state.finishEmitted = true;
@@ -597,6 +647,7 @@ export function kiroAnswerStream(
       category: meta.category,
       explanation: meta.explanation,
       shownThinking: (state.reasoningChunkCount ?? 0) > 0,
+      thinkingChars: state.reasoningChars ?? 0,
       signal: hookSignal,
       abandon: () => void reader.cancel().catch(() => {}),
     });
@@ -629,12 +680,18 @@ export function kiroAnswerStream(
     state.exception = undefined;
     state.totalContentLength = 0;
     state.reasoningChunkCount = 0;
+    state.reasoningChars = 0;
     return true;
   };
 
   /** Read one chunk of Kiro's answer. True when nothing more is to be read. */
+  // performance.now: monotonic, and it leaves Date.now (ids, created, the cut timer) alone.
+  let lastChunkAt = performance.now();
   const readChunk = async (chunk: Uint8Array): Promise<boolean> => {
     if (state.finishEmitted) return true;
+    const now = performance.now();
+    state.maxChunkGapMs = Math.max(state.maxChunkGapMs || 0, now - lastChunkAt);
+    lastChunkAt = now;
     {
       buffer.push(chunk);
 
@@ -884,9 +941,17 @@ export function kiroAnswerStream(
           const meta = readKiroStopMetadata(event.payload);
           // After our own cut (stop sequence / max_tokens) that cut is the stop reason.
           if (meta && !cut) {
+            if (meta.refused) opts.onRefusalSeen?.(meta.category);
             // A refusal before any answer part: the executor may ask again, and the next
             // attempt is read in this one's place.
             if (meta.refused && (await askAgain({ kind: "refusal", ...meta }))) return closed;
+            // A refusal after an answer part cannot be asked again (the part reached the
+            // client): it is passed on, and a Claude client then does not run its tool calls.
+            if (meta.refused && answerPart) {
+              console.warn(
+                `[Kiro] ${attemptModels[attemptModels.length - 1]} refused after its answer began (${meta.category || "content filtered"}, tool calls ${state.hasToolCalls ? state.seenToolIds.size : 0}); passed on to the client`
+              );
+            }
             releaseSignature();
             state.stopReason = meta.stopReason;
             if (meta.refused) {

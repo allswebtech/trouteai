@@ -283,6 +283,7 @@ import { guardrailRegistry } from "@/lib/guardrails";
 import {
   shouldPreserveCacheControl,
   resolveConnectionCacheOverride,
+  isClaudeCodeClient,
 } from "../utils/cacheControlPolicy.ts";
 import { getCachedSettings } from "@/lib/db/readCache";
 import { applyCodexGlobalFastServiceTier } from "@/lib/providers/codexFastTier";
@@ -1162,7 +1163,14 @@ export async function handleChatCore({
       compressionSettings?.exclusions
     );
     let promptCompressionEnabled = compressionSettingsResult.enabled && !compressionExcluded;
-    contextTrimAllowed = promptCompressionEnabled;
+    // Claude Code (and its helpers and SDK runs) keeps what it sent up to the model's window: it
+    // compacts by itself when told "prompt is too long", and a silent cut (tool results to 2,000
+    // characters, old turns dropped) would lose earlier work and make the step cold at the
+    // upstream. Every other client, Messages route included, is trimmed as before when the
+    // operator's compression switch is on; a client that cannot be recognised is trimmed too.
+    contextTrimAllowed =
+      promptCompressionEnabled &&
+      !(sourceFormat === FORMATS.CLAUDE && isClaudeCodeClient(streamUserAgent));
     contextEditingEnabled = compressionSettingsResult.contextEditingEnabled;
     if (compressionExcluded) {
       void writeCompressionSkip(
@@ -1814,7 +1822,18 @@ export async function handleChatCore({
     // engines (Caveman/RTK). Codex Desktop / Responses clients need this path even
     // when those engines are off, otherwise multi-turn image sessions hard-reject
     // at the budget check below.
-    if (contextTrimAllowed && estimatedTokens > threshold) {
+    // The trigger uses the estimate of the size checks (no reasoning, no signatures): the raw
+    // characters / 4 of the messages counted thinking and signatures, up to 4.7 times what the
+    // upstream counts on real sessions, and so trimmed conversations far below the window.
+    if (
+      contextTrimAllowed &&
+      estimatedTokens > threshold &&
+      estimateRequestInputTokens({
+        messages: body.messages,
+        input: body.input,
+        contents: body.contents,
+      }) > threshold
+    ) {
       log?.info?.(
         "CONTEXT",
         `Proactive compression triggered: ${estimatedTokens} tokens > ${threshold} threshold (${contextLimit} limit)`

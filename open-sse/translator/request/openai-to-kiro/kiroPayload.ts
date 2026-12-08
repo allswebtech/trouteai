@@ -48,7 +48,7 @@ export type KiroRequest = {
   historyToolNames: () => string[];
   /** Feeds the client's messages to the builder; returns kiroSystemTurnSplit()'s value. */
   buildTurns: (builder: KiroTurnBuilder) => number;
-  /** The request's max_tokens (32000 when it sent none). */
+  /** The request's max_tokens, or undefined (thinking is then bounded by the model's window). */
   maxTokens: number | undefined;
   temperature: unknown;
   topP: unknown;
@@ -63,6 +63,11 @@ export type KiroRequest = {
   oneToolCall?: boolean;
   /** The reasoning effort the request asks for (kiroEffortLevel), or "". */
   effort: string;
+  /**
+   * The client's own thinking budget (Anthropic `thinking.budget_tokens`) when no effort was
+   * named: the thinking length asked instead of the effort's (a budget of 100000 is not 32000).
+   */
+  thinkingBudget?: number;
   /**
    * The effort when neither the request nor the model id names one (Anthropic's default for
    * adaptive thinking), or "". The model id's effort suffix comes first.
@@ -186,14 +191,17 @@ function toolTurnThinkingLength(effortLength: number): number {
 }
 
 /**
- * `TROUTEAI_KIRO_SHORT_TOOL_TURN=0` (or `false`, `off`, `no`) gives a tool-result turn the full
- * thinking length of its effort again, as in 1.1.5. Read on every request.
+ * The shorter thinking of a tool-result turn is an opt-in: `TROUTEAI_KIRO_SHORT_TOOL_TURN=1` (or
+ * `true`, `on`, `yes`). By default every turn gets the full thinking length of its effort, so the
+ * gateway never asks for less thinking than the client asked. Measured on tool turns with known
+ * answers at xhigh, the cut was faster on heavy steps but got one answer wrong that the full
+ * length got right. Read on every request.
  */
 export function kiroShortToolTurnEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = String(env.TROUTEAI_KIRO_SHORT_TOOL_TURN ?? "")
     .trim()
     .toLowerCase();
-  return !["0", "false", "off", "no"].includes(value);
+  return ["1", "true", "on", "yes"].includes(value);
 }
 
 const NAMESPACE_KIRO = "34f7193f-561d-4050-bc84-9547d953d6bf";
@@ -286,9 +294,12 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
     finalContent === "" &&
     Array.isArray(currentMessage?.userInputMessage?.userInputMessageContext?.toolResults) &&
     currentMessage.userInputMessage.userInputMessageContext.toolResults.length > 0;
+  // The date only (UTC), no time of day: the line is part of what each turn with words was sent
+  // with, and its copy in the next request's history must carry the same text (see below), so it
+  // may change once a day, not on every request. Claude Code tells the model the date as well.
+  const dateLine = `[Context: Current date is ${new Date().toISOString().slice(0, 10)} (UTC)]`;
   if (!toolResultsOnly) {
-    const timestamp = new Date().toISOString();
-    finalContent = `[Context: Current time is ${timestamp}]\n\n${finalContent}`;
+    finalContent = `${dateLine}\n\n${finalContent}`;
   }
 
   const payload: {
@@ -416,17 +427,25 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
     request.defaultEffort ||
     (modelRequestsThinking ? "high" : "");
   const kiroEffort = kiroEffortForModel(normalizedModel, requestedEffort);
+  let toolTurnLine = "";
+  let textTurnLine = "";
   if (kiroEffort) {
     // `<thinking_mode>` / `<max_thinking_length>` are Kiro/CodeWhisperer prompt
     // conventions (NOT Anthropic API params); the length is a soft hint (the hard
     // enable signal is `<thinking_mode>`), clamped to the model's thinking cap.
-    // Forward max_tokens only when the client set one, clamped to the model's
-    // output window (floor 1024) — matches pi-kiro and avoids an over-budget reject.
+    // The client's max_tokens, clamped to the model's output window (floor 1024); with none,
+    // the model's own output window: a request without max_tokens is not bounded by a hidden
+    // 32000 (its xhigh thinking was cut to 30976).
+    const outputBound = request.maxTokens ?? capMaxOutputTokens(normalizedModel) ?? maxTokens;
     const forwardedMaxTokens =
-      maxTokens > 0
-        ? Math.max(Math.floor(capMaxOutputTokens(normalizedModel, maxTokens) ?? maxTokens), 1024)
+      outputBound > 0
+        ? Math.max(Math.floor(capMaxOutputTokens(normalizedModel, outputBound) ?? outputBound), 1024)
         : 0;
-    const effortLength = capThinkingBudget(normalizedModel, thinkingLengthForEffort(kiroEffort));
+    const budget = request.thinkingBudget;
+    const effortLength = capThinkingBudget(
+      normalizedModel,
+      budget && budget > 0 ? Math.floor(budget) : thinkingLengthForEffort(kiroEffort)
+    );
     const thinkingLength = thinkingLengthWithin(
       toolResultsOnly && kiroShortToolTurnEnabled() ? toolTurnThinkingLength(effortLength) : effortLength,
       forwardedMaxTokens
@@ -440,6 +459,17 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
     payload.conversationState.currentMessage.userInputMessage.content = content
       ? `${directive}\n\n${content}`
       : directive;
+
+    // The lines of the earlier turns' copies (below), as each kind of turn was sent.
+    const line = (length: number) =>
+      `<thinking_mode>enabled</thinking_mode><max_thinking_length>${length}</max_thinking_length>`;
+    toolTurnLine = line(
+      thinkingLengthWithin(
+        kiroShortToolTurnEnabled() ? toolTurnThinkingLength(effortLength) : effortLength,
+        forwardedMaxTokens
+      )
+    );
+    textTurnLine = line(thinkingLengthWithin(effortLength, forwardedMaxTokens));
 
     const fields: {
       output_config: { effort: string };
@@ -461,6 +491,27 @@ export function assembleKiroPayload(model, request: KiroRequest, credentials) {
       if (Object.keys(payload.inferenceConfig).length === 0) {
         delete payload.inferenceConfig;
       }
+    }
+  }
+
+  // Kiro reuses a prompt only when the new request starts with the earlier one byte for byte, up
+  // to the end of the earlier request's current message; one message that differs makes the whole
+  // request cold (measured on the real service: 11.7 to 12.3 credits per million tokens against
+  // 3.3 to 4.3). So each earlier turn's copy is given the lines it was sent with as the current
+  // message: a turn of tool results only the thinking line alone; a turn with words the thinking
+  // line and the date line before its text. Both are known again from this request (the effort,
+  // max_tokens, the day); when one changed, the request is read cold once. The lines after the
+  // text (a tool choice or format instruction) belong to their own request and are not repeated.
+  // After the conversation id, which is seeded from the plain text.
+  for (const item of history) {
+    const user = item?.userInputMessage;
+    if (!user || item.__synthetic || typeof user.content !== "string") continue;
+    const toolResults = user.userInputMessageContext?.toolResults;
+    if (user.content === "" && Array.isArray(toolResults) && toolResults.length > 0) {
+      if (toolTurnLine) user.content = toolTurnLine;
+    } else {
+      const sent = `${dateLine}\n\n${user.content}`;
+      user.content = textTurnLine ? `${textTurnLine}\n\n${sent}` : sent;
     }
   }
 

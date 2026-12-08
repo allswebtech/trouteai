@@ -111,7 +111,7 @@ const recordsFor = async (id) =>
 // It keeps what Claude Code sent and what came back (for the checks, and as files with
 // KIRO_MOCK_CAPTURE_DIR), and can answer one request itself: the 404 that makes Claude Code
 // send its request again without streaming.
-const proxy = { scenario: "", log: [], inject: null, url: "", server: null };
+const proxy = { scenario: "", log: [], inject: null, acceptStream: false, url: "", server: null };
 const withoutSecrets = (headers) => {
   const out = { ...headers };
   for (const name of ["authorization", "x-api-key", "cookie"]) delete out[name];
@@ -179,6 +179,9 @@ async function startProxy() {
         return;
       }
       const headers = { ...req.headers, host: target.host };
+      // A scenario that needs the early keep-alive stream asks for it as an SSE client does, so
+      // the server opens it after its short threshold instead of its 60 s one.
+      if (messagesCall && proxy.acceptStream) headers.accept = "text/event-stream";
       const up = http.request(
         {
           hostname: target.hostname,
@@ -561,6 +564,97 @@ const scenarios = [
     },
   },
   {
+    slug: "gateoverflow",
+    name: "prompt too long by the gateway's own size check, then automatic compaction",
+    viaProxy: true,
+    // The server must run with a small known window (CONTEXT_LENGTH_KIRO, e.g. 60000), so the
+    // second turn is over it by the gateway's estimate and is refused before Kiro is asked.
+    needsEnv: "CONTEXT_LENGTH_KIRO",
+    async run(ctx) {
+      const paste = (n) =>
+        Array.from(
+          { length: 1200 },
+          (_, i) =>
+            `Log ${n} line ${i + 1}: the build printed this; it is here to make the turn long.`
+        ).join("\n");
+      const mark = ctx.marker("COMPACT");
+      const s = startClaude(ctx, {});
+      const r1 = await s.turn(`Reply with the answer you get. ${mark}\n\nBuild log 1:\n${paste(1)}`);
+      const r2 = answered(r1, /COMPACT-TURN-OK/)
+        ? await s.turn(`AFTER-COMPACT reply with the answer you get. ${mark}\n\nBuild log 2:\n${paste(2)}`)
+        : null;
+      await s.close();
+      const sent = sentWith(ctx, mark);
+      const refused = sent.filter((e) => e.status === 400);
+      const words = [...new Set(refused.map((e) => {
+        try {
+          return JSON.parse(e.response).error?.message;
+        } catch {
+          return short(e.response, 100);
+        }
+      }))].map((w) => quote(w, 100)).join(", ");
+      const recs = await recordsFor(ctx.id);
+      const summaries = recs.filter((x) => x.compaction).length;
+      const boundary = s.messages.find(
+        (m) => m.type === "system" && m.subtype === "compact_boundary"
+      );
+      const trigger = boundary ? boundary.compact_metadata?.trigger || "seen" : "none";
+      const detail =
+        `turn 1 ${resultSays(r1)}; the gateway refused ${refused.length} request(s) with ` +
+        `${words || "nothing"}; Kiro got ${recs.length} request(s), ${summaries} summary; ` +
+        `boundary ${trigger}; turn 2 ${resultSays(r2)}`;
+      const ok = refused.length >= 1 && summaries >= 1 && !!boundary && answered(r2, /AFTER-COMPACT-OK/);
+      return ok ? pass(detail) : fail(detail);
+    },
+  },
+  {
+    slug: "lateoverflow",
+    name: "prompt too long after HTTP 200 and pings, then automatic compaction",
+    viaProxy: true,
+    async run(ctx) {
+      // As "overflow", but the fake Kiro refuses only after 5 s, when the server has already
+      // answered 200 and sent pings: the too-long error reaches Claude Code as an error event.
+      proxy.acceptStream = true;
+      const paste = (n) =>
+        Array.from(
+          { length: 1200 },
+          (_, i) =>
+            `Log ${n} line ${i + 1}: the build printed this; it is here to make the turn long.`
+        ).join("\n");
+      const mark = ctx.marker("LATEOVER");
+      const s = startClaude(ctx, {});
+      const r1 = await s.turn(
+        `Reply with the answer you get. ${mark}\n\nBuild log 1:\n${paste(1)}`
+      );
+      const r2 = answered(r1, /OVERFLOW-TURN-OK/)
+        ? await s.turn(`TURN2: reply with the answer you get. ${mark}\n\nBuild log 2:\n${paste(2)}`)
+        : null;
+      await s.close();
+      const recs = await recordsFor(ctx.id);
+      const firstTooLong = recs.findIndex((x) => x.status === 400);
+      const tooLong = recs.filter((x) => x.status === 400).length;
+      const summaries = recs.filter((x, i) => x.compaction && i > firstTooLong).length;
+      const answeredAfter = recs.find((x) => x.status === 200 && x.afterSummary && !x.compaction);
+      const boundary = s.messages.find(
+        (m) => m.type === "system" && m.subtype === "compact_boundary"
+      );
+      const sent = sentWith(ctx, mark);
+      const statuses = [...new Set(sent.map((e) => e.status))].join(",");
+      const trigger = boundary ? boundary.compact_metadata?.trigger || "seen" : "none";
+      const detail =
+        `turn 1 ${resultSays(r1)}; Claude Code got HTTP ${statuses || "-"} on ${sent.length} ` +
+        `request(s); Kiro answered ${tooLong} late too-long 400(s), then ${summaries} summary ` +
+        `request(s); boundary ${trigger}; turn 2 ${resultSays(r2)}`;
+      const ok =
+        firstTooLong >= 0 &&
+        summaries >= 1 &&
+        !!boundary &&
+        !!answeredAfter &&
+        answered(r2, /OVERFLOW-OK/);
+      return ok ? pass(detail) : fail(detail);
+    },
+  },
+  {
     slug: "refusal",
     name: "a refusal, then the next turn",
     viaProxy: true,
@@ -891,6 +985,7 @@ async function runScenario(scenario) {
     // After a timeout the scenario sees its processes end; let it finish before the next one.
     await Promise.race([running, sleep(5_000)]);
     proxy.inject = null;
+    proxy.acceptStream = false;
     active = null;
     if (keepDir) {
       mkdirSync(keepDir, { recursive: true });
@@ -915,6 +1010,10 @@ const started = Date.now();
 let failed = 0;
 for (const scenario of picked) {
   const t = Date.now();
+  if (scenario.needsEnv && !process.env[scenario.needsEnv]) {
+    console.log(`SKIP  real Claude Code: ${scenario.name}  (needs ${scenario.needsEnv})`);
+    continue;
+  }
   const { ok, detail } = await runScenario(scenario);
   if (!ok) failed++;
   const secs = ((Date.now() - t) / 1000).toFixed(1);

@@ -251,8 +251,9 @@ const kiroBody = (modelId: string, content: string, extra: Record<string, unknow
     `reasoning ${r.reasoning.length} chars, blocks ${thinkingBlocks.join(",")}`
   );
   check(
-    "[direct path, Claude client] the second ask is logged once",
-    r.warnings.length === 1 && /REASONING_EXTRACTION/.test(r.warnings[0] || ""),
+    "[direct path, Claude client] the second ask is logged once, with the thinking it dropped",
+    r.warnings.length === 1 &&
+      /REASONING_EXTRACTION, \d+ chars of thinking dropped/.test(r.warnings[0] || ""),
     r.warnings.join(" | ")
   );
 

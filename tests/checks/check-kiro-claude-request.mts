@@ -67,7 +67,7 @@ const check = (name: string, ok: boolean, detail = "") => {
 };
 
 // ---- a frozen clock ----------------------------------------------------------------------------
-// The current message starts with `[Context: Current time is <now>]`; both payloads of a pair must
+// The current message starts with `[Context: Current date is <today> (UTC)]`; both payloads of a pair must
 // carry the same line, so translations run with a Date whose "now" never moves. It is put in place
 // only for the length of one translation.
 const RealDate = Date;
@@ -613,7 +613,7 @@ const base = (model: string, messages: unknown[], extra: Json = {}): Json => ({
   ...extra,
 });
 const effortOf = (p: Json | null) => p?.additionalModelRequestFields?.output_config?.effort ?? null;
-const timeLine = `[Context: Current time is ${FROZEN_ISO}]`;
+const timeLine = `[Context: Current date is ${FROZEN_ISO.slice(0, 10)} (UTC)]`;
 /** The current message without the per-request lines in front (thinking directive, time). */
 const question = (p: Json) =>
   String(current(p).content)
@@ -638,7 +638,7 @@ const S5 = "claude-sonnet-5";
     p ? show(history(p).slice(0, 2)) : ""
   );
   check(
-    "the clock is frozen: the time line names the fixed instant",
+    "the clock is frozen: the date line names the fixed day",
     !!p && String(current(p).content).startsWith(timeLine),
     p ? show(current(p).content, 80) : ""
   );
@@ -682,7 +682,8 @@ const S5 = "claude-sonnet-5";
     "text blocks: joined by a newline in the current message, history in order",
     !!p &&
       question(p) === "line one\nline two" &&
-      history(p)[0]?.userInputMessage?.content === "first question" &&
+      // The earlier turn as it was sent: the date line before its text (no thinking on this model).
+      history(p)[0]?.userInputMessage?.content === `${timeLine}\n\nfirst question` &&
       history(p)[1]?.assistantResponseMessage?.content === "first answer",
     p ? show(current(p).content) : ""
   );
@@ -1034,7 +1035,7 @@ const S5 = "claude-sonnet-5";
     const payload = res.direct.payload ? structuredClone(res.direct.payload) : null;
     // A turn of tool results only has no time line; with an instruction it has words, and the
     // time line comes back with them (check-kiro-tool-turn.mts): compared without it.
-    const noTime = (text: string) => text.replace(/\[Context: Current time is [^\]]*\]\n\n/, "");
+    const noTime = (text: string) => text.replace(/\[Context: Current date is [^\]]*\]\n\n/, "");
     const content: string = payload ? noTime(current(payload).content) : "";
     const refContent: string = noTime(current(reference).content);
     const added = content.startsWith(refContent) ? content.slice(refContent.length) : "";
@@ -1848,7 +1849,7 @@ const S5 = "claude-sonnet-5";
   check(
     "the Kiro switches: the system prompt shares the first turn, no reasoningContent sent",
     !!sp &&
-      history(sp)[0]?.userInputMessage?.content === `${wrap("Prompt.")}\n\nq` &&
+      history(sp)[0]?.userInputMessage?.content === `${timeLine}\n\n${wrap("Prompt.")}\n\nq` &&
       !JSON.stringify(sp).includes("reasoningContent"),
     sp ? show(history(sp)[0]) : switches.error
   );

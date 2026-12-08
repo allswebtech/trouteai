@@ -72,7 +72,10 @@ import {
   ANTIGRAVITY_PRE_RESPONSE_TIMEOUT_CODE,
 } from "@trouteai/open-sse/config/constants.ts";
 import { getTargetFormat, detectFormatFromUrl } from "@trouteai/open-sse/services/provider.ts";
-import { normalizeContextOverflowResponse } from "@trouteai/open-sse/utils/contextOverflowError.ts";
+import {
+  isTooLongOnEveryAccount,
+  normalizeContextOverflowResponse,
+} from "@trouteai/open-sse/utils/contextOverflowError.ts";
 import {
   getModelsByProviderId,
   getModelTargetFormat,
@@ -2165,8 +2168,13 @@ async function handleSingleModelChatInner(
       }
 
       // A Claude provider's 413 or a 403 that is not about the account belongs to the request:
-      // the client gets it at once, nothing is sent again and the account keeps its state.
-      if (isClaudeRequestScopedError(provider, result.status, errorStr)) {
+      // the client gets it at once, nothing is sent again and the account keeps its state. So
+      // does "the prompt is too long" from a provider whose every account has the same window
+      // (SAME_WINDOW_ON_EVERY_ACCOUNT); for another provider the next account is tried.
+      if (
+        isClaudeRequestScopedError(provider, result.status, errorStr) ||
+        isTooLongOnEveryAccount(provider, result.status, errorStr)
+      ) {
         return withSelectedConnectionHeader(result.response, credentials.connectionId);
       }
 

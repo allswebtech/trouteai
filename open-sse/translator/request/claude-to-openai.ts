@@ -4,6 +4,7 @@ import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import {
   anthropicClientToolSchema,
   claudeReasoningEffort,
+  claudeThinkingBudget,
   claudeSystemText,
   normalizeToolSchema,
   readClaudeContent,
@@ -256,6 +257,12 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
   const reasoningEffort = claudeReasoningEffort(body, keepMaxEffort);
   if (reasoningEffort) {
     result.reasoning_effort = reasoningEffort;
+  }
+  // On to Kiro: a thinking budget the client named (and no effort) is the length Kiro is asked,
+  // as on the direct path; openai-to-kiro reads it.
+  if (keepMaxEffort) {
+    const budget = claudeThinkingBudget(body);
+    if (budget !== undefined) result._kiroThinkingBudget = budget;
   }
 
   return result;

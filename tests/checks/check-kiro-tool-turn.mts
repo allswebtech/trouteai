@@ -1,8 +1,8 @@
 // What Kiro's model receives as the "user message" of each kind of turn, and where the gateway's
 // own lines sit in it: the thinking line
 // (`<thinking_mode>enabled</thinking_mode><max_thinking_length>N</max_thinking_length>`) and the
-// time line (`[Context: Current time is ...]`). A turn that carries only tool results has no
-// words of the person: if the time line is its only text, the model reads it as the person's
+// date line (`[Context: Current date is ... (UTC)]`, a time line before). A turn that carries only
+// tool results has no words of the person: if that line is its only text, the model reads it as the person's
 // message (seen on the real service: "the latest message is just a timestamp, not a new
 // question"). So such a turn gets no time line; its content is the thinking line alone when the
 // request asks for thinking (without it the real service thought on such a turn only 5 of 10
@@ -35,7 +35,7 @@ function kiro(body: Json, direct: boolean): Json {
 const current = (p: Json) => p.conversationState.currentMessage.userInputMessage;
 
 const DIRECTIVE = /<thinking_mode>enabled<\/thinking_mode>(?:<max_thinking_length>\d+<\/max_thinking_length>)?/g;
-const TIME_LINE = /\[Context: Current time is [^\]\n]*\]/g;
+const TIME_LINE = /\[Context: Current date is [^\]\n]*\]/g;
 /** What is left of a content when the gateway's own lines and white space are taken out. */
 const withoutGatewayLines = (content: string) =>
   content.replace(DIRECTIVE, "").replace(TIME_LINE, "").trim();
@@ -106,7 +106,7 @@ for (const direct of [true, false]) {
     );
     check(
       `${path}: tool results only, ${name}: no time line`,
-      !/\[Context: Current time is/.test(message.content),
+      !/\[Context: Current date is/.test(message.content),
       JSON.stringify(message.content)
     );
     check(
@@ -121,7 +121,7 @@ for (const direct of [true, false]) {
   );
   check(
     `${path}: tool results with the JSON instruction keep the time line and the instruction`,
-    /^<thinking_mode>[^\n]*\n\n\[Context: Current time is [^\]]*\]\n\nReply with exactly one JSON object/.test(json.content),
+    /^<thinking_mode>[^\n]*\n\n\[Context: Current date is [^\]]*\]\n\nReply with exactly one JSON object/.test(json.content),
     JSON.stringify(json.content.slice(0, 160))
   );
 }

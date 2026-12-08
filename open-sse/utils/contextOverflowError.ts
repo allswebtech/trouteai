@@ -81,6 +81,29 @@ export function isContextOverflowText(text: string): boolean {
   return CONTEXT_OVERFLOW_RES.some((re) => re.test(text));
 }
 
+/**
+ * Providers whose window for a model is the same on every account, so a "prompt is too long"
+ * from one account is the answer of all of them and the turn ends at the first (Kiro: one live
+ * request was refused by 27 accounts in turn, 104 s, the first in 4 s). A provider belongs here
+ * only when that is measured; for any other an account of another tier may have a larger
+ * window, so the next account (or combo step) is tried.
+ */
+export const SAME_WINDOW_ON_EVERY_ACCOUNT: ReadonlySet<string> = new Set(["kiro"]);
+
+/** A 400/413 "too long" from a provider whose every account would give the same answer. */
+export function isTooLongOnEveryAccount(
+  provider: string | null | undefined,
+  status: number,
+  text: string
+): boolean {
+  return (
+    !!provider &&
+    SAME_WINDOW_ON_EVERY_ACCOUNT.has(provider) &&
+    (status === 400 || status === 413) &&
+    isContextOverflowText(text)
+  );
+}
+
 const num = (value: string | undefined) => Number.parseInt(String(value), 10);
 
 type ParsedOverflow = {

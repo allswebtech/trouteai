@@ -527,6 +527,15 @@ export async function registerNodejs(): Promise<void> {
     console.warn("[COMPLIANCE] Could not initialize audit log:", msg);
   }
 
+  // A sample of the gateway's own memory in the log every 5 minutes (unref'd timer).
+  try {
+    const { startMemorySampler } = await import("@/lib/memorySample");
+    startMemorySampler();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Could not start the memory sample:", msg);
+  }
+
   // Periodic retention cleanup (usage, proxy logs, quota snapshots, ...): first run
   // after 30 s, then every 6 h; timers are unref'd.
   try {

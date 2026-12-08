@@ -8,14 +8,17 @@
 // direct path and through the OpenAI format, as chatCore sends them (tools cleaned), and:
 //   - every history entry of N is byte-equal, in the same order, at the start of N+1's history
 //     (the system turn and the long tool documentation are in it);
-//   - N's current message is the next history entry of N+1, equal but for what the gateway puts
-//     on the current message only: the thinking line and the time line at its start, the
-//     instruction lines at its end, and the tool list;
+//   - N's current message is the next history entry of N+1 as it was sent, with the thinking
+//     line and the date line at its start, but for what belongs to N alone: the instruction lines
+//     at its end (a tool choice, a format) and the tool list (measured: Kiro reuses N up to the end
+//     of N's current message; a copy without the lines made the next step cold, 11.7 to 12.3
+//     against 3.3 to 4.3 credits per million tokens);
 //   - the tool list and the conversation id are equal.
 // Then what may change the prefix (each asserted, so nobody is surprised): a tool added or removed
-// in the middle of a session, the system text changed; the effort changed (it does not: only the
-// current message and the thinking fields change). And what must not: the time of day, a retry of
-// the same request, another account, another max_tokens, the order of keys in the client's JSON.
+// in the middle of a session, the system text changed, the effort changed or a max_tokens small
+// enough to shorten the thinking line (only the thinking lines change), a new day (only the date
+// lines change). And what must not: the time of day, a retry of the same request, another
+// account, another max_tokens, the order of keys in the client's JSON.
 // KIRO_PREFIX_CAPTURES=<folder> also runs consecutive captured Claude Code requests (files with
 // {body} or a body, compared in name order). Fake data only; no network. Run from the repository
 // root:  sh tests/checks/run.sh check-kiro-prefix.mts
@@ -71,13 +74,15 @@ function send(body: Json, direct: boolean, opts: { at?: number; arn?: string } =
 const history = (p: Json): Json[] => p.conversationState.history;
 const current = (p: Json): Json => p.conversationState.currentMessage.userInputMessage;
 
-/** N's current message as it must stand in N+1's history: without the gateway's own lines. */
+const THINKING_LINE = /^<thinking_mode>enabled<\/thinking_mode>(?:<max_thinking_length>\d+<\/max_thinking_length>)?(?:\n\n|$)/;
+
+/**
+ * N's current message as it must stand in N+1's history: as it was sent, the thinking line and
+ * the date line included (Kiro reuses the request up to its end: measured, a copy without them
+ * made the next step cold), the tool list left out. No instruction line is in these sessions.
+ */
 function asHistory(cur: Json): Json {
   const copy = structuredClone(cur);
-  let content: string = copy.content;
-  content = content.replace(/^<thinking_mode>enabled<\/thinking_mode>(?:<max_thinking_length>\d+<\/max_thinking_length>)?(?:\n\n|$)/, "");
-  content = content.replace(/^\[Context: Current time is [^\]\n]*\]\n\n/, "");
-  copy.content = content;
   if (copy.userInputMessageContext) {
     delete copy.userInputMessageContext.tools;
     if (Object.keys(copy.userInputMessageContext).length === 0) delete copy.userInputMessageContext;
@@ -118,9 +123,9 @@ function prefixFault(n: Json, n1: Json, nBodyEndsOnUser: boolean): string {
   }
   if (nBodyEndsOnUser) {
     // Compared with its keys sorted: the current message is written with its images before its
-    // context, a history entry the other way round. That entry was never part of a cached prefix
-    // (the current message carries the gateway's lines; measured: N+1 reuses N's history, not N's
-    // current message), so only its content counts.
+    // context, a history entry the other way round; only its content counts. Its text must be what
+    // was sent where the gateway can know it again (measured: Kiro reuses N up to the end of N's
+    // current message, so a copy that differs makes all of N+1 cold).
     const was = canonical({ userInputMessage: asHistory(current(n)) });
     if (JSON.stringify(was) !== JSON.stringify(canonical(hn1[hn.length]))) {
       return `N's current message as history[${hn.length}]: ${firstDiff(was, canonical(hn1[hn.length]))}`;
@@ -210,6 +215,16 @@ const mainSteps: Json[][] = [];
   m.push({ role: "assistant", content: [text("All tests pass now.")] });
   m.push({ role: "user", content: "Thanks. Summarize what changed." });
   mainSteps.push(structuredClone(m));
+  // A message of an image only, then a plain one (a notice of a finished background run).
+  m.push({ role: "assistant", content: [text("`add` now adds; the tests pass.")] });
+  m.push({ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG } }] });
+  mainSteps.push(structuredClone(m));
+  m.push({ role: "assistant", content: [text("The image shows the passing run.")] });
+  m.push({ role: "user", content: "<task-notification>\nThe background run finished with exit code 0.\n</task-notification>" });
+  mainSteps.push(structuredClone(m));
+  m.push({ role: "assistant", content: [text("Noted.")] });
+  m.push({ role: "user", content: "ok" });
+  mainSteps.push(structuredClone(m));
 }
 // A session that starts from a compaction summary.
 const compactSteps: Json[][] = [];
@@ -277,10 +292,20 @@ for (const direct of [true, false]) {
     check(`${where}: ALLOWED: a tool removed mid-session changes the tool list`, prefixFault(base, removed, true).startsWith("tool list changed"));
     const longRemoved = send({ ...n1, tools: n1.tools.filter((t: Json) => t.name !== "Bash") }, direct);
     check(`${where}: ALLOWED: removing the tool with a long description changes the system turn`, prefixFault(base, longRemoved, true).startsWith("history[0] changed"));
-    // Allowed to differ, but the history stays: the effort lives on the current message only.
+    // Allowed: the effort changed: its thinking line changes, on the current message and on the
+    // history copies of the turns of tool results only (they carry the line they were sent with);
+    // nothing else of the history changes.
+    const withoutLines = (p: Json) => {
+      const x = structuredClone(p);
+      for (const u of [...history(x).map((h) => h.userInputMessage), current(x)]) {
+        if (u && typeof u.content === "string") u.content = u.content.replace(THINKING_LINE, "");
+      }
+      return x;
+    };
     const effort = send({ ...n1, output_config: { effort: "low" } }, direct);
-    check(`${where}: the effort changed: the history and the tool list stay byte-equal (only the thinking fields and line change)`,
-      prefixFault(base, effort, true) === "" && JSON.stringify(effort.additionalModelRequestFields) !== JSON.stringify(next.additionalModelRequestFields));
+    check(`${where}: ALLOWED: the effort changed: only the thinking fields and lines change (the history otherwise byte-equal)`,
+      prefixFault(withoutLines(base), withoutLines(effort), true) === "" &&
+        JSON.stringify(effort.additionalModelRequestFields) !== JSON.stringify(next.additionalModelRequestFields));
     // Allowed: the system text changed: the system turn differs, the conversation id does not.
     const system = send({ ...n1, system: [text(BILLING), text("You are Claude Code, Anthropic's official CLI for Claude."), text(`${MAIN_SYSTEM} Today is another day.`)] }, direct);
     check(`${where}: ALLOWED: the system text changed: the system turn differs, the conversation id stays`,
@@ -294,13 +319,40 @@ for (const direct of [true, false]) {
       path(y);
       return JSON.stringify(x) === JSON.stringify(y);
     };
-    const noTime = (p: Json) => { current(p).content = current(p).content.replace(/\[Context: Current time is [^\]]*\]/, ""); };
-    check(`${where}: MUST NOT: the time of day changes only the time line of the current message`, sameBut(next, later, noTime));
+    check(`${where}: MUST NOT: the time of day changes nothing`, JSON.stringify(later) === JSON.stringify(next), firstDiff(later, next).slice(0, 200));
+    // Allowed: a new day changes only the date lines (one cold request a day).
+    const withoutDates = (p: Json) => {
+      const x = structuredClone(p);
+      for (const u of [...history(x).map((h) => h.userInputMessage), current(x)]) {
+        if (u && typeof u.content === "string") u.content = u.content.replace(/\[Context: Current date is [^\]]*\]/, "[date]");
+      }
+      return x;
+    };
+    const tomorrow = send(n1, direct, { at: T0 + 86_400_000 });
+    check(`${where}: ALLOWED: a new day changes only the date lines`,
+      JSON.stringify(tomorrow) !== JSON.stringify(next) && JSON.stringify(withoutDates(tomorrow)) === JSON.stringify(withoutDates(next)));
     check(`${where}: MUST NOT: a retry of the same request is byte-equal`, JSON.stringify(send(n1, direct)) === JSON.stringify(next));
     const other = send(n1, direct, { arn: "arn:aws:codewhisperer:us-east-1:111111111111:profile/OTHER" });
     check(`${where}: MUST NOT: another account changes only the profile`, sameBut(next, other, (p) => delete p.profileArn));
+    // Another max_tokens: the same, unless it is small enough to shorten the thinking line.
+    const other64k = send({ ...n1, max_tokens: 128000 }, direct);
+    check(`${where}: MUST NOT: another max_tokens keeps the history, the tools and the id`, prefixFault(base, other64k, true) === "");
     const fewer = send({ ...n1, max_tokens: 1000 }, direct);
-    check(`${where}: MUST NOT: another max_tokens keeps the history, the tools and the id`, prefixFault(base, fewer, true) === "");
+    check(`${where}: ALLOWED: a max_tokens small enough to shorten the thinking line changes only the lines`,
+      prefixFault(withoutLines(base), withoutLines(fewer), true) === "");
+    // A client that names a thinking budget instead of an effort, and one that sends no
+    // max_tokens: the copies carry the line of this request (one cold step when it differs from
+    // what an earlier turn was sent with), and nothing else of the history changes.
+    const { output_config: _effort, ...noEffort } = n1;
+    const budgeted = send({ ...noEffort, thinking: { type: "enabled", budget_tokens: 100000 } }, direct);
+    const budgetLine = `<thinking_mode>enabled</thinking_mode><max_thinking_length>${/<max_thinking_length>(\d+)</.exec(current(budgeted).content)?.[1]}</max_thinking_length>`;
+    check(`${where}: ALLOWED: a thinking budget instead of an effort changes only the lines, and every copy carries the current line`,
+      prefixFault(withoutLines(base), withoutLines(budgeted), true) === "" &&
+        current(budgeted).content.startsWith(budgetLine) &&
+        history(budgeted).every((h) => h.__synthetic || typeof h.userInputMessage?.content !== "string" || h.userInputMessage.content.startsWith(budgetLine) || h === history(budgeted)[0]));
+    const { max_tokens: _max, ...noMax } = n1;
+    const unbounded = send(noMax, direct);
+    check(`${where}: ALLOWED: no max_tokens changes only the lines`, prefixFault(withoutLines(base), withoutLines(unbounded), true) === "");
     // The request's own fields and blocks in another order. A tool's schema and a tool call's
     // input are the client's data, passed on in the order it wrote them (a client that reorders
     // them changes what the model reads), so they keep theirs.

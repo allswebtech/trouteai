@@ -24,14 +24,14 @@ const TOOLS = [
   { name: "Bash", description: "Run a command", input_schema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
   { name: LONG, description: "Long", input_schema: { type: "object", properties: {} } },
 ];
-/** The current message's content after the time line, from a Claude request. */
+/** The current message's content after the date line, from a Claude request. */
 function claude(extra: Json, direct: boolean, tools: unknown = TOOLS): string {
   if (direct) delete process.env[SWITCH];
   else process.env[SWITCH] = "0";
   try {
     const body = { model: M, max_tokens: 1000, tools, messages: [{ role: "user", content: "list the files" }], ...extra };
     const p = translateRequest("claude", "kiro", M, structuredClone(body), true, CREDS, "kiro");
-    return String(p.conversationState.currentMessage.userInputMessage.content).replace(/^\[Context: Current time is [^\]]*\]\n\n/, "");
+    return String(p.conversationState.currentMessage.userInputMessage.content).replace(/^\[Context: Current date is [^\]]*\]\n\n/, "");
   } finally {
     delete process.env[SWITCH];
   }
@@ -44,7 +44,7 @@ function openai(extra: Json): string {
     ...extra,
   };
   const p = translateRequest("openai", "kiro", M, structuredClone(body), true, CREDS, "kiro");
-  return String(p.conversationState.currentMessage.userInputMessage.content).replace(/^\[Context: Current time is [^\]]*\]\n\n/, "");
+  return String(p.conversationState.currentMessage.userInputMessage.content).replace(/^\[Context: Current date is [^\]]*\]\n\n/, "");
 }
 
 const Q = "list the files";

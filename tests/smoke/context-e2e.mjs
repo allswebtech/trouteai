@@ -590,6 +590,98 @@ const hiMsg = [{ role: "user", content: "hi" }];
   );
 }
 
+// ── 6. "too long" from one account of a provider that is not Kiro: the next account is tried ─
+// An account of another tier may have a larger window, so only a provider whose every account
+// has the same window (Kiro) ends the turn at the first "prompt is too long".
+{
+  const n = await api("/api/provider-nodes", {
+    method: "POST",
+    body: { name: "Ctx Tiers", prefix: "ctxt", type: "anthropic-compatible", baseUrl: mockUrl + "/v1" },
+  });
+  const tierNode = n.json?.node?.id;
+  const ids = [];
+  for (const [account, priority] of [
+    ["ctx-t1", 1],
+    ["ctx-t2", 2],
+  ]) {
+    const c = await api("/api/providers", {
+      method: "POST",
+      body: { provider: tierNode, name: account, apiKey: account, priority },
+    });
+    ids.push(c.json?.connection?.id);
+  }
+  const tierModel = `ctxt/${MODEL}`;
+  for (const [name, strategy] of [
+    ["ctxt-priority", "priority"],
+    ["ctxt-rr", "round-robin"],
+  ]) {
+    await api("/api/combos", {
+      method: "POST",
+      body: {
+        name,
+        strategy,
+        models: ids.map((connectionId) => ({ kind: "model", model: tierModel, connectionId, weight: 100 })),
+      },
+    });
+  }
+  check("setup: a second provider with two accounts and two combos", !!tierNode && ids.every(Boolean));
+
+  const small = (model) =>
+    rawSend(
+      "/v1/messages",
+      { model, max_tokens: 50, messages: [{ role: "user", content: `hi ${++seq}` }] },
+      { "x-api-key": apiKey, "anthropic-version": "2023-06-01" }
+    );
+  await mock("/__control", { key: "ctx-t1", mode: "overflow-anthropic" });
+  for (const [label, model] of [
+    ["one model, two accounts", tierModel],
+    ["priority combo, same model on two accounts", "ctxt-priority"],
+  ]) {
+    const before = [await hitsOf("ctx-t1"), await hitsOf("ctx-t2")];
+    const r = await small(model);
+    const after = [await hitsOf("ctx-t1"), await hitsOf("ctx-t2")];
+    check(
+      `not Kiro, ${label}: the first account says too long, the second answers`,
+      r.status === 200 &&
+        (r.json?.content?.[0]?.text || "").includes("ctx-t2") &&
+        after[0] === before[0] + 1 &&
+        after[1] === before[1] + 1,
+      `status ${r.status} hits t1 ${before[0]}->${after[0]} t2 ${before[1]}->${after[1]} ${r.text.slice(0, 120)}`
+    );
+  }
+  {
+    // Round-robin starts on either step; over a few requests the first account is tried and
+    // every request is answered by the second.
+    const before = [await hitsOf("ctx-t1"), await hitsOf("ctx-t2")];
+    const rs = [];
+    for (let i = 0; i < 4; i++) rs.push(await small("ctxt-rr"));
+    const after = [await hitsOf("ctx-t1"), await hitsOf("ctx-t2")];
+    check(
+      "not Kiro, round-robin combo, same model on two accounts: every answer from the second, the first tried",
+      rs.every((r) => r.status === 200 && (r.json?.content?.[0]?.text || "").includes("ctx-t2")) &&
+        after[0] > before[0] &&
+        after[1] === before[1] + rs.length,
+      `statuses ${rs.map((r) => r.status).join(",")} hits t1 ${before[0]}->${after[0]} t2 ${before[1]}->${after[1]}`
+    );
+  }
+  await mock("/__control", { key: "ctx-t2", mode: "overflow-anthropic" });
+  {
+    const before = [await hitsOf("ctx-t1"), await hitsOf("ctx-t2")];
+    const r = await small(tierModel);
+    const after = [await hitsOf("ctx-t1"), await hitsOf("ctx-t2")];
+    check(
+      "not Kiro, both accounts too long: each tried once, then the answer Claude Code compacts on",
+      r.status === 400 &&
+        /^prompt is too long: \d+ tokens > \d+ maximum$/.test(r.json?.error?.message || "") &&
+        after[0] === before[0] + 1 &&
+        after[1] === before[1] + 1,
+      `status ${r.status} hits t1 ${before[0]}->${after[0]} t2 ${before[1]}->${after[1]} ${r.text.slice(0, 120)}`
+    );
+  }
+  await mock("/__control", { key: "ctx-t1", mode: "ok" });
+  await mock("/__control", { key: "ctx-t2", mode: "ok" });
+}
+
 const ok = results.filter(Boolean).length;
 console.log(`\n${ok}/${results.length} passed`);
 process.exit(ok === results.length ? 0 : 1);

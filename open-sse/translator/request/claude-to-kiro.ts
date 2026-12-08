@@ -20,6 +20,7 @@ import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import {
   anthropicClientToolSchema,
   claudeReasoningEffort,
+  claudeThinkingBudget,
   claudeSystemText,
   normalizeToolSchema,
   readClaudeContent,
@@ -297,6 +298,7 @@ export function claudeToKiroRequest(model, body, stream, credentials) {
       oneToolCall: body.tool_choice?.disable_parallel_tool_use === true,
       // Kiro's effort table decides what the model gets (kiroEffortForModel).
       effort: reasoningEffort !== undefined ? kiroEffortLevel(reasoningEffort) : "",
+      thinkingBudget: claudeThinkingBudget(body),
       // Adaptive thinking that names no effort at all is Anthropic's default, high, unless the
       // model id names one (`-low` ... `-max`).
       defaultEffort:

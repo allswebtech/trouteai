@@ -5,6 +5,7 @@ import {
   getLoggedOutputTokens,
   getReasoningTokens,
 } from "@/lib/usage/tokenAccounting";
+import { reasoningBesideOutput } from "@/lib/usage/costCalculator";
 
 export function createBodyTimeoutError(timeoutMs: number): Error {
   const err = new Error(`Response body read timeout after ${timeoutMs}ms`);
@@ -55,12 +56,15 @@ export function createAbortError(signal: AbortSignal): Error {
 
 /** Billable token total — mirrors the columns persisted by saveRequestUsage so the
  *  live token-limit counter stays consistent with usage_history seed-on-miss. */
-export function computeBillableTokens(usage: unknown): number {
+export function computeBillableTokens(usage: unknown, provider?: string | null): number {
   // Cache read/creation tokens are a BREAKDOWN already contained inside
   // getLoggedInputTokens (prompt_tokens / input_tokens). Adding them here would
-  // double-count. Canonical billable total = input + output + reasoning, matching
-  // the columns persisted by saveRequestUsage and seedWindowUsageFromHistory.
-  return getLoggedInputTokens(usage) + getLoggedOutputTokens(usage) + getReasoningTokens(usage);
+  // double-count. Canonical billable total = input + output, plus the reasoning tokens
+  // only for a provider that reports them beside the output (REASONING_BESIDE_OUTPUT);
+  // Kiro and the OpenAI format count them inside the output already. Pass the provider
+  // as saveRequestUsage stores it, so seedWindowUsageFromHistory gives the same number.
+  const reasoning = reasoningBesideOutput(provider) ? getReasoningTokens(usage) : 0;
+  return getLoggedInputTokens(usage) + getLoggedOutputTokens(usage) + reasoning;
 }
 
 /** Resolves the model-level `timeoutMs` registry override, when both

@@ -111,7 +111,7 @@ check(
   check("with structured output the message keeps its edges", content.includes("\n\n  indented\n\n\nReply with exactly one JSON object"), JSON.stringify(content.slice(-90)));
   const hist = kiro(request([user("  first\n"), assistant("ok"), user("next")])).payload;
   const first = (hist?.conversationState.history as Json[]).find((h) => h.userInputMessage?.content?.includes("first"));
-  check("a history turn keeps its edges", first?.userInputMessage.content === "  first\n", JSON.stringify(first?.userInputMessage.content));
+  check("a history turn keeps its edges (after the lines it was sent with)", /\(UTC\)\]\n\n  first\n$/.test(first?.userInputMessage.content ?? ""), JSON.stringify(first?.userInputMessage.content));
   const openai = translateRequest("openai", "kiro", M, { model: M, messages: [{ role: "user", content: "  indented\n" }] }, true, CREDS, "kiro");
   check("an OpenAI-format client's message keeps its edges", String(openai.conversationState.currentMessage.userInputMessage.content).endsWith("\n\n  indented\n"), JSON.stringify(String(openai.conversationState.currentMessage.userInputMessage.content).slice(-30)));
   const blank = kiro(request([user("go"), assistant("ok"), user("   \n ")])).payload;
@@ -122,7 +122,7 @@ check(
 {
   const forced = kiro(request([user("go")], { tool_choice: { type: "tool", name: "Bash" } })).json;
   const free = kiro(request([user("go")])).json;
-  const strip = (s: string) => s.replace(/Current time is [^\]]*/g, "");
+  const strip = (s: string) => s.replace(/Current date is [^\]]*/g, "");
   check("tool_choice naming a tool changes what Kiro gets", strip(forced) !== strip(free));
   const none = kiro(request([user("go")], { tool_choice: { type: "none" } })).json;
   check("tool_choice none changes what Kiro gets", strip(none) !== strip(free));

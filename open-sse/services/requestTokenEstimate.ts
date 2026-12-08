@@ -4,11 +4,15 @@
  * disagree.
  *
  * It counts what the provider counts: the conversation, the system prompt / instructions,
- * tools and the response format. Reasoning from earlier turns is left out: Anthropic drops
- * previous assistant thinking blocks from the context window (and the Kiro translator does
- * not resend them at all). Counting them made long Claude Code sessions (hundreds of thinking
- * blocks with signatures) look several times bigger than they were. Reasoning of the turn in
- * progress (after the last real user message, e.g. during a tool loop) is kept.
+ * tools and the response format. Reasoning is left out, of earlier turns and of the turn in
+ * progress (a tool loop), with its signatures: Anthropic drops previous assistant thinking
+ * from the context window, and Kiro's own count of real Claude Code sessions grows by about
+ * 0.07 tokens per character of the current turn's thinking and 0.12 per character of earlier
+ * thinking, against 0.44 per character of text. Counted, it made long sessions look several
+ * times bigger than they were (one helper with 806,000 thinking characters: the estimate 1.51
+ * times Kiro's count, so the gate refused a request Kiro took). Without it, over 302 requests
+ * of 22 real sessions the estimate was at most 0.52 of Kiro's count, so a request is refused
+ * only when it is about twice the window.
  *
  * The count is characters / 4 of the JSON (contextManager.estimateTokens, which also gives
  * images a bounded size), so callers compare it with a tolerance
@@ -23,7 +27,6 @@ const isRecord = (value: unknown): value is JsonRecord =>
   !!value && typeof value === "object" && !Array.isArray(value);
 
 const THINKING_BLOCK_TYPES = new Set(["thinking", "redacted_thinking", "reasoning"]);
-const TOOL_RESULT_TYPES = new Set(["tool_result", "function_call_output"]);
 
 // An empty array/object (e.g. a default `messages: []` some entrypoints inject) has no real
 // content; counting its brackets would charge phantom tokens.
@@ -32,18 +35,6 @@ export function hasEstimableContent(value: unknown): boolean {
   if (Array.isArray(value)) return value.length > 0;
   if (typeof value === "object") return Object.keys(value).length > 0;
   return true;
-}
-
-/** A user message the person typed (not one that only carries tool results). */
-function isRealUserTurn(message: unknown): boolean {
-  if (!isRecord(message) || message.role !== "user") return false;
-  const content = message.content ?? message.parts;
-  if (!Array.isArray(content)) return true;
-  return content.some(
-    (part) =>
-      !isRecord(part) ||
-      (!TOOL_RESULT_TYPES.has(String(part.type)) && !("functionResponse" in part))
-  );
 }
 
 function withoutReasoning(message: JsonRecord): JsonRecord | null {
@@ -66,20 +57,11 @@ function withoutReasoning(message: JsonRecord): JsonRecord | null {
   return next;
 }
 
-/** The conversation without the reasoning of earlier turns. */
-export function withoutHistoricalReasoning(messages: unknown): unknown {
-  if (!Array.isArray(messages) || messages.length < 2) return messages;
-  let currentTurnStart = messages.length - 1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (isRealUserTurn(messages[i])) {
-      currentTurnStart = i;
-      break;
-    }
-  }
+/** The conversation without reasoning (earlier turns and the turn in progress). */
+function withoutReasoningBlocks(messages: unknown): unknown {
+  if (!Array.isArray(messages)) return messages;
   return messages
-    .map((message, index) =>
-      index >= currentTurnStart || !isRecord(message) ? message : withoutReasoning(message)
-    )
+    .map((message) => (isRecord(message) ? withoutReasoning(message) : message))
     .filter((message) => message !== null);
 }
 
@@ -91,7 +73,7 @@ export function estimateRequestInputTokens(body: unknown): number {
     hasEstimableContent
   );
   const payload: JsonRecord = {};
-  if (conversation !== undefined) payload.conversation = withoutHistoricalReasoning(conversation);
+  if (conversation !== undefined) payload.conversation = withoutReasoningBlocks(conversation);
   for (const [key, value] of Object.entries({
     system: body.system,
     instructions: body.instructions,

@@ -734,6 +734,34 @@ for (const path of ["direct", "switch-off"] as const) {
     );
   }
   {
+    // The shape of the refusals seen live: thinking, a whole tool call, then the refusal. The
+    // tool call reached the client, so it is passed on, and the gateway says so in one line. The
+    // direct path stops with refusal (the Messages API rule); the OpenAI chunks of the switched-off
+    // path keep tool_calls, as they did.
+    logged.length = 0;
+    const r = await both(OPUS, kiroBody(OPUS), () => [
+      {
+        frames: [
+          ...thinking(A, "SIG-A"),
+          ...toolCall("Read", '{"file_path":"/src/a.ts"}'),
+          ...refusal("REASONING_EXTRACTION"),
+        ],
+      },
+    ]);
+    row(
+      "3. a refusal after a whole tool call: passed on, the call kept, one request",
+      r,
+      `[${thinkingShape(A, "SIG-A")} | tool:Read {"file_path":"/src/a.ts"} ${TOOL_ID}] ${PATH === "direct" ? "refusal reasoning_extraction" : "tool_use"}`,
+      r.requests.length === 1
+    );
+    const said = logged.filter((l) => l.includes("refused after its answer began"));
+    check(
+      `[${PATH}] 3. a refusal after a tool call is logged with its category and calls`,
+      said.length === 2 && said.every((l) => /REASONING_EXTRACTION, tool calls 1\); passed on/.test(l)),
+      said.join(" | ") || "no line"
+    );
+  }
+  {
     const r = await both(OPUS, kiroBody(OPUS), () => [
       { frames: refusal("CYBER") },
       answerWith(C, "SIG-C", "From the fallback."),

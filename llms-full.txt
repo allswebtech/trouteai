@@ -461,6 +461,46 @@ MIT. See [LICENSE](https://github.com/allswebtech/trouteai/blob/main/LICENSE).
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.1.11 (2026-12-09): long Kiro sessions no longer refused or read twice, full thinking on tool turns
+
+Updating from 1.1.10 keeps your accounts, keys and combos.
+
+### Changed
+
+- **Kiro: a turn that carries a tool result now keeps the full thinking length of the chosen
+  effort.** Before, such a turn got a quarter of it (16,000 at most) by default; in a measured run
+  the shorter length gave one wrong answer in 24 and the full length none. The shorter length is
+  now an opt-in (`TROUTEAI_KIRO_SHORT_TOOL_TURN=1`).
+- **Kiro: the thinking length follows a `budget_tokens` value up to the model's limit** (before,
+  32,000 at most), and a request with thinking but without `max_tokens` is no longer held to
+  32,000 tokens: it gets the model's own limit.
+- **Large conversations that start close together are sent to different accounts.** A new one goes
+  first to an account that is not starting a large one at that moment; a running conversation
+  stays on its account.
+- **Requests from Claude Code are never shortened by the gateway's compression**: it compacts by
+  itself. Other clients are shortened as before when compression is on.
+- **Kiro: the context line sent with each message names the date (UTC), no longer the time of
+  day.** A model that is asked for the time of day no longer gets it from the gateway.
+- **Kiro answers report reasoning tokens, and the log shows each answer's thinking size and its
+  longest pause between chunks.** Refusals are counted by masked account and request size, a
+  refusal that comes after an answer began and thinking that a retry dropped are logged, and the
+  gateway logs a memory sample of itself every five minutes.
+
+### Fixed
+
+- **Long sessions with a lot of thinking are no longer refused as too long before they reach the
+  model.** The size check counted the thinking of earlier turns, which the provider does not
+  count: one session of about 204,000 tokens was taken for 930,000.
+- **Kiro: a "prompt is too long" answer now ends the turn after one try** instead of trying every
+  account (measured: 27 accounts, 104 seconds). Claude Code then compacts and goes on.
+- **Kiro: the step after a large message no longer reads that message in full a second time.**
+  Each earlier turn is now repeated exactly as it was sent, so Kiro's cache serves it. Measured on
+  the second step of a session: 4 to 7 seconds sooner at about 144,000 tokens and 10 to 20 seconds
+  sooner at about 400,000, at about a quarter of the credits. The first request after the date
+  (UTC) changes is read in full once.
+- **Reasoning tokens are no longer added twice for providers that report them inside the output**
+  (the OpenAI format): totals and token limits.
+
 ## 1.1.10 (2026-12-07): Next.js 16.5.1 and the latest patch fixes
 
 Updating from 1.1.9 keeps your accounts, keys and combos. Nothing changes in how the gateway works.

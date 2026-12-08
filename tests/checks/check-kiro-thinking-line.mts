@@ -91,7 +91,20 @@ for (const answerFormat of ["claude", "openai"]) {
               },
             },
           },
-          history: [],
+          // An earlier step of the agent: its turn of tool results only, as it was sent (the line alone).
+          history: [
+            {
+              userInputMessage: {
+                content: LINE,
+                modelId: "claude-opus-5.5",
+                origin: "AI_EDITOR",
+                userInputMessageContext: {
+                  toolResults: [{ toolUseId: "toolu_bdrk_00Z", status: "success", content: [{ text: "pear" }] }],
+                },
+              },
+            },
+            { assistantResponseMessage: { content: "Reading the next file." } },
+          ],
         },
       },
       stream: true,
@@ -107,6 +120,12 @@ for (const answerFormat of ["claude", "openai"]) {
     globalThis.fetch = realFetch;
   }
   const second = sent[1]?.conversationState?.currentMessage?.userInputMessage;
+  const earlier = (i: number) => sent[i]?.conversationState?.history?.[0]?.userInputMessage;
+  check(
+    `${answerFormat} client: the first ask keeps the line on the history copy of an earlier turn of tool results only; the second ask goes without it there too`,
+    earlier(0)?.content === LINE && earlier(1)?.content === "" && earlier(1)?.userInputMessageContext?.toolResults?.length === 1,
+    JSON.stringify({ first: earlier(0)?.content, second: earlier(1)?.content })
+  );
   check(
     `${answerFormat} client, a turn of tool results only whose content is the thinking line alone: the refusal after thinking is asked once more without the line (content ""), the tool results kept, and the answer follows`,
     sent.length === 2 &&

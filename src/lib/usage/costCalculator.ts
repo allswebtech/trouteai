@@ -111,8 +111,22 @@ export function getCodexFastCostMultiplier(
   return 1;
 }
 
-/** Providers whose usage reports reasoning tokens beside the output tokens, not inside them. */
-const REASONING_BESIDE_OUTPUT = new Set(["xai", "gemini", "gemini-cli", "vertex", "antigravity"]);
+/**
+ * Providers whose usage reports reasoning tokens beside the output tokens, not inside them (xAI
+ * and its OAuth login use the same API; agy is Antigravity's other login). The one list for cost
+ * and for every token total: Kiro, OpenAI and the other OpenAI-format providers count reasoning
+ * inside the output, so a total adds it only for these.
+ */
+export const REASONING_BESIDE_OUTPUT: ReadonlySet<string> = new Set([
+  "xai",
+  "xai-oauth",
+  "xao",
+  "gemini",
+  "gemini-cli",
+  "vertex",
+  "antigravity",
+  "agy",
+]);
 
 /**
  * Whether the output tokens of a provider's usage already hold its reasoning tokens (the OpenAI
@@ -123,6 +137,27 @@ function reasoningCountedInOutput(provider: string | null | undefined): boolean 
   const key = normalizeServiceTier(provider);
   if (!key) return false;
   return !REASONING_BESIDE_OUTPUT.has(key);
+}
+
+/** Whether a token total (input + output) adds this provider's reasoning tokens on top. */
+export function reasoningBesideOutput(provider: string | null | undefined): boolean {
+  return !reasoningCountedInOutput(provider);
+}
+
+/**
+ * The same rule for a usage_history row in SQL: the reasoning tokens the row adds to a token
+ * total (its reasoning column for a provider of REASONING_BESIDE_OUTPUT or no provider, else 0).
+ */
+export function reasoningBesideOutputSql(
+  providerColumn = "provider",
+  reasoningColumn = "tokens_reasoning"
+): string {
+  const list = [...REASONING_BESIDE_OUTPUT].map((p) => `'${p.replace(/'/g, "''")}'`).join(", ");
+  return (
+    `CASE WHEN COALESCE(TRIM(${providerColumn}), '') = '' ` +
+    `OR LOWER(TRIM(${providerColumn})) IN (${list}) ` +
+    `THEN COALESCE(${reasoningColumn}, 0) ELSE 0 END`
+  );
 }
 
 /**

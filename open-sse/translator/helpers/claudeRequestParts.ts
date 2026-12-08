@@ -166,6 +166,17 @@ export function claudeReasoningEffort(body, keepMax: boolean): string | undefine
   return undefined;
 }
 
+/**
+ * The thinking budget a Claude request names (`thinking: {type: "enabled", budget_tokens}`) when
+ * no effort is named: for Kiro, the thinking length asked instead of the effort's (a budget of
+ * 100000 is not cut to high's 32000). Undefined otherwise.
+ */
+export function claudeThinkingBudget(body): number | undefined {
+  if (body?.output_config?.effort || body?.thinking?.type !== "enabled") return undefined;
+  const budget = Number(body.thinking.budget_tokens);
+  return budget > 0 ? Math.floor(budget) : undefined;
+}
+
 /** "1-3, 5" for [1, 2, 3, 5]. */
 function pageList(pages: number[]): string {
   const out: string[] = [];

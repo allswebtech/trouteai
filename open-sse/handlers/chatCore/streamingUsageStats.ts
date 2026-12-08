@@ -65,7 +65,7 @@ function persistStreamingUsageRow(usage: object, ctx: RecordStreamingUsageStatsC
 function recordStreamingBillableTokens(usage: object, ctx: RecordStreamingUsageStatsContext): void {
   if (!ctx.apiKeyInfo?.id || ctx.streamStatus !== 200) return;
   try {
-    const billable = computeBillableTokens(usage);
+    const billable = computeBillableTokens(usage, ctx.provider || "unknown");
     if (billable > 0)
       recordTokenUsage(
         ctx.apiKeyInfo.id,

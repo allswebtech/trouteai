@@ -36,6 +36,7 @@ import {
   type KiroStreamError,
 } from "./kiro/answer.ts";
 import { createOpenAIAnswerWriter } from "./kiro/openaiAnswer.ts";
+import { noteKiroRefusal } from "./kiro/refusalTally.ts";
 import {
   findKiroProfileArn,
   kiroRuntimeHost,
@@ -272,9 +273,9 @@ function kiroThinkingDirectiveSent(body: Record<string, unknown> | undefined): b
 const KIRO_THINKING_DIRECTIVE_LINE =
   /^<thinking_mode>enabled<\/thinking_mode>(?:<max_thinking_length>\d+<\/max_thinking_length>)?(?:\n\n|$)/;
 
-/** `text` without the request builder's time line at its start. */
+/** `text` without the request builder's date line at its start (or the time line it carried before). */
 function withoutKiroTimeLine(text: string): string {
-  return text.replace(/^\[Context: Current time is [^\]\n]*\](?:\n\n|$)/, "");
+  return text.replace(/^\[Context: Current (?:date|time) is [^\]\n]*\](?:\n\n|$)/, "");
 }
 
 /** `text` without TRouteAI's thinking line at its start (the same text when it has none). */
@@ -290,6 +291,17 @@ function kiroBodyWithoutThinkingDirective(
   const user = kiroThinkingLineMessage(copy);
   if (typeof user.content === "string") {
     user.content = withoutKiroThinkingLine(user.content);
+  }
+  // The request builder also puts the line on the history copies of turns of tool results only
+  // (their content as they were sent): the retry goes without any of them.
+  const history = (copy.conversationState as JsonRecord | undefined)?.history;
+  if (Array.isArray(history)) {
+    for (const item of history) {
+      const turn = (item as JsonRecord | undefined)?.userInputMessage as JsonRecord | undefined;
+      if (turn && typeof turn.content === "string" && KIRO_THINKING_DIRECTIVE_LINE.test(turn.content)) {
+        turn.content = withoutKiroThinkingLine(turn.content);
+      }
+    }
   }
   return copy;
 }
@@ -773,6 +785,7 @@ export class KiroExecutor extends BaseExecutor {
       clientResponseFormat,
       failure,
       helperKey,
+      connectionId: credentials.connectionId,
     });
   }
 
@@ -809,6 +822,7 @@ export class KiroExecutor extends BaseExecutor {
     clientResponseFormat?: unknown;
     failure: (failed: Response) => Promise<Response>;
     helperKey: string;
+    connectionId?: unknown;
   }) {
     const { url, headers, transformedBody, model, log, answerFormat, failure, helperKey } = ctx;
     const sentModelId = kiroCurrentModelId(transformedBody);
@@ -823,6 +837,15 @@ export class KiroExecutor extends BaseExecutor {
       result(kiroRefusalSseResponse(model, category, explanation, answerFormat));
     const ask = (payload: string, signal: AbortSignal | null | undefined) =>
       fetch(url, { method: "POST", headers, body: payload, signal });
+    // Every refusal Kiro gives is counted by account and request size and logged in one line.
+    const noteRefusal = (category: string) =>
+      console.warn(
+        noteKiroRefusal(
+          ctx.connectionId,
+          estimateRequestInputTokens(transformedBody, model, "kiro"),
+          category
+        )
+      );
 
     let answeringModel = model;
     let sentBody = transformedBody;
@@ -839,7 +862,9 @@ export class KiroExecutor extends BaseExecutor {
       // Refused before any output and no model to ask instead: the refusal is the answer.
       stage = "fallback";
     } else if (peeked.refused) {
-      // Refused before any output: the fallback model once, as Kiro's message suggests.
+      // Refused before any output: the fallback model once, as Kiro's message suggests. This
+      // refusal is not read by the answer stream, so it is counted here.
+      noteRefusal(peeked.category);
       await peeked.response.body?.cancel().catch(() => {});
       log?.warn?.(
         "KIRO",
@@ -914,6 +939,7 @@ export class KiroExecutor extends BaseExecutor {
       kind,
       category,
       shownThinking,
+      thinkingChars,
       signal,
       abandon,
     }) => {
@@ -944,7 +970,7 @@ export class KiroExecutor extends BaseExecutor {
       abandon();
       log?.warn?.(
         "KIRO",
-        `${sentModelId} refused this request after its thinking (REASONING_EXTRACTION); asking once more without the thinking directive`
+        `${sentModelId} refused this request after its thinking (REASONING_EXTRACTION, ${thinkingChars} chars of thinking dropped); asking once more without the thinking directive`
       );
       sentBody = kiroBodyWithoutThinkingDirective(sentBody);
       const again = await askOrNull(JSON.stringify(sentBody), signal);
@@ -960,6 +986,7 @@ export class KiroExecutor extends BaseExecutor {
       // Only when Kiro reports no context share: the final usage then keeps this estimate.
       inputEstimate: () => estimateRequestInputTokens(transformedBody, model, "kiro"),
       onRefusal,
+      onRefusalSeen: noteRefusal,
       signal: ctx.signal,
     });
     if (answeringModel !== model)
@@ -994,6 +1021,7 @@ export class KiroExecutor extends BaseExecutor {
       clientFormat?: string;
       inputEstimate?: () => number;
       onRefusal?: KiroRefusalHook | null;
+      onRefusalSeen?: ((category: string) => void) | null;
       signal?: AbortSignal | null;
     } = {}
   ) {

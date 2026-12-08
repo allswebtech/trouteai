@@ -489,6 +489,17 @@ if (mockUrl) {
         type: "overloaded_error",
         cooldown: true,
       },
+      // A prompt over the model's window is too long on every account: asked once, answered
+      // in the words Claude Code compacts on.
+      {
+        kind: "TOOLONG",
+        kiro: "400 CONTENT_LENGTH_EXCEEDS_THRESHOLD",
+        status: 400,
+        type: "invalid_request_error",
+        message: /^prompt is too long: \d+ tokens > \d+ maximum$/,
+        once: true,
+        note: "'prompt is too long'",
+      },
     ]) {
       const n = accounts.length;
       for (const stream of [false, true]) {
@@ -498,11 +509,13 @@ if (mockUrl) {
         const sent = (await received()).slice(before);
         const error = a.json?.type === "error" ? a.json.error : null;
         const accountsOf = (list) => new Set(list.map((s) => s.tokenEnd)).size;
-        const attemptsOk = c.cooldown
-          ? accountsOf(sent.slice(0, n)) === n && sent.length > n && sent.length <= 4 * n
-          : sent.length === n && accountsOf(sent) === n;
+        const attemptsOk = c.once
+          ? sent.length === 1
+          : c.cooldown
+            ? accountsOf(sent.slice(0, n)) === n && sent.length > n && sent.length <= 4 * n
+            : sent.length === n && accountsOf(sent) === n;
         check(
-          `Kiro ${c.kiro} from every account (${stream ? "stream" : "non-stream"}): ${c.status} ${c.type}${c.note ? ` ${c.note}` : ""}, in Anthropic's error JSON, ${c.cooldown ? `after every account was tried and asked again past the cooldown (${n + 1} to ${4 * n} upstream attempts)` : `after ${n} upstream attempts, one per account`}`,
+          `Kiro ${c.kiro} from every account (${stream ? "stream" : "non-stream"}): ${c.status} ${c.type}${c.note ? ` ${c.note}` : ""}, in Anthropic's error JSON, ${c.once ? "after one upstream attempt, no other account asked" : c.cooldown ? `after every account was tried and asked again past the cooldown (${n + 1} to ${4 * n} upstream attempts)` : `after ${n} upstream attempts, one per account`}`,
           reset &&
             a.status === c.status &&
             error?.type === c.type &&
@@ -514,6 +527,37 @@ if (mockUrl) {
           `${a.status} ${error?.type ?? "-"} retry-after=${a.retryAfter ?? "-"} attempts=${sent.length} on ${accountsOf(sent)} accounts: ${String(error?.message ?? a.raw).slice(0, 100)}`
         );
       }
+    }
+    // The same too-long prompt through a round-robin combo whose steps are all the same model
+    // (each step an account of its own): one step asked, the client told at once.
+    for (const stream of [false, true]) {
+      const reset = await freshAccounts();
+      const before = (await received()).length;
+      const r = await fetch(`${base}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          "x-api-key": key,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model: "kiro-accounts",
+          max_tokens: 200,
+          stream,
+          messages: [{ role: "user", content: `Answer please. MOCK-HTTP-TOOLONG-c${stream ? "s" : "n"}${run}` }],
+        }),
+      });
+      const raw = await r.text();
+      const sent = (await received()).slice(before);
+      check(
+        `Kiro 400 CONTENT_LENGTH_EXCEEDS_THRESHOLD through a combo of one model on two accounts (${stream ? "stream" : "non-stream"}): 400 'prompt is too long' after one upstream attempt`,
+        reset &&
+          r.status === 400 &&
+          /prompt is too long: \d+ tokens > \d+ maximum/.test(raw) &&
+          sent.length === 1,
+        `${r.status} attempts=${sent.length}: ${raw.slice(0, 120)}`
+      );
     }
     // 9. A model name the gateway refuses itself (the translator does not take it): nothing goes
     // upstream, so the request is at fault, not an account. The client gets a 404 not_found_error

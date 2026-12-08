@@ -277,10 +277,62 @@ const res = (status: number, body: unknown) =>
       { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] },
     ],
   });
+  const toolLoopNoThinking = estimateRequestInputTokens({
+    messages: [
+      { role: "user", content: "do it" },
+      { role: "assistant", content: [thinking(0).content[1]] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] },
+    ],
+  });
+  // Kiro's own count of real Claude Code sessions grows by about 0.07 tokens per character of
+  // the current turn's thinking (0.44 per character of text): counted at characters / 4, one
+  // helper's 806,000 thinking characters made the estimate 1.51 times Kiro's count and the gate
+  // refused a request Kiro took. Without thinking the estimate stayed at most 0.52 of Kiro's
+  // count over 302 requests of 22 real sessions.
   check(
-    "estimate: thinking of the turn in progress (tool loop) counted",
-    toolLoop > 1900,
-    String(toolLoop)
+    "estimate: thinking of the turn in progress (tool loop) not counted either",
+    toolLoop === toolLoopNoThinking,
+    `${toolLoop} vs ${toolLoopNoThinking}`
+  );
+  const bigLoop = estimateRequestInputTokens({
+    messages: [
+      { role: "user", content: "do it" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "t".repeat(4_600_000), signature: "s" },
+          { type: "tool_use", id: "t", name: "noop", input: {} },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] },
+    ],
+  });
+  check(
+    "estimate: a tool loop with 4.6 M thinking characters is not over a 1 M window",
+    bigLoop < 200 && !isClearlyOverContextLimit(bigLoop, 1_000_000),
+    String(bigLoop)
+  );
+  // A signature is an opaque check value, not text the model reads: Kiro's own count of real
+  // Claude Code sessions follows the text without it (a helper with 2.5 M signature characters
+  // in one tool loop: Kiro 203,791 tokens, the estimate 929,786 with them, 302,884 without).
+  // Counted, a 4.6 MB signature made the combo gate refuse a tiny request as 1,150,101 tokens.
+  const signed = estimateRequestInputTokens({
+    messages: [
+      { role: "user", content: "do it" },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "short", signature: "A".repeat(4_600_000) },
+          { type: "tool_use", id: "t", name: "noop", input: {} },
+        ],
+      },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] },
+    ],
+  });
+  check(
+    "estimate: a thinking signature is not counted",
+    signed < 200 && !isClearlyOverContextLimit(signed, 1_000_000),
+    String(signed)
   );
   check(
     "estimate: system prompt counted",

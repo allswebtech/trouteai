@@ -73,7 +73,7 @@ function recordBillableTokens(
 ): void {
   if (!apiKeyInfo?.id) return;
   try {
-    const billable = computeBillableTokens(usage);
+    const billable = computeBillableTokens(usage, provider || "unknown");
     if (billable > 0)
       recordTokenUsage(apiKeyInfo.id, provider || "unknown", model || "unknown", billable);
   } catch {

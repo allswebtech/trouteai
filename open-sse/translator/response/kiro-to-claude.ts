@@ -541,9 +541,17 @@ export function createClaudeAnswerWriter(
         stopDetails: finishReason === "content_filter" ? state.refusalDetails : undefined,
         usage: state.usage ? withInputEstimate(claudeUsageFromOpenAI(state.usage)) : undefined,
       })) {
+        // The thinking part of the output, for the logs only (the Messages API has no such
+        // field): read and dropped by kiroToClaudeResponse, never sent to the client.
+        const reasoningTokens =
+          Number(state.usage?.completion_tokens_details?.reasoning_tokens) || 0;
         send(
-          event.type === "message_delta" && inputEstimated
-            ? { ...event, _inputEstimated: true }
+          event.type === "message_delta" && (inputEstimated || reasoningTokens > 0)
+            ? {
+                ...event,
+                ...(inputEstimated && { _inputEstimated: true }),
+                ...(reasoningTokens > 0 && { _reasoningTokens: reasoningTokens }),
+              }
             : event
         );
       }
@@ -691,13 +699,17 @@ export function kiroToClaudeResponse(chunk, state) {
       // estimates it from the length, as before).
       // An input the writer estimated (Kiro reported none): this pipeline's own estimate, the one
       // message_start carries, so the end says the same; the mark never reaches the client.
-      const { _inputEstimated, ...event } = chunk;
+      const { _inputEstimated, _reasoningTokens, ...event } = chunk;
       const pipelineEstimate = Number(state.estimatedInputTokens) || 0;
       const out =
         _inputEstimated === true && pipelineEstimate > 0
           ? { ...event, usage: { ...event.usage, input_tokens: pipelineEstimate } }
           : event;
-      state.usage = hasValidUsage(out.usage) ? { ...out.usage } : null;
+      // The thinking tokens go into the logged usage (usage history, call log), not to the client.
+      const reasoningTokens = Number(_reasoningTokens) || 0;
+      state.usage = hasValidUsage(out.usage)
+        ? { ...out.usage, ...(reasoningTokens > 0 && { reasoning_tokens: reasoningTokens }) }
+        : null;
       return [out];
     }
     case "error": {

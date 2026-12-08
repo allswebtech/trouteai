@@ -7,6 +7,12 @@
  * lowest) and about 2.5 characters per token; the older one (Sonnet 4.5 / 4.6) about 1.22 and
  * 3.3. On whole Claude Code requests (system + messages + tools) the factor estimate was within
  * 5% of Kiro's number (7 real requests), even though single texts vary more.
+ *
+ * The factor is kept in the middle on purpose: Claude Code counts single pieces (a file it reads
+ * against its size limit, the tools, its context view), where a high number refuses a file that
+ * fits. On 100,000-character bodies Kiro counted 1.73 tokens per cl100k token of JSON, 1.64 of
+ * code, 1.44 of prose and 1.28 of indented lines (Kiro's own count, Claude 5.x), so 1.61 is
+ * about 7 to 11 % low on JSON and code and 6 to 18 % high on prose and indented lines.
  */
 export type ClaudeTokenizer = "new" | "old";
 

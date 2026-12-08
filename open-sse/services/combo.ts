@@ -98,10 +98,13 @@ import {
   waitingCount,
 } from "./combo/fairQueue.ts";
 import {
+  LARGE_REQUEST_TOKENS,
+  noteLargeStart,
   rankStartCandidates,
   readLimitedConnectionIds,
   recordSlotUse,
 } from "./combo/leastBusy.ts";
+import { jsonLength } from "../utils/jsonSize.ts";
 import { isClaudeRequestScopedError } from "./errorClassifier.ts";
 import {
   learnFromRateRefusal,
@@ -212,6 +215,7 @@ import {
   isParamValidation400,
   isModelScoped400,
 } from "./combo/comboPredicates.ts";
+import { isTooLongOnEveryAccount } from "../utils/contextOverflowError.ts";
 export {
   getConnectionStatusQuotaCutoffReason,
   isContextOverflow400,
@@ -1751,8 +1755,12 @@ export async function handleComboChat({
           const remainderIsHomogeneous = remainingTargets.every(
             (nextInPool) => nextInPool.modelStr === modelStr
           );
+          // Kiro's too-long answer carries no code, only the words ("prompt is too long"); the
+          // words count only for a provider whose every account has the same window.
           const isInputBoundFailure =
-            isInputBoundRequestFailure(structuredError) && remainderIsHomogeneous;
+            (isInputBoundRequestFailure(structuredError) ||
+              isTooLongOnEveryAccount(provider, result.status, errorText)) &&
+            remainderIsHomogeneous;
           if (isInputBoundFailure) {
             log.warn(
               "COMBO",
@@ -2669,6 +2677,15 @@ async function handleRoundRobinCombo({
   // the one used least recently. Its later turns stay pinned to that account by the session
   // stickiness above. A conversation whose pin ran out has no prompt cache left anywhere either.
   let newConversationOrder: number[] | null = null;
+  // A large request (by its JSON size, at Claude 5.x's 2.5 characters a token,
+  // config/claudeTokens.ts): new large conversations spread over the accounts, and every large
+  // one is counted on the account it runs on.
+  let largeRequest = false;
+  try {
+    largeRequest = jsonLength(body) >= LARGE_REQUEST_TOKENS * 2.5;
+  } catch {
+    largeRequest = false;
+  }
   if (
     modelCount > 1 &&
     !_rrSessionSticky.stuck &&
@@ -2695,7 +2712,8 @@ async function handleRoundRobinCombo({
             )
           );
         return { key, usable };
-      })
+      }),
+      largeRequest
     );
   }
 
@@ -3158,6 +3176,7 @@ async function handleRoundRobinCombo({
       }
       const slotTakenAt = Date.now();
       recordSlotUse(semaphoreKey);
+      const endLarge = largeRequest ? noteLargeStart(semaphoreKey) : null;
       // A slot of this account again after this request gave its own back for a wait: ahead of
       // the requests that came later. "aborted" when the client left, null when none came free
       // inside the budget.
@@ -3679,7 +3698,14 @@ async function handleRoundRobinCombo({
             (result.status === 403 &&
               !providerExhausted &&
               isClaudeRequestScopedError(provider, 403, errorText));
-          if (aboutTheRequest) {
+          // "Too long" from a combo whose targets are all this model, on a provider whose every
+          // account has the same window (SAME_WINDOW_ON_EVERY_ACCOUNT): every other account
+          // would say the same. A combo with another model, or another provider, keeps going:
+          // that model or account may have a larger window.
+          const tooLongForEveryTarget =
+            isTooLongOnEveryAccount(provider, result.status, errorText) &&
+            filteredTargets.every((other) => other.modelStr === modelStr);
+          if (aboutTheRequest || tooLongForEveryTarget) {
             recordComboRequest(combo.name, modelStr, {
               success: false,
               latencyMs: Date.now() - startTime,
@@ -3870,6 +3896,7 @@ async function handleRoundRobinCombo({
       } finally {
         // ALWAYS release semaphore slot
         recordSlotHold(combo.name, Date.now() - slotTakenAt);
+        endLarge?.();
         release();
       }
     }

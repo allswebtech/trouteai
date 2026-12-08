@@ -5,10 +5,12 @@
 //   - the conversation id and the tool list are the same in all three;
 //   - each request's history starts with the history of the request before, byte for byte
 //     (the system turn, the long tool documentation and the "(empty)" answer after it);
-//   - the system turn carries no line that changes per request: no time line, and not Claude
+//   - the system turn carries no line that changes per request: no date line, and not Claude
 //     Code's billing line, whose value changes on every request;
-//   - the lines that change per request (the time line, the thinking line) are on the current
-//     message only: request 1's current message, without them, is request 2's third history turn.
+//   - request 1's current message, as it was sent (with the thinking line and the date line), is
+//     request 2's third history turn: Kiro reuses a request only up to the end of its current
+//     message, so the copy must be byte-equal;
+//   - no line changes per request: the date line names the day, not the moment.
 // Fake data only; no network. Run from the repository root:
 //   sh tests/checks/run.sh check-g7-second-request.mts
 for (const level of ["log", "info", "debug", "warn", "error"] as const) console[level] = () => {};
@@ -158,7 +160,7 @@ const credentials = {
 };
 try {
   for (const body of bodies) {
-    // A new millisecond for each request, so a time line differs from the one before.
+    // A new millisecond for each request: nothing of the request may depend on it.
     await new Promise((r) => setTimeout(r, 5));
     const built = translateRequest(
       "claude",
@@ -198,7 +200,7 @@ const current = (i: number): string =>
 const toolsOf = (i: number) =>
   JSON.stringify(state(i).currentMessage?.userInputMessage?.userInputMessageContext?.tools ?? null);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
-const TIME_LINE = /^\[Context: Current time is [^\]\n]*\]\n\n/;
+const TIME_LINE = /^\[Context: Current date is \d{4}-\d\d-\d\d \(UTC\)\]\n\n/;
 const THINKING_LINE =
   /^<thinking_mode>enabled<\/thinking_mode><max_thinking_length>\d+<\/max_thinking_length>\n\n/;
 const withoutLines = (text: string) => text.replace(THINKING_LINE, "").replace(TIME_LINE, "");
@@ -219,8 +221,8 @@ const systemTurn = JSON.stringify(history(0)[0] ?? "");
 check(
   systemTurn.includes("You are a coding assistant made up") &&
     systemTurn.includes("# Tool Documentation") &&
-    !/Current time is|billing-header|cch=/.test(systemTurn),
-  "the system turn holds the system prompt and the tool documentation, and no time line or billing line"
+    !/Current (?:date|time) is|thinking_mode|billing-header|cch=/.test(systemTurn),
+  "the system turn holds the system prompt and the tool documentation, and no date, thinking or billing line"
 );
 check(
   history(0).length === 2 && same(history(1).slice(0, 2), history(0)),
@@ -233,29 +235,28 @@ check(
 );
 check(
   TIME_LINE.test(current(0).replace(THINKING_LINE, "")) && THINKING_LINE.test(current(0)),
-  "the time line and the thinking line are at the start of request 1's current message",
+  "the thinking line and the date line are at the start of request 1's current message",
   current(0).slice(0, 120)
 );
 const firstTurn = (history(1)[2] as { userInputMessage?: { content?: string } } | undefined)
   ?.userInputMessage?.content;
 check(
   typeof firstTurn === "string" &&
-    firstTurn === withoutLines(current(0)) &&
-    !/Current time is|thinking_mode/.test(firstTurn),
-  "request 1's current message without those two lines is request 2's third history turn, as sent",
+    firstTurn === current(0) &&
+    withoutLines(firstTurn) !== firstTurn,
+  "request 1's current message, with its two lines, is request 2's third history turn, as sent",
   JSON.stringify(firstTurn).slice(0, 120)
 );
-const historyText = JSON.stringify([history(1), history(2)]);
 check(
-  !/Current time is|thinking_mode/.test(historyText),
-  "no history turn of request 2 or 3 carries a time line or a thinking line"
+  !/Current time is/.test(JSON.stringify(sent.map((_, i) => state(i)))),
+  "no request carries a time of day"
 );
 check(
   TIME_LINE.test(current(2).replace(THINKING_LINE, "")) &&
     current(2).replace(THINKING_LINE, "").replace(TIME_LINE, "") === "Now read a.txt." &&
-    current(0).match(/Current time is [^\]]*/)?.[0] !==
-      current(2).match(/Current time is [^\]]*/)?.[0],
-  "request 3's current message has a time line of its own, and only there",
+    current(0).match(/Current date is [^\]]*/)?.[0] ===
+      current(2).match(/Current date is [^\]]*/)?.[0],
+  "request 3's current message has the same date line as request 1's",
   current(2).slice(0, 160)
 );
 

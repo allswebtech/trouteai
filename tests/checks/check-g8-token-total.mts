@@ -3,9 +3,9 @@
 // adds cache reads and writes to the input), so the cache columns are a breakdown and must not be
 // added again. Reasoning tokens differ by provider: an OpenAI-format answer counts them inside
 // completion_tokens, while xAI reports them beside it (12 prompt, 125 completion, 949 reasoning,
-// 1086 total). A stored row cannot tell the two apart, so the totals add the reasoning column:
-// xAI (two of the three self-tracked providers) is then counted in full, and an OpenAI-format
-// answer is counted high by its reasoning part, never low.
+// 1086 total). The totals add the reasoning column only for a provider of REASONING_BESIDE_OUTPUT
+// (costCalculator.ts), by the row's provider: xAI is counted in full, and an OpenAI-format or
+// Kiro answer is not counted high by its reasoning part (check-reasoning-token-total.mts).
 // Checked: the self-tracked Xiaomi MiMo monthly quota (its "used" number is compared with the plan
 // limit), the self-tracked xAI usage and the token total of GET /v1/me/status.
 // Run from the repository root:
