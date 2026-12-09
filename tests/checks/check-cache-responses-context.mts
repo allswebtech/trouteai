@@ -122,6 +122,111 @@ check(
   state2.usage?.input_tokens === 910 && state2.usage?.total_tokens === 1045
 );
 
+// The streamed hop keeps the cache write next to the read, in the spelling that keeps its meaning.
+const { getPromptCacheCreationTokens, getPromptCacheReadTokens } =
+  await import("../../src/lib/usage/tokenAccounting.ts");
+const streamUsage = (usage: Rec) => {
+  const s = initState(FORMATS.OPENAI_RESPONSES) as Rec;
+  openaiToOpenAIResponsesResponse(
+    { id: "c", object: "chat.completion.chunk", choices: [], usage },
+    s
+  );
+  return s.usage as Rec;
+};
+const writeOutside = streamUsage({
+  prompt_tokens: 5000,
+  completion_tokens: 20,
+  total_tokens: 5020,
+  prompt_tokens_details: { cached_tokens: 0, cache_creation_tokens: 4800 },
+});
+check(
+  "streamed, write without the marker: the write is logged",
+  getPromptCacheCreationTokens(writeOutside) === 4800 &&
+    writeOutside.input_tokens_details?.cache_creation_tokens === 4800 &&
+    writeOutside.input_tokens === 5000,
+  JSON.stringify(writeOutside)
+);
+const writeInside = streamUsage({
+  prompt_tokens: 5000,
+  completion_tokens: 20,
+  prompt_tokens_details: { cached_tokens: 100, cache_creation_input_tokens: 4800 },
+});
+check(
+  "streamed, nested write inside the prompt (Bedrock, Command Code): write and read kept",
+  getPromptCacheCreationTokens(writeInside) === 4800 &&
+    getPromptCacheReadTokens(writeInside) === 100 &&
+    writeInside.input_tokens_details?.cache_creation_input_tokens === 4800 &&
+    writeInside.input_tokens === 5000,
+  JSON.stringify(writeInside)
+);
+check(
+  "streamed, nested write: the extractor prices it once, inside the prompt",
+  (() => {
+    const e = extractUsageFromResponse({ object: "response", usage: writeInside }, "openai") as Rec;
+    return e.prompt_tokens === 5000 && e.cache_creation_input_tokens === 4800;
+  })()
+);
+const aliasWrite = streamUsage({
+  prompt_tokens: 300,
+  completion_tokens: 1,
+  prompt_tokens_details: { cache_creation_input_tokens: 0, cache_write_tokens: 250 },
+});
+check(
+  "streamed, cache_write_tokens alias behind a 0: the real count wins",
+  aliasWrite.input_tokens_details?.cache_creation_input_tokens === 250,
+  JSON.stringify(aliasWrite)
+);
+const topLevel = streamUsage({
+  prompt_tokens: 40,
+  completion_tokens: 1,
+  cache_creation_input_tokens: 2000,
+});
+check(
+  "streamed, top-level write (left out of the prompt): kept as cache_creation_tokens",
+  topLevel.input_tokens_details?.cache_creation_tokens === 2000 && topLevel.input_tokens === 40,
+  JSON.stringify(topLevel)
+);
+const markedStream = streamUsage(marked);
+check(
+  "streamed, marked write: named once, inside the prompt total",
+  markedStream.input_tokens_details?.cache_creation_input_tokens === 713_119 &&
+    !("cache_creation_tokens" in markedStream.input_tokens_details) &&
+    markedStream.input_tokens_details?.cached_tokens === 900,
+  JSON.stringify(markedStream)
+);
+const readBehindZero = streamUsage({
+  prompt_tokens: 10,
+  completion_tokens: 1,
+  input_tokens_details: { cached_tokens: 0 },
+  prompt_tokens_details: { cached_tokens: 8 },
+});
+check(
+  "streamed, a 0 read in one spelling does not hide the real read",
+  readBehindZero.input_tokens_details?.cached_tokens === 8
+);
+for (const odd of [
+  { prompt_tokens: 3, completion_tokens: 1 },
+  { prompt_tokens: 3, completion_tokens: 1, prompt_tokens_details: null },
+  { prompt_tokens: 3, completion_tokens: 1, prompt_tokens_details: [] },
+  {
+    prompt_tokens: 3,
+    completion_tokens: 1,
+    prompt_tokens_details: { cache_creation_tokens: -5, cached_tokens: "7" },
+  },
+  {
+    prompt_tokens: 3,
+    completion_tokens: 1,
+    prompt_tokens_details: { cache_creation_input_tokens: Number.NaN, cache_write_tokens: 0 },
+  },
+]) {
+  const r = streamUsage(odd as Rec);
+  check(
+    `streamed, no usable cache figure ${JSON.stringify(odd.prompt_tokens_details)}: no details`,
+    r.input_tokens === 3 && r.input_tokens_details === undefined,
+    JSON.stringify(r)
+  );
+}
+
 // The non-streamed Chat -> Responses conversion applies it too, and never shows the marker.
 const { sanitizeResponsesApiResponse } =
   await import("../../open-sse/handlers/responseSanitizer.ts");
