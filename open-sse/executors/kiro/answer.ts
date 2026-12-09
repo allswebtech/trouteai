@@ -16,6 +16,7 @@ import {
 import { estimateOutputTokens } from "../../utils/usageTracking.ts";
 import { claudeCharsPerToken } from "../../config/claudeTokens.ts";
 import { getModelContextLimit } from "../../../src/lib/modelCapabilities.ts";
+import { isInternalReasoningPlaceholder } from "../../utils/reasoningPlaceholder.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -351,6 +352,19 @@ function fillKiroUsage(state: KiroStreamState, model: string) {
   };
 }
 
+/** The text a model writes for an earlier turn it sees as "(empty)" in the history. */
+export const KIRO_EMPTY_MARK = "(empty)";
+
+/**
+ * Whether a text run can still turn out to be exactly "(empty)" (spaces around it allowed): it
+ * is empty or spaces, a start of the mark, or the mark with spaces after it.
+ */
+export function couldBeEmptyMark(text: string): boolean {
+  const lead = text.trimStart();
+  if (KIRO_EMPTY_MARK.startsWith(lead)) return true;
+  return lead.startsWith(KIRO_EMPTY_MARK) && lead.slice(KIRO_EMPTY_MARK.length).trim() === "";
+}
+
 /** Where a writer puts the bytes of the client's stream. */
 export type KiroAnswerSink = { enqueue: (chunk: Uint8Array) => void };
 
@@ -501,6 +515,14 @@ export function kiroAnswerStream(
   // An answer part (visible text or a tool call) was written in this attempt: a refusal after it
   // is passed on, never asked again.
   let answerPart = false;
+  // The client got a content block in this answer (text, thinking or a tool call), across
+  // attempts: what went out before a re-ask stays out.
+  let clientPart = false;
+  // The current text run (the text between two other parts): held while it can still be
+  // "(empty)" (runText), or going out as it comes (runOpen). See emitText.
+  let runText = "";
+  let runOpen = false;
+  let emptyMarksLeftOut = 0;
   const releaseSignature = () => {
     if (!heldSignature) return;
     const signature = heldSignature;
@@ -508,16 +530,48 @@ export function kiroAnswerStream(
     out().signature(signature);
   };
 
-  const emitText = (text: string) => {
-    if (!text) return;
+  const passText = (text: string) => {
     // Whitespace before the first answer part is not one: it neither releases the held
     // signature nor stops a re-ask (a signed block must not stand before a dropped attempt). It
     // is still written; the writers keep spaces before the first text block (rule of 1.1.3).
     if (answerPart || text.trim() !== "") {
       releaseSignature();
       answerPart = true;
+      clientPart = true;
     }
     out().text(text);
+  };
+  // A model that sees its earlier tool turns as "(empty)" in the history copies it, and writes
+  // "(empty)" as text before its next tool call; passed on, the client sends it back and the
+  // pattern feeds itself. So the start of each text run is held while the run can still be
+  // exactly "(empty)", and a run that is only that is left out. Any other start goes out at
+  // once: ordinary text is not delayed.
+  const emitText = (text: string) => {
+    if (!text) return;
+    if (runOpen) {
+      passText(text);
+      return;
+    }
+    runText += text;
+    if (couldBeEmptyMark(runText)) return;
+    const held = runText;
+    runText = "";
+    runOpen = true;
+    passText(held);
+  };
+  // The text run ends: thinking, a tool call, the finish or an error follows. A held "(empty)"
+  // is left out, except when it is the whole answer: a Claude client takes an answer with no
+  // content block as an error, and a wanted empty reply must not become one.
+  const endTextRun = (atFinish = false) => {
+    runOpen = false;
+    if (!runText) return;
+    const held = runText;
+    runText = "";
+    if (held.trim() === KIRO_EMPTY_MARK && !(atFinish && !clientPart)) {
+      emptyMarksLeftOut++;
+      return;
+    }
+    passText(held);
   };
   // Visible text goes through here. With limits it stops at the first stop sequence (holding
   // back a tail that may be the start of one) or at the max_tokens estimate.
@@ -578,7 +632,9 @@ export function kiroAnswerStream(
   };
   // Reasoning (native frames and the inline split) is counted once per piece written.
   const writeReasoning = (text: string) => {
+    endTextRun();
     releaseSignature();
+    if (!isInternalReasoningPlaceholder(text)) clientPart = true;
     out().reasoning(text, false);
     state.reasoningChunkCount = (state.reasoningChunkCount ?? 0) + 1;
     state.reasoningChars = (state.reasoningChars ?? 0) + text.length;
@@ -646,11 +702,13 @@ export function kiroAnswerStream(
   function logStreamShape() {
     console.log(
       `[Kiro] ${attemptModels[attemptModels.length - 1]} stream: thinking ${state.reasoningChars || 0} chars` +
-        `, longest gap between chunks ${Math.round((state.maxChunkGapMs || 0) / 100) / 10}s`
+        `, longest gap between chunks ${Math.round((state.maxChunkGapMs || 0) / 100) / 10}s` +
+        (emptyMarksLeftOut > 0 ? `, "(empty)" texts left out ${emptyMarksLeftOut}` : "")
     );
   }
   const finishEarly = (): true => {
     if (!state.finishEmitted) {
+      endTextRun(true);
       state.finishEmitted = true;
       logCredits();
       releaseSignature();
@@ -702,6 +760,9 @@ export function kiroAnswerStream(
     buffer = new ByteQueue();
     heldSignature = "";
     heldText = "";
+    // Text the refused attempt held back (only ever a start of "(empty)") goes with it.
+    runText = "";
+    runOpen = false;
     out().dropAttempt();
     thinkingExpected = next.thinkingExpected;
     if (next.model && next.model !== attemptModels[attemptModels.length - 1]) {
@@ -803,6 +864,7 @@ export function kiroAnswerStream(
               console.warn(
                 `[Kiro] ${model} answer stopped by ${state.exception}: frames ${JSON.stringify(state.frameCounts)}; sent to the client as an error`
               );
+              endTextRun();
               state.finishEmitted = true;
               releaseSignature();
               out().error(kiroStreamErrorOf(exceptionType, text, p?.reason));
@@ -879,6 +941,8 @@ export function kiroAnswerStream(
               typeof rp?.redactedContent === "string" ? (rp.redactedContent as string) : "";
             if (redacted) {
               state.hasReasoningContent = true;
+              endTextRun();
+              clientPart = true;
               releaseSignature();
               out().redacted(redacted);
             }
@@ -944,8 +1008,10 @@ export function kiroAnswerStream(
               // Text held back as a possible start of a stop sequence goes out before the tool call: a
               // stop sequence cannot run across it, and it must not follow the tool block.
               if (gated && !cut && heldText) writeText("", true);
+              endTextRun();
               releaseSignature();
               answerPart = true;
+              clientPart = true;
               toolIndex = state.toolCallIndex++;
               state.seenToolIds.set(toolCallId, toolIndex);
               state.totalContentLength += String(toolName).length;
@@ -1116,6 +1182,8 @@ export function kiroAnswerStream(
         (text) => writeText(text),
         (reasoning) => {
           if (!reasoning) return;
+          endTextRun();
+          if (!isInternalReasoningPlaceholder(reasoning)) clientPart = true;
           out().reasoning(reasoning, true);
         }
       );
@@ -1123,6 +1191,8 @@ export function kiroAnswerStream(
 
     // Text held back as a possible start of a stop sequence that never completed.
     if (gated && !cut) writeText("", true);
+    // The last text run ends with the answer (or with its error).
+    endTextRun(true);
 
     // Already finished early (stop sequence / max_tokens): nothing more to send.
     if (state.finishEmitted) return;
