@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { FORMATS } from "../translator/formats.ts";
+import { declaredToolNames, restoreClaudeToolName } from "../translator/helpers/claudeToolName.ts";
 import {
   applyToolCallShimToBuffer,
   findToolCallSchema,
@@ -677,10 +678,12 @@ function convertOpenAINonStreamingToClaude(
   }
 
   if (Array.isArray(messageObj.tool_calls)) {
+    const declared = declaredToolNames(toolSchemas);
     for (const tool of messageObj.tool_calls) {
       const toolObj = toRecord(tool);
       const fn = toRecord(toolObj.function);
-      const name = toString(fn.name);
+      // The spelling the request declared ("bash" back as "Bash"), as on the streamed path.
+      const name = restoreClaudeToolName(toString(fn.name), declared);
       content.push({
         type: "tool_use",
         // A call without an id gets a random one: a timestamp gives two calls the same id.

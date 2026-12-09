@@ -20,17 +20,33 @@ import {
   isInternalReasoningPlaceholder,
   stripInternalReasoningPlaceholder,
 } from "../../utils/reasoningPlaceholder.ts";
-import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
+import { extractXmlInvokeBlocks, type XmlToolCall } from "../helpers/xmlToolCalls.ts";
+import {
+  declaredToolNames,
+  restoreClaudeToolName,
+  type DeclaredToolNames,
+} from "../helpers/claudeToolName.ts";
 
-/** The client's name of a tool an `<invoke>` block names (Claude Code's tool remap undone). */
-export function normalizeToolName(name: string): string {
-  return REVERSE_MAP[name] ?? name;
+export { extractXmlInvokeBlocks, type XmlToolCall };
+
+/**
+ * Whether a name is one of the request's tools, for the JSON-shaped textual tool calls: a call
+ * to a tool the request does not have is prose (an example the model wrote), not a call.
+ */
+function declaredToolCheck(state): (name: string) => boolean {
+  const declared = declaredToolNames(state.toolSchemas);
+  return (name) =>
+    !!declared && (declared.exact.has(name) || declared.byLower.has(name.toLowerCase()));
 }
 
-export interface XmlToolCall {
-  id: string;
-  name: string;
-  args: Record<string, string>;
+/**
+ * The client's name of a tool a textual tool call names: the spelling the request declared when
+ * `declared` is known, else the Claude Code spelling of a known tool (restoreClaudeToolName). It
+ * no longer turns "Read" into "read": that broke every such call for Claude Code, which
+ * declares "Read".
+ */
+export function normalizeToolName(name: string, declared?: DeclaredToolNames | null): string {
+  return restoreClaudeToolName(name, declared ?? null);
 }
 
 /**
@@ -95,72 +111,6 @@ export function takeTextAfterLeadingWhitespace(
     return out;
   }
   return text;
-}
-
-/**
- * Extract complete XML <invoke> blocks from text content.
- * Some models (e.g. nvidia/abacusai/dracarys) emit tool calls as
- * XML blocks instead of JSON tool_calls. This function detects
- * <invoke name="ToolName"><parameter name="arg">value</parameter></invoke>
- * blocks, converts them to tool calls, and returns the cleaned text.
- * Incomplete XML is buffered in state for the next chunk.
- */
-export function extractXmlInvokeBlocks(
-  text: string,
-  state
-): { cleaned: string; toolCalls: XmlToolCall[] } {
-  const toolCalls: XmlToolCall[] = [];
-
-  // Prepend any incomplete content from previous chunk
-  const combined = (state._xmlInvokeBuffer || "") + text;
-  state._xmlInvokeBuffer = "";
-
-  let remaining = combined;
-  let cleaned = "";
-
-  while (true) {
-    const startMatch = remaining.match(/<invoke\s+name="([^"]*)"\s*>/);
-    if (!startMatch) {
-      cleaned += remaining;
-      break;
-    }
-
-    // Text before the <invoke> block
-    cleaned += remaining.slice(0, startMatch.index);
-
-    const blockStart = startMatch.index;
-    const restAfterStart = remaining.slice(blockStart);
-    const endMatch = restAfterStart.match(/<\/invoke>/);
-
-    if (!endMatch) {
-      // Incomplete block — buffer for next chunk
-      state._xmlInvokeBuffer = restAfterStart;
-      break;
-    }
-
-    // Complete block found
-    const innerXml = restAfterStart.slice(startMatch[0].length, endMatch.index);
-    const fullBlock = restAfterStart.slice(0, endMatch.index + endMatch[0].length);
-
-    // Parse <parameter name="..." ...>value</parameter>
-    const args: Record<string, string> = {};
-    const paramRegex = /<parameter\s+name="([^"]*)"[^>]*>([\s\S]*?)<\/parameter>/g;
-    let pm;
-    while ((pm = paramRegex.exec(innerXml)) !== null) {
-      args[pm[1]] = pm[2].trim();
-    }
-
-    toolCalls.push({
-      id: `toolu_xml_${randomUUID().replace(/-/g, "")}`,
-      name: startMatch[1],
-      args,
-    });
-
-    // Continue scanning after the block
-    remaining = remaining.slice(blockStart + fullBlock.length);
-  }
-
-  return { cleaned, toolCalls };
 }
 
 // Helper: stop thinking block if started
@@ -577,7 +527,7 @@ export function openaiToClaudeResponse(chunk, state) {
         chunk.model || state.model
       )
         ? { cleaned: strippedContent, toolCalls: [] as XmlToolCall[] }
-        : extractXmlInvokeBlocks(strippedContent, state);
+        : extractXmlInvokeBlocks(strippedContent, state, declaredToolCheck(state));
 
       // Accumulate extracted tool calls for emission at finish
       if (xmlToolCalls.length > 0) {
@@ -649,11 +599,12 @@ export function openaiToClaudeResponse(chunk, state) {
       }
       if (!Number.isInteger(tc.index)) state._lastNoIndexKey = idx;
 
-      // Strip the Claude OAuth prefix from an incoming tool name (if any).
+      // Strip the Claude OAuth prefix from an incoming tool name (if any), and give it the
+      // spelling the request declared ("bash" back as "Bash").
       const incomingName = (() => {
         let n = tc.function?.name || "";
         if (n.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)) n = n.slice(CLAUDE_OAUTH_TOOL_PREFIX.length);
-        return n;
+        return restoreClaudeToolName(n, declaredToolNames(state.toolSchemas));
       })();
       idx = resolveToolCallKey(state, idx, tc, incomingName);
 
@@ -776,7 +727,7 @@ export function openaiToClaudeResponse(chunk, state) {
         content_block: {
           type: "tool_use",
           id: tc.id,
-          name: normalizeToolName(tc.name),
+          name: normalizeToolName(tc.name, declaredToolNames(state.toolSchemas)),
           input: tc.args,
         },
       });
