@@ -38,7 +38,11 @@ export function isSubscriptionQuotaText(lower: string, provider?: string | null)
     // Native Claude OAuth uses this otherwise-generic 429 wording for an
     // exhausted subscription window. Keep it provider-scoped: other upstreams
     // can use the same phrase for a short RPM throttle.
-    (provider === "claude" && lower.includes("this request would exceed your account's rate limit"))
+    (provider === "claude" && lower.includes("this request would exceed your account's rate limit")) ||
+    // A Claude extra-usage cap ("monthly spend limit") is a long-window quota, not a
+    // short throttle: park the connection for the subscription cooldown instead of
+    // retrying it on every request. Provider-scoped for the same reason as above.
+    (provider === "claude" && lower.includes("monthly spend limit"))
   );
 }
 
