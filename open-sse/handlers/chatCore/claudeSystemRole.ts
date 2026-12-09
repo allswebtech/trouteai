@@ -45,6 +45,95 @@ export function keepsMidConversationSystem(
 
 type TurnLike = { role?: unknown; content?: unknown; output_config?: unknown };
 
+export type HoistedCacheBoundary = "moved" | "kept" | "dropped";
+
+/** Effective cache TTL of a `cache_control` value; Anthropic's default is 5m when `ttl` is absent. */
+function effectiveTtl(marker: unknown): string {
+  const ttl = (marker as Record<string, unknown> | null | undefined)?.ttl;
+  return typeof ttl === "string" ? ttl : "5m";
+}
+
+/**
+ * Whether a content block can carry a cache breakpoint: not thinking (Anthropic refuses one
+ * there), and not a block the upstream normalisation drops or empties anyway.
+ */
+function isCacheBreakpointTarget(block: unknown): block is Record<string, unknown> {
+  if (block === null || typeof block !== "object") return false;
+  const candidate = block as Record<string, unknown>;
+  switch (candidate.type) {
+    case "text":
+      // Empty text blocks are removed before the payload goes upstream.
+      return typeof candidate.text === "string" && candidate.text.length > 0;
+    case "tool_use":
+    case "image":
+    case "image_url":
+    case "file":
+    case "file_url":
+    case "document":
+      return true;
+    case "tool_result": {
+      // A tool_result that yields no text collapses to nothing when it is turned into text.
+      const payload = candidate.content ?? candidate.text ?? candidate.output;
+      if (typeof payload === "string") return payload.length > 0;
+      if (Array.isArray(payload)) {
+        return payload.some((part) => {
+          const text = (part as Record<string, unknown> | null)?.text;
+          return (
+            (part as Record<string, unknown> | null)?.type === "text" &&
+            typeof text === "string" &&
+            text.length > 0
+          );
+        });
+      }
+      return payload != null;
+    }
+    default:
+      // thinking, redacted_thinking and anything not known here.
+      return false;
+  }
+}
+
+/**
+ * Keeps a message-level cache boundary when a marked system/developer block is lifted into the
+ * top-level `system`. Lifting the marker along would leave the conversation without its
+ * breakpoint, so the next turn re-reads and rebuilds the whole history.
+ *
+ * The marker goes to the nearest preceding block (in `staying`, the messages that stay, in
+ * order) that can carry one. If that block already has one, both stay, unless the lifted marker
+ * (which ends up ahead of it, in `system`) would put a 5m breakpoint before a 1h one, which
+ * Anthropic refuses: then the lifted marker is dropped. Copy-on-write: the message and block
+ * that get the marker are replaced in `staying` by copies, so the client's body (which a combo
+ * may send again to its next step) is never changed.
+ *
+ * @returns "moved" or "dropped": the caller takes the marker off the lifted block; "kept": it
+ *          stays there (no target, or both markers allowed).
+ */
+export function relocateHoistedCacheBoundary(
+  marker: unknown,
+  staying: Array<{ content?: unknown }>
+): HoistedCacheBoundary {
+  for (let i = staying.length - 1; i >= 0; i--) {
+    const content = staying[i]?.content;
+    if (!Array.isArray(content)) continue;
+    for (let j = content.length - 1; j >= 0; j--) {
+      const block = content[j];
+      if (!isCacheBreakpointTarget(block)) continue;
+      if (block.cache_control == null) {
+        const blocks = content.slice();
+        blocks[j] = { ...block, cache_control: marker };
+        staying[i] = { ...staying[i], content: blocks };
+        return "moved";
+      }
+      // Taken: overwriting would lose the client's own marker, and going further back would
+      // only shorten the cached prefix, so both stay unless the TTL order forbids it.
+      return effectiveTtl(marker) === "5m" && effectiveTtl(block.cache_control) === "1h"
+        ? "dropped"
+        : "kept";
+    }
+  }
+  return "kept";
+}
+
 /** A system turn that only changes effort (`content: []` and `output_config`): valid anywhere. */
 function isEffortOnlyTurn(m: TurnLike | undefined): boolean {
   return (
@@ -114,13 +203,27 @@ export function extractSystemRoleMessages(
   if (systemMessages.length === 0) return;
 
   const extraBlocks: Array<Record<string, unknown>> = [];
-  for (const sm of systemMessages) {
+  // In order, so a lifted cache marker can move onto the messages before it that stay.
+  const staying: TurnLike[] = [];
+  for (const m of all) {
+    if (kept.has(m) || !isSystemRole(m.role)) {
+      staying.push(m);
+      continue;
+    }
+    const sm = m;
     if (typeof sm.content === "string" && sm.content.length > 0) {
       extraBlocks.push({ type: "text", text: sm.content });
     } else if (Array.isArray(sm.content)) {
       for (const block of sm.content as Array<Record<string, unknown>>) {
         if (block?.type === "text" && typeof block.text === "string" && block.text.length > 0) {
-          extraBlocks.push({ ...block });
+          const hoisted = { ...block };
+          if (
+            hoisted.cache_control != null &&
+            relocateHoistedCacheBoundary(hoisted.cache_control, staying) !== "kept"
+          ) {
+            delete hoisted.cache_control;
+          }
+          extraBlocks.push(hoisted);
         }
       }
     }
@@ -135,5 +238,5 @@ export function extractSystemRoleMessages(
       payload.system = extraBlocks;
     }
   }
-  payload.messages = all.filter((m) => kept.has(m) || !isSystemRole(m.role));
+  payload.messages = staying;
 }
