@@ -27,9 +27,10 @@ function safeCapMaxOutputTokens(model: string): number | null {
  *   - Preserve caller's max_tokens as response room (floored to MIN_RESPONSE_ROOM)
  *   - Target max_tokens = responseRoom + requestedBudget, capped at modelCap
  *   - fittedBudget = max_tokens - responseRoom (the thinking budget actually used)
- *   - If the cap squeezes fittedBudget below the Anthropic minimum, retry with
- *     responseRoom shrunk to MIN_RESPONSE_ROOM; if still below MIN, disable
- *     thinking entirely (cap too tight for any reasoning).
+ *   - If the cap squeezes fittedBudget below the Anthropic minimum, keep the
+ *     target (the caller's output allowance) and fit the requested budget with
+ *     MIN_RESPONSE_ROOM reserved, so a capped model (e.g. Haiku) keeps room for
+ *     the answer; if still below MIN, disable thinking entirely.
  *
  * Worked example (real-world Opus 4.7 case that previously 400'd):
  *   caller max_tokens = 32000, reasoning_effort=high → budget = 131072,
@@ -58,27 +59,31 @@ export function fitThinkingToMaxTokens(
     };
   }
 
-  let responseRoom = Math.max(callerMaxTokens, MIN_RESPONSE_ROOM);
-  let target =
+  const responseRoom = Math.max(callerMaxTokens, MIN_RESPONSE_ROOM);
+  const target =
     modelCap === null
       ? responseRoom + requestedBudget
       : Math.min(responseRoom + requestedBudget, modelCap);
   let fittedBudget = target - responseRoom;
 
-  // If the cap squeezed thinking below Anthropic's floor, try shrinking
-  // response room to MIN_RESPONSE_ROOM to recover budget.
+  // If the cap squeezed thinking below Anthropic's floor, keep the target (the caller's
+  // output allowance) and recover budget while reserving MIN_RESPONSE_ROOM for the answer.
+  // Shrinking the target instead would drop a capped model's response room to the floor.
   if (fittedBudget < MIN_CLAUDE_THINKING_BUDGET && responseRoom > MIN_RESPONSE_ROOM) {
-    responseRoom = MIN_RESPONSE_ROOM;
-    target =
-      modelCap === null
-        ? responseRoom + requestedBudget
-        : Math.min(responseRoom + requestedBudget, modelCap);
-    fittedBudget = target - responseRoom;
+    fittedBudget = Math.min(requestedBudget, target - MIN_RESPONSE_ROOM);
   }
 
   // Cap too tight for any thinking — disable rather than send an invalid request.
   if (fittedBudget < MIN_CLAUDE_THINKING_BUDGET) {
-    return { maxTokens: modelCap ?? Math.max(callerMaxTokens, 1), thinking: undefined };
+    // Keep the caller's own cap (same clamp as the no-thinking branch); only the model cap
+    // may lower it. Returning the bare model cap raised a small request to the full ceiling.
+    return {
+      maxTokens:
+        modelCap === null
+          ? Math.max(callerMaxTokens, 1)
+          : Math.min(Math.max(callerMaxTokens, 1), modelCap),
+      thinking: undefined,
+    };
   }
 
   const adjustedThinking: Record<string, unknown> = { ...thinking };
