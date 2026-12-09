@@ -635,11 +635,9 @@ function convertOpenAINonStreamingToClaude(openaiResponse: JsonRecord): JsonReco
   if (reasoningText) {
     const signature =
       typeof messageObj.reasoning_signature === "string" ? messageObj.reasoning_signature : "";
-    content.push({
-      type: "thinking",
-      thinking: reasoningText,
-      ...(signature ? { signature } : {}),
-    });
+    // Strict Claude clients expect a signature field on every thinking block; "" when the
+    // upstream gave none (a replay drops such a block, as it was never issued by Anthropic).
+    content.push({ type: "thinking", thinking: reasoningText, signature });
   }
 
   // Text block only when there is text; a placeholder only when nothing else is returned.
