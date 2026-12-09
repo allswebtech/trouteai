@@ -29,6 +29,7 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 export const LOCAL_ONLY_API_PREFIXES: ReadonlyArray<string> = [
   "/api/db-backups/exportAll", // spawns tar for export archive
   "/api/oauth/cursor/auto-import", // spawns `execFile("which", ["cursor"])` to verify a local Cursor install before importing creds — RCE-via-tunnel surface. Specific path only: the rest of /api/oauth/ is normal management auth (dashboard session or manage-scope key).
+  "/api/oauth/kiro/auto-import", // reads this computer's own Kiro sign-in files (kiro-cli data.sqlite3, ~/.aws/sso/cache): only someone at this computer may import them. Specific path only, like the Cursor one above.
 ];
 
 /**
