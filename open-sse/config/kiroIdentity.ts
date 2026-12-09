@@ -45,13 +45,19 @@ function nonEmpty(value: unknown): string | null {
  * Stable per-account machine id: 64 hex characters, the same shape Kiro IDE sends
  * (node-machine-id). Derived from the connection's OIDC client id or profile ARN so one
  * account keeps one id; the token is only a fallback for connections that have neither.
+ *
+ * A long-lived API key is its own account identity and never changes, so an API-key
+ * connection seeds from the key first: the import calls (which know only the key) and the
+ * later chat, model and quota calls (which also know the stored profile) then send the same id.
  */
 export function getKiroMachineId(providerSpecificData?: unknown, tokenFallback?: unknown): string {
   const psd =
     providerSpecificData && typeof providerSpecificData === "object"
       ? (providerSpecificData as Record<string, unknown>)
       : {};
+  const apiKey = psd.authMethod === "api_key" ? nonEmpty(tokenFallback) : null;
   const seed =
+    apiKey ||
     nonEmpty(psd.clientId) ||
     nonEmpty(psd.profileArn) ||
     nonEmpty(tokenFallback) ||
