@@ -65,7 +65,66 @@ export const CATALOG_STALE_WHILE_REVALIDATE_MS = 30_000;
  */
 export const CATALOG_CACHE_TTL_MS_DEFAULT = 60_000;
 
-const catalogCache = new Map<string, CachedCatalog>();
+// The key holds the prefix, the API key, the filters and the page cursor, so distinct requests make
+// distinct entries. Bound the cache by entry count and by retained string size, oldest first; a
+// body larger than the whole budget still reaches its caller, it is only not kept.
+const CATALOG_CACHE_MAX_ENTRIES = 64;
+const CATALOG_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+
+/** A Map in least-recently-used order with an entry and a byte budget. */
+class BoundedCatalogCache {
+  private items = new Map<string, { entry: CachedCatalog; bytes: number }>();
+  private bytes = 0;
+
+  get(key: string): CachedCatalog | undefined {
+    const value = this.items.get(key);
+    if (!value) return undefined;
+    this.items.delete(key);
+    this.items.set(key, value);
+    return value.entry;
+  }
+
+  set(key: string, entry: CachedCatalog): void {
+    // Two bytes per UTF-16 code unit is the most V8 keeps for a string.
+    let chars = key.length + entry.body.length;
+    for (const [name, value] of Object.entries(entry.headers)) chars += name.length + value.length;
+    const bytes = 2 * chars;
+    if (bytes > CATALOG_CACHE_MAX_BYTES) return;
+    this.delete(key);
+    while (
+      this.items.size > 0 &&
+      (this.items.size >= CATALOG_CACHE_MAX_ENTRIES || this.bytes + bytes > CATALOG_CACHE_MAX_BYTES)
+    ) {
+      const oldest = this.items.keys().next().value;
+      if (oldest === undefined) break;
+      this.delete(oldest);
+    }
+    this.items.set(key, { entry, bytes });
+    this.bytes += bytes;
+  }
+
+  private delete(key: string): void {
+    const value = this.items.get(key);
+    if (!value) return;
+    this.bytes -= value.bytes;
+    this.items.delete(key);
+  }
+
+  clear(): void {
+    this.items.clear();
+    this.bytes = 0;
+  }
+
+  *entries(): IterableIterator<[string, CachedCatalog]> {
+    for (const [key, { entry }] of this.items) yield [key, entry];
+  }
+
+  stats(): { entries: number; bytes: number } {
+    return { entries: this.items.size, bytes: this.bytes };
+  }
+}
+
+const catalogCache = new BoundedCatalogCache();
 const catalogInFlight = new Map<string, Promise<CachedCatalog>>();
 
 let _catalogBuilderRuns = 0;
@@ -269,7 +328,8 @@ export function __getCatalogBuilderRunsForTest(): number {
  */
 export function __expireCatalogCacheForTest(msAgo = 1): void {
   const expiresAt = Date.now() - msAgo;
-  for (const [key, entry] of catalogCache.entries()) {
+  // A snapshot: set() moves each entry to the end, which a live iteration would visit again.
+  for (const [key, entry] of [...catalogCache.entries()]) {
     catalogCache.set(key, { ...entry, expiresAt });
   }
 }
@@ -281,6 +341,11 @@ export function __expireCatalogCacheForTest(msAgo = 1): void {
  */
 export function __setCatalogCacheEntryForTest(request: Request, entry: CachedCatalog): void {
   catalogCache.set(buildCatalogCacheKey(request), entry);
+}
+
+/** Entry count and retained bytes of the response cache. */
+export function __getCatalogCacheStatsForTest(): { entries: number; bytes: number } {
+  return catalogCache.stats();
 }
 
 /** Awaits any background refresh in flight, instead of guessing at a real-time sleep. */
