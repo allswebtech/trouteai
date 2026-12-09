@@ -202,7 +202,15 @@ export const kiroImportSchema = z.object({
 
 export const kiroApiKeyImportSchema = z.object({
   apiKey: z.string().trim().min(1, "API key is required"),
-  region: z.string().trim().default("us-east-1"),
+  // An API key works only in a Q profile region. Left out or empty means "auto": the import asks
+  // each region in turn, as the dashboard form does, instead of assuming us-east-1.
+  region: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .optional()
+    .transform((value) => value || "auto")
+    .pipe(z.enum(["auto", "us-east-1", "eu-central-1"])),
 });
 
 export const zedImportSchema = z.object({

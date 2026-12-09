@@ -10,6 +10,10 @@ import { normalizeBaseUrl } from "./urlHelpers";
 import { buildBearerHeaders, directHttpsRequest } from "./headers";
 import { toValidationErrorResult, validationRead, validationWrite } from "./transport";
 import { validateKiroApiKeyRuntimeProbe } from "./kiro";
+import {
+  resolveKiroApiKeyRegion,
+  resolveKiroRuntimeRegion,
+} from "@trouteai/open-sse/services/kiroRegion.ts";
 
 export async function validateV0VercelProvider({ apiKey, providerSpecificData, isLocal }: any) {
   try {
@@ -100,7 +104,10 @@ export async function validateQoderProvider({ apiKey, providerSpecificData }: an
 
 export async function validateKiroProvider({ apiKey, providerSpecificData }: any) {
   try {
-    const region = providerSpecificData?.region || "us-east-1";
+    // The region the chat requests of this connection use: the profile's region, else a stored Q
+    // region, else us-east-1. An older connection may hold any AWS region (or none); asking that
+    // one would refuse a key whose chat works, or check another region than chat uses.
+    const region = resolveKiroApiKeyRegion(resolveKiroRuntimeRegion(providerSpecificData));
     const credential = await new KiroService().validateApiKey(apiKey, region);
     if (!credential.profileArn) {
       return await validateKiroApiKeyRuntimeProbe({
