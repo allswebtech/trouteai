@@ -37,6 +37,11 @@ function hasUsefulValue(value: unknown): boolean {
     "arguments",
     "name",
     "thought",
+    // A non-empty signature envelope is reasoning progress even with no readable text: a Gemini
+    // thought signature or a Claude signature delta. The non-empty-string check below excludes a
+    // bare `signature: ""` bootstrap, so a truly empty stream is still caught by the output guard.
+    "thoughtSignature",
+    "signature",
     "error",
     "executableCode",
     "codeExecutionResult",
