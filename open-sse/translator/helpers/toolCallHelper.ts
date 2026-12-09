@@ -1,6 +1,7 @@
 // Tool call helper functions for translator
 
 import { invalidRequestError } from "./claudeRequestParts.ts";
+import { coerceToolCallArguments } from "./toolArguments.ts";
 
 const ALPHANUM9 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -48,8 +49,11 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
       if (!tc.type) {
         tc.type = "function";
       }
-      if (tc.function?.arguments && typeof tc.function.arguments !== "string") {
-        tc.function.arguments = JSON.stringify(tc.function.arguments);
+      // Normalize the arguments to a valid JSON string so strict upstreams never 400 on a
+      // missing/null/empty field or a replayed unparseable fragment. A valid JSON string is
+      // kept byte-for-byte; a non-string value is serialized once; anything else becomes "{}".
+      if (tc.function) {
+        tc.function.arguments = coerceToolCallArguments(tc.function.arguments);
       }
       if (use9CharId) {
         let newId: string;
@@ -139,6 +143,29 @@ export function hasToolResults(msg, toolCallIds) {
   return false;
 }
 
+// The ids a single message answers: an OpenAI-format role:"tool" message answers one id, a
+// Claude-format user message answers one per tool_result block. Returns [] for anything else,
+// which the scan below treats as the end of the run of tool responses.
+function toolResultIdsOf(msg): string[] {
+  if (!msg) return [];
+  if (msg.role === "tool" && msg.tool_call_id != null) {
+    return [String(msg.tool_call_id)];
+  }
+  if (msg.role === "user" && Array.isArray(msg.content)) {
+    const ids: string[] = [];
+    for (const block of msg.content) {
+      if (block == null) {
+        throw invalidRequestError("Invalid request: a message's content holds a null entry.");
+      }
+      if (block.type === "tool_result" && typeof block.tool_use_id === "string") {
+        ids.push(block.tool_use_id);
+      }
+    }
+    return ids;
+  }
+  return [];
+}
+
 // Fix missing tool responses - insert empty tool_result if assistant has tool_use but next message has no tool_result.
 // Inserts in the same shape as the opening assistant message: OpenAI tool_calls → role:"tool";
 // Claude tool_use blocks → role:"user" with tool_result content blocks.
@@ -151,7 +178,6 @@ export function fixMissingToolResponses(body, opts: { interrupted?: string } = {
 
   for (let i = 0; i < body.messages.length; i++) {
     const msg = body.messages[i];
-    const nextMsg = body.messages[i + 1];
 
     newMessages.push(msg);
 
@@ -159,26 +185,43 @@ export function fixMissingToolResponses(body, opts: { interrupted?: string } = {
     const toolCallIds = getToolCallIds(msg);
     if (toolCallIds.length === 0) continue;
 
-    // Check if next message has tool_result
-    if (nextMsg && !hasToolResults(nextMsg, toolCallIds)) {
-      const hasOpenAIToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
-      if (hasOpenAIToolCalls) {
-        for (const id of toolCallIds) {
-          newMessages.push({
-            role: "tool",
-            tool_call_id: id,
-            content: "",
-          });
-        }
+    // Collect every id already answered by the whole run of tool responses that follows this
+    // assistant turn, not just the first message. OpenAI format puts each result in its own
+    // role:"tool" message, so a multi-call turn is answered across several consecutive
+    // messages; a Claude-format user message may answer several at once. Scanning only the
+    // first message let a partially answered multi-call turn (one id answered, the rest
+    // missing) reach a strict upstream and 400. A trailing assistant turn with no results at
+    // all answers nothing, so every id is filled.
+    const answered = new Set<string>();
+    let claudeResultMsg = null;
+    for (let j = i + 1; j < body.messages.length; j++) {
+      const ids = toolResultIdsOf(body.messages[j]);
+      if (ids.length === 0) break;
+      if (!claudeResultMsg && body.messages[j].role === "user") claudeResultMsg = body.messages[j];
+      for (const id of ids) answered.add(id);
+    }
+
+    const missing = toolCallIds.filter((id) => !answered.has(id));
+    if (missing.length === 0) continue;
+
+    const hasOpenAIToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+    if (hasOpenAIToolCalls) {
+      // Each empty result is its own role:"tool" message, placed among the real ones (all
+      // tool messages after an assistant turn are consecutive, order does not matter).
+      for (const id of missing) {
+        newMessages.push({ role: "tool", tool_call_id: id, content: "" });
+      }
+    } else {
+      const makeBlock = (id: string) =>
+        opts.interrupted
+          ? { type: "tool_result", tool_use_id: id, content: opts.interrupted, is_error: true }
+          : { type: "tool_result", tool_use_id: id, content: "" };
+      if (claudeResultMsg && Array.isArray(claudeResultMsg.content)) {
+        // Add the missing blocks to the user turn that already carries the real results, so the
+        // conversation keeps one user turn after the assistant instead of two in a row.
+        claudeResultMsg.content.push(...missing.map(makeBlock));
       } else {
-        newMessages.push({
-          role: "user",
-          content: toolCallIds.map((id) =>
-            opts.interrupted
-              ? { type: "tool_result", tool_use_id: id, content: opts.interrupted, is_error: true }
-              : { type: "tool_result", tool_use_id: id, content: "" }
-          ),
-        });
+        newMessages.push({ role: "user", content: missing.map(makeBlock) });
       }
     }
   }
