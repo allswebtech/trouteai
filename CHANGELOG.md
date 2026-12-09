@@ -3,6 +3,25 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.1.12 (2026-12-09): a Kiro conversation over the window needs fewer refused tries
+
+Updating from 1.1.11 keeps your accounts, keys and combos.
+
+### Fixed
+
+- **Kiro: a conversation over the model's window needs fewer refused tries before it goes on.**
+  Kiro says "too long" without a number, and the gateway told Claude Code the conversation was
+  one token over, so Claude Code shortened its summary request by one round per try. The gateway
+  now reports 5 % over the window. Measured with real Claude Code against a stand-in Kiro: 32
+  refused summary requests became 3 over six conversations, and from the first refusal to the
+  next answer 8 requests became 6. The cost: up to 5 % of the window more of the oldest history
+  can leave the summary than was needed.
+- **Kiro: a stop reason that says the context window is full is passed on as such** (a reason
+  containing CONTEXT_WINDOW or CONTEXT_LENGTH: `model_context_window_exceeded` for Claude
+  clients, `length` for OpenAI clients) instead of passing for a normal end of turn. Kiro's own
+  word for it has not been seen yet. A stop reason the gateway does not know is logged once, with
+  the word and the frame counts only.
+
 ## 1.1.11 (2026-12-09): long Kiro sessions no longer refused or read twice, full thinking on tool turns
 
 Updating from 1.1.10 keeps your accounts, keys and combos.

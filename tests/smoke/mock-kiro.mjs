@@ -214,6 +214,7 @@ const SCENARIO_NAMES = [
   "SUBAGENT",
   "SUBRUN",
   "NONSTREAM",
+  "JUSTOVER",
 ];
 const SCENARIO = new RegExp(`MOCK-(${SCENARIO_NAMES.join("|")})-([a-z0-9]+)`);
 const scenarioSeen = new Map();
@@ -251,6 +252,23 @@ function claudeCodeScenario(body) {
   const asks = (...calls) => ({ frames: [...calls.flat(), ...end("TOOL_USE")] });
   const file = /FILE=(\S+)/.exec(all)?.[1] || "";
   const turn2 = /\bTURN2\b/.test(cur);
+  // JUSTOVER: a conversation just over the window, as Kiro refuses one: Kiro counts more than the
+  // gateway's estimate (here 20 %; new tool output up to twice), so the gateway's estimate of a
+  // refused request reads under the window (KIRO_MOCK_WINDOW, which kiro-seed.mts gives the model
+  // too). Claude Code's own summary request is refused the same way while it is over, at most 40
+  // times per marker. A turn with BIG gets an answer of 15 % of the window.
+  if (name === "JUSTOVER") {
+    const window = Number(process.env.KIRO_MOCK_WINDOW) || 0;
+    const kiroCount = Math.ceil((JSON.stringify(body).length / 2.5 + 1950) * 1.2);
+    const n = scenarioSeen.get(marker) || 0;
+    if (window && kiroCount > window && n < 40) {
+      scenarioSeen.set(marker, n + 1);
+      return {
+        status: 400,
+        json: { message: "Input is too long.", reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD" },
+      };
+    }
+  }
   // Every compaction request gets a short summary. It keeps the marker, so the turns after the
   // compaction still find their scenario, and COMPACTED-SUMMARY shows that it replaced them.
   if (COMPACT_ASK.test(cur))
@@ -391,6 +409,18 @@ function claudeCodeScenario(body) {
     }
     case "NONSTREAM":
       return says("NONSTREAM-OK");
+    case "JUSTOVER": {
+      if (afterSummary) return says("JUSTOVER-OK");
+      if (!/\bBIG\b/.test(cur)) return says("JUSTOVER-TURN-OK");
+      const chars = Math.ceil((Number(process.env.KIRO_MOCK_WINDOW) || 60_000) * 0.15 * 2.5);
+      const long = Array.from(
+        { length: Math.ceil(chars / 40) },
+        (_, i) => `Result ${i + 1} of the long run.`
+      )
+        .join("\n")
+        .slice(0, chars);
+      return says(`${long}\nJUSTOVER-TURN-OK`, 400);
+    }
   }
   return null;
 }
@@ -415,6 +445,7 @@ function requestDetails(body, req) {
     foreignSignatures: signatures.length - own,
     historyTurns: history.length,
     chars: all.length,
+    bodyChars: JSON.stringify(body).length,
     maxTokens: body.inferenceConfig?.maxTokens ?? null,
     at: Date.now(),
     status: 0,

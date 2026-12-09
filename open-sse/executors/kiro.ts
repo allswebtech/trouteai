@@ -79,9 +79,18 @@ function kiroAnswerFormat(body: unknown, clientResponseFormat: unknown): string 
  * CONTENT_LENGTH_EXCEEDS_THRESHOLD, or the same words in an exception before any content) as
  * Anthropic's own sentence with the token numbers, for a Claude client: Claude Code compacts the
  * conversation by itself when it reads "prompt is too long: N tokens > M maximum". Kiro names no
- * numbers; N is the request's estimate (as message_start reports it), at least one more than the
- * model's window M, since Kiro said it does not fit. Any other response is returned as it is.
+ * numbers; N is the request's estimate (as message_start reports it), at least the model's window
+ * M times KIRO_TOO_LONG_REPORTED_SHARE, since Kiro said it does not fit. Any other response is
+ * returned as it is.
  */
+// When its own summary request is refused, Claude Code drops the oldest rounds worth the gap
+// N - M and asks again ("[earlier conversation truncated for compaction retry]"). The estimate
+// usually reads at or under the window when Kiro refuses, so a gap of one token made it drop one
+// round per try: with real Claude Code against a stand-in, 32 refused summary requests over six
+// conversations (up to 11 in one), and 3 at 5 % over the window. The cost: up to 5 % of the
+// window more of the oldest history can leave the summary than was needed.
+const KIRO_TOO_LONG_REPORTED_SHARE = 1.05;
+
 async function kiroContextOverflowForClaude(
   response: Response,
   body: unknown,
@@ -98,7 +107,10 @@ async function kiroContextOverflowForClaude(
   await response.body?.cancel().catch(() => {});
   const limit = getModelContextLimit("kiro", model) || KIRO_DEFAULT_CONTEXT_WINDOW;
   const estimate = estimateRequestInputTokens(body, model, "kiro");
-  const message = promptTooLongMessage(Math.max(estimate, limit + 1), limit);
+  const message = promptTooLongMessage(
+    Math.max(estimate, Math.ceil(limit * KIRO_TOO_LONG_REPORTED_SHARE)),
+    limit
+  );
   return new Response(
     JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }),
     { status: 400, headers: { "Content-Type": "application/json" } }

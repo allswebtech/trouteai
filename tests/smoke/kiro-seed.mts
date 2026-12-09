@@ -5,8 +5,11 @@
 // KIRO_SEED_ACCOUNTS=1: two more fake accounts and a round-robin combo "kiro-accounts" that
 // names each account as its own step, the first one "limited" (mock-kiro.mjs answers its
 // token with 402 MONTHLY_REQUEST_COUNT, like an account at its monthly limit).
+// KIRO_MOCK_WINDOW=<tokens>: kiro/claude-sonnet-5 gets that window, as an operator's override
+// (claude-code-e2e.mjs "justover": the fake Kiro refuses by the same window).
 import { createProviderConnection } from "../../src/lib/db/providers.ts";
 import { createCombo } from "../../src/lib/db/combos.ts";
+import { setModelContextOverride } from "../../src/lib/db/modelContextOverrides.ts";
 
 const info = (msg: string) => process.stderr.write(`${msg}\n`);
 
@@ -75,4 +78,8 @@ if (process.env.KIRO_SEED_ACCOUNTS === "1") {
   }
 }
 
+const window = Number(process.env.KIRO_MOCK_WINDOW);
+if (window > 0 && setModelContextOverride("kiro", "claude-sonnet-5", Math.floor(window))) {
+  info(`kiro/claude-sonnet-5: window ${Math.floor(window)}`);
+}
 console.log(`CONN_ID=${connection.id}`);

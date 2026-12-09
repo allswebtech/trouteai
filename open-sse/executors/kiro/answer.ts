@@ -204,8 +204,38 @@ export function kiroFinishReason(stopReason: string | undefined): string {
     case "LENGTH":
       return "length";
     default:
-      return "stop";
+      // OpenAI has no own value for a full context window; "length" is what its clients read.
+      return kiroContextWindowStop(stopReason) ? "length" : "stop";
   }
+}
+
+// The stop reasons Kiro is known to send. Any other one is logged (kiroUnknownStopReason).
+const KIRO_KNOWN_STOP_REASONS = new Set([
+  "END_TURN",
+  "TOOL_USE",
+  "STOP_SEQUENCE",
+  "CONTENT_FILTERED",
+  "GUARDRAIL_INTERVENED",
+  "MAX_TOKENS",
+  "MAX_OUTPUT_TOKENS",
+  "LENGTH",
+]);
+
+/**
+ * A stop reason that says the model's context window is full (Bedrock's
+ * MODEL_CONTEXT_WINDOW_EXCEEDED and the like). A Claude client gets it as Anthropic's own
+ * `model_context_window_exceeded`, which Claude Code reads; read as a normal end it would take a
+ * cut answer as complete.
+ */
+export function kiroContextWindowStop(stopReason: string | undefined): boolean {
+  return typeof stopReason === "string" && /CONTEXT_(WINDOW|LENGTH)/.test(stopReason);
+}
+
+/** A stop reason Kiro is not known to send, for one log line: null for a known one or none. */
+export function kiroUnknownStopReason(stopReason: string | undefined): string | null {
+  if (!stopReason || KIRO_KNOWN_STOP_REASONS.has(stopReason)) return null;
+  // The reason is Kiro's own enum word; anything else in it is cut, so no text is logged.
+  return stopReason.replace(/[^A-Z0-9_]/g, "").slice(0, 60) || "(not a word)";
 }
 
 /** The finish reason of an answer: tool calls first, else Kiro's stop reason. */
@@ -598,6 +628,16 @@ export function kiroAnswerStream(
     if (state.credits === undefined) return;
     console.log(
       `[Kiro] ${attemptModels.join(" > ")} credits=${Math.round(state.credits * 10000) / 10000}`
+    );
+  };
+  // A stop reason Kiro is not known to send: one line for the answer, by structure only (the
+  // reason word and the frame counts), so a new reason is seen before it is mapped.
+  const logUnknownStop = () => {
+    const unknown = kiroUnknownStopReason(state.stopReason);
+    if (!unknown) return;
+    console.warn(
+      `[Kiro] ${attemptModels[attemptModels.length - 1]} unknown stop reason ${unknown}` +
+        ` (sent as ${kiroAnswerFinishReason(state)}): frames ${JSON.stringify(state.frameCounts || {})}`
     );
   };
   // One line per finished answer: how long it thought and the longest wait between two chunks,
@@ -1111,6 +1151,7 @@ export function kiroAnswerStream(
           (state.exception ? `, exception ${state.exception}` : "")
       );
     }
+    logUnknownStop();
 
     // The answer finished.
     state.finishEmitted = true;

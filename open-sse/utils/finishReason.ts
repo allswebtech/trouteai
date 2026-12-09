@@ -100,6 +100,9 @@ export function convertFinishReason(reason: unknown): string {
       return "tool_use";
     case "content_filter":
       return "refusal";
+    // Already Anthropic's own value (a provider that says its context window is full).
+    case "model_context_window_exceeded":
+      return "model_context_window_exceeded";
     default:
       // Gemini/Antigravity abort reasons (e.g. MALFORMED_FUNCTION_CALL) are not
       // a clean stop, so surface them as "tool_use". Unknown values stay "end_turn".

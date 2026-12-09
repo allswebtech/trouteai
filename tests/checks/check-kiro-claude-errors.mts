@@ -657,6 +657,13 @@ await part("2. too-long prompt", async () => {
       Number(numbers[2]) === contextWindow,
     `${claude.status} ${claude.text}, window ${contextWindow}`
   );
+  // Claude Code drops as much as the gap N - M says, also from its own summary request: a gap of
+  // one token (N = M + 1) made it send that request again and again, one round less each time.
+  check(
+    "2. too-long prompt whose estimate is under the window: N is 5 % over the window M (never M + 1), so Claude Code drops enough at once",
+    !!numbers && Number(numbers[1]) === Math.ceil(contextWindow * 1.05),
+    `${numbers?.[1]} > ${numbers?.[2]}`
+  );
   // chatCore relays a Claude client's 4xx body as it came (createErrorResult with passthrough);
   // handleChat then rewords overflow errors it does not find in Anthropic's words
   // (normalizeContextOverflowResponse) and the route shapes the error (withAnthropicErrorShape).

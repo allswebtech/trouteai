@@ -39,6 +39,7 @@ import {
 import { hasValidUsage } from "../../utils/usageTracking.ts";
 import {
   kiroAnswerFinishReason,
+  kiroContextWindowStop,
   kiroFinishReason,
   type KiroAnswerSink,
   type KiroAnswerWriter,
@@ -525,9 +526,14 @@ export function createClaudeAnswerWriter(
       // An answer cut by a token limit (Kiro's, or the client's max_tokens) or refused says so
       // also when it holds tool calls, as the Messages API does: the last tool call may be
       // incomplete and must not run. (OpenAI chunks keep "tool_calls" for these.)
-      const kiroReason = kiroFinishReason(state.stopReason);
+      // A full context window is Anthropic's own stop reason, which Claude Code reads.
+      const kiroReason = kiroContextWindowStop(state.stopReason)
+        ? "model_context_window_exceeded"
+        : kiroFinishReason(state.stopReason);
       const finishReason =
-        kiroReason === "length" || kiroReason === "content_filter"
+        kiroReason === "length" ||
+        kiroReason === "content_filter" ||
+        kiroReason === "model_context_window_exceeded"
           ? kiroReason
           : xmlToolCalls.length > 0
             ? "tool_calls"

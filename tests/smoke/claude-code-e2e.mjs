@@ -608,6 +608,77 @@ const scenarios = [
     },
   },
   {
+    slug: "justover",
+    name: "a conversation just over the window: Kiro refuses it and Claude Code's own summary request, then the conversation goes on",
+    viaProxy: true,
+    // The model and the fake Kiro have the same small window (KIRO_MOCK_WINDOW, e.g. 60000,
+    // stored by kiro-seed.mts as the model's window); the fake Kiro counts 20 % more than the
+    // gateway's estimate, so the gateway's estimate of a refused request reads under the window.
+    // Many short rounds up to 80 % of the window by the gateway's estimate, then one long answer
+    // (15 % of the window), so the next request and Claude Code's summary request are both over.
+    // Claude Code drops whole rounds, so with a one-token gap it drops one per try.
+    needsEnv: "KIRO_MOCK_WINDOW",
+    async run(ctx) {
+      const mark = ctx.marker("JUSTOVER");
+      const s = startClaude(ctx, {});
+      const line = (k) =>
+        `TURN ${k}: reply with the answer you get. ${mark}\n` +
+        Array.from(
+          { length: 4 },
+          (_, i) => `Note ${k}.${i + 1}: a short line of the work log.`
+        ).join("\n");
+      const window = Number(process.env.KIRO_MOCK_WINDOW);
+      // The gateway's estimate of the last request to Kiro (claudeTokens.ts: 2.5 characters per
+      // token for Claude 5 models, and Kiro's own 1950 tokens).
+      const estimate = async () => ((await recordsFor(ctx.id)).at(-1)?.bodyChars ?? 0) / 2.5 + 1950;
+      let k = 0;
+      let r = null;
+      let big = false;
+      while (k < 900 && ctx.left() > 20_000) {
+        if (!big && (await estimate()) >= window * 0.8) {
+          big = true;
+          r = await s.turn(`BIG ${line(++k)}`);
+        } else {
+          r = await s.turn(line(++k));
+        }
+        if (!/JUSTOVER-TURN-OK$/.test(String(r?.result || "")) || r?.is_error) break;
+      }
+      const after = answered(r, /^JUSTOVER-OK$/) ? await s.turn(line(++k)) : null;
+      await s.close();
+      const recs = await recordsFor(ctx.id);
+      const first = recs.findIndex((x) => x.status === 400);
+      const from = first >= 0 ? recs.slice(first) : [];
+      const goesOn = from.findIndex((x) => x.status === 200 && x.afterSummary && !x.compaction);
+      const until = goesOn >= 0 ? from.slice(0, goesOn + 1) : from;
+      const refusedMain = until.filter((x) => x.status === 400 && !x.compaction).length;
+      const refusedSummary = until.filter((x) => x.status === 400 && x.compaction).length;
+      const seconds = goesOn >= 0 ? (until.at(-1).at - until[0].at) / 1000 : null;
+      const words = [
+        ...new Set(
+          sentWith(ctx, mark)
+            .filter((e) => e.status === 400)
+            .map((e) => {
+              try {
+                return JSON.parse(e.response).error?.message;
+              } catch {
+                return short(e.response, 100);
+              }
+            })
+        ),
+      ];
+      const detail =
+        `${k} turns; first request ${recs[0]?.bodyChars ?? "-"} characters to Kiro; Claude Code got ` +
+        `${words.map((w) => quote(w, 70)).join(", ") || "no error"}; from the first refusal: ` +
+        `${until.length} request(s) until the conversation went on (${refusedMain} main and ` +
+        `${refusedSummary} summary refused), ${seconds === null ? "never" : `${seconds} s`}; ` +
+        `window ${window}; sizes to Kiro from the first refusal (M main, S summary: status ` +
+        `characters) ${until.map((x) => `${x.compaction ? "S" : "M"}${x.status}:${x.bodyChars}`).join(" ")}; ` +
+        `last turn ${resultSays(r)}; after ${resultSays(after)}`;
+      const ok = first >= 0 && goesOn >= 0 && answered(after, /^JUSTOVER-OK$/);
+      return ok ? pass(detail) : fail(detail);
+    },
+  },
+  {
     slug: "lateoverflow",
     name: "prompt too long after HTTP 200 and pings, then automatic compaction",
     viaProxy: true,
