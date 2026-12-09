@@ -113,7 +113,13 @@ function buildFallbackParameters(tool: JsonRecord): JsonRecord {
   };
 }
 
-function buildFallbackTool(tool: JsonRecord, targetFormat?: string | null): JsonRecord {
+/**
+ * The fallback tool in the shape of the body it is put into. That body is the client's, before
+ * translation, so the shape follows its format: the translator then converts the tool like any
+ * other one. (Picking the shape by the target lost the tool, or its parameters, on every route
+ * that translates: a Claude body carrying a Chat tool, a Chat body carrying a Responses one.)
+ */
+function buildFallbackTool(tool: JsonRecord, bodyFormat?: string | null): JsonRecord {
   const name = TROUTEAI_WEB_SEARCH_FALLBACK_TOOL_NAME;
   const description = buildFallbackDescription(tool);
   const parameters = buildFallbackParameters(tool);
@@ -123,8 +129,15 @@ function buildFallbackTool(tool: JsonRecord, targetFormat?: string | null): Json
   // Responses→Responses passthrough path nothing flattens the injected tool, so a nested
   // shape reaches the upstream as `tools[0].function.name` and is rejected with
   // "Missing required parameter: 'tools[0].name'.".
-  if (targetFormat === FORMATS.OPENAI_RESPONSES) {
+  if (bodyFormat === FORMATS.OPENAI_RESPONSES) {
     return { type: "function", name, description, parameters };
+  }
+
+  // Anthropic Messages targets take flat Anthropic tools ({ name, input_schema }); the nested
+  // Chat shape has no top-level name, and strict Anthropic-compatible upstreams (a vLLM
+  // /v1/messages) refuse it with "tools.0.name missing".
+  if (bodyFormat === FORMATS.CLAUDE) {
+    return { name, description, input_schema: parameters };
   }
 
   return {
@@ -230,7 +243,10 @@ export function prepareWebSearchFallbackBody<T extends WebSearchFallbackBody>(
 
   if (!toolNames.has(TROUTEAI_WEB_SEARCH_FALLBACK_TOOL_NAME)) {
     preservedTools.unshift(
-      buildFallbackTool(toRecord(builtInSearchTools[0]), options.targetFormat)
+      buildFallbackTool(
+        toRecord(builtInSearchTools[0]),
+        options.sourceFormat ?? options.targetFormat
+      )
     );
   }
 

@@ -363,12 +363,32 @@ function applyAdaptiveBudget(body: unknown, cfg: Partial<ThinkingBudgetConfig>) 
     EFFORT_BUDGETS[typeof cfg.effortLevel === "string" ? cfg.effortLevel : "medium"] ||
     getDefaultThinkingBudget(getStringField(bodyRecord, "model")) ||
     EFFORT_BUDGETS.medium;
-  const budget = capThinkingBudget(
-    getStringField(bodyRecord, "model"),
-    Math.ceil(baseBudget * multiplier)
-  );
+  const scaledBudget = Math.ceil(baseBudget * multiplier);
+  const budget = capThinkingBudget(getStringField(bodyRecord, "model"), scaledBudget);
 
-  return setCustomBudget(body, budget);
+  // The effort table gives high, xhigh and max the same number, and setCustomBudget reads any
+  // budget at that ceiling back as xhigh. Adaptive only scales a budget: when the multiplier did
+  // not raise it, the client's effort stays, so a "high" is not turned into an "xhigh" the
+  // upstream refuses. The value before the model cap is compared: a cap that pulls a really
+  // scaled budget back under the ceiling is not "the request was simple". Only efforts below the
+  // ceiling are kept: max and xhigh already read back as xhigh, and "max" as reasoning_effort is
+  // refused by OpenAI and Codex.
+  const result = setCustomBudget(body, budget);
+  const selected = typeof cfg.effortLevel === "string" ? cfg.effortLevel : "";
+  const selectedBudget = Object.hasOwn(EFFORT_BUDGETS, selected)
+    ? EFFORT_BUDGETS[selected]
+    : undefined;
+  if (
+    selected &&
+    selected !== "max" &&
+    selected !== "xhigh" &&
+    selectedBudget !== undefined &&
+    scaledBudget <= selectedBudget &&
+    result.reasoning_effort !== undefined
+  ) {
+    result.reasoning_effort = selected;
+  }
+  return result;
 }
 
 /**

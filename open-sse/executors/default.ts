@@ -12,7 +12,7 @@ import { getGigachatAccessToken } from "../services/gigachatAuth.ts";
 import { getRegistryEntry } from "../config/providerRegistry.ts";
 import { getModelTargetFormat } from "../config/providerModels.ts";
 import {
-  mergeClientAnthropicBeta,
+  applyClientAnthropicBeta,
   normalizeAnthropicHeaderVariants,
 } from "../config/anthropicHeaders.ts";
 import { isOfficialAnthropicBaseUrl } from "../utils/anthropicHost.ts";
@@ -508,13 +508,14 @@ export class DefaultExecutor extends BaseExecutor {
       // tool-search-tool-2025-10-19, so deferred-tool requests were rejected with
       // 400 "Tool reference not found". Allowlist-merge preserves it without
       // forwarding betas the backend rejects.
+      // An `anthropic-compatible-*` upstream has no beta set of its own, so without a seed there
+      // was no header to merge into and no client beta (the auto mode classifier's
+      // dangerous-tool-use one included) reached it at all. The allowlist still decides.
       const clientBeta = clientHeaders["anthropic-beta"] ?? clientHeaders["Anthropic-Beta"] ?? null;
-      const betaKey = Object.keys(headers).find((key) => key.toLowerCase() === "anthropic-beta");
-      if (betaKey && clientBeta) {
-        headers[betaKey] = mergeClientAnthropicBeta(headers[betaKey], clientBeta, undefined, {
-          model,
-        });
-      }
+      applyClientAnthropicBeta(headers, clientBeta, {
+        seedWhenAbsent: this.provider?.startsWith?.("anthropic-compatible-") === true,
+        model,
+      });
     }
 
     normalizeAnthropicHeaderVariants(headers);
