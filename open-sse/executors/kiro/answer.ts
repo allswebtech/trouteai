@@ -369,10 +369,19 @@ function fillKiroUsage(state: KiroStreamState, model: string) {
 export const KIRO_EMPTY_MARK = "(empty)";
 
 /**
+ * How many spaces and line breaks around the mark still count as the mark. A held run is never
+ * longer than the mark plus this, so a long run of spaces is not kept back (and not re-scanned
+ * on every frame): past it, the run goes out as ordinary text.
+ */
+export const KIRO_EMPTY_MARK_SPACE_LIMIT = 64;
+
+/**
  * Whether a text run can still turn out to be exactly "(empty)" (spaces around it allowed): it
- * is empty or spaces, a start of the mark, or the mark with spaces after it.
+ * is empty or spaces, a start of the mark, or the mark with spaces after it, and not longer
+ * than the mark with KIRO_EMPTY_MARK_SPACE_LIMIT spaces.
  */
 export function couldBeEmptyMark(text: string): boolean {
+  if (text.length > KIRO_EMPTY_MARK.length + KIRO_EMPTY_MARK_SPACE_LIMIT) return false;
   const lead = text.trimStart();
   if (KIRO_EMPTY_MARK.startsWith(lead)) return true;
   return lead.startsWith(KIRO_EMPTY_MARK) && lead.slice(KIRO_EMPTY_MARK.length).trim() === "";
@@ -1121,8 +1130,7 @@ export function kiroAnswerStream(
             // or the OpenAI one (prompt_tokens / completion_tokens); read whichever is present.
             const firstNumber = (...values: unknown[]) =>
               (values.find((v) => typeof v === "number" && Number.isFinite(v) && v >= 0) as
-                | number
-                | undefined) || 0;
+                number | undefined) || 0;
             const inputTokens = firstNumber(m.inputTokens, m.prompt_tokens);
             const outputTokens = firstNumber(m.outputTokens, m.completion_tokens);
             const cacheReadTokens = firstNumber(

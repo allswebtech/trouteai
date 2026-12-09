@@ -10,7 +10,8 @@
 for (const level of ["log", "info", "debug", "warn", "error"] as const) console[level] = () => {};
 const { KiroExecutor } = await import("../../open-sse/executors/kiro.ts");
 const { crc32 } = await import("../../open-sse/executors/kiro/eventstream.ts");
-const { couldBeEmptyMark } = await import("../../open-sse/executors/kiro/answer.ts");
+const { couldBeEmptyMark, KIRO_EMPTY_MARK_SPACE_LIMIT } =
+  await import("../../open-sse/executors/kiro/answer.ts");
 const { initTranslators } = await import("../../open-sse/translator/index.ts");
 const { createSSEStream } = await import("../../open-sse/utils/stream.ts");
 const { assembleKiroClaudeMessage } =
@@ -152,7 +153,20 @@ const openaiTools = (o: Json) => (o?.choices?.[0]?.message?.tool_calls || []).le
     "(empty) ",
     "(empty)\n",
   ];
-  const not = ["(e x", "(empty).", "(empty) and", "Hello", "(Empty)", "x(empty)", "()"];
+  const room = KIRO_EMPTY_MARK_SPACE_LIMIT;
+  could.push(" ".repeat(room) + "(empty)", "(empty)" + "\n".repeat(room), " ".repeat(room + 7));
+  const not = [
+    "(e x",
+    "(empty).",
+    "(empty) and",
+    "Hello",
+    "(Empty)",
+    "x(empty)",
+    "()",
+    " ".repeat(room + 8),
+    " ".repeat(room + 1) + "(empty)",
+    "(empty)" + " ".repeat(room + 1),
+  ];
   check(
     "the matcher holds every start of the mark (spaces around it too) and nothing else",
     could.every((t) => couldBeEmptyMark(t)) && not.every((t) => !couldBeEmptyMark(t)),
@@ -160,6 +174,40 @@ const openaiTools = (o: Json) => (o?.choices?.[0]?.message?.tool_calls || []).le
       held: could.filter((t) => !couldBeEmptyMark(t)),
       wrong: not.filter((t) => couldBeEmptyMark(t)),
     })
+  );
+}
+
+// ---- a long run of spaces is not held back -------------------------------------------------------
+{
+  // Twenty frames of ten spaces, then text: the run stops being held once it is longer than the
+  // mark with its space allowance, and every space and the text arrive, in every shape.
+  const spaces = Array.from({ length: 20 }, () => " ".repeat(10));
+  const frames = [...spaces.map(text), text("Hello"), ...closing()];
+  const want = " ".repeat(200) + "Hello";
+  const { direct, viaOpenAI, directNonStream, openai } = await allShapes(frames);
+  check(
+    "a long run of spaces before text: nothing is lost and the run is not held to its end",
+    blocksOf(direct.message).join(" | ") === `text:${want}` &&
+      blocksOf(viaOpenAI.message).join(" | ") === `text:${want}` &&
+      blocksOf(directNonStream).join(" | ") === `text:${want}` &&
+      // A non-streamed OpenAI message trims the text around the answer (it always has).
+      openaiText(openai) === want.trim(),
+    JSON.stringify({
+      direct: blocksOf(direct.message).map((b: string) => b.length),
+      viaOpenAI: blocksOf(viaOpenAI.message).map((b: string) => b.length),
+      directNonStream: blocksOf(directNonStream).map((b: string) => b.length),
+      openai: String(openaiText(openai) ?? "").length,
+    })
+  );
+  // Streamed: the spaces reach the client before the answer ends (the first text event comes
+  // before the event that carries "Hello").
+  const sse = await clientSse(frames, { claude: true });
+  const firstText = sse.indexOf('"text_delta"');
+  const hello = sse.indexOf("Hello");
+  check(
+    "a long run of spaces streams before the answer ends",
+    firstText !== -1 && hello !== -1 && firstText < hello,
+    JSON.stringify({ firstText, hello })
   );
 }
 
