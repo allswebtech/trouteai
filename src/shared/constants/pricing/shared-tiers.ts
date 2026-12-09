@@ -131,14 +131,14 @@ export const CLAUDE_SONNET_46_PRICING = {
   cache_creation: 3.75,
 };
 
-// Claude Sonnet 5 — Sonnet-tier ($3/$15/M, same sticker as Sonnet 4.6; intro
-// $2/$10 through 2026-08-31 not encoded — track the standard rate like 4.6).
+// Claude Sonnet 5 — $2 / $10 per million on Anthropic's price list, the same as Sonnet 5.5
+// except the cache read (10% of input here, $0.10 there). Thinking is billed as output.
 export const CLAUDE_SONNET_5_PRICING = {
-  input: 3.0,
-  output: 15.0,
-  cached: 0.3,
-  reasoning: 22.5,
-  cache_creation: 3.75,
+  input: 2.0,
+  output: 10.0,
+  cached: 0.2,
+  reasoning: 10.0,
+  cache_creation: 2.5,
 };
 
 export const GLM_PRICING = {
