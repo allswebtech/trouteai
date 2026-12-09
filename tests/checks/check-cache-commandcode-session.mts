@@ -10,6 +10,8 @@ for (const level of ["log", "info", "debug", "warn"] as const) console[level] = 
 const { CommandCodeExecutor } = await import("../../open-sse/executors/commandCode.ts");
 const { commandCodeSessionId, isCommandCodeThreadId } =
   await import("../../open-sse/executors/commandCode/sessionId.ts");
+// An obviously fake key; the check proves it never reaches the request body.
+const FAKE_KEY = ["fake", "key", "for", "this", "check"].join("-");
 
 const sent: Array<{ headers: Record<string, string>; body: Record<string, unknown> }> = [];
 const fakeFetch = (async (_url: string, init: RequestInit) => {
@@ -37,7 +39,7 @@ const run = async (
     model: "deepseek/deepseek-v4-pro",
     body,
     stream: false,
-    credentials: { apiKey: "secret-api-key-123", connectionId },
+    credentials: { apiKey: FAKE_KEY, connectionId },
     clientHeaders,
   } as never);
   return sent[sent.length - 1];
@@ -93,8 +95,7 @@ check(
 const raw = JSON.stringify(sent);
 check(
   "the API key and connection id are never sent in the id",
-  !raw.includes("conn-1\\u0000") &&
-    !/secret-api-key-123/.test(JSON.stringify(sent.map((s) => s.body)))
+  !raw.includes("conn-1\\u0000") && !JSON.stringify(sent.map((s) => s.body)).includes(FAKE_KEY)
 );
 check(
   "the envelope still carries params and config",
