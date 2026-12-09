@@ -6,6 +6,7 @@ import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import { buildGeminiTools, sanitizeGeminiToolName } from "../helpers/geminiToolsSanitizer.ts";
 import { capMaxOutputTokens, capThinkingBudget } from "../../../src/lib/modelCapabilities.ts";
 import { getModelSpec } from "../../../src/shared/constants/modelSpecs.ts";
+import { sanitizeFunctionResponseData } from "./openai-to-gemini/helpers.ts";
 
 /** A tool_use block's name; one that is not text is refused in plain words. */
 function toolUseName(block): string {
@@ -157,7 +158,7 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
                 functionResponse: {
                   ...(stripFunctionCallId ? {} : { id: block.tool_use_id }),
                   name: toolUseNames[block.tool_use_id] || "unknown",
-                  response: { result: parsedContent },
+                  response: { result: sanitizeFunctionResponseData(parsedContent) },
                 },
               });
               break;

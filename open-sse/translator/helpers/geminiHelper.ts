@@ -21,6 +21,9 @@ export const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
   // do this by default). Gemini's function_declarations schema doesn't recognize
   // it and 400s the same way ("Unknown name \"strict\" ... Cannot find field").
   "strict",
+  // Codex's multi-agent tools mark their `message` parameter schema with a non-standard
+  // `encrypted: true` annotation; Gemini answers 400 "Unknown name \"encrypted\"".
+  "encrypted",
   // NOTE: `pattern` is intentionally NOT in this set. Antigravity (Gemini-derived
   // surface) accepts `pattern` on string constraints, and glob/grep/file-search
   // tools depend on it to express their argument regex. Removing it produced
@@ -400,6 +403,29 @@ function inlineLocalSchemaRefs(
   );
 }
 
+// Keywords whose value is a map from user-chosen NAMES to subschemas. A walk must visit each
+// subschema of such a map, never treat the map itself as a schema node: a tool may declare a
+// parameter called `const`, `additionalProperties`, `anyOf` or `properties`, and treating the
+// map as a node would rewrite or delete that parameter.
+const SCHEMA_MAP_KEYS = new Set([
+  "properties",
+  "$defs",
+  "definitions",
+  "patternProperties",
+  "dependentSchemas",
+]);
+
+function forEachSubschema(record: JsonRecord, visitor: (sub: unknown) => void): void {
+  for (const [key, value] of Object.entries(record)) {
+    if (!value || typeof value !== "object") continue;
+    if (SCHEMA_MAP_KEYS.has(key) && !Array.isArray(value)) {
+      for (const subSchema of Object.values(value as JsonRecord)) visitor(subSchema);
+    } else {
+      visitor(value);
+    }
+  }
+}
+
 // Helper: Remove unsupported keywords recursively from object/array
 function removeUnsupportedKeywords(obj: unknown, keywords: Set<string>): void {
   if (!obj || typeof obj !== "object") return;
@@ -418,21 +444,9 @@ function removeUnsupportedKeywords(obj: unknown, keywords: Set<string>): void {
       delete record[key];
     }
   }
-  // Recurse into remaining values. `properties` is a map keyed by arbitrary,
-  // user-defined property NAMES — a tool may legitimately declare a property
-  // called `pattern`, `enum`, `minLength`, etc. Descend into each property's
-  // subschema, but never run keyword-deletion against the property names
-  // themselves, or glob/grep-style tools lose their `pattern` argument.
-  for (const [key, value] of Object.entries(record)) {
-    if (!value || typeof value !== "object") continue;
-    if (key === "properties" && !Array.isArray(value)) {
-      for (const subSchema of Object.values(value as JsonRecord)) {
-        removeUnsupportedKeywords(subSchema, keywords);
-      }
-    } else {
-      removeUnsupportedKeywords(value, keywords);
-    }
-  }
+  // Recurse into remaining values, never deleting keywords from the property NAMES
+  // themselves (a glob/grep tool must keep its `pattern` argument).
+  forEachSubschema(record, (sub) => removeUnsupportedKeywords(sub, keywords));
 }
 
 function normalizeAdditionalProperties(obj: unknown): void {
@@ -454,11 +468,7 @@ function normalizeAdditionalProperties(obj: unknown): void {
     delete record.additionalProperties;
   }
 
-  for (const value of Object.values(record)) {
-    if (value && typeof value === "object") {
-      normalizeAdditionalProperties(value);
-    }
-  }
+  forEachSubschema(record, normalizeAdditionalProperties);
 }
 
 // Convert const to enum
@@ -471,11 +481,7 @@ function convertConstToEnum(obj: unknown): void {
     delete record.const;
   }
 
-  for (const value of Object.values(record)) {
-    if (value && typeof value === "object") {
-      convertConstToEnum(value);
-    }
-  }
+  forEachSubschema(record, convertConstToEnum);
 }
 
 // Convert enum values to strings (Gemini requires string enum values)
@@ -504,11 +510,7 @@ function convertEnumValuesToStrings(obj: unknown): void {
     }
   }
 
-  for (const value of Object.values(record)) {
-    if (value && typeof value === "object") {
-      convertEnumValuesToStrings(value);
-    }
-  }
+  forEachSubschema(record, convertEnumValuesToStrings);
 }
 
 // Merge allOf schemas
@@ -547,11 +549,7 @@ function mergeAllOf(obj: unknown): void {
     }
   }
 
-  for (const value of Object.values(record)) {
-    if (value && typeof value === "object") {
-      mergeAllOf(value);
-    }
-  }
+  forEachSubschema(record, mergeAllOf);
 }
 
 // Select best schema from anyOf/oneOf
@@ -606,11 +604,7 @@ function flattenAnyOfOneOf(obj: unknown): void {
     }
   }
 
-  for (const value of Object.values(record)) {
-    if (value && typeof value === "object") {
-      flattenAnyOfOneOf(value);
-    }
-  }
+  forEachSubschema(record, flattenAnyOfOneOf);
 }
 
 // Flatten type arrays
@@ -623,11 +617,7 @@ function flattenTypeArrays(obj: unknown): void {
     record.type = nonNullTypes.length > 0 ? nonNullTypes[0] : "string";
   }
 
-  for (const value of Object.values(record)) {
-    if (value && typeof value === "object") {
-      flattenTypeArrays(value);
-    }
-  }
+  forEachSubschema(record, flattenTypeArrays);
 }
 
 // Clean JSON Schema for Antigravity API compatibility - removes unsupported keywords recursively
@@ -672,11 +662,7 @@ export function cleanJSONSchemaForAntigravity(schema: unknown): unknown {
     }
 
     // Recurse into nested objects
-    for (const value of Object.values(record)) {
-      if (value && typeof value === "object") {
-        cleanupRequired(value);
-      }
-    }
+    forEachSubschema(record, cleanupRequired);
   }
 
   cleanupRequired(cleaned);
@@ -699,11 +685,7 @@ export function cleanJSONSchemaForAntigravity(schema: unknown): unknown {
     }
 
     // Recurse into nested objects
-    for (const value of Object.values(record)) {
-      if (value && typeof value === "object") {
-        addPlaceholders(value);
-      }
-    }
+    forEachSubschema(record, addPlaceholders);
   }
 
   addPlaceholders(cleaned);

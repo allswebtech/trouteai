@@ -1,4 +1,5 @@
 import { register } from "../registry.ts";
+import { stripAnthropicBillingHeader } from "../helpers/claudeRequestParts.ts";
 import { FORMATS } from "../formats.ts";
 import { ANTIGRAVITY_DEFAULT_SYSTEM } from "../../config/constants.ts";
 import {
@@ -39,6 +40,7 @@ import {
   escapeHistoricalContextAttribute,
   escapeHistoricalContextContent,
   buildHistoricalToolResultContext,
+  sanitizeFunctionResponseData,
 } from "./openai-to-gemini/helpers.ts";
 
 // Observed Antigravity wrapper output cap, not an underlying model capability.
@@ -165,12 +167,29 @@ type GeminiToolNameOptions = {
 // to role:"user") immediately followed by a plain user turn — would otherwise leak
 // that invalid alternation through. Merge adjacent same-role entries by concatenating
 // their parts, the same normalization the Kiro and Claude request paths already apply
+//
+// When the merge folds a tool-result turn (functionResponse parts) together with a following
+// plain user turn, plain concatenation gives [functionResponse, text]. Gemini 4 rejects a user
+// turn whose last part is not a functionResponse ("Requests ending with a model turn are not
+// supported"), while [text, functionResponse] is accepted by Gemini 4, 3.x and 2.5 alike, so a
+// merged turn keeps its functionResponse parts at the end (in their own order).
+function isFunctionResponsePart(part: GeminiPart): boolean {
+  return !!part && typeof part === "object" && "functionResponse" in part;
+}
+
+function moveFunctionResponsesLast(parts: GeminiPart[]): GeminiPart[] {
+  const others: GeminiPart[] = [];
+  const responses: GeminiPart[] = [];
+  for (const part of parts) (isFunctionResponsePart(part) ? responses : others).push(part);
+  return responses.length === 0 ? parts : [...others, ...responses];
+}
+
 export function mergeConsecutiveSameRoleContents(contents: GeminiContent[]): GeminiContent[] {
   const merged: GeminiContent[] = [];
   for (const entry of contents) {
     const last = merged[merged.length - 1];
     if (last && last.role === entry.role) {
-      last.parts.push(...entry.parts);
+      last.parts = moveFunctionResponsesLast([...last.parts, ...entry.parts]);
     } else {
       // Shallow-copy the entry and its `parts` array so a later same-role merge
       // (`last.parts.push(...)`) never mutates the caller's input objects.
@@ -178,6 +197,21 @@ export function mergeConsecutiveSameRoleContents(contents: GeminiContent[]): Gem
     }
   }
   return merged;
+}
+
+/**
+ * Drop Claude Code's `x-anthropic-billing-header:` line from a system message. It rotates every
+ * turn, so it breaks the prompt prefix cache, and it means nothing to Gemini. Each text part is
+ * stripped on its own because extractTextContent joins parts without a separator.
+ */
+function stripBillingLine(content: unknown): unknown {
+  if (typeof content === "string") return stripAnthropicBillingHeader(content);
+  if (!Array.isArray(content)) return content;
+  return content.map((part) =>
+    part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+      ? { ...part, text: stripAnthropicBillingHeader((part as { text: string }).text) }
+      : part
+  );
 }
 
 // Core: Convert OpenAI request to Gemini format (base for all variants)
@@ -357,12 +391,13 @@ function openaiToGeminiBase(
 
   // Convert messages
   if (messages && Array.isArray(messages)) {
-    for (const msg of messages) {
+    for (let msgIndex = 0; msgIndex < messages.length; msgIndex++) {
+      const msg = messages[msgIndex];
       const role = msg.role;
       const content = msg.content;
 
       if (role === "system" && messages.length > 1) {
-        const systemText = typeof content === "string" ? content : extractTextContent(content);
+        const systemText = extractTextContent(stripBillingLine(content));
         if (systemText) {
           if (!result.systemInstruction) {
             result.systemInstruction = {
@@ -490,20 +525,49 @@ function openaiToGeminiBase(
             result.contents.push({ role: "model", parts });
           }
 
+          // The tool responses of THIS turn: in OpenAI chat format they follow the assistant
+          // message that asked for them. A tool_call_id reused in a later turn must not hand
+          // this turn the later turn's result or function name, so this turn's own messages
+          // win and the request-wide map is only the fallback for out-of-place results.
+          const turnToolResponses: Record<string, unknown> = {};
+          for (let j = msgIndex + 1; j < messages.length; j++) {
+            const later = messages[j];
+            if (later.role === "assistant" || later.role === "user") break;
+            if (later.role === "tool" && later.tool_call_id) {
+              turnToolResponses[later.tool_call_id as string] = later.content;
+            }
+          }
+          const turnTcID2Name: Record<string, string> = {};
+          for (const tc of toolCalls) {
+            const fn = tc.function as { name?: string } | undefined;
+            if (tc.type === "function" && tc.id && fn?.name) {
+              turnTcID2Name[tc.id as string] = fn.name;
+            }
+          }
+          // By presence, not truthiness: an empty-string result is still the call's answer.
+          const resolveToolResponse = (id: string): unknown =>
+            Object.prototype.hasOwnProperty.call(turnToolResponses, id)
+              ? turnToolResponses[id]
+              : Object.prototype.hasOwnProperty.call(toolResponses, id)
+                ? toolResponses[id]
+                : undefined;
+          const hasToolResponse = (id: string): boolean => resolveToolResponse(id) !== undefined;
+
           // Check if there are actual tool responses in the next messages
           const hasSignaturelessTextResponses =
             contextualizeSignaturelessToolResponses &&
             toolCalls.some((tc) => {
               const id = tc.id as string;
-              return tc.type === "function" && !resolvedSignatures.has(id) && toolResponses[id];
+              return tc.type === "function" && !resolvedSignatures.has(id) && hasToolResponse(id);
             });
           const hasActualResponses =
-            toolCallIds.some((fid) => toolResponses[fid]) || hasSignaturelessTextResponses;
+            toolCallIds.some((fid) => hasToolResponse(fid)) || hasSignaturelessTextResponses;
 
           if (hasActualResponses) {
             const toolParts: GeminiPart[] = [];
             for (const fid of toolCallIds) {
-              if (!toolResponses[fid]) continue;
+              const resp = resolveToolResponse(fid);
+              if (resp === undefined) continue;
               if (
                 !toolNameOptions.supportsSignatureBypass &&
                 contextualizeSignaturelessToolResponses &&
@@ -511,7 +575,7 @@ function openaiToGeminiBase(
               )
                 continue;
 
-              let name = tcID2Name[fid];
+              let name = turnTcID2Name[fid] || tcID2Name[fid];
               if (!name) {
                 const idParts = fid.split("-");
                 if (idParts.length > 2) {
@@ -522,7 +586,6 @@ function openaiToGeminiBase(
               }
               name = sanitizeToolName(name);
 
-              const resp = toolResponses[fid];
               let parsedResp = tryParseJSON(resp);
               if (parsedResp === null) {
                 parsedResp = { result: resp };
@@ -534,7 +597,7 @@ function openaiToGeminiBase(
                 functionResponse: {
                   ...(toolNameOptions.stripFunctionCallId ? {} : { id: fid }),
                   name: name,
-                  response: { result: parsedResp },
+                  response: { result: sanitizeFunctionResponseData(parsedResp) },
                 },
               });
             }
@@ -552,10 +615,10 @@ function openaiToGeminiBase(
               for (const tc of toolCalls) {
                 const id = tc.id as string;
                 if (tc.type !== "function" || !id) continue;
-                if (!resolvedSignatures.has(id) && toolResponses[id]) {
+                const resp = resolveToolResponse(id);
+                if (!resolvedSignatures.has(id) && resp !== undefined) {
                   const fn = tc.function as { name?: string } | undefined;
-                  const name = tcID2Name[id] || fn?.name || "unknown";
-                  const resp = toolResponses[id];
+                  const name = turnTcID2Name[id] || tcID2Name[id] || fn?.name || "unknown";
                   toolParts.push({
                     text:
                       signaturelessToolCallMode === "text"

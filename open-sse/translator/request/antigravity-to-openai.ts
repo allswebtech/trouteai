@@ -4,6 +4,10 @@ import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import { fixToolPairs } from "../../services/contextManager.ts";
 import { normalizeEffort } from "@/shared/reasoning/effortStandardization";
+import {
+  createGeminiToolCallIdPairing,
+  type GeminiToolCallIdPairing,
+} from "../helpers/geminiToolCallIds.ts";
 
 // The value to send for an Antigravity `functionResponse`. The tool's own return lives under
 // `response.result`; read it by key presence, not truthiness, so a falsy primitive result
@@ -92,11 +96,13 @@ export function antigravityToOpenAIRequest(model, body, stream) {
 
   // Convert contents to messages
   if (req.contents && Array.isArray(req.contents)) {
+    const toolCallIds = createGeminiToolCallIdPairing("call_antigravity_");
     for (const content of req.contents) {
       if (content == null) {
         throw invalidRequestError("Invalid request: contents holds a null entry.");
       }
-      const converted = convertContent(content);
+      toolCallIds.beginContent(content);
+      const converted = convertContent(content, toolCallIds);
       if (converted) {
         if (Array.isArray(converted)) {
           result.messages.push(...converted);
@@ -277,7 +283,7 @@ function preserveRequired(obj: unknown): void {
 
 // Convert Antigravity content to OpenAI message
 // Handles: text, thought, thoughtSignature, functionCall, functionResponse, inlineData
-function convertContent(content) {
+function convertContent(content, toolCallIds: GeminiToolCallIdPairing) {
   const role =
     content.role === "model" ? "assistant" : content.role === "user" ? "user" : content.role;
 
@@ -325,7 +331,7 @@ function convertContent(content) {
     // Function call
     if (part.functionCall) {
       toolCalls.push({
-        id: part.functionCall.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        id: toolCallIds.callId(part.functionCall),
         type: "function",
         function: {
           name: part.functionCall.name,
@@ -338,7 +344,7 @@ function convertContent(content) {
     if (part.functionResponse) {
       toolResults.push({
         role: "tool",
-        tool_call_id: part.functionResponse.id || part.functionResponse.name,
+        tool_call_id: toolCallIds.responseId(part.functionResponse),
         content: JSON.stringify(functionResponseResult(part.functionResponse.response)),
       });
     }
