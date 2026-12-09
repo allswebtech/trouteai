@@ -29,7 +29,9 @@ type CacheBody = {
 type UsageLike = { prompt_tokens?: number; completion_tokens?: number } | null | undefined;
 
 // Fields besides the conversation that change the answer. A stored answer is served only to a
-// request with the same values; a request with none of them keeps the key it had.
+// request with the same values; a request with none of them keeps the key it had. A field sent
+// as null counts as not sent: null asks for the default, the same as leaving it out.
+// service_tier is left out on purpose: it changes speed and price, not the answer.
 const SEMANTIC_CACHE_PARAM_FIELDS = [
   "system",
   "instructions",
@@ -53,6 +55,19 @@ const SEMANTIC_CACHE_PARAM_FIELDS = [
   "reasoning",
   "reasoning_effort",
   "thinking",
+  "effort",
+  "output_config",
+  "verbosity",
+  "parallel_tool_calls",
+  "logprobs",
+  "top_logprobs",
+  "generationConfig",
+  "generation_config",
+  "prediction",
+  "modalities",
+  "audio",
+  "web_search_options",
+  "search_parameters",
 ] as const;
 
 /**
@@ -66,7 +81,7 @@ export function semanticCacheParams(body: unknown): string | null {
   const present: Record<string, unknown> = {};
   let found = false;
   for (const field of SEMANTIC_CACHE_PARAM_FIELDS) {
-    if (record[field] !== undefined) {
+    if (record[field] != null) {
       present[field] = record[field];
       found = true;
     }
