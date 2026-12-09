@@ -8,6 +8,7 @@ import {
   kiroApiKeyRuntimeHost,
   kiroRuntimeHost,
   resolveKiroApiKeyRegion,
+  resolveKiroRuntimeRegion,
 } from "../../open-sse/services/kiroRegion.ts";
 import { validateKiroApiKeyRuntimeProbe } from "../../src/lib/providers/validation/kiro.ts";
 import { KIRO_API_KEY_AUTO_REGION, KiroService } from "../../src/lib/oauth/services/kiro.ts";
@@ -211,12 +212,97 @@ try {
           }),
           { status: 200 }
         );
+  urls.length = 0;
   const named = await service.validateApiKey(KEY, " EU-CENTRAL-1 ");
+  const namedModelCalls = urls.filter((u) => u.includes("ListAvailableModels"));
   check(
-    "a named Q region is used as given (no region search)",
-    named.region === "eu-central-1" && !urls.some((u) => u.includes("ListAvailableModels")),
-    JSON.stringify(named.region)
+    "a named Q region is checked on its own model list only (no region search)",
+    named.region === "eu-central-1" &&
+      named.profileArn === "arn:aws:codewhisperer:eu-central-1:000000000000:profile/FAKE" &&
+      namedModelCalls.length === 1 &&
+      namedModelCalls[0].startsWith("https://q.eu-central-1.amazonaws.com/ListAvailableModels"),
+    JSON.stringify({ region: named.region, urls })
   );
+
+  // An EU key imported as us-east-1 (a form without the field, an old API client): refused,
+  // not saved in a region where every chat would fail.
+  urls.length = 0;
+  answer = (url) => {
+    if (url.includes("ListAvailableModels")) {
+      return new Response("{}", { status: url.includes("eu-central-1") ? 200 : 403 });
+    }
+    return new Response(JSON.stringify({ profiles: [] }), { status: 200 });
+  };
+  let namedRefused = "";
+  try {
+    await service.validateApiKey(KEY, "us-east-1");
+  } catch (error) {
+    namedRefused = String((error as Error).message);
+  }
+  check(
+    "a named region whose model list refuses the key is refused (400 to the dashboard)",
+    namedRefused.startsWith("Invalid Kiro API key") &&
+      isKiroApiKeyImportClientError(new Error(namedRefused)) &&
+      urls.length === 1 &&
+      urls[0].startsWith("https://q.us-east-1.amazonaws.com/ListAvailableModels"),
+    `${namedRefused} ${JSON.stringify(urls)}`
+  );
+
+  answer = (url) =>
+    url.includes("ListAvailableModels") ? new Response("{}", { status: 502 }) : new Response("{}");
+  let namedDown = "";
+  try {
+    await service.validateApiKey(KEY, "eu-central-1");
+  } catch (error) {
+    namedDown = String((error as Error).message);
+  }
+  check(
+    "a named region that is down is not called an invalid key",
+    namedDown.includes("Kiro unavailable") && !namedDown.startsWith("Invalid"),
+    namedDown
+  );
+
+  // After the model list took the key, any profile-list failure is only a missing profile ARN.
+  answer = (url) =>
+    url.includes("ListAvailableModels")
+      ? new Response("{}", { status: 200 })
+      : new Response("internal error", { status: 500 });
+  const noProfile = await service.validateApiKey(KEY, "us-east-1");
+  check(
+    "a named region: a failing profile list leaves the ARN empty, the key is kept",
+    noProfile.region === "us-east-1" && noProfile.profileArn === null
+  );
+
+  // The key test of a saved connection asks the region its chat requests go to: the profile
+  // ARN's region first, else a stored Q region, else us-east-1 (an old free-text region such as
+  // us-west-2 is not refused, it is the region chat uses).
+  const keyTestRegion = (psd: { region?: unknown; profileArn?: unknown }) =>
+    resolveKiroApiKeyRegion(resolveKiroRuntimeRegion(psd));
+  answer = (url) =>
+    url.includes("ListAvailableModels")
+      ? new Response("{}", { status: 200 })
+      : new Response(JSON.stringify({ profiles: [] }), { status: 200 });
+  for (const [psd, want] of [
+    [{ region: "us-west-2" }, "us-east-1"],
+    [{ region: " EU-CENTRAL-1 " }, "eu-central-1"],
+    [
+      {
+        region: "us-east-1",
+        profileArn: "arn:aws:codewhisperer:eu-central-1:000000000000:profile/FAKE",
+      },
+      "eu-central-1",
+    ],
+    [{}, "us-east-1"],
+  ] as const) {
+    urls.length = 0;
+    const tested = await service.validateApiKey(KEY, keyTestRegion(psd));
+    check(
+      `key test of ${JSON.stringify(psd)} asks q.${want}`,
+      tested.region === want &&
+        urls[0]?.startsWith(`https://q.${want}.amazonaws.com/ListAvailableModels`),
+      JSON.stringify(urls)
+    );
+  }
 
   // 4. The dashboard route: a form without a region looks for the key's region.
   await updateSettings({ requireLogin: false });

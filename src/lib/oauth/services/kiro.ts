@@ -588,13 +588,18 @@ export class KiroService {
   }
 
   /**
-   * The Q profile region where a long-lived API key works, found by asking each region's model
-   * list in turn (us-east-1, then eu-central-1). Throws when no region accepts the key.
+   * The Q profile region where a long-lived API key works, found by asking each candidate
+   * region's model list in turn (by default us-east-1, then eu-central-1). Throws when no
+   * candidate accepts the key: "Invalid Kiro API key" when one answered 401/403, else
+   * "Kiro unavailable".
    */
-  async detectApiKeyRegion(apiKey: string): Promise<string> {
+  async detectApiKeyRegion(
+    apiKey: string,
+    candidates: readonly string[] = KIRO_API_KEY_REGIONS
+  ): Promise<string> {
     const failures: string[] = [];
     let rejected = false;
-    for (const region of KIRO_API_KEY_REGIONS) {
+    for (const region of candidates) {
       const status = await this.probeApiKeyModels(apiKey, region);
       if (status >= 200 && status < 300) return region;
       if (status === 401 || status === 403) rejected = true;
@@ -609,8 +614,10 @@ export class KiroService {
   }
 
   /**
-   * Normalize a long-lived Kiro/CodeWhisperer API key. Region "auto" finds the key's region
-   * first (detectApiKeyRegion); a named region is used as given.
+   * Normalize a long-lived Kiro/CodeWhisperer API key. The key must answer on the q.<region>
+   * model list, the host its chat requests use: "auto" tries each Q region in turn, a named
+   * region only that one. ListAvailableProfiles is no proof (AWS denies it for most API keys),
+   * so it runs afterwards and only to find an optional profile ARN.
    */
   async validateApiKey(apiKey: string, regionInput?: string) {
     const accessToken = typeof apiKey === "string" ? apiKey.trim() : "";
@@ -630,21 +637,18 @@ export class KiroService {
         `Invalid region for a Kiro API key: use auto, ${KIRO_API_KEY_REGIONS.join(" or ")}`
       );
     }
-    const region = isAuto ? await this.detectApiKeyRegion(accessToken) : requested;
+    const region = await this.detectApiKeyRegion(
+      accessToken,
+      isAuto ? KIRO_API_KEY_REGIONS : [requested]
+    );
     assertValidAwsRegion(region);
 
+    // The model list has accepted the key: the profile is optional discovery from here on.
     let profileArn: string | null = null;
     try {
       profileArn = await this.listAvailableProfiles(accessToken, region);
-    } catch (error: any) {
-      const message = String(error?.message || error || "");
-      const isApiKeyProfileDenied =
-        message.includes("AccessDeniedException") &&
-        message.includes("API key authentication is not supported for this operation");
-      // With "auto" the model list has already accepted the key: the profile is optional then.
-      if (!isApiKeyProfileDenied && !isAuto) {
-        throw error;
-      }
+    } catch {
+      profileArn = null;
     }
 
     return {

@@ -13,6 +13,7 @@ import { findKiroConnectionByIdentity } from "../../src/lib/oauth/kiroConnection
 import { KIRO_SOCIAL_PROFILE_ARN } from "../../open-sse/config/kiroIdentity.ts";
 // Loaded before fetch is replaced below: these modules wrap fetch for proxies when they load.
 import { POST as importToken } from "../../src/app/api/oauth/kiro/import/route.ts";
+import { findKiroConnectionByProfileArn } from "../../src/app/api/oauth/kiro/auto-import/route.ts";
 import { updateSettings } from "../../src/lib/db/settings.ts";
 import { getProviderConnections } from "../../src/lib/db/providers.ts";
 
@@ -152,6 +153,26 @@ check(
     ],
     { profileArn: ORG, email: "a@example.test", clientId: "c" }
   ) === null
+);
+
+// The auto-import helper follows the same rule: a profile alone never matches, the profile with
+// the login's e-mail does (only the pure helper is used here, the route is never called).
+const orgMember = {
+  id: "org-a",
+  email: "a@example.test",
+  providerSpecificData: { profileArn: ORG },
+};
+check(
+  "auto-import helper: a profile ARN alone does not match",
+  findKiroConnectionByProfileArn([orgMember], ORG) === null
+);
+check(
+  "auto-import helper: the profile ARN with the same e-mail matches",
+  idOf(findKiroConnectionByProfileArn([orgMember], ORG, { email: "A@example.test" })) === "org-a"
+);
+check(
+  "auto-import helper: the profile ARN with another e-mail does not match",
+  findKiroConnectionByProfileArn([orgMember], ORG, { email: "b@example.test" }) === null
 );
 
 // 2. The import route: two Builder ID accounts imported on one machine share the cached SSO
