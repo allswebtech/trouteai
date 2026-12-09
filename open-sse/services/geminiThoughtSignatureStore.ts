@@ -133,6 +133,8 @@ export function storeGeminiThoughtSignature(toolCallId: unknown, signature: unkn
 
   const now = Date.now();
   pruneExpired();
+  // A key stored again is the newest one: Map.set on an existing key keeps its old place.
+  signatures.delete(toolCallId);
   signatures.set(toolCallId, {
     signature,
     expiresAt: now + MEMORY_TTL_MS,
@@ -156,7 +158,12 @@ export function getGeminiThoughtSignature(toolCallId: unknown) {
 
   pruneExpired();
   const entry = signatures.get(toolCallId);
-  if (entry) return entry.signature;
+  if (entry) {
+    // Recency bump: eviction drops the first key, so a signature still in use moves last.
+    signatures.delete(toolCallId);
+    signatures.set(toolCallId, entry);
+    return entry.signature;
+  }
 
   try {
     const db = getDbInstance();
