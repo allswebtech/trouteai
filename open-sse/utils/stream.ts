@@ -64,6 +64,7 @@ import {
   getUnsupportedReasoningValue,
   hasUnsupportedReasoningSignal,
 } from "./reasoningFields.ts";
+import { normalizeArrayContentChunk } from "./arrayContentDelta.ts";
 import { applyThinkTag, flushThink, initThinkState } from "./thinkTagParser.ts";
 import { flushTruncatedClaudeStream } from "../translator/response/openai-to-claude.ts";
 import { kiroAnthropicActivity } from "../translator/response/kiro-to-claude.ts";
@@ -2058,6 +2059,11 @@ export function createSSEStream(options: StreamOptions = {}) {
           const parsed = parseSSELine(trimmed);
           if (!parsed) continue;
 
+          // OpenAI-format upstreams may stream delta.content as typed part arrays (thinking
+          // chunks); the translators and strict Responses clients expect a string. Fold it back
+          // into the OpenAI shape before the content tracking and translation below.
+          if (targetFormat === FORMATS.OPENAI) normalizeArrayContentChunk(parsed);
+
           // Drop replayed Responses-API events (identical/lower sequence_number
           // re-sent on an upstream reconnect) so their deltas are not glued twice into
           // the translated client stream.
@@ -2615,6 +2621,9 @@ export function createSSEStream(options: StreamOptions = {}) {
           if (buffer.trim()) {
             const parsed = parseSSELine(buffer.trim());
             if (parsed && !parsed.done) {
+              // Same as the live loop: a typed content-part array in an unterminated last
+              // frame is folded back into the OpenAI string shape before translation.
+              if (targetFormat === FORMATS.OPENAI) normalizeArrayContentChunk(parsed);
               providerPayloadCollector.push(parsed);
               // Extract usage from remaining buffer — if the usage-bearing event
               // (e.g. response.completed) is the last SSE line, it ends up here
