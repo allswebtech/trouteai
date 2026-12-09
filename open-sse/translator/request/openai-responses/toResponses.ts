@@ -16,6 +16,7 @@ import {
   normalizeVerbosity,
   normalizeResponsesReasoningEffort,
 } from "./helpers.ts";
+import { parseBase64DataUrl } from "../../helpers/dataUrl.ts";
 
 // A Chat-Completions client can only express reasoning via the top-level
 // `reasoning_effort` hint; it has no way to request a reasoning summary. When we
@@ -154,15 +155,13 @@ export function openaiToOpenAIResponsesRequest(
                   }
                   return imgResult;
                 }
-                if (
-                  contentItem.type === "image" &&
-                  typeof contentItem.image === "string" &&
-                  /^data:([^;]+);base64,(.+)$/.test(contentItem.image)
-                ) {
+                const aiSdkImage =
+                  contentItem.type === "image" ? parseBase64DataUrl(contentItem.image) : null;
+                if (aiSdkImage) {
                   // AI SDK-style image part: { type: "image", image: "data:...;base64,..." }
                   const imgResult: JsonRecord = {
                     type: "input_image",
-                    image_url: contentItem.image,
+                    image_url: `data:${aiSdkImage.mediaType};base64,${aiSdkImage.data}`,
                     detail: contentItem.detail !== undefined ? contentItem.detail : "auto",
                   };
                   return imgResult;

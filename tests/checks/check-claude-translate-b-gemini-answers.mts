@@ -187,7 +187,10 @@ for (const [name, um] of [
 
 // --- synthetic `reason` argument -----------------------------------------------------------------
 const clientTools = [
-  { type: "function", function: { name: "TaskList", parameters: { type: "object", properties: {} } } },
+  {
+    type: "function",
+    function: { name: "TaskList", parameters: { type: "object", properties: {} } },
+  },
   { type: "function", function: { name: "NoParams" } },
   {
     type: "function",
@@ -333,7 +336,9 @@ const functionCallChunk = (name: string, args: Rec) => ({
   });
   check("Claude-shaped tools give their input_schema", claudeSchemas?.has("CronList") === true);
   const state: Rec = { ...initState(FORMATS.CLAUDE), toolSchemas: claudeSchemas };
-  const events = flat(geminiToClaudeResponse(functionCallChunk("CronList", { reason: "r" }), state));
+  const events = flat(
+    geminiToClaudeResponse(functionCallChunk("CronList", { reason: "r" }), state)
+  );
   const delta = events.find((e) => e.delta?.type === "input_json_delta");
   check(
     "streamed to a Claude client: tool input is {}",
@@ -361,11 +366,7 @@ const functionCallChunk = (name: string, args: Rec) => ({
     schemas
   ) as Rec;
   const call = out.choices?.[0]?.message?.tool_calls?.[0];
-  check(
-    "not streamed: arguments are {}",
-    call?.function?.arguments === "{}",
-    JSON.stringify(call)
-  );
+  check("not streamed: arguments are {}", call?.function?.arguments === "{}", JSON.stringify(call));
 }
 {
   // Cost per call: the cleaned schema is built once per client schema object.

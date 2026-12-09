@@ -230,6 +230,31 @@ function ensureMessageContentArray(msg: ClaudeMessage): ClaudeContentBlock[] {
   return [];
 }
 
+/** The switch for a 1h TTL on the conversation tail (off unless set). */
+export const CLAUDE_CACHE_TAIL_TTL_1H_ENV = "TROUTEAI_CLAUDE_CACHE_TAIL_TTL_1H";
+
+/**
+ * The cache marker for the conversation tail the gateway anchors (the second-to-last user turn,
+ * the last assistant turn, the final tool results). By default the 5m TTL (no `ttl` field), so
+ * cost and bytes stay as before. With TROUTEAI_CLAUDE_CACHE_TAIL_TTL_1H=true the tail takes the
+ * 1h TTL that system and tools already use, so a pause longer than five minutes does not rewrite
+ * the cached prefix; Vertex keeps 5m. A 1h write costs 2x the input price instead of 1.25x, so a
+ * fast agent loop that never waits five minutes pays more with it on. The tail comes after
+ * system and tools, so the longer-TTL-first order Anthropic asks for holds either way.
+ */
+export function createClaudeTailCacheControl(provider?: string | null): {
+  type: string;
+  ttl?: string;
+} {
+  const flag = String(process.env[CLAUDE_CACHE_TAIL_TTL_1H_ENV] || "")
+    .trim()
+    .toLowerCase();
+  const on = flag === "true" || flag === "1" || flag === "yes";
+  return on && provider !== "vertex" && provider !== "vertex-partner"
+    ? { type: "ephemeral", ttl: "1h" }
+    : { type: "ephemeral" };
+}
+
 function markMessageCacheControl(msg: ClaudeMessage, ttl?: string): boolean {
   const content = ensureMessageContentArray(msg);
   if (content.length === 0) return false;
@@ -293,13 +318,13 @@ function countCacheBreakpoints(body: ClaudeRequestBody): number {
  * has room, mark that final tool-result turn (default 5-minute TTL) so the next request reads
  * the results from cache.
  */
-function markFinalToolResults(body: ClaudeRequestBody): void {
+function markFinalToolResults(body: ClaudeRequestBody, ttl?: string): void {
   const last = body.messages?.[body.messages.length - 1];
   if (last?.role !== "user" || !Array.isArray(last.content)) return;
   if (!last.content.some((block) => block?.type === "tool_result")) return;
   if (last.content.some((block) => block?.cache_control)) return;
   if (countCacheBreakpoints(body) >= MAX_CACHE_BREAKPOINTS) return;
-  markMessageCacheControl(last);
+  markMessageCacheControl(last, ttl);
 }
 
 function isCacheableBlock(block: unknown): boolean {
@@ -354,7 +379,7 @@ export function ensurePassthroughCacheBreakpoints(
   if (bodyHasAnyCacheControl(body)) return false;
   let added = false;
   const longTtl = { type: "ephemeral", ttl: "1h" };
-  const shortTtl = { type: "ephemeral" };
+  const shortTtl = createClaudeTailCacheControl(provider);
 
   if (Array.isArray(body.tools)) {
     for (let i = body.tools.length - 1; i >= 0; i--) {
@@ -649,6 +674,7 @@ export function prepareClaudeRequest(
     // - cache the second-to-last user turn for conversation reuse
     // - cache the last assistant turn so the next user turn can reuse it
     // Skip in passthrough mode to preserve client's cache_control markers
+    const tailCacheTtl = createClaudeTailCacheControl(provider).ttl;
     if (!preserveCacheControl && supportsPromptCaching) {
       const userMessageIndexes = filtered.reduce<number[]>((indexes, msg, index) => {
         if (msg?.role === "user") indexes.push(index);
@@ -657,7 +683,7 @@ export function prepareClaudeRequest(
       const secondToLastUserIndex =
         userMessageIndexes.length >= 2 ? userMessageIndexes[userMessageIndexes.length - 2] : -1;
       if (secondToLastUserIndex >= 0) {
-        markMessageCacheControl(filtered[secondToLastUserIndex]);
+        markMessageCacheControl(filtered[secondToLastUserIndex], tailCacheTtl);
       }
     }
 
@@ -687,7 +713,7 @@ export function prepareClaudeRequest(
           !preserveCacheControl &&
           supportsPromptCaching &&
           !lastAssistantProcessed &&
-          markMessageCacheControl(msg)
+          markMessageCacheControl(msg, tailCacheTtl)
         ) {
           lastAssistantProcessed = true;
         }
@@ -860,7 +886,9 @@ export function prepareClaudeRequest(
     }
   }
 
-  if (!preserveCacheControl && supportsPromptCaching) markFinalToolResults(body);
+  if (!preserveCacheControl && supportsPromptCaching) {
+    markFinalToolResults(body, createClaudeTailCacheControl(provider).ttl);
+  }
 
   return body;
 }

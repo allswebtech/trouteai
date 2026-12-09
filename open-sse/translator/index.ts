@@ -30,7 +30,7 @@ import { applyThinkingBudget } from "../services/thinkingBudget.ts";
 import { applyReasoningRuleDirective } from "@/lib/reasoningRouting/policy";
 import { getResolvedModelCapabilities, supportsReasoning } from "../services/modelCapabilities.ts";
 import { normalizeRoles, resolvePreserveDeveloperRole } from "../services/roleNormalizer.ts";
-import { hoistLeadingSystemMessage } from "./helpers/strictSystemHoist.ts";
+import { demoteMidSystemMessages, hoistLeadingSystemMessage } from "./helpers/strictSystemHoist.ts";
 import {
   lookupReasoning,
   recordReplay,
@@ -285,7 +285,14 @@ export function translateRequest(
   // execute — so a client-injected mid-array system message (OpenCode/Kilo Code style
   // clients) is still normalized before reaching the upstream. No-op for non-strict
   // providers and for already-compliant requests (prompt-cache prefix stability).
-  if (targetFormat === FORMATS.OPENAI && result.messages && Array.isArray(result.messages)) {
+  // A Claude request is left out: its system turns are demoted in place after the translation
+  // (demoteMidSystemMessages below), since hoisting the Claude array reorders the conversation.
+  if (
+    targetFormat === FORMATS.OPENAI &&
+    sourceFormat !== FORMATS.CLAUDE &&
+    result.messages &&
+    Array.isArray(result.messages)
+  ) {
     result.messages = hoistLeadingSystemMessage(result.messages, provider);
   }
 
@@ -409,6 +416,16 @@ export function translateRequest(
     supportsReasoning: supportsReasoning({ provider: normalizedProvider, model: normalizedModel }),
     interleavedField: resolvedCapabilities?.interleavedField ?? null,
   });
+
+  // Claude -> OpenAI for a provider that takes a system message only first: later system turns
+  // become user turns where they are.
+  if (
+    sourceFormat === FORMATS.CLAUDE &&
+    targetFormat === FORMATS.OPENAI &&
+    Array.isArray(result.messages)
+  ) {
+    result.messages = demoteMidSystemMessages(result.messages, provider);
+  }
 
   // Always normalize to clean OpenAI format when target is OpenAI
   // This handles hybrid requests (e.g., OpenAI messages + Claude tools)

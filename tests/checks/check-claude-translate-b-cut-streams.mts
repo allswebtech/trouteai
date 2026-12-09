@@ -37,7 +37,10 @@ const eventSse = (frames: Rec[], done = false) =>
   });
   const finish = (raw: string) =>
     (parseSSEToOpenAIResponse(raw, "m") as Rec | null)?.choices?.[0]?.finish_reason;
-  check("chat: cut after text -> length", finish(sse([chunk({ content: "half an an" })])) === "length");
+  check(
+    "chat: cut after text -> length",
+    finish(sse([chunk({ content: "half an an" })])) === "length"
+  );
   check(
     "chat: cut after reasoning only -> length",
     finish(sse([chunk({ reasoning_content: "thinking" })])) === "length"
@@ -76,14 +79,33 @@ const eventSse = (frames: Rec[], done = false) =>
 
 // --- Claude message events -----------------------------------------------------------------------
 {
-  const start = { type: "message_start", message: { id: "msg_1", model: "claude", role: "assistant" } };
-  const blockStart = { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } };
-  const delta = { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "part" } };
+  const start = {
+    type: "message_start",
+    message: { id: "msg_1", model: "claude", role: "assistant" },
+  };
+  const blockStart = {
+    type: "content_block_start",
+    index: 0,
+    content_block: { type: "text", text: "" },
+  };
+  const delta = {
+    type: "content_block_delta",
+    index: 0,
+    delta: { type: "text_delta", text: "part" },
+  };
   const stopBlock = { type: "content_block_stop", index: 0 };
-  const msgDelta = { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } };
+  const msgDelta = {
+    type: "message_delta",
+    delta: { stop_reason: "end_turn" },
+    usage: { output_tokens: 3 },
+  };
   const stop = { type: "message_stop" };
-  const reason = (raw: string) => (parseSSEToClaudeResponse(raw, "claude") as Rec | null)?.stop_reason;
-  check("claude: cut after text -> max_tokens", reason(eventSse([start, blockStart, delta])) === "max_tokens");
+  const reason = (raw: string) =>
+    (parseSSEToClaudeResponse(raw, "claude") as Rec | null)?.stop_reason;
+  check(
+    "claude: cut after text -> max_tokens",
+    reason(eventSse([start, blockStart, delta])) === "max_tokens"
+  );
   check(
     "claude: message_delta stop_reason kept",
     reason(eventSse([start, blockStart, delta, stopBlock, msgDelta])) === "end_turn"
@@ -108,7 +130,10 @@ const eventSse = (frames: Rec[], done = false) =>
 
 // --- Responses events ------------------------------------------------------------------------
 {
-  const created = { type: "response.created", response: { id: "r1", status: "in_progress", output: [] } };
+  const created = {
+    type: "response.created",
+    response: { id: "r1", status: "in_progress", output: [] },
+  };
   const added = {
     type: "response.output_item.added",
     output_index: 0,
@@ -152,7 +177,11 @@ const eventSse = (frames: Rec[], done = false) =>
     "responses: the upstream's own incomplete_details is kept",
     filtered.status === "incomplete" && filtered.incomplete_details?.reason === "content_filter"
   );
-  const chatCut = translateNonStreamingResponse(cut, FORMATS.OPENAI_RESPONSES, FORMATS.OPENAI) as Rec;
+  const chatCut = translateNonStreamingResponse(
+    cut,
+    FORMATS.OPENAI_RESPONSES,
+    FORMATS.OPENAI
+  ) as Rec;
   const chatFiltered = translateNonStreamingResponse(
     filtered,
     FORMATS.OPENAI_RESPONSES,
@@ -225,7 +254,10 @@ const eventSse = (frames: Rec[], done = false) =>
 {
   check("[DONE] line found", hasSseDoneMarker("data: x\n\ndata: [DONE]\n\n"));
   check("[DONE] with CRLF and spaces found", hasSseDoneMarker("data:  [DONE] \r\n"));
-  check("[DONE] at the very end without a newline found", hasSseDoneMarker("data: x\n\ndata: [DONE]"));
+  check(
+    "[DONE] at the very end without a newline found",
+    hasSseDoneMarker("data: x\n\ndata: [DONE]")
+  );
   check("[DONE] inside a JSON line not taken", !hasSseDoneMarker('data: {"t":"[DONE]"}\n'));
   check("non-string input handled", !hasSseDoneMarker(null) && !hasSseDoneMarker(undefined));
   // One long line that repeats the marker text is looked at once, not once per mention.

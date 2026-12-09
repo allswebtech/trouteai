@@ -207,6 +207,8 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
             parameters:
               (keepThinkingSignature ? anthropicClientToolSchema(record) : null) ??
               normalizeToolSchema(record.input_schema),
+            // The client's strict schema enforcement goes along.
+            ...(record.strict === true ? { strict: true } : {}),
           },
         };
       })
