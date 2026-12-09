@@ -19,11 +19,8 @@ import {
 } from "../config/codexInstructions.ts";
 import { FETCH_BODY_TIMEOUT_MS, HTTP_STATUS, PROVIDERS } from "../config/constants.ts";
 import { readCodexPeekChunk, buildCodexTimeoutSafePassthroughBody } from "./codex/bodyTimeout.ts";
-import {
-  getCodexClientVersion,
-  getCodexUserAgent,
-  normalizeCodexSessionId,
-} from "../config/codexClient.ts";
+import { resolveCodexPromptCacheKey } from "./codex/promptCacheKey.ts";
+import { getCodexClientVersion, getCodexUserAgent } from "../config/codexClient.ts";
 import {
   applyCodexClientIdentityHeaders,
   applyCodexClientMetadata,
@@ -1166,28 +1163,17 @@ export class CodexExecutor extends BaseExecutor {
   }
 
   /**
-   * Derive a stable session ID for prompt cache affinity.
-   * Priority: per-conversation session_id/conversation_id from request body → workspaceId.
+   * Derive a stable per-conversation session ID for prompt cache affinity.
    * The official Codex client uses conversation_id (a unique UUID per session), NOT
-   * the account-wide workspaceId. Using workspaceId caps cache hit-rate at ~49%
-   * because all conversations share the same cache partition.
+   * the account-wide workspaceId: with workspaceId all conversations share one cache
+   * partition. Order and fallbacks: resolveCodexPromptCacheKey (codex/promptCacheKey.ts).
    * Ref: openai/codex core/src/client.rs line 853
    */
   private getPromptCacheSessionId(
     credentials: ProviderCredentials | null | undefined,
     body: Record<string, unknown> | null
   ): string | null {
-    const promptCacheKey = normalizeCodexSessionId(body?.prompt_cache_key);
-    if (promptCacheKey) return promptCacheKey;
-
-    // Prefer per-session identifiers from the client request body
-    const sessionId = body?.session_id ?? body?.conversation_id;
-    const normalizedSessionId = normalizeCodexSessionId(sessionId);
-    if (normalizedSessionId) {
-      return normalizedSessionId;
-    }
-    // Fall back to workspaceId (account-wide) — better than nothing
-    return normalizeCodexSessionId(credentials?.providerSpecificData?.workspaceId) || null;
+    return resolveCodexPromptCacheKey(credentials, body);
   }
 
   /**
