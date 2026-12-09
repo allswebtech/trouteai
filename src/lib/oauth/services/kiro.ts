@@ -623,6 +623,13 @@ export class KiroService {
       .trim()
       .toLowerCase();
     const isAuto = requested === KIRO_API_KEY_AUTO_REGION;
+    // An API key's chat requests go to q.<region> of a Q profile region only, so a key kept
+    // with any other region would be checked in one place and used in another.
+    if (!isAuto && !(KIRO_API_KEY_REGIONS as readonly string[]).includes(requested)) {
+      throw new Error(
+        `Invalid region for a Kiro API key: use auto, ${KIRO_API_KEY_REGIONS.join(" or ")}`
+      );
+    }
     const region = isAuto ? await this.detectApiKeyRegion(accessToken) : requested;
     assertValidAwsRegion(region);
 
