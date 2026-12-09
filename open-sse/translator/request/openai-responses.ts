@@ -665,6 +665,17 @@ export function openaiResponsesToOpenAIRequest(
     }
   }
 
+  // A neutral tool_choice with no tools makes strict Chat upstreams 400 ("tool_choice
+  // requires tools"). Drop "auto"/"none" when the translated request carries no tools; keep
+  // "required" or a forced function choice so the real client error (a tool was demanded but
+  // none was provided) still surfaces instead of being silently swallowed.
+  if (
+    (!Array.isArray(result.tools) || result.tools.length === 0) &&
+    (result.tool_choice === "auto" || result.tool_choice === "none")
+  ) {
+    delete result.tool_choice;
+  }
+
   // Cleanup Responses API specific fields
   // Note: prompt_cache_key is intentionally preserved for OpenAI destinations — it is
   // used by Codex as a cache-affinity signal and stripping it unconditionally broke
