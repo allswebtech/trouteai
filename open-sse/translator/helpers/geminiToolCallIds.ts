@@ -15,12 +15,20 @@
  *
  * Generated ids come from the call's position (`newId` is called in order), never from the
  * clock or a random number, so the same history always translates to the same bytes and the
- * upstream prompt cache keeps working across turns.
+ * upstream prompt cache keeps working across turns. A generated id skips every id the client
+ * set on a call or a response anywhere in `contents`, so two calls never share one id.
  */
-export function createGeminiToolCallIdPairing(prefix: string) {
+export function createGeminiToolCallIdPairing(prefix: string, contents?: unknown) {
   const openCalls = new Map<string, Array<{ id: string; generated: boolean }>>();
+  const clientIds = clientToolCallIds(contents);
   let roundEnded = false;
   let seq = 0;
+  const nextGeneratedId = (): string => {
+    let id = `${prefix}${seq++}`;
+    // Ends: each client id is skipped at most once.
+    while (clientIds.has(id)) id = `${prefix}${seq++}`;
+    return id;
+  };
 
   return {
     /** Call once per Gemini `content`, before its parts. */
@@ -36,7 +44,7 @@ export function createGeminiToolCallIdPairing(prefix: string) {
     /** Id for a `functionCall` part: its own id, or a generated one. */
     callId(call: { id?: unknown; name?: unknown }): string {
       const generated = !(typeof call.id === "string" && call.id);
-      const id = generated ? `${prefix}${seq++}` : (call.id as string);
+      const id = generated ? nextGeneratedId() : (call.id as string);
       const name = typeof call.name === "string" ? call.name : "";
       const open = openCalls.get(name) ?? [];
       open.push({ id, generated });
@@ -63,3 +71,24 @@ export function createGeminiToolCallIdPairing(prefix: string) {
 }
 
 export type GeminiToolCallIdPairing = ReturnType<typeof createGeminiToolCallIdPairing>;
+
+/** Every non-empty string id on a `functionCall` or `functionResponse` part of `contents`. */
+function clientToolCallIds(contents: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(contents)) return ids;
+  for (const content of contents) {
+    const parts = (content as { parts?: unknown } | null)?.parts;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      const record = part as {
+        functionCall?: { id?: unknown };
+        functionResponse?: { id?: unknown };
+      };
+      for (const id of [record.functionCall?.id, record.functionResponse?.id]) {
+        if (typeof id === "string" && id) ids.add(id);
+      }
+    }
+  }
+  return ids;
+}

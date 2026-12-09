@@ -1,6 +1,6 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
-import { DEFAULT_SAFETY_SETTINGS, tryParseJSON } from "../helpers/geminiHelper.ts";
+import { DEFAULT_SAFETY_SETTINGS } from "../helpers/geminiHelper.ts";
 import { DEFAULT_THINKING_GEMINI_SIGNATURE } from "../../config/defaultThinkingSignature.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import { buildGeminiTools, sanitizeGeminiToolName } from "../helpers/geminiToolsSanitizer.ts";
@@ -236,19 +236,15 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
                   textParts.join("\n") ||
                   (hasImage ? "[tool returned an image; see attached]" : "");
               }
-              let parsedContent = tryParseJSON(content);
-              if (parsedContent === null) {
-                parsedContent = { result: content };
-              } else if (typeof parsedContent !== "object") {
-                parsedContent = { result: parsedContent };
-              }
+              // The tool's text goes as it is: parsed into an object, a JSON-looking result
+              // (a web page summary, a file of JSON) made Antigravity answer 400.
               parts.push({
                 functionResponse: {
                   ...(stripFunctionCallId ? {} : { id: block.tool_use_id }),
                   name:
                     toolUseQueue.take(block.tool_use_id, position) ??
                     (toolUseNames[block.tool_use_id] || "unknown"),
-                  response: { result: sanitizeFunctionResponseData(parsedContent) },
+                  response: { result: sanitizeFunctionResponseData(content ?? "") },
                 },
               });
               break;

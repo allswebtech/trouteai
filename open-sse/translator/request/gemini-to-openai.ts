@@ -66,7 +66,7 @@ export function geminiToOpenAIRequest(model, body, stream) {
     if (body.contents.some((content) => content == null)) {
       throw invalidRequestError("Invalid request: contents holds a null entry.");
     }
-    const toolCallIds = createGeminiToolCallIdPairing("call_gemini_");
+    const toolCallIds = createGeminiToolCallIdPairing("call_gemini_", body.contents);
     for (const content of splitCoLocatedFunctionResponses(body.contents)) {
       toolCallIds.beginContent(content);
       const converted = convertGeminiContentWithReasoning(content, toolCallIds);
