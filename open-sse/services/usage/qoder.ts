@@ -13,7 +13,7 @@
  */
 
 import { sanitizeErrorMessage } from "../../utils/error.ts";
-import { resolveQoderJobToken } from "../qoderCli.ts";
+import { invalidateQoderJobToken, isQoderPatToken, resolveQoderJobToken } from "../qoderCli.ts";
 import { toRecord, toNumber, toTitleCase } from "./scalars.ts";
 import { type UsageQuota, parseResetTime } from "./quota.ts";
 
@@ -104,28 +104,39 @@ export async function getQoderUsage(apiKey?: string, providerSpecificData?: Json
     return { message: "Qoder connected. Add a Personal Access Token to view quota." };
   }
 
-  let jobToken: string;
-  try {
-    jobToken = await resolveQoderJobToken(token);
-  } catch {
-    return { message: "Qoder connected. Unable to resolve a usage token." };
-  }
+  const fetchStatus = async (): Promise<Response | { message: string }> => {
+    let jobToken: string;
+    try {
+      jobToken = await resolveQoderJobToken(token);
+    } catch {
+      return { message: "Qoder connected. Unable to resolve a usage token." };
+    }
+    try {
+      return await fetch(QODER_USER_STATUS_URL, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${jobToken}`, Accept: "application/json" },
+        // @ts-ignore — AbortSignal.timeout is available on the Node runtime
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (error) {
+      return {
+        message: `Qoder connected. Unable to fetch usage: ${sanitizeErrorMessage((error as Error).message)}`,
+      };
+    }
+  };
 
-  let response: Response;
-  try {
-    response = await fetch(QODER_USER_STATUS_URL, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${jobToken}`, Accept: "application/json" },
-      // @ts-ignore — AbortSignal.timeout is available on the Node runtime
-      signal: AbortSignal.timeout(15000),
-    });
-  } catch (error) {
-    return {
-      message: `Qoder connected. Unable to fetch usage: ${sanitizeErrorMessage((error as Error).message)}`,
-    };
+  let response = await fetchStatus();
+  if (!(response instanceof Response)) return response;
+  if ((response.status === 401 || response.status === 403) && isQoderPatToken(token)) {
+    // The cached job token is dead (expired or revoked): drop it and exchange the PAT once more.
+    invalidateQoderJobToken(token);
+    response = await fetchStatus();
+    if (!(response instanceof Response)) return response;
   }
 
   if (response.status === 401 || response.status === 403) {
+    // Still rejected: drop it again, so the next view does not reuse it either.
+    invalidateQoderJobToken(token);
     return {
       message: "Qoder connected. The token was rejected by the usage API — re-test the connection.",
     };

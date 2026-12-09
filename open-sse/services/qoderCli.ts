@@ -807,6 +807,10 @@ const QODER_JOB_TOKEN_EXCHANGE_URL = "https://openapi.qoder.sh/api/v1/jobToken/e
 // Refresh a little before the ~24h expiry to avoid using a just-expired token.
 const QODER_JOB_TOKEN_DEFAULT_TTL_MS = 23 * 60 * 60 * 1000;
 const QODER_JOB_TOKEN_MIN_TTL_MS = 60 * 1000;
+// Never trust an upstream TTL beyond the ~24 h a job token lives.
+const QODER_JOB_TOKEN_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+// An `expires_in` above this is in milliseconds (1e7 s, about 115 days, is no real TTL).
+const QODER_JOB_TOKEN_MS_THRESHOLD = 1e7;
 
 type QoderJobTokenCacheEntry = { jobToken: string; expiresAt: number };
 const qoderJobTokenCache = new Map<string, QoderJobTokenCacheEntry>();
@@ -845,9 +849,21 @@ export function parseQoderJobTokenResponse(json: unknown): {
   const expiresRaw = [root.expires_in, root.expiresIn, data.expires_in, data.expiresIn].find(
     (v) => typeof v === "number" && Number.isFinite(v) && (v as number) > 0
   ) as number | undefined;
-  // Qoder reports expiry in seconds; fall back to the default ~24h window.
-  const expiresInMs = expiresRaw ? expiresRaw * 1000 : QODER_JOB_TOKEN_DEFAULT_TTL_MS;
-  return { jobToken, expiresInMs: Math.max(expiresInMs, QODER_JOB_TOKEN_MIN_TTL_MS) };
+  // Qoder documents seconds, but some answers carry milliseconds (86400000). Fall back to the
+  // default ~24 h window when absent, and hold it to 24 h so a misread unit can never keep a
+  // dead token in the cache for months.
+  const expiresInMs = expiresRaw
+    ? expiresRaw > QODER_JOB_TOKEN_MS_THRESHOLD
+      ? expiresRaw
+      : expiresRaw * 1000
+    : QODER_JOB_TOKEN_DEFAULT_TTL_MS;
+  return {
+    jobToken,
+    expiresInMs: Math.min(
+      Math.max(expiresInMs, QODER_JOB_TOKEN_MIN_TTL_MS),
+      QODER_JOB_TOKEN_MAX_TTL_MS
+    ),
+  };
 }
 
 /** Exchange a `pt-*` PAT for a short-lived `jt-*` job token (no caching). */
@@ -903,6 +919,17 @@ export async function resolveQoderJobToken(
     expiresAt: now + exchanged.expiresInMs,
   });
   return exchanged.jobToken;
+}
+
+/**
+ * Drop the cached `jt-*` of a PAT after the upstream rejected it (401/403, expired or revoked), so
+ * the next resolve exchanges the PAT again instead of reusing a dead token until a restart.
+ * No-op for a token that is not a PAT.
+ */
+export function invalidateQoderJobToken(token: string): void {
+  const trimmed = (token || "").trim();
+  if (!isQoderPatToken(trimmed)) return;
+  qoderJobTokenCache.delete(trimmed);
 }
 
 /** Test-only: clear the job-token cache so unit tests don't leak state. */

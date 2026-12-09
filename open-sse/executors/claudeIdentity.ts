@@ -9,6 +9,7 @@
  */
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { keepsMidConversationSystem } from "../handlers/chatCore/claudeSystemRole.ts";
 
 import {
   CLAUDE_CODE_CLIENT_VERSION,
@@ -376,8 +377,12 @@ export function selectBetaFlags(
   const isFullAgent = hasTools && hasSystem;
   const effectiveModel = model ?? (typeof b.model === "string" ? b.model : "");
   const isHeavyAgent = isFullAgent && isHeavyAgentModel(effectiveModel);
+  // The models that keep a `role: "system"` turn inside messages (claudeSystemRole.ts) get the
+  // beta that accepts it, Opus as before and Fable, Mythos, Sonnet 5.5 and Haiku 5.5 too.
   const isOpusAgent =
-    isFullAgent && matchesModelPrefix(effectiveModel, CONTEXT_1M_BETA_MODEL_PREFIXES);
+    isFullAgent &&
+    (matchesModelPrefix(effectiveModel, CONTEXT_1M_BETA_MODEL_PREFIXES) ||
+      keepsMidConversationSystem("claude", effectiveModel));
   const isContext1m = isFullAgent && isContext1mModel(effectiveModel);
 
   const flags: string[] = [];
