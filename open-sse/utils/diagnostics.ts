@@ -248,7 +248,13 @@ export function detectMalformedNonStream(resp: unknown): MalformedReason | null 
       }
       return false;
     });
-    return hasOutput ? null : "empty_choices";
+    if (hasOutput) return null;
+    // A legitimate truncation — the model hit the output cap before emitting any
+    // content — is a real (if empty) completion, not a broken stream. Treat an empty
+    // body with stop_reason "max_tokens"/"length" (or the "(empty response)" sentinel
+    // already handled above) as valid so it is not falsely flagged malformed → 502.
+    if (body.stop_reason === "max_tokens" || body.stop_reason === "length") return null;
+    return "empty_choices";
   }
 
   // ── Chat Completions shape ──
@@ -285,8 +291,15 @@ export function detectMalformedNonStream(resp: unknown): MalformedReason | null 
     return false;
   });
 
-  if (!anyHasOutput) return "empty_choices";
-  return null;
+  if (anyHasOutput) return null;
+  // A legitimate truncation (finish_reason "length") with no emitted content is a real,
+  // if empty, completion — the client asked for a tiny/zero budget or the model hit the
+  // cap immediately. Do not flag it malformed (parity with the Claude max_tokens path).
+  const truncated = choices.some(
+    (choice) => (choice as Record<string, unknown>)?.finish_reason === "length"
+  );
+  if (truncated) return null;
+  return "empty_choices";
 }
 
 export function describeMalformedNonStream(
