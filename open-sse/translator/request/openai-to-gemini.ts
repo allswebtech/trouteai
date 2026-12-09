@@ -165,6 +165,20 @@ type GeminiToolNameOptions = {
 // to role:"user") immediately followed by a plain user turn — would otherwise leak
 // that invalid alternation through. Merge adjacent same-role entries by concatenating
 // their parts, the same normalization the Kiro and Claude request paths already apply
+// A tool message's content may be an array of text parts. Gemini should get the text itself, as
+// for a string content, not a JSON list of {type, text} objects. An array with any other part
+// stays as it is.
+export function joinToolTextParts(content: unknown): unknown {
+  if (!Array.isArray(content) || content.length === 0) return content;
+  const texts: string[] = [];
+  for (const part of content) {
+    const record = part as { type?: unknown; text?: unknown } | null;
+    if (record?.type !== "text" || typeof record.text !== "string") return content;
+    texts.push(record.text);
+  }
+  return texts.join("\n");
+}
+
 export function mergeConsecutiveSameRoleContents(contents: GeminiContent[]): GeminiContent[] {
   const merged: GeminiContent[] = [];
   for (const entry of contents) {
@@ -350,7 +364,7 @@ function openaiToGeminiBase(
   if (messages && Array.isArray(messages)) {
     for (const msg of messages) {
       if (msg.role === "tool" && msg.tool_call_id) {
-        toolResponses[msg.tool_call_id as string] = msg.content;
+        toolResponses[msg.tool_call_id as string] = joinToolTextParts(msg.content);
       }
     }
   }

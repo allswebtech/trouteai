@@ -7,6 +7,7 @@ import { buildGeminiTools, sanitizeGeminiToolName } from "../helpers/geminiTools
 import { capMaxOutputTokens, capThinkingBudget } from "../../../src/lib/modelCapabilities.ts";
 import { getModelSpec } from "../../../src/shared/constants/modelSpecs.ts";
 import { inferMediaMimeTypeFromUrl } from "../helpers/mediaMime.ts";
+import { mergeConsecutiveSameRoleContents } from "./openai-to-gemini.ts";
 
 /** A tool_use block's name; one that is not text is refused in plain words. */
 function toolUseName(block): string {
@@ -286,6 +287,12 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
         result.contents.push({ role: geminiRole, parts });
       }
     }
+    // Two Claude turns of one role in a row (allowed by the Messages API, or left after an
+    // empty turn was dropped) would be two Gemini contents of one role: Gemini refuses that
+    // with a 400, so they become one content, as on the OpenAI -> Gemini path.
+    result.contents = mergeConsecutiveSameRoleContents(
+      result.contents as Parameters<typeof mergeConsecutiveSameRoleContents>[0]
+    ) as typeof result.contents;
   }
 
   // ── Convert tools ──────────────────────────────────────────────

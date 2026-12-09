@@ -1,6 +1,7 @@
 // OpenAI helper functions for translator
 
 import { invalidRequestError } from "./claudeRequestParts.ts";
+import { geminiFunctionParameters } from "./geminiFunctionParameters.ts";
 
 // Valid OpenAI content block types
 // `input_audio` / `audio_url` so audio
@@ -241,7 +242,7 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
             function: {
               name: fn.name,
               description: String(fn.description ?? ""),
-              parameters: fn.parameters || { type: "object", properties: {} },
+              parameters: geminiFunctionParameters(fn) || { type: "object", properties: {} },
             },
           }));
         }

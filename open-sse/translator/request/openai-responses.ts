@@ -717,6 +717,12 @@ export function openaiResponsesToOpenAIRequest(
   // every destination, OpenAI or not — a strict non-OpenAI upstream (NVIDIA) 400s on the
   // unrecognized field. Strip it for any non-OpenAI destination.
   if (!isOpenAIDestination) delete result.prompt_cache_key;
+  // `conversation_id` is the same kind of session field: a strict non-OpenAI Chat upstream
+  // refuses it with a 400. OpenAI and Codex read it, and so does the Cursor executor (its
+  // conversation id), so those keep it.
+  if (!isOpenAIDestination && toString(credentialRecord.provider) !== "cursor") {
+    delete result.conversation_id;
+  }
   delete result.input;
   delete result.instructions;
   delete result.include;

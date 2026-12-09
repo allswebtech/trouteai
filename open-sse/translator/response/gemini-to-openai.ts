@@ -17,6 +17,12 @@ import { stripAnsiCodes } from "../../utils/streamHelpers.ts";
 type GeminiToOpenAIState = {
   functionIndex: number;
   finishReason?: string;
+  /** stream.ts saw the upstream's own `data: [DONE]` line. */
+  doneMarkerSeen?: boolean;
+  /** The last counts Gemini reported; a later usage snapshot that omits one keeps it. */
+  geminiCandidatesTokens?: number;
+  geminiThoughtsTokens?: number;
+  geminiReportedTotalTokens?: number;
   groundingProcessed?: boolean;
   hasEmittedContent?: boolean;
   messageId: string;
@@ -321,9 +327,107 @@ function emitFunctionCallPart(
   });
 }
 
+// A token count Gemini reported: a finite, non-negative number, else undefined.
+function geminiCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Record a Gemini usage snapshot on state.usage. Snapshots are cumulative, and one can come on a
+ * chunk with no candidate (a usage-only tail). A count the snapshot omits keeps its last value;
+ * candidates and thoughts are carried separately, so thoughts are counted once in
+ * completion_tokens. The cached count is reported only when 0 < count <= prompt (as for the
+ * non-streamed answer) and is kept when a later snapshot omits it. A missing total is derived.
+ */
+export function recordGeminiUsage(usageMeta: Record<string, unknown>, state): void {
+  const previousUsage = state.usage;
+  const promptTokens = geminiCount(usageMeta.promptTokenCount) ?? previousUsage?.prompt_tokens ?? 0;
+  state.geminiThoughtsTokens =
+    geminiCount(usageMeta.thoughtsTokenCount) ?? state.geminiThoughtsTokens;
+  state.geminiCandidatesTokens =
+    geminiCount(usageMeta.candidatesTokenCount) ?? state.geminiCandidatesTokens;
+  state.geminiReportedTotalTokens =
+    geminiCount(usageMeta.totalTokenCount) ?? state.geminiReportedTotalTokens;
+  const thoughtsTokens = state.geminiThoughtsTokens ?? 0;
+  const totalTokens = state.geminiReportedTotalTokens ?? 0;
+  let candidatesTokens = state.geminiCandidatesTokens ?? 0;
+  // Fallback calculation if candidatesTokenCount is 0 but totalTokenCount exists
+  if (candidatesTokens === 0 && totalTokens > 0) {
+    candidatesTokens = Math.max(0, totalTokens - promptTokens - thoughtsTokens);
+  }
+  // completion_tokens = candidatesTokenCount + thoughtsTokenCount (match Go code)
+  const completionTokens = candidatesTokens + thoughtsTokens;
+
+  const reportedCached = geminiCount(usageMeta.cachedContentTokenCount);
+  const previousCached = previousUsage?.prompt_tokens_details?.cached_tokens;
+  const cachedTokens =
+    reportedCached !== undefined
+      ? reportedCached > 0 && reportedCached <= promptTokens
+        ? reportedCached
+        : undefined
+      : !Object.hasOwn(usageMeta, "cachedContentTokenCount") &&
+          typeof previousCached === "number" &&
+          previousCached <= promptTokens
+        ? previousCached
+        : undefined;
+
+  state.usage = {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: totalTokens || promptTokens + completionTokens,
+  };
+  if (cachedTokens !== undefined) {
+    state.usage.prompt_tokens_details = { cached_tokens: cachedTokens };
+  }
+  if (thoughtsTokens > 0) {
+    state.usage.completion_tokens_details = { reasoning_tokens: thoughtsTokens };
+  }
+}
+
+/**
+ * The upstream sent its own [DONE] without a finishReason: the turn finished, so it is closed
+ * with "stop". A chained client translator (Responses) needs that end, or it reads a cut.
+ */
+export function closeGeminiTurnOnDone(state) {
+  if (!state?.messageId || state.finishReason || state.upstreamError) return null;
+  state.finishReason = "stop";
+  return [
+    {
+      id: `chatcmpl-${state.messageId}`,
+      object: "chat.completion.chunk",
+      created: Math.floor(Date.now() / 1000),
+      model: state.model,
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      ...(state.usage ? { usage: state.usage } : {}),
+    },
+  ];
+}
+
+/**
+ * A Gemini stream that ended after it started but before any finishReason (and without the
+ * upstream's own [DONE]) was cut, not finished: mark it as a failure, so the client gets an
+ * error instead of a clean end with no finish_reason, and the call counts as failed. For an
+ * OpenAI-format client; stream.ts calls it before it decides how the stream ends.
+ */
+export function flagTruncatedGeminiStream(state): void {
+  if (!state?.messageId || state.finishReason || state.upstreamError || state.doneMarkerSeen) {
+    return;
+  }
+  state.upstreamError = {
+    status: 502,
+    type: "server_error",
+    code: "stream_early_eof",
+    message: "The upstream stream ended before the answer was complete.",
+  };
+}
+
 // Convert Gemini response chunk to OpenAI format
 export function geminiToOpenAIResponse(chunk, state) {
-  if (!chunk) return null;
+  if (!chunk) {
+    if (state?.doneMarkerSeen) return closeGeminiTurnOnDone(state);
+    flagTruncatedGeminiStream(state);
+    return null;
+  }
 
   // Handle Antigravity wrapper
   const response = chunk.response || chunk;
@@ -371,7 +475,12 @@ export function geminiToOpenAIResponse(chunk, state) {
     }
 
     const promptFeedback = response.promptFeedback || chunk.promptFeedback;
-    if (!promptFeedback) return null;
+    if (!promptFeedback) {
+      // A usage-only tail chunk (no candidate) still carries the final counts.
+      const usageOnly = response.usageMetadata || chunk.usageMetadata;
+      if (usageOnly && typeof usageOnly === "object") recordGeminiUsage(usageOnly, state);
+      return null;
+    }
 
     if (!state.messageId) {
       state.messageId = response.responseId || `msg_${Date.now()}`;
@@ -404,6 +513,7 @@ export function geminiToOpenAIResponse(chunk, state) {
         },
       ],
     });
+    state.finishReason = "content_filter";
 
     return results;
   }
@@ -673,50 +783,7 @@ export function geminiToOpenAIResponse(chunk, state) {
 
   // Usage metadata - extract before finish reason so we can include it
   const usageMeta = response.usageMetadata || chunk.usageMetadata;
-  if (usageMeta && typeof usageMeta === "object") {
-    const cachedTokens =
-      typeof usageMeta.cachedContentTokenCount === "number" ? usageMeta.cachedContentTokenCount : 0;
-    const promptTokenCountRaw =
-      typeof usageMeta.promptTokenCount === "number" ? usageMeta.promptTokenCount : 0;
-    const thoughtsTokens =
-      typeof usageMeta.thoughtsTokenCount === "number" ? usageMeta.thoughtsTokenCount : 0;
-    let candidatesTokens =
-      typeof usageMeta.candidatesTokenCount === "number" ? usageMeta.candidatesTokenCount : 0;
-    const totalTokens =
-      typeof usageMeta.totalTokenCount === "number" ? usageMeta.totalTokenCount : 0;
-
-    // prompt_tokens = promptTokenCount (includes cached tokens, matching claude-to-openai.js behavior)
-    const promptTokens = promptTokenCountRaw;
-
-    // Fallback calculation if candidatesTokenCount is 0 but totalTokenCount exists
-    if (candidatesTokens === 0 && totalTokens > 0) {
-      candidatesTokens = totalTokens - promptTokenCountRaw - thoughtsTokens;
-      if (candidatesTokens < 0) candidatesTokens = 0;
-    }
-
-    // completion_tokens = candidatesTokenCount + thoughtsTokenCount (match Go code)
-    const completionTokens = candidatesTokens + thoughtsTokens;
-
-    state.usage = {
-      prompt_tokens: promptTokens,
-      completion_tokens: completionTokens,
-      total_tokens: totalTokens,
-    };
-
-    // Add prompt_tokens_details if cached tokens exist
-    if (cachedTokens > 0) {
-      state.usage.prompt_tokens_details = {
-        cached_tokens: cachedTokens,
-      };
-    }
-
-    // Add completion_tokens_details if reasoning tokens exist
-    if (thoughtsTokens > 0) {
-      state.usage.completion_tokens_details = {
-        reasoning_tokens: thoughtsTokens,
-      };
-    }
-  }
+  if (usageMeta && typeof usageMeta === "object") recordGeminiUsage(usageMeta, state);
 
   // Finish reason - include usage in final chunk
   if (candidate.finishReason) {
