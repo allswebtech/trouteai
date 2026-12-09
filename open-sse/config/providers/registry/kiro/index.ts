@@ -30,6 +30,10 @@ export const kiroProvider: RegistryEntry = {
       contextLength: 1000000,
       maxOutputTokens: 128000,
       supportsVision: true,
+      // The efforts Kiro's live schema takes for this model (adaptiveThinking.ts). Sonnet 4.5 and
+      // Haiku 4.5 take a thinking budget only, so they declare no efforts.
+      supportsReasoning: true,
+      supportedThinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
     },
     {
       id: "claude-sonnet-4.5",
