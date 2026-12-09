@@ -1,9 +1,9 @@
 /**
  * Fast object-tree size estimator — walks without JSON.stringify.
  * Safe for circular references (uses WeakSet).
- * Early-exits at 256KB to avoid wasting CPU on huge payloads.
+ * Early-exits past `limit` (256KB by default) to avoid wasting CPU on huge payloads.
  */
-export function estimateSizeFast(value: unknown): number {
+export function estimateSizeFast(value: unknown, limit = 262144): number {
   let bytes = 0;
   const stack: unknown[] = [value];
   const seen = new WeakSet();
@@ -12,7 +12,7 @@ export function estimateSizeFast(value: unknown): number {
     if (v === null || v === undefined) continue;
     if (typeof v === "string") {
       bytes += v.length;
-      if (bytes > 262144) return bytes;
+      if (bytes > limit) return bytes;
     } else if (typeof v === "number") bytes += 8;
     else if (typeof v === "boolean") bytes += 4;
     else if (typeof v === "object") {

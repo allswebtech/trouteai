@@ -12,15 +12,28 @@
 
 import { getCachedSettings } from "@/lib/localDb";
 import { setIdleAwareInterval } from "@/lib/idleState";
+import { estimateSizeFast } from "@trouteai/open-sse/utils/estimateSize.ts";
 
 const DEFAULT_WINDOW_MS = 5000;
 // A replay window longer than this keeps answers in memory for no retry that still makes sense.
 const MAX_WINDOW_MS = 60 * 60 * 1000;
 // Keys come from client headers; past this many live entries the oldest one goes first.
 const MAX_ENTRIES = 10_000;
+// With a window of up to an hour, answers must not pile up in memory: one answer larger than
+// this is not kept for replay, and past the total the oldest answers go first.
+const MAX_ENTRY_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 
-/** @type {Map<string, { response: object, status: number, expiresAt: number }>} */
+/** @type {Map<string, { response: object, status: number, expiresAt: number, bytes: number }>} */
 const idempotencyStore = new Map();
+let storedBytes = 0;
+
+function deleteEntry(key) {
+  const entry = idempotencyStore.get(key);
+  if (!entry) return;
+  storedBytes -= entry.bytes;
+  idempotencyStore.delete(key);
+}
 
 // Periodic cleanup every 30s
 let cleanupInterval;
@@ -35,7 +48,7 @@ function ensureCleanup() {
       const now = Date.now();
       for (const [key, entry] of idempotencyStore) {
         if (now >= entry.expiresAt) {
-          idempotencyStore.delete(key);
+          deleteEntry(key);
         }
       }
     },
@@ -64,7 +77,7 @@ export function checkIdempotency(key) {
   const entry = idempotencyStore.get(key);
   if (!entry) return null;
   if (Date.now() >= entry.expiresAt) {
-    idempotencyStore.delete(key);
+    deleteEntry(key);
     return null;
   }
   return { response: entry.response, status: entry.status };
@@ -79,19 +92,26 @@ export function checkIdempotency(key) {
  */
 export function saveIdempotency(key, response, status, windowMs = DEFAULT_WINDOW_MS) {
   if (!key) return;
+  // Re-insert so the Map order stays the save order, then drop the oldest past the caps.
+  deleteEntry(key);
+  const bytes = estimateSizeFast(response, MAX_ENTRY_BYTES);
+  if (bytes > MAX_ENTRY_BYTES) return;
   ensureCleanup();
-  // Re-insert so the Map order stays the save order, then drop the oldest past the cap.
-  idempotencyStore.delete(key);
-  while (idempotencyStore.size >= MAX_ENTRIES) {
+  while (
+    idempotencyStore.size > 0 &&
+    (idempotencyStore.size >= MAX_ENTRIES || storedBytes + bytes > MAX_TOTAL_BYTES)
+  ) {
     const oldest = idempotencyStore.keys().next().value;
     if (oldest === undefined) break;
-    idempotencyStore.delete(oldest);
+    deleteEntry(oldest);
   }
   idempotencyStore.set(key, {
     response,
     status,
     expiresAt: Date.now() + windowMs,
+    bytes,
   });
+  storedBytes += bytes;
 }
 
 /**
@@ -127,6 +147,7 @@ export async function saveIdempotencyWithConfiguredWindow(key, response, status)
 export async function getIdempotencyStats() {
   return {
     activeKeys: idempotencyStore.size,
+    storedBytes,
     windowMs: await getIdempotencyWindowMs(),
   };
 }
@@ -136,4 +157,5 @@ export async function getIdempotencyStats() {
  */
 export function clearIdempotency() {
   idempotencyStore.clear();
+  storedBytes = 0;
 }

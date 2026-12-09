@@ -4,7 +4,9 @@
 // - the `idempotencyWindowMs` setting (Settings, Cache) sets the replay window when saving with the
 //   configured window: a short window expires, the default (unset) is 5 s, a value that is not a
 //   positive number falls back to 5 s, and a huge value is held to one hour;
-// - the store keeps at most 10,000 live keys, dropping the oldest first.
+// - the store keeps at most 10,000 live keys, dropping the oldest first;
+// - it also keeps at most 32 MiB of answers (oldest first), never keeps one answer over 4 MiB,
+//   and its byte count goes back to zero when entries expire or are cleared.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-cache-idempotency.mts
 process.on("warning", () => {});
@@ -36,8 +38,20 @@ const ask = (apiKeyId: string | null, key = "idem-1") =>
 
 // ── The calling key is part of the replay key ──
 {
-  const a = composeIdempotencyKey({ rawKey: "k", provider: "p", model: "m", messages: [], apiKeyId: "A" });
-  const b = composeIdempotencyKey({ rawKey: "k", provider: "p", model: "m", messages: [], apiKeyId: "B" });
+  const a = composeIdempotencyKey({
+    rawKey: "k",
+    provider: "p",
+    model: "m",
+    messages: [],
+    apiKeyId: "A",
+  });
+  const b = composeIdempotencyKey({
+    rawKey: "k",
+    provider: "p",
+    model: "m",
+    messages: [],
+    apiKeyId: "B",
+  });
   const none = composeIdempotencyKey({ rawKey: "k", provider: "p", model: "m", messages: [] });
   const nul = composeIdempotencyKey({
     rawKey: "k",
@@ -50,8 +64,13 @@ const ask = (apiKeyId: string | null, key = "idem-1") =>
   check("no key and a null key are the same caller", none === nul);
   check(
     "no header key means no replay key",
-    composeIdempotencyKey({ rawKey: null, provider: "p", model: "m", messages: [], apiKeyId: "A" }) ===
-      null
+    composeIdempotencyKey({
+      rawKey: null,
+      provider: "p",
+      model: "m",
+      messages: [],
+      apiKeyId: "A",
+    }) === null
   );
 
   layer.clearIdempotency();
@@ -59,7 +78,10 @@ const ask = (apiKeyId: string | null, key = "idem-1") =>
   layer.saveIdempotency(first.idempotencyKey, { id: "answer-A" }, 200);
   const other = await ask("key-B");
   const same = await ask("key-A");
-  check("another API key with the same header key, model and body is not replayed", other.hit === null);
+  check(
+    "another API key with the same header key, model and body is not replayed",
+    other.hit === null
+  );
   check(
     "the same API key still replays",
     !!same.hit && (await same.hit.response.json()).id === "answer-A"
@@ -83,7 +105,10 @@ const ask = (apiKeyId: string | null, key = "idem-1") =>
   await sleep(80);
   const kept = layer.checkIdempotency("w-long");
   check("a long window keeps the entry with its status", kept?.status === 201);
-  check("the stats show the configured window", (await layer.getIdempotencyStats()).windowMs === 60_000);
+  check(
+    "the stats show the configured window",
+    (await layer.getIdempotencyStats()).windowMs === 60_000
+  );
 
   await updateSettings({ idempotencyWindowMs: 10 * 60 * 60 * 1000 });
   check("a huge window is held to one hour", (await layer.getIdempotencyWindowMs()) === 3_600_000);
@@ -101,7 +126,11 @@ const ask = (apiKeyId: string | null, key = "idem-1") =>
   layer.clearIdempotency();
   for (let i = 0; i <= 10_000; i++) layer.saveIdempotency(`cap-${i}`, { i }, 200);
   const stats = await layer.getIdempotencyStats();
-  check("the store keeps at most 10,000 keys", stats.activeKeys === 10_000, String(stats.activeKeys));
+  check(
+    "the store keeps at most 10,000 keys",
+    stats.activeKeys === 10_000,
+    String(stats.activeKeys)
+  );
   check("the oldest key went first", layer.checkIdempotency("cap-0") === null);
   check("the newest key is there", layer.checkIdempotency("cap-10000") !== null);
   layer.saveIdempotency("cap-1", { again: true }, 200);
@@ -112,6 +141,53 @@ const ask = (apiKeyId: string | null, key = "idem-1") =>
   for (let i = 0; i < 10_000; i++) layer.saveIdempotency(`bench-${i}`, {}, 200);
   const us = ((performance.now() - t0) / 10_000) * 1000;
   check("a save at the cap stays cheap (under 10 us)", us < 10, `${us.toFixed(2)} us`);
+  layer.clearIdempotency();
+}
+
+// ── Byte budget ──
+{
+  layer.clearIdempotency();
+  const answer = (kb: number) => ({
+    id: "r",
+    choices: [{ message: { role: "assistant", content: "x".repeat(kb * 1024) } }],
+  });
+  layer.saveIdempotency("huge", answer(5 * 1024), 200);
+  check("an answer over 4 MiB is not kept", layer.checkIdempotency("huge") === null);
+  check("and adds no bytes", (await layer.getIdempotencyStats()).storedBytes === 0);
+  layer.saveIdempotency("swap", answer(10), 200);
+  layer.saveIdempotency("swap", answer(5 * 1024), 200);
+  check(
+    "a key saved again with a too-large answer drops the old one",
+    layer.checkIdempotency("swap") === null && (await layer.getIdempotencyStats()).storedBytes === 0
+  );
+  for (let i = 0; i < 12; i++) layer.saveIdempotency(`mb-${i}`, answer(3 * 1024), 200);
+  const stats = await layer.getIdempotencyStats();
+  check(
+    "the store holds at most 32 MiB of answers",
+    stats.storedBytes <= 32 * 1024 * 1024 && stats.activeKeys === 10,
+    `${stats.activeKeys} keys, ${stats.storedBytes} bytes`
+  );
+  check(
+    "the oldest answers went first",
+    layer.checkIdempotency("mb-0") === null &&
+      layer.checkIdempotency("mb-1") === null &&
+      layer.checkIdempotency("mb-11") !== null
+  );
+  layer.saveIdempotency("short", answer(1), 200, 20);
+  const before = (await layer.getIdempotencyStats()).storedBytes;
+  await sleep(40);
+  layer.checkIdempotency("short");
+  check(
+    "an expired entry gives its bytes back",
+    (await layer.getIdempotencyStats()).storedBytes < before
+  );
+  layer.clearIdempotency();
+  check("clear resets the byte count", (await layer.getIdempotencyStats()).storedBytes === 0);
+  const typical = answer(20);
+  const t0 = performance.now();
+  for (let i = 0; i < 2000; i++) layer.saveIdempotency(`t-${i}`, typical, 200);
+  const us = ((performance.now() - t0) / 2000) * 1000;
+  check("sizing a 20 KB answer on save is cheap (under 50 us)", us < 50, `${us.toFixed(2)} us`);
   layer.clearIdempotency();
 }
 
