@@ -293,17 +293,21 @@ function addKiroReasoningTokens(state: KiroStreamState, model: string) {
  */
 function kiroUsageFromMetadata(state: KiroStreamState, metricsOutput: number): UsageSummary | null {
   const meta = state.metadataUsage;
-  if (!meta || meta.inputTokens <= 0) return null;
+  if (!meta) return null;
+  const hasCache = meta.cacheReadTokens > 0 || meta.cacheCreationTokens > 0;
+  // Keep a frame that carries only cache counts (a fully cached prompt) instead of dropping it.
+  if (meta.inputTokens <= 0 && !hasCache) return null;
   const completion =
     metricsOutput > 0
       ? metricsOutput
       : meta.outputTokens > 0
         ? meta.outputTokens
         : state.usage?.completion_tokens || 0;
+  const prompt = meta.inputTokens > 0 ? meta.inputTokens : 0;
   return {
-    prompt_tokens: meta.inputTokens,
+    prompt_tokens: prompt,
     completion_tokens: completion,
-    total_tokens: meta.inputTokens + completion,
+    total_tokens: prompt + completion,
     ...(meta.cacheReadTokens > 0 && { cache_read_input_tokens: meta.cacheReadTokens }),
     ...(meta.cacheCreationTokens > 0 && {
       cache_creation_input_tokens: meta.cacheCreationTokens,
@@ -321,15 +325,6 @@ function fillKiroUsage(state: KiroStreamState, model: string) {
       ? Math.max(1, Math.ceil(contentLength / charsPerToken))
       : estimateOutputTokens(contentLength);
 
-  if (state.usage) {
-    // Keep real metricsEvent counts; only backfill a missing output count.
-    if (!state.usage.completion_tokens && estimatedOutputTokens > 0) {
-      state.usage.completion_tokens = estimatedOutputTokens;
-      state.usage.total_tokens = (state.usage.prompt_tokens || 0) + estimatedOutputTokens;
-    }
-    return;
-  }
-
   // Kiro reports how full the model's window is, not a token count. Use the model's own
   // window (1M for Claude Opus/Sonnet 5.x): a fixed 200k reported a fifth of the real input,
   // so agents such as Claude Code never compacted in time. The share already includes this
@@ -340,6 +335,24 @@ function fillKiroUsage(state: KiroStreamState, model: string) {
     state.contextUsagePercentage && state.contextUsagePercentage > 0
       ? Math.floor((state.contextUsagePercentage * windowTokens) / 100)
       : 0;
+
+  if (state.usage) {
+    // Keep real metricsEvent counts; only backfill a missing output count.
+    if (!state.usage.completion_tokens && estimatedOutputTokens > 0) {
+      state.usage.completion_tokens = estimatedOutputTokens;
+      state.usage.total_tokens = (state.usage.prompt_tokens || 0) + state.usage.completion_tokens;
+    }
+    // A cache-only usage frame set the cache counts but left the prompt at zero: fill it from the
+    // context-usage share, so an answer served from Kiro's cache still reports its input while its
+    // cache counts are kept. A frame that already gave a prompt count is left untouched.
+    if (!(state.usage.prompt_tokens > 0) && contextTokens > 0) {
+      state.usage.prompt_tokens = Math.max(0, contextTokens - (state.usage.completion_tokens || 0));
+      state.usage.total_tokens =
+        (state.usage.prompt_tokens || 0) + (state.usage.completion_tokens || 0);
+    }
+    return;
+  }
+
   const estimatedInputTokens =
     contextTokens > 0 ? Math.max(0, contextTokens - estimatedOutputTokens) : 0;
 
@@ -1103,30 +1116,44 @@ export function kiroAnswerStream(
           // Extract usage data from metricsEvent payload
           const metrics = event.payload?.metricsEvent || event.payload;
           if (metrics && typeof metrics === "object") {
-            const inputTokens =
-              typeof (metrics as JsonRecord).inputTokens === "number"
-                ? ((metrics as JsonRecord).inputTokens as number)
-                : 0;
-            const outputTokens =
-              typeof (metrics as JsonRecord).outputTokens === "number"
-                ? ((metrics as JsonRecord).outputTokens as number)
-                : 0;
-
-            const cacheReadTokens =
-              typeof (metrics as JsonRecord).cacheReadTokens === "number"
-                ? ((metrics as JsonRecord).cacheReadTokens as number)
-                : 0;
-
-            const cacheCreationTokens =
-              typeof (metrics as JsonRecord).cacheCreationTokens === "number"
-                ? ((metrics as JsonRecord).cacheCreationTokens as number)
-                : 0;
+            const m = metrics as JsonRecord;
+            // A Kiro usage frame carries either the Bedrock spelling (inputTokens / outputTokens)
+            // or the OpenAI one (prompt_tokens / completion_tokens); read whichever is present.
+            const firstNumber = (...values: unknown[]) =>
+              (values.find((v) => typeof v === "number" && Number.isFinite(v) && v >= 0) as
+                | number
+                | undefined) || 0;
+            const inputTokens = firstNumber(m.inputTokens, m.prompt_tokens);
+            const outputTokens = firstNumber(m.outputTokens, m.completion_tokens);
+            const cacheReadTokens = firstNumber(
+              m.cacheReadInputTokens,
+              m.cacheReadTokens,
+              m.cache_read_input_tokens
+            );
+            const cacheCreationTokens = firstNumber(
+              m.cacheWriteInputTokens,
+              m.cacheCreationTokens,
+              m.cache_creation_input_tokens
+            );
 
             if (inputTokens > 0 || outputTokens > 0) {
               state.usage = {
                 prompt_tokens: inputTokens,
                 completion_tokens: outputTokens,
                 total_tokens: inputTokens + outputTokens,
+                ...(cacheReadTokens > 0 && { cache_read_input_tokens: cacheReadTokens }),
+                ...(cacheCreationTokens > 0 && {
+                  cache_creation_input_tokens: cacheCreationTokens,
+                }),
+              };
+            } else if (cacheReadTokens > 0 || cacheCreationTokens > 0) {
+              // Cache counts can arrive on a frame with no input/output totals (an answer served
+              // entirely from Kiro's prompt cache). Keep them instead of dropping the whole frame;
+              // ensureKiroUsage then fills the totals from the context-usage share.
+              state.usage = {
+                prompt_tokens: state.usage?.prompt_tokens || 0,
+                completion_tokens: state.usage?.completion_tokens || 0,
+                total_tokens: state.usage?.total_tokens || 0,
                 ...(cacheReadTokens > 0 && { cache_read_input_tokens: cacheReadTokens }),
                 ...(cacheCreationTokens > 0 && {
                   cache_creation_input_tokens: cacheCreationTokens,
