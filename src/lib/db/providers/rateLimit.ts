@@ -31,7 +31,8 @@ export function setConnectionRateLimitUntil(connectionId: string, until: number 
   db.prepare(
     "UPDATE provider_connections SET rate_limited_until = ?, updated_at = ? WHERE id = ?"
   ).run(until, new Date().toISOString(), connectionId);
-  invalidateDbCache("connections");
+  // rate_limited_until is routing state the /v1/models builder never reads.
+  invalidateDbCache("connections", connectionId, { skipModelCatalog: true });
 }
 
 /**
@@ -204,7 +205,10 @@ export function clearStaleCrashCooldowns(): { cleared: number } {
     stmt.run(now, row.id);
   }
 
-  invalidateDbCache("connections");
+  // Only accounts that were not terminal, set to active: routing fields the model list does
+  // not depend on. (releaseOldMonthlyQuotaMarks above does move accounts out of a terminal
+  // state and keeps the full invalidation.)
+  invalidateDbCache("connections", undefined, { skipModelCatalog: true });
 
   return { cleared: toReset.length };
 }
