@@ -265,6 +265,155 @@ function bodyHasAnyCacheControl(body: ClaudeRequestBody): boolean {
   return false;
 }
 
+// Anthropic accepts at most this many cache_control breakpoints in one request.
+const MAX_CACHE_BREAKPOINTS = 4;
+
+function countCacheBreakpoints(body: ClaudeRequestBody): number {
+  let count = 0;
+  const visit = (block: unknown) => {
+    if (
+      block &&
+      typeof block === "object" &&
+      (block as { cache_control?: unknown }).cache_control
+    ) {
+      count++;
+    }
+  };
+  if (Array.isArray(body.system)) body.system.forEach(visit);
+  if (Array.isArray(body.tools)) body.tools.forEach(visit);
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) if (Array.isArray(msg?.content)) msg.content.forEach(visit);
+  }
+  return count;
+}
+
+/**
+ * A tool loop ends with the results of the last assistant turn's calls, after that turn's
+ * breakpoint, so they are billed as fresh input on the next call too. When the breakpoint budget
+ * has room, mark that final tool-result turn (default 5-minute TTL) so the next request reads
+ * the results from cache.
+ */
+function markFinalToolResults(body: ClaudeRequestBody): void {
+  const last = body.messages?.[body.messages.length - 1];
+  if (last?.role !== "user" || !Array.isArray(last.content)) return;
+  if (!last.content.some((block) => block?.type === "tool_result")) return;
+  if (last.content.some((block) => block?.cache_control)) return;
+  if (countCacheBreakpoints(body) >= MAX_CACHE_BREAKPOINTS) return;
+  markMessageCacheControl(last);
+}
+
+function isCacheableBlock(block: unknown): boolean {
+  if (!block || typeof block !== "object") return false;
+  const b = block as { type?: unknown; text?: unknown };
+  if (b.type === "thinking" || b.type === "redacted_thinking") return false;
+  if (b.type === "text") return typeof b.text === "string" && b.text.trim().length > 0;
+  return true;
+}
+
+/**
+ * A copy of `blocks` whose last block Anthropic accepts a breakpoint on gets `cacheControl`
+ * (it refuses one on thinking, redacted_thinking and blank text). Null when none qualifies.
+ */
+function withCacheMarkOnLastCacheable(
+  blocks: unknown[],
+  cacheControl: Record<string, unknown>
+): unknown[] | null {
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    if (!isCacheableBlock(blocks[i])) continue;
+    const copy = blocks.slice();
+    copy[i] = { ...(blocks[i] as Record<string, unknown>), cache_control: { ...cacheControl } };
+    return copy;
+  }
+  return null;
+}
+
+/**
+ * Prompt-cache rescue for the pure Claude -> Claude passthrough. A client that sends no cache
+ * marker at all (Cursor and other Anthropic-format clients) would otherwise reach Anthropic with
+ * no breakpoint and pay the whole prefix again on every turn. Only such a body is changed: a
+ * client that manages its own markers (Claude Code) is left exactly as sent. Placement follows
+ * the translator heuristic: the last tool and the system tail with 1 hour, the second-to-last
+ * user turn and the last assistant turn with the default 5 minutes (the newest user turn changes
+ * every time). The arrays and blocks it marks are copies, so the caller's body (which a combo may
+ * send again to its next step) is never changed. Returns whether it added anything.
+ */
+export function ensurePassthroughCacheBreakpoints(
+  bodyInput: Record<string, unknown>,
+  provider: string | null | undefined,
+  override?: { supportsPromptCaching?: boolean; cacheControlPassthrough?: string } | null
+): boolean {
+  const body = bodyInput as ClaudeRequestBody;
+  const anthropicNative =
+    provider === "claude" ||
+    provider === "anthropic" ||
+    (typeof provider === "string" && provider.startsWith("anthropic-compatible-"));
+  if (!anthropicNative || !body || typeof body !== "object") return false;
+  if (override?.supportsPromptCaching === false || override?.cacheControlPassthrough === "strip") {
+    return false;
+  }
+  if (bodyHasAnyCacheControl(body)) return false;
+  let added = false;
+  const longTtl = { type: "ephemeral", ttl: "1h" };
+  const shortTtl = { type: "ephemeral" };
+
+  if (Array.isArray(body.tools)) {
+    for (let i = body.tools.length - 1; i >= 0; i--) {
+      const tool = body.tools[i];
+      if (!tool || typeof tool !== "object" || tool.defer_loading) continue;
+      const tools = body.tools.slice();
+      tools[i] = { ...tool, cache_control: { ...longTtl } };
+      body.tools = tools;
+      added = true;
+      break;
+    }
+  }
+
+  if (typeof body.system === "string" && (body.system as string).trim()) {
+    body.system = [{ type: "text", text: body.system as string, cache_control: { ...longTtl } }];
+    added = true;
+  } else if (Array.isArray(body.system)) {
+    const marked = withCacheMarkOnLastCacheable(body.system, longTtl);
+    if (marked) {
+      body.system = marked as typeof body.system;
+      added = true;
+    }
+  }
+
+  if (Array.isArray(body.messages)) {
+    const messages = body.messages.slice();
+    const markAt = (index: number): boolean => {
+      const msg = messages[index];
+      if (!msg || typeof msg !== "object") return false;
+      const content =
+        typeof msg.content === "string"
+          ? msg.content.trim()
+            ? [{ type: "text", text: msg.content }]
+            : []
+          : Array.isArray(msg.content)
+            ? msg.content
+            : [];
+      const marked = withCacheMarkOnLastCacheable(content, shortTtl);
+      if (!marked) return false;
+      messages[index] = { ...msg, content: marked as ClaudeContentBlock[] };
+      return true;
+    };
+    const userIndexes: number[] = [];
+    let lastAssistant = -1;
+    messages.forEach((msg, index) => {
+      if (msg?.role === "user") userIndexes.push(index);
+      if (msg?.role === "assistant") lastAssistant = index;
+    });
+    let changed = false;
+    if (userIndexes.length >= 2 && markAt(userIndexes[userIndexes.length - 2])) changed = true;
+    if (lastAssistant >= 0 && markAt(lastAssistant)) changed = true;
+    if (changed) {
+      body.messages = messages;
+      added = true;
+    }
+  }
+  return added;
+}
+
 // Prepare request for Claude format endpoints
 // - Cleanup cache_control (unless preserveCacheControl=true for passthrough)
 // - Filter empty messages
@@ -429,7 +578,9 @@ export function prepareClaudeRequest(
     // Also filter tool_result blocks with missing tool_use_id
     for (const msg of filtered) {
       if (Array.isArray(msg.content)) {
-        if (msg.content.some((b) => b.type === "tool_use" && b.name && typeof b.name !== "string")) {
+        if (
+          msg.content.some((b) => b.type === "tool_use" && b.name && typeof b.name !== "string")
+        ) {
           throw invalidRequestError("Invalid request: the name of a tool_use block is not text.");
         }
         msg.content = msg.content.filter(
@@ -708,6 +859,8 @@ export function prepareClaudeRequest(
       }
     }
   }
+
+  if (!preserveCacheControl && supportsPromptCaching) markFinalToolResults(body);
 
   return body;
 }

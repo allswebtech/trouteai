@@ -25,6 +25,7 @@ import { getRequestTranslator, getResponseTranslator } from "./registry.ts";
 import { bootstrapTranslatorRegistry } from "./bootstrap.ts";
 import { hasThinkingConfig, normalizeThinkingConfig } from "../services/provider.ts";
 import { INTERRUPTED_TOOL_RESULT } from "./helpers/toolResultOrder.ts";
+import { hoistSystemDirectiveEffort } from "./helpers/claudeRequestParts.ts";
 import { applyThinkingBudget } from "../services/thinkingBudget.ts";
 import { applyReasoningRuleDirective } from "@/lib/reasoningRouting/policy";
 import { getResolvedModelCapabilities, supportsReasoning } from "../services/modelCapabilities.ts";
@@ -223,6 +224,19 @@ export function translateRequest(
   const connectionCacheOverride = resolveConnectionCacheOverride(
     (credentials as { providerSpecificData?: unknown } | null)?.providerSpecificData
   );
+
+  // A Claude request's effort for this turn can sit on the last system directive (a change made
+  // mid-conversation). The steps below read only the top-level effort, so move it there first.
+  // A "default" reasoning rule matched without seeing the directive and would overwrite it, so
+  // then the directive stays in the messages and the translator reads it from there.
+  if (
+    sourceFormat === FORMATS.CLAUDE &&
+    targetFormat !== FORMATS.CLAUDE &&
+    (result as { _trouteaiReasoningRule?: { effortMode?: string } })?._trouteaiReasoningRule
+      ?.effortMode !== "default"
+  ) {
+    result = hoistSystemDirectiveEffort(result);
+  }
 
   // Phase 2: Apply thinking budget control before normalization
   result = applyThinkingBudget(result);

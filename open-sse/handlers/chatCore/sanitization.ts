@@ -6,8 +6,11 @@ export function sanitizeChatRequestBody(
   sourceFormat: string,
   targetFormat: string
 ): Record<string, unknown> {
-  const prefersResponsesTokenField =
-    sourceFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.OPENAI_RESPONSES;
+  // The outbound protocol decides the token field. A Responses client routed to a Chat, Claude,
+  // Gemini or Kiro target gets `max_tokens`, which those translators read; `max_output_tokens`
+  // would be carried along unread and the client's limit lost.
+  void sourceFormat;
+  const prefersResponsesTokenField = targetFormat === FORMATS.OPENAI_RESPONSES;
 
   if (prefersResponsesTokenField) {
     if (body.max_output_tokens === undefined) {

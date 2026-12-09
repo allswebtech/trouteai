@@ -74,8 +74,29 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
     // Skipped when the role normalizer decided the target accepts `developer`.
     if (msg.role === "developer" && !preserveDeveloperRole) msg = { ...msg, role: "system" };
 
-    // Keep tool messages as-is (OpenAI format)
-    if (msg.role === "tool") return msg;
+    // Keep tool messages as they are, except for `cache_control` on their content blocks. A
+    // role:"tool" message becomes a Claude `tool_result` whose content is the message's, so a
+    // marker left on a block lands inside `tool_result.content`, which Anthropic refuses
+    // ("place it directly on tool_result"). A gateway in front of Anthropic never runs our
+    // Claude preparation, so move the marker onto the tool message itself (the openai -> claude
+    // step puts it on the tool_result block); for providers that take no OpenAI-format
+    // breakpoints it is dropped, as on other blocks.
+    if (msg.role === "tool") {
+      if (!Array.isArray(msg.content)) return msg;
+      let hoisted: unknown;
+      let found = false;
+      const content = msg.content.map((block) => {
+        if (!block || typeof block !== "object" || block.cache_control === undefined) return block;
+        found = true;
+        const { cache_control, ...rest } = block;
+        if (hoisted === undefined) hoisted = cache_control;
+        return rest;
+      });
+      if (!found) return msg;
+      const next = { ...msg, content };
+      if (preserveCacheControl && next.cache_control === undefined) next.cache_control = hoisted;
+      return next;
+    }
 
     // Keep assistant messages with tool_calls, but strip reasoning_content —
     // reasoning blobs inflate context on every subsequent agentic turn (O(n^2)).

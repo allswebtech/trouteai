@@ -128,10 +128,47 @@ export function normalizeOpenAIReasoningEffort(
   keepMax = false
 ): string | undefined {
   if (typeof effort !== "string") return undefined;
-  const normalized = effort.toLowerCase();
+  const normalized = effort.trim().toLowerCase();
   // OpenAI has no "max"; Kiro does (Claude 4.6+ on Kiro accept output_config.effort "max").
   if (normalized === "max" && !keepMax) return "xhigh";
   return normalized || undefined;
+}
+
+/**
+ * The effort of the last role:"system" directive that carries one. When the person changes the
+ * effort mid-conversation, Claude Code sends it as such a directive; the top-level
+ * output_config.effort is only the session's cached default, so the directive is the turn's.
+ */
+export function lastSystemDirectiveEffort(messages: unknown): string | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role !== "system") continue;
+    const effort = message.output_config?.effort;
+    if (typeof effort === "string" && effort.trim()) return effort.trim().toLowerCase();
+  }
+  return undefined;
+}
+
+/**
+ * The steps that run before a translator (thinking mode, forced reasoning rules) see only the
+ * top-level output_config.effort. Move the last directive's effort there first, so Auto strips
+ * it and a forced rule replaces it as they do the top-level one. The directives give up their
+ * copy so it is not read a second time. Returns the body unchanged when no directive has one.
+ */
+export function hoistSystemDirectiveEffort<T>(body: T): T {
+  const record = body as unknown as Record<string, unknown> | null;
+  if (!record || typeof record !== "object") return body;
+  const effort = lastSystemDirectiveEffort(record.messages);
+  if (!effort) return body;
+  const messages = (record.messages as Array<Record<string, unknown>>).map((message) => {
+    if (message?.role !== "system" || !message.output_config) return message;
+    const outputConfig = { ...(message.output_config as Record<string, unknown>) };
+    delete outputConfig.effort;
+    return { ...message, output_config: outputConfig };
+  });
+  const outputConfig = { ...(record.output_config as Record<string, unknown> | undefined), effort };
+  return { ...record, messages, output_config: outputConfig } as T;
 }
 
 /**
@@ -147,7 +184,11 @@ export function claudeReasoningEffort(body, keepMax: boolean): string | undefine
   // "disabled"}` together with `output_config.effort` (thinking off in a session, and every
   // session-title call), and the Messages API then answers without thinking.
   if (keepMax && body.thinking?.type === "disabled") return "none";
-  const outputEffort = normalizeOpenAIReasoningEffort(body.output_config?.effort, keepMax) || "";
+  // The last system directive's effort (a mid-conversation change) wins over the cached default.
+  const outputEffort =
+    normalizeOpenAIReasoningEffort(lastSystemDirectiveEffort(body?.messages), keepMax) ||
+    normalizeOpenAIReasoningEffort(body.output_config?.effort, keepMax) ||
+    "";
   if (outputEffort) return outputEffort;
   if (body.thinking?.type === "enabled" && typeof body.thinking.budget_tokens === "number") {
     const budget = body.thinking.budget_tokens;
@@ -173,6 +214,7 @@ export function claudeReasoningEffort(body, keepMax: boolean): string | undefine
  */
 export function claudeThinkingBudget(body): number | undefined {
   if (body?.output_config?.effort || body?.thinking?.type !== "enabled") return undefined;
+  if (lastSystemDirectiveEffort(body?.messages)) return undefined;
   const budget = Number(body.thinking.budget_tokens);
   return budget > 0 ? Math.floor(budget) : undefined;
 }
@@ -209,7 +251,10 @@ export function documentBlockParts(block): DocumentParts {
     return { text: wrap("text document", source.data), images: [] };
   }
   // A document given as content blocks: its text, and its images.
-  if (source.type === "content" && (typeof source.content === "string" || Array.isArray(source.content))) {
+  if (
+    source.type === "content" &&
+    (typeof source.content === "string" || Array.isArray(source.content))
+  ) {
     const images = (Array.isArray(source.content) ? source.content : [])
       .filter((c) => c?.type === "image" && c.source?.type === "base64")
       .map((c) => ({ mediaType: String(c.source.media_type), data: String(c.source.data) }));
@@ -546,7 +591,10 @@ export function readClaudeContent(
                 parts.push({ type: "image", url: `data:${im.mediaType};base64,${im.data}` });
                 hasImage = true;
               }
-            } else if (opts.documentsAsText && (c.type === "search_result" || c.type === "tool_reference")) {
+            } else if (
+              opts.documentsAsText &&
+              (c.type === "search_result" || c.type === "tool_reference")
+            ) {
               textParts.push(otherBlockText(c) as string);
               hasText = true;
             }
