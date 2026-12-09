@@ -1,7 +1,9 @@
 // API keys and the Redis auth cache (REDIS_URL set; Redis is a stand-in here, no network):
 // - a Redis entry never authorizes a key on its own: a key revoked, turned off or deleted in
 //   SQLite is refused even while a stale "valid" entry for it is still in Redis;
-// - a valid key still validates, and the successful check still writes the Redis entry;
+// - a valid key still validates, and the check makes no Redis call at all (nothing reads the
+//   entry, so it is not written); revoking a key still deletes its entry, for an older release
+//   that shares the same Redis during a deploy;
 // - DISABLE_SQLITE_AUTO_BACKUP=true no longer switches the API-key rate limiter and the auth cache
 //   into test mode: with Redis configured, the limiter keeps using Redis, so replicas share limits.
 // Run from the repository root:
@@ -59,8 +61,20 @@ const check = (name: string, ok: boolean, detail = "") => {
 };
 
 const db = getDbInstance() as unknown as {
-  prepare: (sql: string) => { run: (...a: unknown[]) => unknown };
+  prepare: (sql: string) => {
+    run: (...a: unknown[]) => unknown;
+    get: (...a: unknown[]) => unknown;
+  };
 };
+const keyHashOf = (id: string) =>
+  (db.prepare("SELECT key_hash FROM api_keys WHERE id = ?").get(id) as { key_hash: string })
+    .key_hash;
+// What an older release (or a late write) leaves in Redis: an entry that says the key is valid.
+const plantStaleValidEntry = (id: string) =>
+  fake().store.set(
+    `auth:api_key:${keyHashOf(id)}`,
+    JSON.stringify({ id, isBanned: false, isActive: true, expiresAt: null, revokedAt: null })
+  );
 const fresh = async (name: string) =>
   (await apiKeys.createApiKey(name, `machine-${name}`)) as { id: string; key: string };
 
@@ -80,12 +94,13 @@ const cases: Array<[string, (id: string) => void]> = [
 for (const [label, change] of cases) {
   const k = await fresh(label.replace(" ", "-"));
   apiKeys.clearApiKeyCaches();
+  const callsBefore = fake().calls.length;
   check(`${label}: the key validates first`, (await apiKeys.validateApiKey(k.key)) === true);
-  const entries = [...fake().store.keys()].filter((key) => key.startsWith("auth:api_key:"));
   check(
-    `${label}: the check wrote the Redis entry (DISABLE_SQLITE_AUTO_BACKUP=true)`,
-    entries.length > 0
+    `${label}: the check makes no Redis call (DISABLE_SQLITE_AUTO_BACKUP=true)`,
+    fake().calls.length === callsBefore
   );
+  plantStaleValidEntry(k.id);
   change(k.id);
   apiKeys.clearApiKeyCaches();
   check(
@@ -97,6 +112,16 @@ check(
   "validation never reads Redis to authorize",
   !fake().calls.some(([op, key]) => op === "get" && key.startsWith("auth:api_key:"))
 );
+{
+  const k = await fresh("revoke-api");
+  plantStaleValidEntry(k.id);
+  const entry = `auth:api_key:${keyHashOf(k.id)}`;
+  await apiKeys.revokeApiKey(k.id);
+  check(
+    "revoking a key deletes its Redis entry",
+    !fake().store.has(entry) && fake().calls.some(([op, key]) => op === "del" && key === entry)
+  );
+}
 check("an unknown key is refused", (await apiKeys.validateApiKey("sk-not-a-key-0000")) === false);
 
 // The limiter uses Redis although DISABLE_SQLITE_AUTO_BACKUP=true.
