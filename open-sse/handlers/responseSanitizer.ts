@@ -8,6 +8,7 @@ import {
   collapseExcessiveNewlines,
   extractThinkingFromContent,
 } from "./responseSanitizer/reasoning.ts";
+import { normalizeResponsesContextUsage } from "../utils/normalizeResponsesContextUsage.ts";
 export {
   extractThinkingFromContent,
   shouldParseTextualReasoningTags,
@@ -1036,7 +1037,12 @@ function convertOpenAIResponseToResponses(openaiResponse: JsonRecord): JsonRecor
   }
 
   if (openaiResponse.usage !== undefined) {
-    sanitized.usage = sanitizeResponsesUsage(openaiResponse.usage);
+    const responsesUsage = sanitizeResponsesUsage(openaiResponse.usage);
+    // Cache writes the Chat usage left out of its prompt count belong to the context size here.
+    sanitized.usage =
+      responsesUsage && typeof responsesUsage === "object" && !Array.isArray(responsesUsage)
+        ? normalizeResponsesContextUsage(responsesUsage as JsonRecord, openaiResponse.usage)
+        : responsesUsage;
   }
 
   return sanitized;

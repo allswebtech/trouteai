@@ -122,6 +122,45 @@ check(
   state2.usage?.input_tokens === 910 && state2.usage?.total_tokens === 1045
 );
 
+// The non-streamed Chat -> Responses conversion applies it too, and never shows the marker.
+const { sanitizeResponsesApiResponse } =
+  await import("../../open-sse/handlers/responseSanitizer.ts");
+const chatBody = (usage: Rec) => ({
+  id: "chatcmpl-1",
+  object: "chat.completion",
+  created: 1,
+  model: "claude-x",
+  choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+  usage,
+});
+const nonStream = sanitizeResponsesApiResponse(chatBody(marked)) as Rec;
+check(
+  "non-streamed: input_tokens holds the whole context",
+  nonStream.usage?.input_tokens === 714_029 && nonStream.usage?.total_tokens === 714_164,
+  JSON.stringify(nonStream.usage)
+);
+check(
+  "non-streamed: no marker in the answer",
+  !JSON.stringify(nonStream).includes("cache_creation_in_prompt")
+);
+const nonStreamPlain = sanitizeResponsesApiResponse(chatBody(unmarked)) as Rec;
+check(
+  "non-streamed without the marker: input as before",
+  nonStreamPlain.usage?.input_tokens === 910
+);
+const markerTrue = sanitizeResponsesApiResponse(
+  chatBody({
+    prompt_tokens: 5,
+    completion_tokens: 1,
+    prompt_tokens_details: { cache_creation_tokens: 2, cache_creation_in_prompt: true },
+  })
+) as Rec;
+check(
+  "a marker saying the write is inside adds nothing and is not shown",
+  markerTrue.usage?.input_tokens === 5 &&
+    !JSON.stringify(markerTrue).includes("cache_creation_in_prompt")
+);
+
 // Billing reads the folded usage consistently: the write is priced once, not as plain input.
 const ex = extractUsageFromResponse({ object: "response", usage: out }, "openai") as Rec;
 check(
