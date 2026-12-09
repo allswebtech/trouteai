@@ -3,12 +3,26 @@
  *
  * Pure helpers extracted from chatCore: coerce an unknown to a positive number, derive cache
  * read/creation token counts from a usage object (handling both top-level and prompt_tokens_details
- * shapes), and attach an `_trouteai` meta blob to a log payload. Side-effect-free; behaviour is
- * byte-identical to the previous module-level functions.
+ * shapes), and attach an `_trouteai` meta blob to a log payload. Side-effect-free.
  */
 
 export function toPositiveNumber(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** The first positive value, else 0: a compatibility field's 0 must not hide the real count. */
+function firstPositive(...values: unknown[]): number {
+  for (const value of values) {
+    const n = toPositiveNumber(value);
+    if (n > 0) return n;
+  }
+  return 0;
+}
+
+// A key that is there with the value `undefined` (or null) was not reported: the usage
+// extractors create such keys when the provider sent nothing, so test the value, not the key.
+function isReported(value: unknown): boolean {
+  return value !== undefined && value !== null;
 }
 
 export function buildCacheUsageLogMeta(usage: Record<string, unknown> | null | undefined) {
@@ -18,18 +32,24 @@ export function buildCacheUsageLogMeta(usage: Record<string, unknown> | null | u
       ? (usage.prompt_tokens_details as Record<string, unknown>)
       : undefined;
   const hasCacheFields =
-    "cache_read_input_tokens" in usage ||
-    "cached_tokens" in usage ||
-    "cache_creation_input_tokens" in usage ||
+    isReported(usage.cache_read_input_tokens) ||
+    isReported(usage.cached_tokens) ||
+    isReported(usage.cache_creation_input_tokens) ||
     (!!promptTokenDetails &&
-      ("cached_tokens" in promptTokenDetails || "cache_creation_tokens" in promptTokenDetails));
-  const cacheReadTokens = toPositiveNumber(
-    usage.cache_read_input_tokens ?? usage.cached_tokens ?? promptTokenDetails?.cached_tokens
-  );
-  const cacheCreationTokens = toPositiveNumber(
-    usage.cache_creation_input_tokens ?? promptTokenDetails?.cache_creation_tokens
-  );
+      (isReported(promptTokenDetails.cached_tokens) ||
+        isReported(promptTokenDetails.cache_creation_tokens) ||
+        isReported(promptTokenDetails.cache_creation_input_tokens)));
   if (!hasCacheFields) return null;
+  const cacheReadTokens = firstPositive(
+    usage.cache_read_input_tokens,
+    usage.cached_tokens,
+    promptTokenDetails?.cached_tokens
+  );
+  const cacheCreationTokens = firstPositive(
+    usage.cache_creation_input_tokens,
+    promptTokenDetails?.cache_creation_tokens,
+    promptTokenDetails?.cache_creation_input_tokens
+  );
   return {
     cacheReadTokens,
     cacheCreationTokens,

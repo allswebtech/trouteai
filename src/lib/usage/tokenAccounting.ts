@@ -23,6 +23,16 @@ function getPromptTokenDetails(tokens: unknown): JsonRecord {
 export function getPromptCacheReadTokens(tokens: unknown): number {
   const tokenRecord = asRecord(tokens);
   const promptDetails = getPromptTokenDetails(tokenRecord);
+  // Compatibility fields can hold a 0 while a later one reports the real cache hit.
+  const firstPositive = [
+    tokenRecord.cacheRead,
+    tokenRecord.cache_read_input_tokens,
+    tokenRecord.cached_tokens,
+    promptDetails.cached_tokens,
+  ]
+    .map(toFiniteNumber)
+    .find((value) => value > 0);
+  if (firstPositive !== undefined) return firstPositive;
   return toFiniteNumber(
     tokenRecord.cacheRead ??
       tokenRecord.cache_read_input_tokens ??
@@ -37,7 +47,9 @@ export function getPromptCacheCreationTokens(tokens: unknown): number {
   return toFiniteNumber(
     tokenRecord.cacheCreation ??
       tokenRecord.cache_creation_input_tokens ??
-      promptDetails.cache_creation_tokens
+      promptDetails.cache_creation_tokens ??
+      // Some OpenAI-compatible gateways spell the nested write count this way.
+      promptDetails.cache_creation_input_tokens
   );
 }
 
@@ -168,7 +180,7 @@ export function getPromptCacheCreationTokensOrNull(tokens: unknown): number | nu
   const promptDetails = getPromptTokenDetails(tokenRecord);
   if (
     hasAnyKey(tokenRecord, ["cacheCreation", "cache_creation_input_tokens"]) ||
-    hasAnyKey(promptDetails, ["cache_creation_tokens"])
+    hasAnyKey(promptDetails, ["cache_creation_tokens", "cache_creation_input_tokens"])
   ) {
     return getPromptCacheCreationTokens(tokens);
   }

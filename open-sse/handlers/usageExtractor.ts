@@ -1,3 +1,15 @@
+import { nestedCacheCreationInputTokens } from "../utils/cacheReport.ts";
+
+/**
+ * A cache write an OpenAI-compatible gateway reports inside the token details, as the cache-write
+ * field; no key when not reported. The top-level field stays out of this branch as before: our own
+ * Claude-to-OpenAI usage puts it there with the write left out of prompt_tokens.
+ */
+function nestedCacheWriteField(usage: Record<string, unknown>) {
+  const write = nestedCacheCreationInputTokens(usage);
+  return write === undefined ? {} : { cache_creation_input_tokens: write };
+}
+
 /**
  * Extract usage from non-streaming response body
  * Handles different provider response formats
@@ -27,6 +39,7 @@ export function extractUsageFromResponse(responseBody, provider) {
         responseBody.usage.input_tokens_details?.cached_tokens ??
         responseBody.usage.prompt_cache_hit_tokens ??
         responseBody.usage.cached_tokens,
+      ...nestedCacheWriteField(responseBody.usage),
       reasoning_tokens:
         responseBody.usage.completion_tokens_details?.reasoning_tokens ??
         responseBody.usage.output_tokens_details?.reasoning_tokens ??
@@ -80,7 +93,9 @@ export function extractUsageFromResponse(responseBody, provider) {
         responsesUsage.input_tokens_details?.cached_tokens ??
         responsesUsage.prompt_tokens_details?.cached_tokens ??
         responsesUsage.cache_read_input_tokens,
-      cache_creation_input_tokens: responsesUsage.cache_creation_input_tokens,
+      cache_creation_input_tokens:
+        responsesUsage.cache_creation_input_tokens ??
+        nestedCacheCreationInputTokens(responsesUsage),
       reasoning_tokens:
         responsesUsage.output_tokens_details?.reasoning_tokens ??
         responsesUsage.completion_tokens_details?.reasoning_tokens ??

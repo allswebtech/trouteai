@@ -24,21 +24,64 @@ function num(...values: unknown[]): number | null {
   return null;
 }
 
+/**
+ * The first positive figure, else the first reported one (a 0), else null. Compatibility fields
+ * can carry a 0 next to the field that holds the real count; the positive one is the fact.
+ */
+function firstPositiveOrReported(...values: unknown[]): number | null {
+  for (const v of values) {
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
+  }
+  return num(...values);
+}
+
+/**
+ * A cache write reported inside the token details: `cache_creation_tokens`, or the
+ * `cache_creation_input_tokens` spelling some OpenAI-compatible gateways use there. Prompt details
+ * before input details; undefined when neither has one.
+ */
+export function nestedCacheCreationTokens(usage: unknown): number | undefined {
+  const u = rec(usage);
+  const prompt = rec(u.prompt_tokens_details);
+  const input = rec(u.input_tokens_details);
+  const found = num(
+    prompt.cache_creation_tokens,
+    input.cache_creation_tokens,
+    prompt.cache_creation_input_tokens,
+    input.cache_creation_input_tokens
+  );
+  return found === null ? undefined : found;
+}
+
+/**
+ * Only the `cache_creation_input_tokens` spelling inside the token details. OpenAI-compatible
+ * gateways that use it count those tokens inside the prompt total, as OpenAI counts cached ones.
+ * The usage extractors read this one and not `cache_creation_tokens`: our own Claude-to-OpenAI
+ * usage writes that field with the write left out of the prompt total.
+ */
+export function nestedCacheCreationInputTokens(usage: unknown): number | undefined {
+  const u = rec(usage);
+  const found = num(
+    rec(u.prompt_tokens_details).cache_creation_input_tokens,
+    rec(u.input_tokens_details).cache_creation_input_tokens
+  );
+  return found === null ? undefined : found;
+}
+
 /** The cache figures of one usage object; a field is `null` when the upstream did not give it. */
 export function readCacheFigures(usage: unknown): { read: number | null; creation: number | null } {
   const u = rec(usage);
   const prompt = rec(u.prompt_tokens_details);
   const input = rec(u.input_tokens_details);
-  const read = num(
+  const read = firstPositiveOrReported(
     prompt.cached_tokens,
     input.cached_tokens,
     u.cache_read_input_tokens,
     u.cached_tokens,
     u.prompt_cache_hit_tokens
   );
-  const creation = num(
-    prompt.cache_creation_tokens,
-    input.cache_creation_tokens,
+  const creation = firstPositiveOrReported(
+    nestedCacheCreationTokens(u),
     u.cache_creation_input_tokens
   );
   return { read, creation };
