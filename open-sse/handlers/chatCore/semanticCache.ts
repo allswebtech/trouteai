@@ -1,4 +1,10 @@
-import { generateSignature, getCachedResponse, isCacheableForRead } from "@/lib/semanticCache";
+import {
+  generateSignature,
+  getCachedResponseEntry,
+  isCacheableForRead,
+  recordSemanticCacheHit,
+  recordSemanticCacheMiss,
+} from "@/lib/semanticCache";
 import { calculateCost } from "@/lib/usage/costCalculator";
 import { trackPendingRequest } from "@/lib/usageDb";
 import { synthesizeOpenAiSseFromJson } from "../../utils/jsonToSse.ts";
@@ -7,6 +13,47 @@ import { extractUsageFromResponse } from "../usageExtractor.ts";
 import { TROUTEAI_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { echoModelInObject } from "../../services/responseModelEcho.ts";
 import { semanticCacheConversation } from "./semanticCacheStore.ts";
+import { FORMATS } from "../../translator/formats.ts";
+import { getHeaderValueCaseInsensitive } from "./headers.ts";
+import { resolveChatCoreRequestFormat } from "./requestFormat.ts";
+
+/**
+ * A hit is served as stored (JSON), or as Chat Completions SSE built from it. Serve it only when
+ * that is the wire format this client reads; otherwise it is a miss. A miss costs one upstream
+ * call, a reply in the wrong format breaks the client. With no known client format (no endpoint),
+ * any stored answer shape is served as JSON and only a Chat answer as SSE.
+ */
+export function canReplayCachedResponse(
+  cached: Record<string, unknown>,
+  clientFormat: string | null,
+  stream: boolean
+): boolean {
+  const isChat = Array.isArray(cached.choices);
+  if (stream) return isChat && (clientFormat === null || clientFormat === FORMATS.OPENAI);
+  if (clientFormat === FORMATS.OPENAI) return isChat;
+  if (clientFormat === FORMATS.CLAUDE) return cached.type === "message";
+  if (clientFormat === FORMATS.OPENAI_RESPONSES) return cached.object === "response";
+  if (clientFormat === null) {
+    return isChat || cached.type === "message" || cached.object === "response";
+  }
+  return false;
+}
+
+function clientFormatOf(
+  clientRawRequest: { headers?: unknown; endpoint?: unknown } | null,
+  body: Record<string, unknown>,
+  provider: string
+): string | null {
+  if (typeof clientRawRequest?.endpoint !== "string" || !clientRawRequest.endpoint) return null;
+  const headers = (clientRawRequest.headers ?? null) as Headers | Record<string, unknown> | null;
+  const userAgent = getHeaderValueCaseInsensitive(headers, "user-agent");
+  return resolveChatCoreRequestFormat({
+    clientRawRequest: { endpoint: clientRawRequest.endpoint, headers },
+    body,
+    provider,
+    userAgent: typeof userAgent === "string" ? userAgent : null,
+  }).clientResponseFormat;
+}
 
 export async function checkSemanticCache({
   semanticCacheEnabled,
@@ -25,12 +72,13 @@ export async function checkSemanticCache({
   echoModel = null,
   requestedModel = null,
   cacheParams,
+  clientResponseFormat,
 }: {
   semanticCacheEnabled: boolean;
   // Only the fields this read path actually touches are named; everything else
   // on the request body stays `unknown` via the index signature.
   body: Record<string, unknown> & { temperature?: number; top_p?: number };
-  clientRawRequest: { headers?: unknown } | null;
+  clientRawRequest: { headers?: unknown; endpoint?: unknown } | null;
   model: string;
   provider: string;
   stream: boolean;
@@ -47,6 +95,8 @@ export async function checkSemanticCache({
   requestedModel?: string | null;
   /** semanticCacheParams() of this request; read from the body when not given. */
   cacheParams?: string | null;
+  /** The wire format the client reads; worked out from the endpoint when not given. */
+  clientResponseFormat?: string | null;
 }) {
   if (semanticCacheEnabled && isCacheableForRead(body, clientRawRequest?.headers)) {
     const signature = generateSignature(
@@ -56,8 +106,21 @@ export async function checkSemanticCache({
       body.top_p,
       apiKeyId ?? undefined
     );
-    const stored = getCachedResponse(signature);
-    if (stored) {
+    // Counted below, once it is known whether this entry is served.
+    const entry = getCachedResponseEntry(signature, false);
+    const stored = entry?.response as Record<string, unknown> | null | undefined;
+    const clientFormat =
+      stored && clientResponseFormat === undefined
+        ? clientFormatOf(clientRawRequest, body, provider)
+        : (clientResponseFormat ?? null);
+    if (stored && !canReplayCachedResponse(stored, clientFormat, stream)) {
+      recordSemanticCacheMiss();
+      log?.debug?.(
+        "CACHE",
+        `Semantic cache entry not served: not replayable as ${clientFormat} (stream=${stream})`
+      );
+    } else if (stored) {
+      recordSemanticCacheHit(signature, entry?.tokensSaved ?? 0, entry?.fromMemory !== true);
       // The store keeps one object for every hit and other clients may have asked under
       // another name: answer with a copy that carries this client's name.
       const cached = echoModel ? echoModelInObject(structuredClone(stored), echoModel) : stored;
@@ -66,11 +129,14 @@ export async function checkSemanticCache({
       const cachedUsage =
         extractUsageFromResponse(cached as Record<string, unknown>, provider) ||
         ((cached as Record<string, unknown>)?.usage as Record<string, unknown> | undefined);
-      const cachedCost = cachedUsage
-        ? await calculateCost(provider, model, cachedUsage as Record<string, number>, {
-            serviceTier: effectiveServiceTier,
-          })
-        : 0;
+      // Entries written before the cost was stored, and streamed writes, price the stored usage.
+      const cachedCost =
+        entry?.originalCostUsd ??
+        (cachedUsage
+          ? await calculateCost(provider, model, cachedUsage as Record<string, number>, {
+              serviceTier: effectiveServiceTier,
+            })
+          : 0);
       persistAttemptLogs({
         status: 200,
         tokens: (cached as Record<string, unknown>)?.usage,
