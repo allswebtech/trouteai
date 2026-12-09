@@ -78,7 +78,9 @@ export function stripRedactThinkingBetaForVisibleThinking(
       .filter(Boolean);
     const kept = tokens.filter((value) => !isRedactThinkingToken(value));
     if (kept.length !== tokens.length) {
-      headers[key] = kept.join(",");
+      // An empty `anthropic-beta: ""` is not the same as no header; remove it instead.
+      if (kept.length === 0) delete headers[key];
+      else headers[key] = kept.join(",");
       changed = true;
     }
   }

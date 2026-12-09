@@ -83,6 +83,10 @@ import { normalizeClaudeToolsForDispatch } from "./chatCore/claudeToolDefaults.t
 import { injectSystemPrompt, injectCustomSystemPrompt } from "../services/systemPrompt.ts";
 import { translateRequest, needsTranslation } from "../translator/index.ts";
 import { FORMATS } from "../translator/formats.ts";
+import {
+  isClaudeRequestNotAllowed403,
+  shouldDisableClaudeToolPrefix,
+} from "./chatCore/claudeRequestGates.ts";
 import { collectCustomToolNamesForSourceFormat } from "../translator/request/openai-responses/additionalTools.ts";
 import { sanitizeKiroTools } from "../utils/kiroSanitizer.ts";
 import { splitMisplacedToolResults } from "../translator/helpers/claudeHelper.ts";
@@ -191,7 +195,6 @@ import {
   classifyProviderError,
   claudeAccountRefusedMessage,
   isClaudeUpstreamProvider,
-  isAnthropicRequestNotAllowed,
   PROVIDER_ERROR_TYPES,
   isEmptyContentResponse,
 } from "../services/errorClassifier.ts";
@@ -2267,10 +2270,10 @@ export async function handleChatCore({
       // ordinary function tool (e.g. a "web_fetch" declared by the client) would
       // pass through unprefixed and collide with Claude's reserved names, so for
       // those providers the prefix must stay on.
+      if (shouldDisableClaudeToolPrefix(targetFormat, provider)) {
+        translatedBody._disableToolPrefix = true;
+      }
       if (targetFormat === FORMATS.CLAUDE) {
-        if (provider === "claude") {
-          translatedBody._disableToolPrefix = true;
-        }
         normalizeClaudeUpstreamMessages(translatedBody);
       }
 
@@ -3622,22 +3625,12 @@ export async function handleChatCore({
     provider !== "gigachat";
 
   // A Claude OAuth 403 "Request not allowed" is a per-request refusal, not a token problem, so a
-  // refresh + resend would only fail again. Detect it from the body (read off a clone, so the
-  // original response is left intact for the error path) and skip the refresh for it. Only runs
-  // on a Claude 403, never on the normal path.
-  let isClaudeRequestNotAllowed403 = false;
-  if (
-    providerResponse.status === HTTP_STATUS.FORBIDDEN &&
-    (isClaudeUpstreamProvider(provider) || isClaudeCodeCompatibleProvider(provider)) &&
-    typeof credentials?.refreshToken === "string" &&
-    credentials.refreshToken.length > 0
-  ) {
-    const body403 = await providerResponse
-      .clone()
-      .text()
-      .catch(() => "");
-    isClaudeRequestNotAllowed403 = isAnthropicRequestNotAllowed(body403);
-  }
+  // refresh + resend would only fail again. Only a Claude 403 is read, never the normal path.
+  const isRequestNotAllowed403 = await isClaudeRequestNotAllowed403(
+    providerResponse,
+    provider,
+    credentials
+  );
 
   // Handle 401/403 - try token refresh using executor
   if (
@@ -3645,7 +3638,7 @@ export async function handleChatCore({
       providerResponse.status === HTTP_STATUS.FORBIDDEN) &&
     !hadStreamOptions && // Skip refresh if failure may be from stream_options removal, not auth
     !isKeyOnlyAccount &&
-    !isClaudeRequestNotAllowed403
+    !isRequestNotAllowed403
   ) {
     // Fix A: wrap refreshCredentials in runWithOnPersist so the persist callback
     // executes INSIDE the per-connection mutex held by getAccessToken. This makes

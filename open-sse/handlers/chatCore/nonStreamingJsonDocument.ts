@@ -2,16 +2,21 @@
  * A complete JSON response document served under `text/event-stream`.
  *
  * A forced-streaming upstream answering a non-streaming client can return one whole JSON
- * document (an OpenAI `chat.completion`, a Responses `response`, a Claude `message`, or a
- * structured error envelope) under an event-stream content type, sometimes with a
- * `data: [DONE]` sentinel glued after the closing brace. None of its lines is a real `data:`
- * frame, so the buffered-SSE parsers find nothing and the request used to fail as
- * `invalid_sse`. This reads such a body as the non-stream response it actually is. Anything
- * that is not exactly one recognised JSON document (truncated JSON, trailing garbage, unknown
- * objects, bare stream chunks) returns null so the caller keeps its invalid-SSE failure.
+ * document (an OpenAI `chat.completion`, a Responses `response` or a Claude `message`) under an
+ * event-stream content type, sometimes with a `data: [DONE]` sentinel glued after the closing
+ * brace. None of its lines is a real `data:` frame, so the buffered-SSE parsers find nothing and
+ * the request used to fail as `invalid_sse`. This reads such a body as the non-stream response it
+ * actually is.
+ *
+ * A structured error envelope (`{"error":{...}}`) is not an answer: it comes back as kind "error"
+ * with its sanitized message, so the caller still fails the attempt (a combo falls back, the
+ * failure is recorded) but shows the real upstream message instead of the generic one. Anything
+ * else (truncated JSON, trailing garbage, unknown objects, bare stream chunks) returns null so the
+ * caller keeps its invalid-SSE failure.
  */
 
 import { FORMATS } from "../../translator/formats.ts";
+import { sanitizeErrorMessage } from "../../utils/error.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -30,11 +35,16 @@ function detectResponseDocumentFormat(doc: JsonRecord): string | null {
   return null;
 }
 
-function hasStructuredError(doc: JsonRecord): boolean {
+function structuredErrorMessage(doc: JsonRecord): string | null {
   const err = doc.error;
-  return (
-    (typeof err === "string" && err.length > 0) || (isRecord(err) && Object.keys(err).length > 0)
-  );
+  let message = "";
+  if (typeof err === "string") {
+    message = err;
+  } else if (isRecord(err) && Object.keys(err).length > 0) {
+    message = typeof err.message === "string" && err.message ? err.message : JSON.stringify(err);
+  }
+  if (!message) return null;
+  return sanitizeErrorMessage(message) || null;
 }
 
 // Mirrors parseNonStreamingSSEPayload: the preferred (target) format keeps its own label when
@@ -45,15 +55,18 @@ function parserFamily(format: string): string {
   return FORMATS.OPENAI;
 }
 
+export type JsonDocumentBehindEventStream =
+  { kind: "document"; body: JsonRecord; format: string } | { kind: "error"; message: string };
+
 /**
- * Parse one complete JSON response document that arrived behind an event-stream content type.
- * Returns the parsed body with the format label the caller should treat it as, or null when the
- * body is not exactly one recognised document (so the caller keeps its invalid-SSE failure).
+ * Parse one complete JSON document that arrived behind an event-stream content type.
+ * Returns a recognised response document with the format label the caller should treat it as,
+ * an upstream error envelope's sanitized message, or null when the body is neither.
  */
 export function parseJsonDocumentBehindEventStream(
   rawBody: string,
   targetFormat: string
-): { body: JsonRecord; format: string } | null {
+): JsonDocumentBehindEventStream | null {
   const text = String(rawBody || "")
     .trim()
     .replace(TRAILING_DONE_SENTINEL, "")
@@ -71,11 +84,11 @@ export function parseJsonDocumentBehindEventStream(
   const detected = detectResponseDocumentFormat(doc);
   if (detected) {
     return {
+      kind: "document",
       body: doc,
       format: parserFamily(targetFormat) === detected ? targetFormat : detected,
     };
   }
-  // An error envelope is handled exactly like the same body served as application/json.
-  if (hasStructuredError(doc)) return { body: doc, format: targetFormat };
-  return null;
+  const message = structuredErrorMessage(doc);
+  return message ? { kind: "error", message } : null;
 }

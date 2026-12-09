@@ -56,6 +56,29 @@ check(
   "thinking disabled is not high",
   requestWantsHighReasoning({ thinking: { type: "disabled" } }) === false
 );
+check(
+  "claude adaptive thinking without effort (model default high)",
+  requestWantsHighReasoning({ thinking: { type: "adaptive" } }) === true
+);
+check(
+  "claude adaptive thinking with explicit high",
+  requestWantsHighReasoning({
+    thinking: { type: "adaptive" },
+    output_config: { effort: "high" },
+  }) === true
+);
+check(
+  "claude adaptive thinking with explicit low keeps the normal timeout",
+  requestWantsHighReasoning({
+    thinking: { type: "adaptive" },
+    output_config: { effort: "low" },
+  }) === false
+);
+check(
+  "claude adaptive thinking with explicit medium keeps the normal timeout",
+  requestWantsHighReasoning({ thinking: { type: "adaptive" }, reasoning_effort: "medium" }) ===
+    false
+);
 
 // getExecutorTimeoutMs: raise-only behaviour.
 const execWith = (ms: number) => ({ getTimeoutMs: () => ms });

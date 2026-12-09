@@ -21,7 +21,7 @@ type Body = Record<string, unknown>;
 const san = (body: Body, provider: string, model: string): Body =>
   sanitizeReasoningEffortForProvider(body, provider, model) as Body;
 
-// ── T211: camel-case alias fold ────────────────────────────────────────────
+// ── camel-case alias fold ────────────────────────────────────────────
 {
   const out = san({ reasoningEffort: "high" }, "openai", "gpt-5");
   check(
@@ -54,7 +54,7 @@ const san = (body: Body, provider: string, model: string): Body =>
   check("camel fold: untouched body keeps identity", san(body, "openai", "gpt-5") === body);
 }
 
-// ── T283: MiMo V2.5/V2.6 clamp on OpenCode Go ───────────────────────────────
+// ── MiMo V2.5/V2.6 clamp on OpenCode Go ───────────────────────────────
 for (const level of ["xhigh", "max", "ultra"]) {
   const out = san({ reasoning_effort: level }, "opencode-go", "mimo-v2.5-pro");
   check(`mimo clamp: ${level} -> high`, out.reasoning_effort === "high", JSON.stringify(out));
@@ -88,15 +88,25 @@ check("mimo pattern: matches mimo-v2.6", MIMO_V25_V26_PATTERN.test("mimo-v2.6"))
 check("mimo pattern: skips plain mimo-v2-flash", !MIMO_V25_V26_PATTERN.test("mimo-v2-flash"));
 check("mimo pattern: skips later mimo-v2.7", !MIMO_V25_V26_PATTERN.test("mimo-v2.7"));
 
-// ── T109: Cloudflare Workers AI `none` rejection ────────────────────────────
-for (const model of ["gpt-oss-20b", "gpt-oss-120b", "qwen3.8-27b", "nemotron-3-120b", "glm-4.7-flash"]) {
+// ── Cloudflare Workers AI `none` rejection ────────────────────────────
+for (const model of [
+  "gpt-oss-20b",
+  "gpt-oss-120b",
+  "qwen3.8-27b",
+  "nemotron-3-120b",
+  "glm-4.7-flash",
+]) {
   const out = san({ reasoning_effort: "none" }, "cloudflare-ai", model);
   check(`cloudflare none -> low: ${model}`, out.reasoning_effort === "low", JSON.stringify(out));
 }
 {
   // A Workers AI model that accepts `none` keeps it.
   const out = san({ reasoning_effort: "none" }, "cloudflare-ai", "qwen3-30b-a3b");
-  check("cloudflare none kept on accepting model", out.reasoning_effort === "none", JSON.stringify(out));
+  check(
+    "cloudflare none kept on accepting model",
+    out.reasoning_effort === "none",
+    JSON.stringify(out)
+  );
 }
 {
   // The `none` rejection is scoped to cloudflare-ai.

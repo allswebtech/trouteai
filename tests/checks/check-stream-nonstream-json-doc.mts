@@ -1,15 +1,17 @@
 // A forced-streaming upstream can answer a non-streaming client with one complete JSON
-// document (chat completion, Responses object, Claude message or structured error) behind a
-// text/event-stream content type, sometimes with a trailing `data: [DONE]`. The buffered-SSE
-// parser finds no frames, so without this the request failed as invalid_sse. Only an exact,
-// recognised JSON document is read back; truncated JSON, trailing garbage, unknown objects and
-// bare stream chunks must return null so the caller keeps its invalid-SSE failure.
+// document (chat completion, Responses object or Claude message) behind a text/event-stream
+// content type, sometimes with a trailing `data: [DONE]`. The buffered-SSE parser finds no
+// frames, so without this the request failed as invalid_sse. Only an exact, recognised JSON
+// document is read back as an answer. A bare error envelope must stay a failure (invalid_sse,
+// so a combo falls back) carrying the upstream's sanitized message; truncated JSON, trailing
+// garbage, unknown objects and bare stream chunks must return null.
 // Fake data only; no network.
 //   sh tests/checks/run.sh check-stream-nonstream-json-doc.mts
 for (const level of ["log", "info", "debug", "warn", "error"] as const) console[level] = () => {};
-const { parseJsonDocumentBehindEventStream } = await import(
-  "../../open-sse/handlers/chatCore/nonStreamingJsonDocument.ts"
-);
+const { parseJsonDocumentBehindEventStream } =
+  await import("../../open-sse/handlers/chatCore/nonStreamingJsonDocument.ts");
+const { parseNonStreamingResponseBody } =
+  await import("../../open-sse/handlers/chatCore/nonStreamingResponseParse.ts");
 const { FORMATS } = await import("../../open-sse/translator/formats.ts");
 
 let failed = 0;
@@ -40,32 +42,66 @@ const errorEnvelope = JSON.stringify({
 // ── Recognised documents parse back, with the right format label ──
 {
   const r = parseJsonDocumentBehindEventStream(chatCompletion, FORMATS.OPENAI);
-  check("chat.completion → ok, openai", !!r && r.format === FORMATS.OPENAI);
+  check(
+    "chat.completion → document, openai",
+    r?.kind === "document" && r.format === FORMATS.OPENAI
+  );
 }
 {
   // Trailing `data: [DONE]` glued after the closing brace is tolerated.
-  const r = parseJsonDocumentBehindEventStream(
-    `${chatCompletion}\ndata: [DONE]\n`,
-    FORMATS.OPENAI
+  const r = parseJsonDocumentBehindEventStream(`${chatCompletion}\ndata: [DONE]\n`, FORMATS.OPENAI);
+  check(
+    "chat.completion + trailing [DONE] → document",
+    r?.kind === "document" && r.format === FORMATS.OPENAI
   );
-  check("chat.completion + trailing [DONE] → ok", !!r && r.format === FORMATS.OPENAI);
 }
 {
   const r = parseJsonDocumentBehindEventStream(responsesDoc, FORMATS.OPENAI_RESPONSES);
-  check("responses object → ok, openai-responses", !!r && r.format === FORMATS.OPENAI_RESPONSES);
+  check(
+    "responses object → document, openai-responses",
+    r?.kind === "document" && r.format === FORMATS.OPENAI_RESPONSES
+  );
 }
 {
   const r = parseJsonDocumentBehindEventStream(claudeMessage, FORMATS.CLAUDE);
-  check("claude message → ok, claude", !!r && r.format === FORMATS.CLAUDE);
+  check("claude message → document, claude", r?.kind === "document" && r.format === FORMATS.CLAUDE);
 }
 {
   // Document format differs from the requested (target) format: the document's own format wins.
   const r = parseJsonDocumentBehindEventStream(claudeMessage, FORMATS.OPENAI);
-  check("claude doc under openai target → labelled claude", !!r && r.format === FORMATS.CLAUDE);
+  check(
+    "claude doc under openai target → labelled claude",
+    r?.kind === "document" && r.format === FORMATS.CLAUDE
+  );
 }
 {
   const r = parseJsonDocumentBehindEventStream(errorEnvelope, FORMATS.OPENAI);
-  check("structured error → ok, keeps target format", !!r && r.format === FORMATS.OPENAI);
+  check(
+    "error envelope → error with its message",
+    r?.kind === "error" && r.message === "bad request",
+    JSON.stringify(r)
+  );
+}
+{
+  const r = parseJsonDocumentBehindEventStream('{"error":"quota exceeded"}', FORMATS.OPENAI);
+  check("string error → error", r?.kind === "error" && r.message === "quota exceeded");
+}
+{
+  // No message field: the error object itself is the message (sanitized, first line only).
+  const r = parseJsonDocumentBehindEventStream('{"error":{"code":429}}', FORMATS.OPENAI);
+  check("error without message → error", r?.kind === "error" && r.message.includes("429"));
+}
+{
+  // An absolute path in the upstream text never reaches the client.
+  const r = parseJsonDocumentBehindEventStream(
+    '{"error":{"message":"failed at /srv/app/secret/worker.js line 3"}}',
+    FORMATS.OPENAI
+  );
+  check(
+    "error message is sanitized",
+    r?.kind === "error" && !r.message.includes("/srv/app"),
+    r?.kind === "error" ? r.message : ""
+  );
 }
 
 // ── Not exactly one recognised document → null (caller keeps invalid_sse) ──
@@ -102,6 +138,43 @@ check(
   "openai choices without a message → null",
   parseJsonDocumentBehindEventStream('{"choices":[{"delta":{}}]}', FORMATS.OPENAI) === null
 );
+
+// ── End to end through the non-streaming parser (text/event-stream, stream=false) ──
+const parseAs = (body: string) =>
+  parseNonStreamingResponseBody({
+    providerResponse: new Response(body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    }),
+    upstreamStream: false,
+    providerHeaders: {},
+    finalBody: { stream: false },
+    targetFormat: FORMATS.OPENAI,
+    model: "test-model",
+    provider: "openai-compatible-test",
+    log: null,
+  });
+{
+  const r = await parseAs(`${chatCompletion}\ndata: [DONE]\n`);
+  check("e2e: whole chat.completion → ok", r.kind === "ok", r.kind);
+}
+{
+  // The error envelope must stay a failure so the attempt is not recorded as a success and a
+  // combo moves to its next target.
+  const r = await parseAs(errorEnvelope);
+  check(
+    "e2e: error envelope → invalid_sse with upstream message",
+    r.kind === "invalid_sse" && r.message === "bad request",
+    JSON.stringify({ kind: r.kind, message: "message" in r ? r.message : "" })
+  );
+}
+{
+  const r = await parseAs('{"hello":"world"}');
+  check(
+    "e2e: unknown object → invalid_sse generic",
+    r.kind === "invalid_sse" && r.message === "Invalid SSE response for non-streaming request"
+  );
+}
 
 process.stdout.write(failed === 0 ? "PASS  all\n" : `FAIL  ${failed} case(s)\n`);
 process.exit(failed === 0 ? 0 : 1);

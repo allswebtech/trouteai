@@ -1,12 +1,13 @@
 // Stream readiness for reasoning turns:
 //   - an explicitly-requested extended-thinking model alias (…-thinking…) gets the +30s
-//     reasoning readiness budget on any provider, so its cold warm-up is not cut off (T429);
+//     reasoning readiness budget on any provider, so its cold warm-up is not cut off;
 //   - a non-empty thought signature (Gemini thoughtSignature, Claude signature delta) counts as
-//     reasoning progress for the empty-output guard, while a bare empty signature does not (T305).
+//     reasoning progress for the empty-output guard, while a bare empty signature does not.
 // Fake data only; no network.
 //   sh tests/checks/run.sh check-stream-readiness-thinking.mts
 for (const level of ["log", "info", "debug", "warn", "error"] as const) console[level] = () => {};
-const { resolveStreamReadinessTimeout } = await import("../../open-sse/utils/streamReadinessPolicy.ts");
+const { resolveStreamReadinessTimeout } =
+  await import("../../open-sse/utils/streamReadinessPolicy.ts");
 const { hasUsefulStreamContent } = await import("../../open-sse/utils/streamReadiness.ts");
 
 let failed = 0;
@@ -15,7 +16,7 @@ const check = (name: string, ok: boolean, detail = "") => {
   process.stdout.write(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}\n`);
 };
 
-// --- T429: extended-thinking readiness bump ---
+// --- extended-thinking readiness bump ---
 {
   const r = resolveStreamReadinessTimeout({
     baseTimeoutMs: 80_000,
@@ -66,14 +67,18 @@ const check = (name: string, ok: boolean, detail = "") => {
   check("extended_thinking bump respects maxTimeoutMs clamp", r.timeoutMs <= 180_000);
 }
 
-// --- T305: thought signature as reasoning progress for the empty-output guard ---
+// --- thought signature as reasoning progress for the empty-output guard ---
 check(
   "Gemini thoughtSignature counts as useful",
-  hasUsefulStreamContent('data: {"candidates":[{"content":{"parts":[{"thoughtSignature":"abc"}]}}]}\n') === true
+  hasUsefulStreamContent(
+    'data: {"candidates":[{"content":{"parts":[{"thoughtSignature":"abc"}]}}]}\n'
+  ) === true
 );
 check(
   "Claude signature delta counts as useful",
-  hasUsefulStreamContent('data: {"type":"content_block_delta","delta":{"type":"signature_delta","signature":"sig123"}}\n') === true
+  hasUsefulStreamContent(
+    'data: {"type":"content_block_delta","delta":{"type":"signature_delta","signature":"sig123"}}\n'
+  ) === true
 );
 check(
   "bare empty signature is not useful",

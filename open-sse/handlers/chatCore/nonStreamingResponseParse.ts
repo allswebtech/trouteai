@@ -120,10 +120,19 @@ export async function parseNonStreamingResponseBody(opts: {
 
     if (!parsedFromSSE) {
       // A forced-streaming upstream may answer a non-streaming client with one whole JSON
-      // document (chat completion, Responses object, Claude message or structured error) under
-      // the event-stream content type, sometimes with a trailing `data: [DONE]`. The SSE parser
-      // finds no frames in it; read it as the non-stream response it actually is before failing.
+      // document (chat completion, Responses object or Claude message) under the event-stream
+      // content type, sometimes with a trailing `data: [DONE]`. The SSE parser finds no frames in
+      // it; read it as the non-stream response it actually is before failing. A bare error
+      // envelope stays a failure, with the upstream's own (sanitized) message.
       const jsonDoc = parseJsonDocumentBehindEventStream(rawBody, targetFormat);
+      if (jsonDoc?.kind === "error") {
+        return {
+          kind: "invalid_sse",
+          message: jsonDoc.message,
+          looksLikeSSE: true,
+          normalizedProviderPayload,
+        };
+      }
       if (jsonDoc) {
         return {
           kind: "ok",

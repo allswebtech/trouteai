@@ -18,7 +18,10 @@ const check = (name: string, ok: boolean, detail = "") => {
 };
 
 const BETA = "interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,effort-2025-11-24";
-const summarized = () => ({ model: "claude-sonnet-5", thinking: { type: "enabled", display: "summarized" } });
+const summarized = () => ({
+  model: "claude-sonnet-5",
+  thinking: { type: "enabled", display: "summarized" },
+});
 
 // API-key summarized request → redact token stripped, others kept.
 {
@@ -48,7 +51,10 @@ const summarized = () => ({ model: "claude-sonnet-5", thinking: { type: "enabled
   const changed = stripRedactThinkingBetaForVisibleThinking(headers, summarized(), {
     "anthropic-beta": "redact-thinking-2026-02-12",
   });
-  check("client-negotiated redact beta kept", !changed && headers["anthropic-beta"].includes("redact-thinking"));
+  check(
+    "client-negotiated redact beta kept",
+    !changed && headers["anthropic-beta"].includes("redact-thinking")
+  );
 }
 
 // display "updates" (not summarized) → untouched.
@@ -77,7 +83,10 @@ const summarized = () => ({ model: "claude-sonnet-5", thinking: { type: "enabled
   const changed = stripRedactThinkingBetaForVisibleThinking(headers, { model: "m" }, null, {
     env: { TROUTEAI_REDACT_THINKING: "false" },
   });
-  check("env opt-out strips redact beta", changed && !headers["anthropic-beta"].includes("redact-thinking"));
+  check(
+    "env opt-out strips redact beta",
+    changed && !headers["anthropic-beta"].includes("redact-thinking")
+  );
 }
 
 // Case-insensitive header key and token.
@@ -92,9 +101,23 @@ const summarized = () => ({ model: "claude-sonnet-5", thinking: { type: "enabled
   );
 }
 
+// redact-thinking as the only token: the header is removed, never left as an empty string
+{
+  const headers: Record<string, string> = { "Anthropic-Beta": "redact-thinking-2026-02-12" };
+  const changed = stripRedactThinkingBetaForVisibleThinking(headers, summarized(), null, {});
+  check(
+    "only-token header removed, not left empty",
+    changed && !("Anthropic-Beta" in headers) && Object.keys(headers).length === 0,
+    JSON.stringify(headers)
+  );
+}
+
 // predicate sanity
 check("requestsSummarizedThinking true", requestsSummarizedThinking(summarized()) === true);
-check("requestsSummarizedThinking false for updates", requestsSummarizedThinking({ thinking: { display: "updates" } }) === false);
+check(
+  "requestsSummarizedThinking false for updates",
+  requestsSummarizedThinking({ thinking: { display: "updates" } }) === false
+);
 check(
   "shouldSuppress respects client negotiation",
   shouldSuppressRedactThinking(summarized(), "redact-thinking-2026-02-12") === false

@@ -22,17 +22,17 @@ export function buildClaudePassthroughToolNameMap(
   if (!body || !Array.isArray(body.tools)) return null;
 
   const names = declaredToolNames(body.tools);
-  const lowerNames = new Set(names.map((name) => name.toLowerCase()));
+  const declared = new Set(names);
   const toolNameMap = new Map<string, string>();
   for (const name of names) {
     toolNameMap.set(`${CLAUDE_OAUTH_TOOL_PREFIX}${name}`, name);
     // The native executor strips a leading `proxy_`, so a tool the client named `proxy_x` comes
-    // back as `x`. Map it home unless the client also declared `x` in any casing: the restorer
-    // matches names case-insensitively, so an `x` alias would otherwise rename a declared `X`.
+    // back as `x`. Map it home unless the client also declared `x` itself: the restorers match
+    // names exactly, so only an identical declared name can collide with the alias.
     const stripped = name.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)
       ? name.slice(CLAUDE_OAUTH_TOOL_PREFIX.length)
       : "";
-    if (stripped && !lowerNames.has(stripped.toLowerCase())) toolNameMap.set(stripped, name);
+    if (stripped && !declared.has(stripped)) toolNameMap.set(stripped, name);
   }
 
   return toolNameMap.size > 0 ? toolNameMap : null;

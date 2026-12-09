@@ -48,7 +48,9 @@ function normalizeArrayContentMessage(message: JsonRecord): void {
   const parts = message.content;
   if (!Array.isArray(parts) || parts.length === 0) return;
   // A string cannot represent image, audio, or other structured parts, so leave those alone.
-  if (!parts.every((part) => isRecord(part) && (part.type === "text" || part.type === "thinking"))) {
+  if (
+    !parts.every((part) => isRecord(part) && (part.type === "text" || part.type === "thinking"))
+  ) {
     return;
   }
 

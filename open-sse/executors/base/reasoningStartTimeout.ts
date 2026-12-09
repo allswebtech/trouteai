@@ -24,16 +24,28 @@ function asRecord(value: unknown): Record<string, unknown> | null {
  * Does this request ask for high-effort reasoning (and therefore a possibly slow first byte)?
  * Reads the effort from every carrier TRouteAI sends: top-level `reasoning_effort`, OpenAI
  * Responses `reasoning.effort`, Anthropic `output_config.effort`, and treats Claude extended
- * thinking (`thinking.type === "enabled"`) the same way. A few property reads, no regex and no
- * serialisation.
+ * thinking (`thinking.type === "enabled"`) the same way. Claude adaptive thinking
+ * (`thinking.type === "adaptive"`) with no explicit effort runs at the model's default effort,
+ * which is high, so it counts too; an explicit lower effort keeps the normal timeout. A few
+ * property reads, no regex and no serialisation.
  */
 export function requestWantsHighReasoning(body: unknown): boolean {
   const b = asRecord(body);
   if (!b) return false;
-  if (effortIsHigh(b.reasoning_effort)) return true;
-  if (effortIsHigh(asRecord(b.reasoning)?.effort)) return true;
-  if (effortIsHigh(asRecord(b.output_config)?.effort)) return true;
-  return asRecord(b.thinking)?.type === "enabled";
+  const topEffort = b.reasoning_effort;
+  const responsesEffort = asRecord(b.reasoning)?.effort;
+  const claudeEffort = asRecord(b.output_config)?.effort;
+  if (effortIsHigh(topEffort) || effortIsHigh(responsesEffort) || effortIsHigh(claudeEffort)) {
+    return true;
+  }
+  const thinkingType = asRecord(b.thinking)?.type;
+  if (thinkingType === "enabled") return true;
+  return (
+    thinkingType === "adaptive" &&
+    topEffort == null &&
+    responsesEffort == null &&
+    claudeEffort == null
+  );
 }
 
 /**
