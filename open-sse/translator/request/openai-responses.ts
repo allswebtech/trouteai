@@ -13,8 +13,13 @@ import {
   requiresPlainStringContent,
 } from "../../config/providerRegistry.ts";
 import { collectResponsesTools } from "./openai-responses/additionalTools.ts";
-import { flattenNamespaceToolName } from "./openai-responses/namespaceFlatten.ts";
+import {
+  collectFlatToolNames,
+  flattenNamespaceToolName,
+  resolveNamespacedToolChoiceName,
+} from "./openai-responses/namespaceFlatten.ts";
 import { openaiToOpenAIResponsesRequest } from "./openai-responses/toResponses.ts";
+import { stripInvalidSchemaConstructs } from "../helpers/schemaCoercion.ts";
 import {
   JsonRecord,
   RESPONSES_STORE_MARKER,
@@ -43,7 +48,7 @@ export { openaiToOpenAIResponsesRequest } from "./openai-responses/toResponses.t
  * @param output - The tool output value (string, array of content parts, or other JSON)
  * @returns A plain string safe for Chat Completions `tool` message content.
  */
-function toolOutputContentToString(output: unknown): string {
+function toolOutputContentToString(output: unknown, imagesLifted = false): string {
   if (typeof output === "string") return output;
   if (!Array.isArray(output)) return JSON.stringify(output);
 
@@ -59,7 +64,11 @@ function toolOutputContentToString(output: unknown): string {
       const text = typeof rec.text === "string" ? rec.text : "";
       if (text) parts.push(text);
     } else if (type === "input_image") {
-      parts.push("[Image omitted: not supported on Chat Completions tool results]");
+      parts.push(
+        imagesLifted && toString(rec.image_url)
+          ? "[Image: sent in the user message after the tool results]"
+          : "[Image omitted: not supported on Chat Completions tool results]"
+      );
     } else {
       // Unknown part type — stringify as fallback
       try {
@@ -70,6 +79,117 @@ function toolOutputContentToString(output: unknown): string {
     }
   }
   return parts.join("\n");
+}
+
+/**
+ * Chat Completions `tool` messages are text-only, so the `input_image` parts of a Responses tool
+ * output are lifted out as `image_url` parts for a user message after the tool results. Images
+ * the size cap left out become a short text note naming their tool call.
+ */
+function toolOutputImagesToChatParts(
+  output: unknown,
+  droppedImages: ReadonlySet<unknown>,
+  toolCallId: string
+): JsonRecord[] {
+  if (!Array.isArray(output)) return [];
+  const images: JsonRecord[] = [];
+  for (const item of output) {
+    if (typeof item !== "object" || item === null) continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.type !== "input_image") continue;
+    const url = toString(rec.image_url);
+    if (!url) continue;
+    if (droppedImages.has(item)) {
+      images.push({
+        type: "text",
+        text: `[Earlier tool output image omitted to bound request size (tool_call_id: ${toolCallId})]`,
+      });
+      continue;
+    }
+    const part: JsonRecord = { type: "image_url", image_url: { url } };
+    if (rec.detail !== undefined) (part.image_url as JsonRecord).detail = rec.detail;
+    images.push(part);
+  }
+  return images;
+}
+
+function positiveIntEnv(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const DEFAULT_TOOL_OUTPUT_IMAGE_MAX_COUNT = 16;
+const DEFAULT_TOOL_OUTPUT_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+
+/**
+ * Every turn re-sends all earlier tool-output images, so a long session would grow the Chat
+ * request until the upstream rejects the body. Keep the newest images that fit both the count
+ * and the byte budget (TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_COUNT / _MAX_BYTES) and return the older
+ * ones to leave out. Once one image is left out, every older one is too, so the kept images
+ * are always the most recent run.
+ */
+function selectDroppedToolOutputImages(inputItems: unknown[]): Set<unknown> {
+  const images: { part: unknown; bytes: number }[] = [];
+  for (const itemValue of inputItems) {
+    const item = toRecord(itemValue);
+    const itemType = toString(item.type);
+    if (itemType !== "function_call_output" && itemType !== "custom_tool_call_output") continue;
+    if (!Array.isArray(item.output)) continue;
+    for (const part of item.output) {
+      const rec = toRecord(part);
+      if (rec.type !== "input_image") continue;
+      const url = toString(rec.image_url);
+      if (url) images.push({ part, bytes: url.length });
+    }
+  }
+  const dropped = new Set<unknown>();
+  if (images.length === 0) return dropped;
+
+  const maxCount = positiveIntEnv(
+    process.env.TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_COUNT,
+    DEFAULT_TOOL_OUTPUT_IMAGE_MAX_COUNT
+  );
+  const maxBytes = positiveIntEnv(
+    process.env.TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_BYTES,
+    DEFAULT_TOOL_OUTPUT_IMAGE_MAX_BYTES
+  );
+  let kept = 0;
+  let keptBytes = 0;
+  let totalBytes = 0;
+  for (let i = images.length - 1; i >= 0; i--) {
+    const { part, bytes } = images[i];
+    totalBytes += bytes;
+    if (dropped.size === 0 && kept < maxCount && keptBytes + bytes <= maxBytes) {
+      kept++;
+      keptBytes += bytes;
+    } else {
+      dropped.add(part);
+    }
+  }
+  if (dropped.size > 0) {
+    console.warn(
+      `TOOL_OUTPUT_IMAGE_CAP kept=${kept} dropped=${dropped.size} bytesBefore=${totalBytes} bytesAfter=${keptBytes}`
+    );
+  }
+  return dropped;
+}
+
+/**
+ * Client tool schemas otherwise reach the Chat upstream as sent, including the invalid
+ * constructs deep-truncating harnesses emit (`"enum": "[MaxDepth]"`, index-keyed objects where
+ * an array belongs). Strict OpenAI-compatible validators reject those before inference, so every
+ * emitted `function.parameters` goes through the sanitizer the Claude path uses.
+ */
+function sanitizeChatToolParameters(tools: unknown[]): unknown[] {
+  return tools.map((toolValue) => {
+    const tool = toRecord(toolValue);
+    const fn = toRecord(tool.function);
+    if (fn.parameters === undefined) return toolValue;
+    return {
+      ...tool,
+      function: { ...fn, parameters: stripInvalidSchemaConstructs(fn.parameters) },
+    };
+  });
 }
 
 /**
@@ -95,6 +215,7 @@ export function openaiResponsesToOpenAIRequest(
   // `additional_tools` input items. Normalize both forms before validation/conversion so
   // every downgraded provider receives the same available tool set.
   const tools = collectResponsesTools(root.tools, rawInputItems);
+  const flatToolNames = collectFlatToolNames(tools);
   if (tools.length > 0) {
     for (const toolValue of tools) {
       const tool = toRecord(toolValue);
@@ -209,6 +330,16 @@ export function openaiResponsesToOpenAIRequest(
     rawInputItems.length === 0
       ? [{ type: "message", role: "user", content: [{ type: "input_text", text: "..." }] }]
       : rawInputItems;
+  const droppedToolImages = selectDroppedToolOutputImages(inputItems);
+  // Images lifted from tool outputs wait here until the run of tool messages ends: a user
+  // message between two tool results of one assistant turn breaks the tool_calls pairing that
+  // Chat upstreams require, so they go out together right after the last tool result.
+  let pendingToolImages: JsonRecord[] = [];
+  const flushToolImages = () => {
+    if (pendingToolImages.length === 0) return;
+    messages.push({ role: "user", content: pendingToolImages });
+    pendingToolImages = [];
+  };
   for (const itemValue of inputItems) {
     const item = toRecord(itemValue);
 
@@ -222,6 +353,7 @@ export function openaiResponsesToOpenAIRequest(
         messages.push(currentAssistantMsg);
         currentAssistantMsg = null;
       }
+      flushToolImages();
 
       // Convert content: input_text -> text, output_text -> text
       const content = Array.isArray(item.content)
@@ -263,8 +395,12 @@ export function openaiResponsesToOpenAIRequest(
     }
 
     if (itemType === "function_call") {
-      // Skip tool calls with empty names to avoid infinite placeholder_tool loops
-      const fnName = toString(item.name).trim();
+      // Skip tool calls with empty names to avoid infinite placeholder_tool loops. A call made
+      // to a namespace child is replayed under the same wire name its tool is declared with.
+      const leafName = toString(item.name).trim();
+      const fnName = leafName
+        ? flattenNamespaceToolName(toString(item.namespace), leafName, flatToolNames)
+        : "";
       if (!fnName) {
         continue;
       }
@@ -278,6 +414,7 @@ export function openaiResponsesToOpenAIRequest(
 
       // Start or append assistant message with tool_calls
       if (!currentAssistantMsg) {
+        flushToolImages();
         currentAssistantMsg = {
           role: "assistant",
           content: null,
@@ -311,11 +448,14 @@ export function openaiResponsesToOpenAIRequest(
       }
 
       // Add tool result immediately
+      const toolCallId = toString(item.call_id);
+      const toolImages = toolOutputImagesToChatParts(item.output, droppedToolImages, toolCallId);
       messages.push({
         role: "tool",
-        tool_call_id: toString(item.call_id),
-        content: toolOutputContentToString(item.output),
+        tool_call_id: toolCallId,
+        content: toolOutputContentToString(item.output, toolImages.length > 0),
       });
+      pendingToolImages.push(...toolImages);
       continue;
     }
 
@@ -324,11 +464,15 @@ export function openaiResponsesToOpenAIRequest(
       // arguments. Map it onto the assistant tool_calls list as a function call whose
       // arguments wrap the raw string as { input }, matching the { input: string }
       // schema the request-side tools normalization advertises for custom tools.
-      const fnName = toString(item.name).trim();
+      const leafName = toString(item.name).trim();
+      const fnName = leafName
+        ? flattenNamespaceToolName(toString(item.namespace), leafName, flatToolNames)
+        : "";
       if (!fnName) {
         continue;
       }
       if (!currentAssistantMsg) {
+        flushToolImages();
         currentAssistantMsg = {
           role: "assistant",
           content: null,
@@ -359,7 +503,13 @@ export function openaiResponsesToOpenAIRequest(
       // Unwrap JSON-wrapped output {"output":"...","metadata":{...}} → plain string.
       // Handle content-part arrays that may contain input_image without
       // stringifying raw base64 as text.
-      const rawOut = toolOutputContentToString(item.output);
+      const customToolCallId = toString(item.call_id);
+      const customToolImages = toolOutputImagesToChatParts(
+        item.output,
+        droppedToolImages,
+        customToolCallId
+      );
+      const rawOut = toolOutputContentToString(item.output, customToolImages.length > 0);
       let toolContent = rawOut;
       try {
         const parsed = JSON.parse(rawOut);
@@ -369,9 +519,10 @@ export function openaiResponsesToOpenAIRequest(
       }
       messages.push({
         role: "tool",
-        tool_call_id: toString(item.call_id),
+        tool_call_id: customToolCallId,
         content: toolContent,
       });
+      pendingToolImages.push(...customToolImages);
       continue;
     }
 
@@ -405,6 +556,7 @@ export function openaiResponsesToOpenAIRequest(
   if (currentAssistantMsg) {
     messages.push(currentAssistantMsg);
   }
+  flushToolImages();
 
   // Convert tools format
   if (tools.length > 0) {
@@ -443,7 +595,7 @@ export function openaiResponsesToOpenAIRequest(
               // identity for the response-side seam keyed on that qualified
               // wire name — qualified names cannot collide across namespaces,
               // so there is no ambiguity to detect/drop here anymore.
-              const wireName = flattenNamespaceToolName(nsName, leaf);
+              const wireName = flattenNamespaceToolName(nsName, leaf, flatToolNames);
               if (nsName && leaf) {
                 namespaceToolIdentityMap.set(wireName, { namespace: nsName, name: leaf });
               }
@@ -571,6 +723,7 @@ export function openaiResponsesToOpenAIRequest(
           },
         };
       });
+    result.tools = sanitizeChatToolParameters(result.tools as unknown[]);
   }
 
   // Filter orphaned tool results (no matching tool_call in assistant messages)
@@ -602,8 +755,22 @@ export function openaiResponsesToOpenAIRequest(
   ) {
     const tc = toRecord(result.tool_choice);
     const tcType = toString(tc.type);
-    if (tcType === "function" && tc.name !== undefined && !tc.function) {
-      result.tool_choice = { type: "function", function: { name: tc.name } };
+    // A forced `{ name, namespace }` targets a child of a flattened namespace tool: resolve it
+    // to the declared wire name (`ns__leaf`) instead of the bare leaf.
+    const chatToolNames = new Set(
+      (Array.isArray(result.tools) ? result.tools : [])
+        .map((toolValue) => toString(toRecord(toRecord(toolValue).function).name))
+        .filter(Boolean)
+    );
+    const forcedName = (name: unknown) =>
+      typeof name === "string"
+        ? resolveNamespacedToolChoiceName(tc.namespace, name, chatToolNames, flatToolNames)
+        : name;
+    // Custom/freeform tools are declared as Chat functions with an { input: string } schema
+    // above, so a forced custom tool is forced as that function; the answer side turns the call
+    // back into a custom_tool_call.
+    if ((tcType === "function" || tcType === "custom") && tc.name !== undefined && !tc.function) {
+      result.tool_choice = { type: "function", function: { name: forcedName(tc.name) } };
     } else if (tcType === "local_shell") {
       result.tool_choice = { type: "function", function: { name: "shell" } };
     } else if (tcType === "allowed_tools") {
@@ -629,16 +796,18 @@ export function openaiResponsesToOpenAIRequest(
             `Unsupported Responses API feature: allowed_tools descriptor type '${allowedType || "missing"}' cannot be represented in Chat Completions`
           );
         }
-        allowedNames.add(allowedName);
+        allowedNames.add(
+          resolveNamespacedToolChoiceName(
+            allowed.namespace,
+            allowedName,
+            chatToolNames,
+            flatToolNames
+          )
+        );
       }
 
       const chatTools = Array.isArray(result.tools) ? result.tools : [];
-      const availableNames = new Set(
-        chatTools
-          .map((toolValue) => toString(toRecord(toRecord(toolValue).function).name))
-          .filter(Boolean)
-      );
-      const missingNames = [...allowedNames].filter((name) => !availableNames.has(name));
+      const missingNames = [...allowedNames].filter((name) => !chatToolNames.has(name));
       if (missingNames.length > 0) {
         throw unsupportedFeature(
           `Unsupported Responses API feature: allowed_tools references unavailable function tool(s): ${missingNames.join(", ")}`

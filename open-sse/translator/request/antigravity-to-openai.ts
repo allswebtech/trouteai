@@ -211,6 +211,8 @@ const DRAFT_META_KEYS = new Set([
   "title",
 ]);
 
+// Stripped from schema nodes only, never from the keys of a `properties` map: those keys are
+// parameter names, so a tool parameter named `title`, `const` or `x-...` must survive.
 function stripDraftMeta(obj: unknown): void {
   if (!obj || typeof obj !== "object") return;
   if (Array.isArray(obj)) {
@@ -218,14 +220,27 @@ function stripDraftMeta(obj: unknown): void {
     return;
   }
   const record = obj as JsonRecord;
+  removeDraftMetaKeys(record);
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "properties") stripPropertiesMap(value);
+    else stripDraftMeta(value);
+  }
+}
+
+function removeDraftMetaKeys(record: JsonRecord): void {
   for (const key of Object.keys(record)) {
-    if (DRAFT_META_KEYS.has(key) || key.startsWith("x-")) {
-      delete record[key];
-    }
+    if (DRAFT_META_KEYS.has(key) || key.startsWith("x-")) delete record[key];
   }
-  for (const value of Object.values(record)) {
-    if (value && typeof value === "object") stripDraftMeta(value);
+}
+
+// Clean each child schema of a `properties` map without touching its keys. A non-map value
+// is cleaned as a node.
+function stripPropertiesMap(value: unknown): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    stripDraftMeta(value);
+    return;
   }
+  for (const child of Object.values(value as JsonRecord)) stripDraftMeta(child);
 }
 
 // Preserve `required` even when referenced fields were stripped from constraint blocks.

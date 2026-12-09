@@ -433,6 +433,10 @@ const SCHEMA_SLOT_KEYS = [
   "else",
   "unevaluatedProperties",
   "additionalItems",
+  // Draft 2020-12 applicators whose value is a schema too: without them a placeholder in
+  // either position falls through to the scalar branch and is forwarded as a string.
+  "contentSchema",
+  "unevaluatedItems",
 ];
 
 function coerceIndexedObjectToArray(value: unknown): unknown[] | null {
