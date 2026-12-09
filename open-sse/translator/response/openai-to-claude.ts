@@ -14,6 +14,8 @@ import {
   initThinkState,
   processStreamingThinkDelta,
 } from "../../utils/thinkTagParser.ts";
+import { appendedArgumentText } from "../helpers/toolArgumentTail.ts";
+import { cacheCreationInPrompt } from "../helpers/usageCacheWrite.ts";
 import { randomUUID } from "node:crypto";
 import { convertFinishReason, toClaudeMessageId } from "../../utils/finishReason.ts";
 import {
@@ -78,14 +80,16 @@ export function claudeUsageFromOpenAI(usage: Record<string, unknown>): Record<st
   // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens, because OpenAI's
   // prompt_tokens (and the Responses input_tokens) count every prompt-side token. An
   // Anthropic-named usage (input_tokens with cache_read_input_tokens / cache_creation_input_tokens
-  // beside it) already leaves the cache out of input_tokens, so nothing is taken off twice.
+  // beside it) already leaves the cache out of input_tokens, so nothing is taken off twice. A
+  // usage that says the write is outside prompt_tokens (one made from a Claude answer) keeps it in.
   const anthropicNamed =
     !hasPromptTokens &&
     (typeof usage.cache_read_input_tokens === "number" ||
       typeof usage.cache_creation_input_tokens === "number");
+  const writeInPrompt = cacheCreationInPrompt(usage);
   const inputTokens = anthropicNamed
     ? promptTokens
-    : Math.max(0, promptTokens - cacheReadTokens - cacheCreateTokens);
+    : Math.max(0, promptTokens - cacheReadTokens - (writeInPrompt ? cacheCreateTokens : 0));
   return {
     input_tokens: inputTokens,
     output_tokens: outputTokens,
@@ -682,14 +686,9 @@ export function openaiToClaudeResponse(chunk, state) {
           // Always buffer the raw stream so shimmed tools can re-emit a
           // corrected JSON at stop time.
           const existingArgs = toolInfo.argBuffer || "";
-          const incomingArgs = tc.function.arguments;
-          const nextArgs = appendToolCallArgumentDelta(existingArgs, incomingArgs);
-          // The new characters are the tail of the short incoming fragment. Slicing the grown
-          // buffer instead would make each emitted delta keep the whole earlier buffer alive.
-          let deltaStr =
-            typeof incomingArgs === "string"
-              ? incomingArgs.slice(incomingArgs.length - (nextArgs.length - existingArgs.length))
-              : nextArgs.slice(existingArgs.length);
+          const nextArgs = appendToolCallArgumentDelta(existingArgs, tc.function.arguments);
+          // Taken from the short fragment: a slice of the grown buffer keeps all of it alive.
+          let deltaStr = appendedArgumentText(tc.function.arguments, existingArgs.length, nextArgs);
           toolInfo.argBuffer = nextArgs;
 
           if (!toolInfo.startEmitted || toolInfo.shimmed || !deltaStr) {

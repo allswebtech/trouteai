@@ -5,7 +5,7 @@ import { supportsClaudeMaxEffort, supportsXHighEffort } from "../../config/provi
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { normalizeClaudeToolInputSchema, sanitizeToolId } from "../helpers/schemaCoercion.ts";
 import { safeParseJSON } from "../helpers/jsonUtil.ts";
-import { applyKimiCodingThinking } from "../helpers/claudeHelper.ts";
+import { applyKimiCodingThinking, createClaudeTailCacheControl } from "../helpers/claudeHelper.ts";
 import {
   getDefaultThinkingBudget,
   isAdaptiveThinkingOnly,
@@ -16,6 +16,7 @@ import { enforceToolResultAdjacency } from "./openai-to-claude/toolResultAdjacen
 import { resolveToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
 import { unwrapOpenAIToolDefinition } from "./openai-to-claude/unwrapToolDefinition.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
+import { parseBase64DataUrl } from "../helpers/dataUrl.ts";
 
 const NULL_CONTENT_ENTRY = "Invalid request: a message's content holds a null entry.";
 
@@ -73,6 +74,7 @@ type ClaudeTool = {
   input_schema: Record<string, unknown>;
   cache_control?: { type: string; ttl?: string };
   defer_loading?: boolean;
+  strict?: boolean;
 };
 
 /**
@@ -291,7 +293,14 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   // extended thinking: Anthropic answers 400. The forced choice is what the caller asked for,
   // so thinking goes. Kimi Coding sets its own thinking rules above.
   if (!isKimiCoding && body.tool_choice) {
-    const forced = convertOpenAIToolChoice(body.tool_choice, disableToolPrefix);
+    // allowed_tools in mode "required" becomes a forced choice too (a named tool or any) when
+    // the request declares tools; convertOpenAIToolChoice alone reads it as auto.
+    const allowedChoice = extractAllowedTools(body.tool_choice);
+    const forced = allowedChoice
+      ? allowedChoice.required && Array.isArray(body.tools) && body.tools.length > 0
+        ? { type: CLAUDE_TOOL_CHOICE_REQUIRED }
+        : { type: "auto" }
+      : convertOpenAIToolChoice(body.tool_choice, disableToolPrefix);
     const forcedType = (forced as Record<string, unknown>).type;
     if (forcedType && forcedType !== "auto" && forcedType !== "none") delete result.thinking;
   }
@@ -438,12 +447,14 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
       ) {
         const lastBlock = message.content[message.content.length - 1];
         if (lastBlock) {
-          lastBlock.cache_control = { type: "ephemeral" };
+          lastBlock.cache_control = createClaudeTailCacheControl(routedProvider);
           break;
         }
       }
     }
   }
+
+  const allowedTools = extractAllowedTools(body.tool_choice);
 
   // Tools - convert from OpenAI format to Claude format with prefix for OAuth
   if (body.tools && Array.isArray(body.tools)) {
@@ -486,12 +497,26 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
           name: toolName,
           description: typeof toolData.description === "string" ? toolData.description : "",
           input_schema: normalizedSchema,
+          // Claude tools take `strict` (inputs that match the schema); dropping it relaxed the
+          // schema enforcement the client asked for.
+          ...(toolData.strict === true ? { strict: true } : {}),
         };
       })
       .filter((tool): tool is ClaudeTool => Boolean(tool));
 
     // Filter out tools with empty names (would cause Claude 400 error)
     result.tools = result.tools.filter((tool) => tool.name && tool.name?.trim());
+
+    // OpenAI `allowed_tools` limits which declared tools may be called. Claude has no such
+    // tool_choice, so the declared tools are narrowed instead (when any of them is named).
+    if (allowedTools) {
+      const clientNameOf = (tool: ClaudeTool) => toolNameMap.get(tool.name) ?? tool.name;
+      const allowed = result.tools.filter((tool) => allowedTools.names.has(clientNameOf(tool)));
+      if (allowed.length > 0) {
+        result.tools = allowed;
+        allowedTools.keptWireNames = allowed.map((tool) => tool.name);
+      }
+    }
 
     // Cache breakpoint on the last non-defer-loading tool — Anthropic
     // rejects cache_control on defer_loading tools.
@@ -504,7 +529,12 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   }
 
   // Tool choice
-  if (body.tool_choice) {
+  if (allowedTools) {
+    // Without tools there is nothing to choose from: no tool_choice (Claude refuses one alone).
+    if (Array.isArray(result.tools) && result.tools.length > 0) {
+      result.tool_choice = convertAllowedToolsChoice(allowedTools);
+    }
+  } else if (body.tool_choice) {
     result.tool_choice = convertOpenAIToolChoice(body.tool_choice, disableToolPrefix);
   }
   // parallel_tool_calls:false -> disable_parallel_tool_use (not allowed with type "none")
@@ -670,11 +700,11 @@ function getContentBlocksFromMessage(
           if (typeof url !== "string") {
             throw invalidRequestError("Invalid request: an image_url part has no url text.");
           }
-          const match = url.match(/^data:([^;]+);base64,(.+)$/);
-          if (match) {
+          const dataUrl = parseBase64DataUrl(url);
+          if (dataUrl) {
             blocks.push({
               type: "image",
-              source: { type: "base64", media_type: match[1], data: match[2] },
+              source: { type: "base64", media_type: dataUrl.mediaType, data: dataUrl.data },
             });
           } else if (typeof url === "string" && url.trim()) {
             blocks.push({
@@ -687,11 +717,11 @@ function getContentBlocksFromMessage(
         } else if (part.type === "image" && typeof part.image === "string") {
           // AI SDK-style image part: { type: "image", image: "data:...;base64,..." }
           const url = part.image;
-          const match = url.match(/^data:([^;]+);base64,(.+)$/);
-          if (match) {
+          const dataUrl = parseBase64DataUrl(url);
+          if (dataUrl) {
             blocks.push({
               type: "image",
-              source: { type: "base64", media_type: match[1], data: match[2] },
+              source: { type: "base64", media_type: dataUrl.mediaType, data: dataUrl.data },
             });
           } else if (url.trim()) {
             blocks.push({ type: "image", source: { type: "url", url } });
@@ -703,20 +733,19 @@ function getContentBlocksFromMessage(
           // attachment reaches the model instead of being silently dropped. Claude has no
           // native video input, so non-pdf/non-image files are skipped here.
           const fileData = part.file.file_data || part.file.data;
-          const fmatch =
-            typeof fileData === "string" ? fileData.match(/^data:([^;]+);base64,(.+)$/) : null;
-          if (fmatch) {
-            const mediaType = fmatch[1];
+          const fileUrl = parseBase64DataUrl(fileData);
+          if (fileUrl) {
+            const mediaType = fileUrl.mediaType;
             if (mediaType === "application/pdf") {
               blocks.push({
                 type: "document",
-                source: { type: "base64", media_type: mediaType, data: fmatch[2] },
+                source: { type: "base64", media_type: mediaType, data: fileUrl.data },
                 ...(part.file.filename ? { title: part.file.filename } : {}),
               });
             } else if (mediaType.startsWith("image/")) {
               blocks.push({
                 type: "image",
-                source: { type: "base64", media_type: mediaType, data: fmatch[2] },
+                source: { type: "base64", media_type: mediaType, data: fileUrl.data },
               });
             }
           } else if (typeof fileData === "string" && /^https?:\/\//i.test(fileData)) {
@@ -844,6 +873,36 @@ function getContentBlocksFromMessage(
 }
 
 // Convert OpenAI tool choice to Claude format
+type AllowedTools = { required: boolean; names: Set<string>; keptWireNames: string[] };
+
+// OpenAI `allowed_tools` comes as Chat Completions `{type:"allowed_tools", allowed_tools:{mode,
+// tools}}` or Responses-style `{type:"allowed_tools", mode, tools}`; a tool entry names its tool
+// in `function.name` or `name`.
+function extractAllowedTools(choice: unknown): AllowedTools | null {
+  if (!choice || typeof choice !== "object" || Array.isArray(choice)) return null;
+  const record = choice as Record<string, unknown>;
+  if (record.type !== "allowed_tools") return null;
+  const spec =
+    record.allowed_tools && typeof record.allowed_tools === "object"
+      ? (record.allowed_tools as Record<string, unknown>)
+      : record;
+  const names = new Set<string>();
+  for (const entry of Array.isArray(spec.tools) ? spec.tools : []) {
+    if (!entry || typeof entry !== "object") continue;
+    const fn = (entry as Record<string, unknown>).function as Record<string, unknown> | undefined;
+    const name = fn?.name ?? (entry as Record<string, unknown>).name;
+    if (typeof name === "string" && name.trim()) names.add(name.trim());
+  }
+  return { required: spec.mode === "required", names, keptWireNames: [] };
+}
+
+// A single kept tool is forced by its declared (wire) name, as the tools list spells it.
+function convertAllowedToolsChoice(allowed: AllowedTools) {
+  if (!allowed.required) return { type: "auto" };
+  if (allowed.keptWireNames.length === 1) return { type: "tool", name: allowed.keptWireNames[0] };
+  return { type: CLAUDE_TOOL_CHOICE_REQUIRED };
+}
+
 function convertOpenAIToolChoice(choice, disableToolPrefix = false) {
   // A forced tool_choice must name the same tool the `tools` list declares. Declared tools get
   // the OAuth prefix (unless disabled), so the forced name needs it too, or Anthropic rejects

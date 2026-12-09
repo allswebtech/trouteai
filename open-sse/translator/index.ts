@@ -2,6 +2,7 @@ import { FORMATS } from "./formats.ts";
 import {
   ensureToolCallIds,
   fixMissingToolResponses,
+  repairDisplacedToolResults,
   stripOrphanedToolResults,
 } from "./helpers/toolCallHelper.ts";
 import {
@@ -10,6 +11,7 @@ import {
 } from "./helpers/claudeHelper.ts";
 import { filterToOpenAIFormat } from "./helpers/openaiHelper.ts";
 import {
+  providerAcceptsPromptCacheBreakpoint,
   providerHonorsOpenAIFormatCacheControl,
   resolveConnectionCacheOverride,
 } from "../utils/cacheControlPolicy.ts";
@@ -24,11 +26,12 @@ import { getRequestTranslator, getResponseTranslator } from "./registry.ts";
 import { bootstrapTranslatorRegistry } from "./bootstrap.ts";
 import { hasThinkingConfig, normalizeThinkingConfig } from "../services/provider.ts";
 import { INTERRUPTED_TOOL_RESULT } from "./helpers/toolResultOrder.ts";
+import { hoistSystemDirectiveEffort } from "./helpers/claudeRequestParts.ts";
 import { applyThinkingBudget } from "../services/thinkingBudget.ts";
 import { applyReasoningRuleDirective } from "@/lib/reasoningRouting/policy";
 import { getResolvedModelCapabilities, supportsReasoning } from "../services/modelCapabilities.ts";
-import { normalizeRoles } from "../services/roleNormalizer.ts";
-import { hoistLeadingSystemMessage } from "./helpers/strictSystemHoist.ts";
+import { normalizeRoles, resolvePreserveDeveloperRole } from "../services/roleNormalizer.ts";
+import { demoteMidSystemMessages, hoistLeadingSystemMessage } from "./helpers/strictSystemHoist.ts";
 import { acceptsInlineToolAdditions, hoistToolAdditions } from "./helpers/claudeDeferredTools.ts";
 import {
   lookupReasoning,
@@ -181,7 +184,7 @@ function isReasoningOnlyReplayTarget(provider: unknown, model: unknown): boolean
 }
 
 /** @param options.normalizeToolCallId - When true, use 9-char tool call ids (e.g. Mistral); when false, leave ids as-is */
-/** @param options.preserveDeveloperRole - undefined/true: keep developer for OpenAI format (default); false: map to system */
+/** @param options.preserveDeveloperRole - true: keep developer for OpenAI format; false: map to system; undefined: provider default (resolvePreserveDeveloperRole) */
 /** @param options.preserveCacheControl - When true, preserve client-side cache_control markers (for Claude Code, etc.) */
 // Translate request: source -> openai -> target
 // Client-only assistant "echo" fields that strict OpenAI-compatible upstreams (e.g.
@@ -231,6 +234,19 @@ export function translateRequest(
     (credentials as { providerSpecificData?: unknown } | null)?.providerSpecificData
   );
 
+  // A Claude request's effort for this turn can sit on the last system directive (a change made
+  // mid-conversation). The steps below read only the top-level effort, so move it there first.
+  // A "default" reasoning rule matched without seeing the directive and would overwrite it, so
+  // then the directive stays in the messages and the translator reads it from there.
+  if (
+    sourceFormat === FORMATS.CLAUDE &&
+    targetFormat !== FORMATS.CLAUDE &&
+    (result as { _trouteaiReasoningRule?: { effortMode?: string } })?._trouteaiReasoningRule
+      ?.effortMode !== "default"
+  ) {
+    result = hoistSystemDirectiveEffort(result);
+  }
+
   // Phase 2: Apply thinking budget control before normalization
   result = applyThinkingBudget(result);
   // Explicit reasoning-routing policies are final. The marker is internal and is
@@ -245,9 +261,13 @@ export function translateRequest(
 
   // Fix missing tool responses (insert empty tool_result if needed; for Kiro a failed result
   // that says the call was interrupted)
+  // Results a client placed after a later message go back into their turn first.
+  repairDisplacedToolResults(result);
   fixMissingToolResponses(
     result,
-    targetFormat === FORMATS.KIRO ? { interrupted: INTERRUPTED_TOOL_RESULT } : {}
+    targetFormat === FORMATS.KIRO
+      ? { interrupted: INTERRUPTED_TOOL_RESULT, nextTurnOnly: true }
+      : {}
   );
 
   // Strip orphaned tool results (tool_result/role:tool with no matching tool_call). Kiro keeps
@@ -274,7 +294,14 @@ export function translateRequest(
   // execute — so a client-injected mid-array system message (OpenCode/Kilo Code style
   // clients) is still normalized before reaching the upstream. No-op for non-strict
   // providers and for already-compliant requests (prompt-cache prefix stability).
-  if (targetFormat === FORMATS.OPENAI && result.messages && Array.isArray(result.messages)) {
+  // A Claude request is left out: its system turns are demoted in place after the translation
+  // (demoteMidSystemMessages below), since hoisting the Claude array reorders the conversation.
+  if (
+    targetFormat === FORMATS.OPENAI &&
+    sourceFormat !== FORMATS.CLAUDE &&
+    result.messages &&
+    Array.isArray(result.messages)
+  ) {
     result.messages = hoistLeadingSystemMessage(result.messages, provider);
   }
 
@@ -333,6 +360,22 @@ export function translateRequest(
                 }
               : credentials;
           result = toOpenAI(model, result, stream, step1Credentials);
+          // A Responses body only gets its messages in this step, after the first role pass.
+          // Normalize them now, before a non-OpenAI target consumes the pivot: Gemini,
+          // Antigravity, Kiro and others have no `developer` role and would drop those turns.
+          if (
+            sourceFormat === FORMATS.OPENAI_RESPONSES &&
+            targetFormat !== FORMATS.OPENAI &&
+            Array.isArray(result.messages)
+          ) {
+            result.messages = normalizeRoles(
+              result.messages,
+              provider || "",
+              model || "",
+              targetFormat,
+              preserveDeveloperRole
+            );
+          }
           // Log OpenAI intermediate format
           reqLogger?.logOpenAIRequest?.(result);
         }
@@ -387,6 +430,16 @@ export function translateRequest(
     interleavedField: resolvedCapabilities?.interleavedField ?? null,
   });
 
+  // Claude -> OpenAI for a provider that takes a system message only first: later system turns
+  // become user turns where they are.
+  if (
+    sourceFormat === FORMATS.CLAUDE &&
+    targetFormat === FORMATS.OPENAI &&
+    Array.isArray(result.messages)
+  ) {
+    result.messages = demoteMidSystemMessages(result.messages, provider);
+  }
+
   // Always normalize to clean OpenAI format when target is OpenAI
   // This handles hybrid requests (e.g., OpenAI messages + Claude tools)
   if (targetFormat === FORMATS.OPENAI) {
@@ -397,10 +450,13 @@ export function translateRequest(
       preserveCacheControl:
         options?.preserveCacheControl === true &&
         providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride),
+      preservePromptCacheBreakpoint: providerAcceptsPromptCacheBreakpoint(provider),
       // Regression guard: keep client reasoning_content for replay providers.
       preserveReasoningContent: isReasoner,
       // Moonshot's Chat API accepts its own OpenAI-compatible `video_url` block.
       preserveVideoUrl: normalizedProvider === "moonshot" || normalizedProvider === "kimi",
+      // The same decision normalizeRoles made above; never undo it here.
+      preserveDeveloperRole: resolvePreserveDeveloperRole(preserveDeveloperRole, provider),
     });
   }
 
@@ -462,6 +518,7 @@ export function translateRequest(
 
   // Ensure unique tool_call ids on final payload (translators may have introduced duplicates)
   ensureToolCallIds(result, { use9CharId });
+  repairDisplacedToolResults(result);
   fixMissingToolResponses(result);
   stripOrphanedToolResults(result);
 

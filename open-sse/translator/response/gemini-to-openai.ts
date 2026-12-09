@@ -1,5 +1,7 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
+import { caseInsensitiveToolNameLookup } from "../helpers/toolCallHelper.ts";
+import { stripGeminiPlaceholderArgs } from "../helpers/geminiPlaceholderArgs.ts";
 import {
   buildGeminiThoughtSignatureKey,
   storeGeminiThoughtSignature,
@@ -35,6 +37,8 @@ type GeminiToOpenAIState = {
   signatureNamespace?: string | null;
   toolCalls: Map<number, unknown>;
   toolNameMap?: Map<string, string>;
+  /** The client's tool schemas by name, to drop the synthetic `reason` argument. */
+  toolSchemas?: Map<string, Record<string, unknown>> | null;
   textualToolCallBuffer?: string;
   textualReasoningTagBuffer?: string;
   activeTextualReasoningTag?: string;
@@ -294,8 +298,13 @@ function emitFunctionCallPart(
   results: Array<Record<string, unknown>>
 ) {
   const rawToolName = part.functionCall.name;
-  const fcName = state.toolNameMap?.get(rawToolName) || rawToolName;
-  const fcArgs = normalizeToolCallArgs(part.functionCall.args || {});
+  const fcName = caseInsensitiveToolNameLookup(rawToolName, state.toolNameMap) || rawToolName;
+  const fcArgs = stripGeminiPlaceholderArgs(
+    fcName,
+    normalizeToolCallArgs(part.functionCall.args || {}),
+    state.toolSchemas,
+    rawToolName
+  );
   const toolCallIndex = state.functionIndex++;
   const toolCall = {
     id: buildToolCallId(part.functionCall, fcName, toolCallIndex),

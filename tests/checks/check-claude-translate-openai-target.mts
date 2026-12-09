@@ -257,10 +257,21 @@ const toChatTool = (tool: Record<string, unknown>) =>
   const claudeTool = (extra: Record<string, unknown>) =>
     toOpenAI({
       messages: [{ role: "user", content: "hi" }],
-      tools: [{ name: "t", input_schema: { type: "object", properties: {} }, ...extra }],
+      // A schema OpenAI's strict mode takes: strict true is sent only for such a schema.
+      tools: [
+        {
+          name: "t",
+          input_schema: { type: "object", properties: {}, additionalProperties: false },
+          ...extra,
+        },
+      ],
     }).tools[0].function;
   check("Claude -> Chat: omitted strict stays omitted", !("strict" in claudeTool({})));
   check("Claude -> Chat: strict true carries over", claudeTool({ strict: true }).strict === true);
+  check(
+    "Claude -> Chat: strict false carries over",
+    claudeTool({ strict: false }).strict === false
+  );
   check("Claude -> Chat: null strict is left out", !("strict" in claudeTool({ strict: null })));
   initTranslators();
   const viaPivot = translateRequest(

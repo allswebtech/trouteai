@@ -6,6 +6,7 @@ import {
   findToolCallSchema,
   hasToolCallShim,
 } from "../translator/helpers/toolCallShim.ts";
+import { caseInsensitiveToolNameLookup } from "../translator/helpers/toolCallHelper.ts";
 import {
   buildGeminiThoughtSignatureKey,
   storeGeminiThoughtSignature,
@@ -18,8 +19,11 @@ import {
 import { containsTextualToolCallMarker } from "../utils/textualToolCall.ts";
 import { getAnyReasoningValue } from "../utils/reasoningFields.ts";
 import { newResponseId } from "../utils/responseId.ts";
-import { claudeCacheFields } from "../utils/cacheReport.ts";
+import { claudeCacheFields, readCacheFigures } from "../utils/cacheReport.ts";
+import { stripEmptyOptionalToolArgs } from "../translator/response/openai-responses/pureHelpers.ts";
 import { matchTextualToolCall } from "./sseParser/geminiResponse.ts";
+import { stripGeminiPlaceholderArgs } from "../translator/helpers/geminiPlaceholderArgs.ts";
+import { cacheCreationInPrompt } from "../translator/helpers/usageCacheWrite.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -153,7 +157,8 @@ function findBestMessageText(output: unknown[]): {
  *
  * @param toolNameMap - Optional Map<prefixedName, originalName> for Claude OAuth tool name stripping
  * @param toolSchemas - Optional Map<toolName, parameters schema> of the request's tools, so tool
- *   arguments a model sent as JSON in a string are decoded for a Claude client
+ *   arguments a model sent as JSON in a string are decoded for a Claude client, and optional
+ *   arguments are cleaned up as on the streamed answer
  */
 export function translateNonStreamingResponse(
   responseBody: unknown,
@@ -209,6 +214,12 @@ export function translateNonStreamingResponse(
           toString(itemObj.id) ||
           `call_${Date.now()}_${toolCalls.length}`;
         let argsToEmit = itemObj.arguments;
+        const toolSchema = toolSchemas?.get(toString(itemObj.name));
+        if (toolSchema) {
+          // The same cleanup as the streamed answer: null "omit this" values, schema defaults
+          // and empty optional values are removed before the client sees them.
+          argsToEmit = stripEmptyOptionalToolArgs(argsToEmit, toString(itemObj.name), toolSchema);
+        }
         if (argsToEmit != null && typeof argsToEmit === "object" && !Array.isArray(argsToEmit)) {
           const cleaned: JsonRecord = { ...(argsToEmit as JsonRecord) };
           for (const [k, v] of Object.entries(cleaned)) {
@@ -221,7 +232,7 @@ export function translateNonStreamingResponse(
           typeof argsToEmit === "string" ? argsToEmit : JSON.stringify(argsToEmit || {});
         const rawName = toString(itemObj.name);
         // Strip Claude OAuth proxy_ prefix using toolNameMap
-        const resolvedName = toolNameMap?.get(rawName) ?? rawName;
+        const resolvedName = caseInsensitiveToolNameLookup(rawName, toolNameMap) ?? rawName;
         toolCalls.push({
           id: callId,
           type: "function",
@@ -261,7 +272,19 @@ export function translateNonStreamingResponse(
 
     const createdAt = toNumber(response.created_at, Math.floor(Date.now() / 1000));
     const model = toString(response.model || responseRoot.model, "openai-responses");
-    const finishReason = toolCalls.length > 0 ? "tool_calls" : "stop";
+    // An answer the upstream cut (`incomplete`: max_output_tokens or the content filter) ends
+    // "length" or "content_filter", never a clean "stop": a client would take half an answer
+    // for a whole one. Tool calls still win when the answer carries them.
+    const incompleteReason =
+      response.status === "incomplete" ? toRecord(response.incomplete_details).reason : undefined;
+    const finishReason =
+      toolCalls.length > 0
+        ? "tool_calls"
+        : response.status === "incomplete"
+          ? incompleteReason === "content_filter"
+            ? "content_filter"
+            : "length"
+          : "stop";
 
     const result: JsonRecord = {
       id: `chatcmpl-${toString(response.id, String(Date.now()))}`,
@@ -284,6 +307,9 @@ export function translateNonStreamingResponse(
       const outputTokensDetails = toRecord(usage.output_tokens_details);
       const promptTokensDetails = toRecord(usage.prompt_tokens_details);
       const completionTokensDetails = toRecord(usage.completion_tokens_details);
+      // An explicit cached_tokens: 0 is a fact (nothing was read from the cache) and is passed
+      // on; only a missing figure stays missing.
+      const reportedCachedInputTokens = readCacheFigures(usage).read;
       const cachedInputTokens = firstPositiveNumber(
         inputTokensDetails.cached_tokens,
         promptTokensDetails.cached_tokens,
@@ -311,10 +337,14 @@ export function translateNonStreamingResponse(
           reasoning_tokens: reasoningTokens,
         };
       }
-      if (cachedInputTokens > 0 || cacheCreationInputTokens > 0) {
+      if (
+        reportedCachedInputTokens !== null ||
+        cachedInputTokens > 0 ||
+        cacheCreationInputTokens > 0
+      ) {
         (result.usage as JsonRecord).prompt_tokens_details = {};
         const promptDetails = (result.usage as JsonRecord).prompt_tokens_details as JsonRecord;
-        if (cachedInputTokens > 0) {
+        if (cachedInputTokens > 0 || reportedCachedInputTokens !== null) {
           promptDetails.cached_tokens = cachedInputTokens;
         }
         if (cacheCreationInputTokens > 0) {
@@ -401,7 +431,8 @@ export function translateNonStreamingResponse(
                   if (partObj.functionCall) {
                     const fn = toRecord(partObj.functionCall);
                     const rawName = toString(fn.name);
-                    const restoredName = toolNameMap?.get(rawName) ?? rawName;
+                    const restoredName =
+                      caseInsensitiveToolNameLookup(rawName, toolNameMap) ?? rawName;
                     const nativeId = toString(fn.id);
                     const toolCallId =
                       nativeId.length > 0
@@ -423,7 +454,14 @@ export function translateNonStreamingResponse(
                       type: "function",
                       function: {
                         name: restoredName,
-                        arguments: JSON.stringify(normalizeToolCallArgs(fn.args || {})),
+                        arguments: JSON.stringify(
+                          stripGeminiPlaceholderArgs(
+                            restoredName,
+                            normalizeToolCallArgs(fn.args || {}),
+                            toolSchemas,
+                            rawName
+                          )
+                        ),
                       },
                     });
                   }
@@ -507,8 +545,9 @@ export function translateNonStreamingResponse(
   else if (targetFormat === FORMATS.CLAUDE) {
     const root = toRecord(responseBody);
     const contentBlocks = Array.isArray(root.content) ? root.content : [];
-    // A refusal has no content blocks; it is still an answer for the client.
-    if (contentBlocks.length > 0 || root.stop_reason === "refusal") {
+    // An answer with no content blocks (a refusal, or one cut at max_tokens before any block)
+    // is still an answer: it gets translated so the client sees its finish reason.
+    if (contentBlocks.length > 0 || (root.stop_reason != null && root.stop_reason !== "")) {
       let textContent = "";
       let thinkingContent = "";
       const toolCalls: JsonRecord[] = [];
@@ -521,7 +560,7 @@ export function translateNonStreamingResponse(
           thinkingContent += toString(blockObj.thinking);
         } else if (blockObj.type === "tool_use") {
           const rawName = toString(blockObj.name);
-          const strippedName = toolNameMap?.get(rawName) ?? rawName;
+          const strippedName = caseInsensitiveToolNameLookup(rawName, toolNameMap) ?? rawName;
           toolCalls.push({
             id: toString(blockObj.id, `call_${Date.now()}_${toolCalls.length}`),
             type: "function",
@@ -548,7 +587,8 @@ export function translateNonStreamingResponse(
       }
 
       // The same mapping as the streamed Claude -> OpenAI path, so a client in another format
-      // (Gemini: MAX_TOKENS, SAFETY) sees why the answer stopped instead of a raw Claude value.
+      // (Gemini: MAX_TOKENS, SAFETY) sees why the answer stopped instead of a raw Claude value;
+      // a cut answer (max_tokens, model_context_window_exceeded) is "length" for Chat clients.
       const finishReason =
         CLAUDE_STOP_TO_OPENAI_FINISH[toString(root.stop_reason, "end_turn")] ?? "stop";
 
@@ -584,7 +624,11 @@ export function translateNonStreamingResponse(
         if (cachedTokens > 0 || cacheCreationTokens > 0) {
           const details: JsonRecord = {};
           if (cachedTokens > 0) details.cached_tokens = cachedTokens;
-          if (cacheCreationTokens > 0) details.cache_creation_tokens = cacheCreationTokens;
+          if (cacheCreationTokens > 0) {
+            details.cache_creation_tokens = cacheCreationTokens;
+            // prompt_tokens above leaves the write out; say so for a later step back to Claude.
+            details.cache_creation_in_prompt = false;
+          }
           usageOut.prompt_tokens_details = details;
         }
         result.usage = usageOut;
@@ -710,7 +754,10 @@ function convertOpenAINonStreamingToClaude(
   const cacheRead = cacheFields.cache_read_input_tokens ?? 0;
   const cacheCreate = cacheFields.cache_creation_input_tokens ?? 0;
   const claudeUsage: JsonRecord = {
-    input_tokens: Math.max(0, promptTokens - cacheRead - cacheCreate),
+    input_tokens: Math.max(
+      0,
+      promptTokens - cacheRead - (cacheCreationInPrompt(usageSrc) ? cacheCreate : 0)
+    ),
     output_tokens: toNumber(usageSrc.completion_tokens, 0),
     ...cacheFields,
   };

@@ -16,6 +16,10 @@
  */
 
 import { geminiFunctionParameters } from "@trouteai/open-sse/translator/helpers/geminiFunctionParameters.ts";
+import {
+  createGeminiToolCallIdPairing,
+  type GeminiToolCallIdPairing,
+} from "@trouteai/open-sse/translator/helpers/geminiToolCallIds.ts";
 
 interface GeminiFunctionCall {
   name?: string;
@@ -86,13 +90,6 @@ export interface InternalChatBody {
   tools?: InternalTool[];
 }
 
-let toolCallSeq = 0;
-
-function newToolCallId(): string {
-  toolCallSeq += 1;
-  return `call_${Date.now()}_${toolCallSeq}_${Math.random().toString(36).slice(2, 8)}`;
-}
-
 /**
  * Convert a single Gemini `content` entry into one internal message.
  *
@@ -100,7 +97,10 @@ function newToolCallId(): string {
  * an assistant message carrying `tool_calls`; otherwise a plain text message.
  * Returns `null` when the content has nothing to contribute.
  */
-function convertContent(content: GeminiContent): InternalMessage | null {
+function convertContent(
+  content: GeminiContent,
+  toolCallIds: GeminiToolCallIdPairing
+): InternalMessage | null {
   const parts = content.parts;
   if (!parts || !Array.isArray(parts)) return null;
 
@@ -112,7 +112,7 @@ function convertContent(content: GeminiContent): InternalMessage | null {
         fr.response && "result" in fr.response ? fr.response.result : (fr.response ?? {});
       return {
         role: "tool",
-        tool_call_id: fr.id || fr.name || "",
+        tool_call_id: toolCallIds.responseId(fr),
         content: JSON.stringify(payload ?? {}),
       };
     }
@@ -127,7 +127,7 @@ function convertContent(content: GeminiContent): InternalMessage | null {
     }
     if (part.functionCall) {
       toolCalls.push({
-        id: part.functionCall.id || newToolCallId(),
+        id: toolCallIds.callId(part.functionCall),
         type: "function",
         function: {
           name: part.functionCall.name || "",
@@ -175,8 +175,12 @@ export function convertGeminiToInternal(
 
   // Convert contents to messages (text + tool calls + tool responses)
   if (geminiBody.contents) {
+    // Calls without an id get one from their position (stable bytes across turns), and a
+    // response without an id answers the oldest open call of the same function.
+    const toolCallIds = createGeminiToolCallIdPairing("call_gemini_");
     for (const content of geminiBody.contents) {
-      const converted = convertContent(content);
+      toolCallIds.beginContent(content);
+      const converted = convertContent(content, toolCallIds);
       if (converted) messages.push(converted);
     }
   }

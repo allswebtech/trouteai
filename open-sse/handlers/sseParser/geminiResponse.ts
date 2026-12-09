@@ -2,6 +2,7 @@
 // Extracted verbatim from sseParser.ts (file-size cap): pure parsing, no host
 // state, following the handlers submodule pattern (chatCore/, responseSanitizer/).
 import { normalizeOpenAICompatibleFinishReasonString } from "../../utils/finishReason.ts";
+import { TRUNCATED_STREAM_FINISH_REASON, hasSseDoneMarker } from "./truncation.ts";
 
 type AccumulatedToolCall = {
   id: string;
@@ -14,6 +15,7 @@ type AccumulatedToolCall = {
 type GeminiSSEAccumulator = {
   textContent: string;
   finishReason: string;
+  sawFinishReason: boolean;
   usage: Record<string, unknown> | null;
   sawContent: boolean;
   toolCalls: AccumulatedToolCall[];
@@ -151,21 +153,145 @@ function applyFinishReason(
   acc: GeminiSSEAccumulator
 ): void {
   if (!candidate?.finishReason) return;
+  acc.sawFinishReason = true;
   acc.finishReason = normalizeOpenAICompatibleFinishReasonString(
     String(candidate.finishReason).toLowerCase()
   );
 }
 
+/** A finite, non-negative number from `value`, else `fallback`. */
+function nonNegativeOr<T>(value: unknown, fallback: T): number | T {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+/**
+ * The cached-token count of a usage snapshot. A count larger than the prompt is not a valid
+ * breakdown of it and is dropped; a snapshot without the field keeps the last valid count
+ * (Gemini's snapshots are cumulative).
+ */
+function resolveCachedTokens(
+  um: Record<string, unknown>,
+  promptTokens: number | undefined,
+  previousCachedTokens: number | undefined
+): number | undefined {
+  if (!Object.prototype.hasOwnProperty.call(um, "cachedContentTokenCount")) {
+    return previousCachedTokens;
+  }
+  const reported = nonNegativeOr(um.cachedContentTokenCount, undefined);
+  return reported !== undefined && typeof promptTokens === "number" && reported <= promptTokens
+    ? reported
+    : undefined;
+}
+
+/**
+ * Put the cached-token count on the usage as `prompt_tokens_details.cached_tokens` (a part of
+ * the prompt count, not extra input). A reported 0 or an invalid count leaves the plain usage
+ * shape: this object goes to clients as it is.
+ */
+function applyCacheEvidence(
+  usage: Record<string, unknown>,
+  um: Record<string, unknown>,
+  cachedTokens: number | undefined
+): void {
+  if (typeof cachedTokens === "number" && cachedTokens > 0) {
+    usage.prompt_tokens_details = { cached_tokens: cachedTokens };
+  } else if (Object.prototype.hasOwnProperty.call(um, "cachedContentTokenCount")) {
+    delete usage.prompt_tokens_details;
+  }
+}
+
+/**
+ * The event's usageMetadata. Cloud Code nests it under `response`; native Gemini sends it at the
+ * top level, also next to a `response` that carries only candidates.
+ */
+function readUsageMetadata(parsed: Record<string, unknown>): Record<string, unknown> | undefined {
+  const response = parsed.response as Record<string, unknown> | undefined;
+  const um = response?.usageMetadata ?? parsed.usageMetadata;
+  return um && typeof um === "object" && !Array.isArray(um)
+    ? (um as Record<string, unknown>)
+    : undefined;
+}
+
+/**
+ * The cumulative completion count and its reasoning part. Gemini counts thoughts apart from
+ * candidates; OpenAI's completion_tokens includes them (the same rule as the streamed answer).
+ * A snapshot without candidatesTokenCount keeps the last completion count.
+ */
+function resolveCompletionTokens(
+  um: Record<string, unknown>,
+  previousUsage: Record<string, unknown>
+): { completionTokens: number | undefined; reasoningTokens: number | undefined } {
+  const previousReasoningTokens = (
+    previousUsage.completion_tokens_details as { reasoning_tokens?: number } | undefined
+  )?.reasoning_tokens;
+  const reasoningTokens = nonNegativeOr(um.thoughtsTokenCount, previousReasoningTokens);
+  const candidateTokens = nonNegativeOr(um.candidatesTokenCount, undefined);
+  const completionTokens =
+    candidateTokens === undefined
+      ? nonNegativeOr(previousUsage.completion_tokens, undefined)
+      : candidateTokens + (reasoningTokens ?? 0);
+  return { completionTokens, reasoningTokens };
+}
+
+/**
+ * The total: the reported one, else the last one, else prompt + completion. A first snapshot
+ * that reports 0 before any count is known gets the derived total instead.
+ */
+function resolveTotalTokens(
+  reportedTotalTokens: number | undefined,
+  previousUsage: Record<string, unknown>,
+  previousTotalTokens: number | undefined,
+  promptTokens: number | undefined,
+  completionTokens: number | undefined
+): number | undefined {
+  const derivedTotal =
+    typeof promptTokens === "number" && typeof completionTokens === "number"
+      ? promptTokens + completionTokens
+      : undefined;
+  return reportedTotalTokens === 0 &&
+    !Object.prototype.hasOwnProperty.call(previousUsage, "total_tokens")
+    ? derivedTotal
+    : (reportedTotalTokens ?? previousTotalTokens ?? derivedTotal);
+}
+
 /** Extract usageMetadata into the OpenAI-shaped usage object, if present. */
 function applyUsageMetadata(parsed: Record<string, unknown>, acc: GeminiSSEAccumulator): void {
-  const response = parsed.response as Record<string, unknown> | undefined;
-  const um = response?.usageMetadata as Record<string, unknown> | undefined;
+  const um = readUsageMetadata(parsed);
   if (!um) return;
-  acc.usage = {
-    prompt_tokens: um.promptTokenCount || 0,
-    completion_tokens: um.candidatesTokenCount || 0,
-    total_tokens: um.totalTokenCount || 0,
-  };
+
+  const previousUsage = acc.usage ?? {};
+  const previousPromptTokens = nonNegativeOr(previousUsage.prompt_tokens, undefined);
+  const previousTotalTokens = nonNegativeOr(previousUsage.total_tokens, undefined);
+  const promptTokens = nonNegativeOr(um.promptTokenCount, previousPromptTokens);
+  const { completionTokens, reasoningTokens } = resolveCompletionTokens(um, previousUsage);
+  const totalTokens = resolveTotalTokens(
+    nonNegativeOr(um.totalTokenCount, undefined),
+    previousUsage,
+    previousTotalTokens,
+    promptTokens,
+    completionTokens
+  );
+
+  const previousCachedTokens = (
+    previousUsage.prompt_tokens_details as { cached_tokens?: number } | undefined
+  )?.cached_tokens;
+  const cachedTokens = resolveCachedTokens(
+    um,
+    typeof promptTokens === "number" ? promptTokens : undefined,
+    previousCachedTokens
+  );
+
+  const nextUsage = {
+    ...previousUsage,
+    ...(typeof promptTokens === "number" ? { prompt_tokens: promptTokens } : {}),
+    ...(typeof completionTokens === "number" ? { completion_tokens: completionTokens } : {}),
+    ...(typeof totalTokens === "number" ? { total_tokens: totalTokens } : {}),
+    ...(typeof reasoningTokens === "number" && reasoningTokens > 0
+      ? { completion_tokens_details: { reasoning_tokens: reasoningTokens } }
+      : {}),
+  } as Record<string, unknown>;
+  applyCacheEvidence(nextUsage, um, cachedTokens);
+  acc.usage = nextUsage;
 }
 
 /** Parse one `data:` line's JSON payload and fold it into the accumulator (best-effort). */
@@ -254,6 +380,7 @@ export function parseSSEToGeminiResponse(
   const acc: GeminiSSEAccumulator = {
     textContent: "",
     finishReason: "stop",
+    sawFinishReason: false,
     usage: null,
     sawContent: false,
     toolCalls: [],
@@ -269,6 +396,11 @@ export function parseSSEToGeminiResponse(
   }
 
   if (!acc.sawContent && acc.toolCalls.length === 0) return null;
+
+  // Content but no candidate finishReason (nor [DONE]): the stream was cut.
+  if (!acc.sawFinishReason && acc.sawContent && !hasSseDoneMarker(rawSSE)) {
+    acc.finishReason = TRUNCATED_STREAM_FINISH_REASON;
+  }
 
   return buildChatCompletionFromAccumulator(acc, fallbackModel);
 }

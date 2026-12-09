@@ -140,3 +140,64 @@ export function buildHistoricalToolResultContext(name: string, response: unknown
     "</previous_tool_result_context>",
   ].join("\n");
 }
+
+const MAX_FUNCTION_RESPONSE_DEPTH = 20;
+
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  // defineProperty, so a `__proto__` key from a tool result stays a plain data key.
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Gemini and Cloud Code read `$ref` (and other `$`-prefixed keys) inside
+ * `function_response.response` as schema references and answer 400 INVALID_ARGUMENT when they
+ * do not resolve. Rename every `$key` to `_key` (never over a key the payload already has: `$ref`
+ * next to `_ref` becomes `__ref`). Objects without a `$` key anywhere below are returned as they
+ * are, so the usual tool result costs one walk and no copy.
+ */
+export function sanitizeFunctionResponseData(val: unknown, depth = 0): unknown {
+  if (depth > MAX_FUNCTION_RESPONSE_DEPTH || !val || typeof val !== "object") return val;
+  if (Array.isArray(val)) {
+    let changed = false;
+    const items = val.map((item) => {
+      const next = sanitizeFunctionResponseData(item, depth + 1);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? items : val;
+  }
+  const source = val as Record<string, unknown>;
+  const entries = Object.entries(source);
+  let changed = false;
+  const children = entries.map(([key, value]) => {
+    const next = sanitizeFunctionResponseData(value, depth + 1);
+    if (next !== value || key.startsWith("$")) changed = true;
+    return next;
+  });
+  if (!changed) return val;
+  const out: Record<string, unknown> = {};
+  entries.forEach(([key], i) => {
+    if (!key.startsWith("$")) setOwn(out, key, children[i]);
+  });
+  entries.forEach(([key], i) => {
+    if (!key.startsWith("$")) return;
+    let renamed = `_${key.slice(1)}`;
+    while (Object.prototype.hasOwnProperty.call(out, renamed)) renamed = `_${renamed}`;
+    setOwn(out, renamed, children[i]);
+  });
+  return out;
+}
+
+/** A Gemini part with its `functionResponse.response` passed through the sanitizer above. */
+export function sanitizeGeminiPartFunctionResponse<T>(part: T): T {
+  const fr = (part as { functionResponse?: { response?: unknown } } | null)?.functionResponse;
+  if (!fr?.response) return part;
+  const response = sanitizeFunctionResponseData(fr.response);
+  if (response === fr.response) return part;
+  return { ...part, functionResponse: { ...fr, response } };
+}

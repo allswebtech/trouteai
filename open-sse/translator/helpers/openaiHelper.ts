@@ -16,6 +16,25 @@ export const VALID_OPENAI_CONTENT_TYPES = [
   "input_audio",
   "audio_url",
 ];
+
+/**
+ * The standard fields of each content-part type, beyond `type`. A known-type part is rebuilt
+ * from this list, so client metadata riding on it (a compaction `message_id` on a text part)
+ * never reaches strict validators that reject unknown properties. The lists include the other
+ * payload shapes the file/document conversion below reads; an `image` part keeps a Claude-style
+ * `source` so a hybrid request does not lose its picture. `cache_control` is handled apart.
+ */
+export const OPENAI_CONTENT_PART_FIELDS: Record<string, readonly string[]> = {
+  text: ["text"],
+  image_url: ["image_url"],
+  image: ["image", "image_url", "source"],
+  file_url: ["file_url"],
+  file: ["file", "file_url", "name", "content", "text"],
+  document: ["document", "file", "file_url", "name", "content", "text"],
+  input_audio: ["input_audio"],
+  audio_url: ["audio_url"],
+  video_url: ["video_url"],
+};
 const CLAUDE_TOOL_CHOICE_REQUIRED = "an" + "y";
 
 // Filter messages to OpenAI standard format
@@ -28,6 +47,10 @@ export interface FilterToOpenAIFormatOptions {
   preserveVideoUrl?: boolean;
   /** Keep `reasoning_content` on tool-call assistant turns (reasoning-replay providers). */
   preserveReasoningContent?: boolean;
+  /** Keep the `developer` role (targets that accept it); otherwise it is lowered to `system`. */
+  preserveDeveloperRole?: boolean;
+  /** Keep OpenAI's explicit prompt-caching `prompt_cache_breakpoint` on content parts. */
+  preservePromptCacheBreakpoint?: boolean;
 }
 
 function hasToolCalls(msg: { tool_calls?: unknown }): boolean {
@@ -49,15 +72,41 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
   // REQUIRE the client's reasoning_content to be passed back, so keep it for them
   // (the caller sets this when the routed model needs reasoning replay).
   const preserveReasoningContent = opts?.preserveReasoningContent === true;
+  const preserveDeveloperRole = opts?.preserveDeveloperRole === true;
+  // OpenAI's explicit prompt caching marks prefix ends with `prompt_cache_breakpoint` on content
+  // parts. Only providers that take the field get it; strict ones refuse unknown part fields.
+  const preservePromptCacheBreakpoint = opts?.preservePromptCacheBreakpoint === true;
   if (!body.messages || !Array.isArray(body.messages)) return body;
 
   body.messages = body.messages.map((msg) => {
     // Normalize OpenAI Responses-style `developer` role to `system` — many
     // OpenAI-compatible providers reject `developer`.
-    if (msg.role === "developer") msg = { ...msg, role: "system" };
+    // Skipped when the role normalizer decided the target accepts `developer`.
+    if (msg.role === "developer" && !preserveDeveloperRole) msg = { ...msg, role: "system" };
 
-    // Keep tool messages as-is (OpenAI format)
-    if (msg.role === "tool") return msg;
+    // Keep tool messages as they are, except for `cache_control` on their content blocks. A
+    // role:"tool" message becomes a Claude `tool_result` whose content is the message's, so a
+    // marker left on a block lands inside `tool_result.content`, which Anthropic refuses
+    // ("place it directly on tool_result"). A gateway in front of Anthropic never runs our
+    // Claude preparation, so move the marker onto the tool message itself (the openai -> claude
+    // step puts it on the tool_result block); for providers that take no OpenAI-format
+    // breakpoints it is dropped, as on other blocks.
+    if (msg.role === "tool") {
+      if (!Array.isArray(msg.content)) return msg;
+      let hoisted: unknown;
+      let found = false;
+      const content = msg.content.map((block) => {
+        if (!block || typeof block !== "object" || block.cache_control === undefined) return block;
+        found = true;
+        const { cache_control, ...rest } = block;
+        if (hoisted === undefined) hoisted = cache_control;
+        return rest;
+      });
+      if (!found) return msg;
+      const next = { ...msg, content };
+      if (preserveCacheControl && next.cache_control === undefined) next.cache_control = hoisted;
+      return next;
+    }
 
     // Keep assistant messages with tool_calls, but strip reasoning_content —
     // reasoning blobs inflate context on every subsequent agentic turn (O(n^2)).
@@ -103,11 +152,20 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
           VALID_OPENAI_CONTENT_TYPES.includes(block.type) ||
           (preserveVideoUrl && block.type === "video_url")
         ) {
-          // Strip `signature` always; strip `cache_control` unless the provider
-          // honors OpenAI-format cache breakpoints and preservation was requested.
-          const { signature, cache_control, ...rest } = block;
-          const cleanBlock =
-            preserveCacheControl && cache_control !== undefined ? { ...rest, cache_control } : rest;
+          // Rebuild the part from its field list: unknown fields and `signature` are dropped;
+          // `cache_control` stays only when the provider honors OpenAI-format cache
+          // breakpoints and preservation was requested.
+          const allowedFields = OPENAI_CONTENT_PART_FIELDS[block.type] ?? [];
+          const cleanBlock: Record<string, unknown> = { type: block.type };
+          for (const field of allowedFields) {
+            if (block[field] !== undefined) cleanBlock[field] = block[field];
+          }
+          if (preserveCacheControl && block.cache_control !== undefined) {
+            cleanBlock.cache_control = block.cache_control;
+          }
+          if (preservePromptCacheBreakpoint && block.prompt_cache_breakpoint !== undefined) {
+            cleanBlock.prompt_cache_breakpoint = block.prompt_cache_breakpoint;
+          }
           if (
             cleanBlock.type === "text" &&
             typeof cleanBlock.text === "string" &&
@@ -115,18 +173,17 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
           ) {
             continue;
           }
-          const fileData = cleanBlock.file_url ?? cleanBlock.file ?? cleanBlock.document;
+          const fileData = (cleanBlock.file_url ?? cleanBlock.file ?? cleanBlock.document) as
+            Record<string, unknown> | undefined;
           if (
             (cleanBlock.type === "file" || cleanBlock.type === "document") &&
             !fileData?.url &&
             !fileData?.data
           ) {
+            const file = cleanBlock.file as Record<string, unknown> | undefined;
             const fileContent =
-              cleanBlock.file?.content ??
-              cleanBlock.file?.text ??
-              cleanBlock.content ??
-              cleanBlock.text;
-            const fileName = cleanBlock.file?.name ?? cleanBlock.name ?? "attachment";
+              file?.content ?? file?.text ?? cleanBlock.content ?? cleanBlock.text;
+            const fileName = file?.name ?? cleanBlock.name ?? "attachment";
             if (typeof fileContent === "string" && fileContent.length > 0) {
               filteredContent.push({ type: "text", text: `[${fileName}]\n${fileContent}` });
               continue;

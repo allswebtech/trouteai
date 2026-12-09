@@ -9,6 +9,7 @@ import { getModelSpec } from "../../../src/shared/constants/modelSpecs.ts";
 import { inferMediaMimeTypeFromUrl } from "../helpers/mediaMime.ts";
 import { mergeConsecutiveSameRoleContents } from "./openai-to-gemini.ts";
 import { claimToolCallSlot, type ToolCallSlot } from "../helpers/toolResultOrder.ts";
+import { sanitizeFunctionResponseData } from "./openai-to-gemini/helpers.ts";
 
 /** A tool_use block's name; one that is not text is refused in plain words. */
 function toolUseName(block): string {
@@ -247,7 +248,7 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
                   name:
                     toolUseQueue.take(block.tool_use_id, position) ??
                     (toolUseNames[block.tool_use_id] || "unknown"),
-                  response: { result: parsedContent },
+                  response: { result: sanitizeFunctionResponseData(parsedContent) },
                 },
               });
               break;

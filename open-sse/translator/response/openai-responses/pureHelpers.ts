@@ -60,8 +60,17 @@ function isDroppableEmptyEntry(entry, propSchema, required, key, allowlisted) {
 // no-default optional enum properties to accept `null`, meaning "omitted" (OpenAI's own
 // nullable-union idiom for Responses-API strict mode). Drop the key when the model
 // follows that idiom for a non-required, schema-declared property.
-function isDroppableNullEntry(entry, propSchema, required, key) {
-  return entry === null && propSchema != null && !required.has(key);
+// Claude Code's `Agent` tool takes no null anywhere, so its nulls are dropped even when the
+// schema snapshot is not available.
+function isDroppableNullEntry(entry, propSchema, required, key, toolName) {
+  if (entry !== null) return false;
+  if (toolName === "Agent") return true;
+  if (propSchema == null) return false;
+  const omissionSentinel =
+    typeof propSchema === "object" &&
+    typeof propSchema.description === "string" &&
+    propSchema.description.includes("null = omit this parameter");
+  return !required.has(key) || omissionSentinel;
 }
 
 function stripEmptyOptionalToolArgsObject(value, toolName, schema) {
@@ -75,7 +84,7 @@ function stripEmptyOptionalToolArgsObject(value, toolName, schema) {
     if (
       matchesSchemaDefault(propSchema, entry) ||
       isDroppableEmptyEntry(entry, propSchema, required, key, allowlisted) ||
-      isDroppableNullEntry(entry, propSchema, required, key)
+      isDroppableNullEntry(entry, propSchema, required, key, toolName)
     ) {
       delete cleaned[key];
     }
@@ -99,7 +108,13 @@ export function stripEmptyOptionalToolArgs(value, toolName, schema) {
   if (typeof value === "string") {
     // JSON-string cleanup runs for allowlisted tools, or for any tool once a schema is
     // supplied (schema-aware normalization is not restricted to the allowlist).
-    if (!hasUsableSchema(schema) && !STRIPPABLE_EMPTY_ARG_TOOLS.has(toolName)) return value;
+    if (
+      !hasUsableSchema(schema) &&
+      !STRIPPABLE_EMPTY_ARG_TOOLS.has(toolName) &&
+      toolName !== "Agent"
+    ) {
+      return value;
+    }
     try {
       const parsed = JSON.parse(value);
       if (Array.isArray(parsed) || typeof parsed !== "object" || parsed === null) return value;
@@ -196,4 +211,50 @@ export function getVisibleResponsesReasoningSummaryText(item) {
     item.encrypted_content.length > 0;
 
   return hasEncryptedReasoning ? ENCRYPTED_REASONING_PLACEHOLDER : "";
+}
+
+// `response.done` is a terminal alias some Responses upstreams send instead of (or after)
+// response.completed / response.incomplete / response.failed. Route it by response.status so
+// the existing terminal branches handle it: failed or cancelled becomes an upstream error (a
+// combo then falls back), incomplete keeps its length / content_filter finish.
+export function resolveResponsesDoneEventType(
+  eventType: string | undefined,
+  data: unknown
+): string | undefined {
+  if (eventType !== "response.done") return eventType;
+  const response =
+    data && typeof data === "object" ? (data as { response?: unknown }).response : null;
+  const status =
+    response && typeof response === "object" ? (response as { status?: unknown }).status : null;
+  if (status === "failed" || status === "cancelled") return "response.failed";
+  if (status === "incomplete") return "response.incomplete";
+  return "response.completed";
+}
+
+// Whether a tool's streamed arguments must be held until the call ends so null "omit this"
+// values can be removed before any argument bytes reach a Chat client. That is the case for a
+// tool with an optional enum that has no default: the request side widened it to accept null
+// (injectOptionalEnumOmissionSentinel), so the model may send null for it. Claude Code's
+// `Agent` tool is held even without a schema. Every other tool keeps streaming its arguments.
+export function toolArgsNeedNormalization(toolName: string, schema: unknown): boolean {
+  if (toolName === "Agent") return true;
+  if (!schema || typeof schema !== "object") return false;
+  const record = schema as { properties?: unknown; required?: unknown };
+  if (!record.properties || typeof record.properties !== "object") return false;
+  const required = new Set(Array.isArray(record.required) ? record.required : []);
+  for (const [key, prop] of Object.entries(record.properties as Record<string, unknown>)) {
+    if (!prop || typeof prop !== "object" || Array.isArray(prop)) continue;
+    const p = prop as { enum?: unknown; default?: unknown; description?: unknown };
+    if (
+      Array.isArray(p.enum) &&
+      !Object.prototype.hasOwnProperty.call(p, "default") &&
+      (!required.has(key) || p.enum.includes(null))
+    ) {
+      return true;
+    }
+    if (typeof p.description === "string" && p.description.includes("null = omit this parameter")) {
+      return true;
+    }
+  }
+  return false;
 }

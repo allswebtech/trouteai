@@ -216,6 +216,24 @@ export function providerHonorsOpenAIFormatCacheControl(
 }
 
 /**
+ * Providers that take OpenAI's explicit prompt-caching field `prompt_cache_breakpoint` on content
+ * parts (GPT-5.6 and later). Apart from OPENAI_FORMAT_CACHE_CONTROL_PROVIDERS: that set is about
+ * Anthropic-style `cache_control`, which openai and openrouter must not get, and strict
+ * OpenAI-compatible upstreams refuse unknown part fields.
+ */
+const OPENAI_PROMPT_CACHE_BREAKPOINT_PROVIDERS = new Set(["openai", "openrouter"]);
+
+/**
+ * Whether `prompt_cache_breakpoint` on content parts goes on to `provider` in the OpenAI-format
+ * translation. Not tied to a caching-aware client: a client that sends the field asked for
+ * explicit caching on purpose.
+ */
+export function providerAcceptsPromptCacheBreakpoint(provider: string | null | undefined): boolean {
+  if (!provider) return false;
+  return OPENAI_PROMPT_CACHE_BREAKPOINT_PROVIDERS.has(provider.toLowerCase());
+}
+
+/**
  * Detect if the client is Claude Code or another caching-aware client
  */
 export function isClaudeCodeClient(userAgent: string | null | undefined): boolean {

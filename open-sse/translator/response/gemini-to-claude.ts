@@ -1,5 +1,7 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
+import { caseInsensitiveToolNameLookup } from "../helpers/toolCallHelper.ts";
+import { stripGeminiPlaceholderArgs } from "../helpers/geminiPlaceholderArgs.ts";
 import {
   isAbortFinishReason,
   normalizeOpenAICompatibleFinishReason,
@@ -91,7 +93,7 @@ export function geminiToClaudeResponse(chunk, state) {
         const fc = part.functionCall;
         const rawToolName = fc.name;
         const restoredToolName = normalizeToolName(
-          state.toolNameMap?.get(rawToolName) || rawToolName
+          caseInsensitiveToolNameLookup(rawToolName, state.toolNameMap) || rawToolName
         );
         const idx = state.contentBlockIndex++;
         const toolId = fc.id || `toolu_${Date.now()}_${idx}`;
@@ -107,7 +109,14 @@ export function geminiToClaudeResponse(chunk, state) {
           },
         });
 
-        const argsStr = JSON.stringify(fc.args || {});
+        const argsStr = JSON.stringify(
+          stripGeminiPlaceholderArgs(
+            restoredToolName,
+            fc.args || {},
+            state.toolSchemas,
+            rawToolName
+          )
+        );
         results.push({
           type: "content_block_delta",
           index: idx,

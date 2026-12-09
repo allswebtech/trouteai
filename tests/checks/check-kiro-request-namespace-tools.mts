@@ -1,8 +1,9 @@
 // A Responses request (Codex) with namespace tools, sent to Kiro. The Responses step flattens each
-// namespace tool to one qualified name (`functions__exec`) and keeps the `{namespace, name}` pairs
-// beside the request, off the wire, so the answer can name the call as the client declared it.
-// Kiro is reached through the OpenAI format, and its payload is a new object: the pairs must be
-// on it too, or the client gets `functions__exec` back and cannot run the call. The pairs never
+// namespace tool to one name (`mcp_git__exec`; a tool of the default `functions` namespace keeps
+// its bare name, `exec`) and keeps the `{namespace, name}` pairs beside the request, off the
+// wire, so the answer can name the call as the client declared it. Kiro is reached through the
+// OpenAI format, and its payload is a new object: the pairs must be on it too, or the client gets
+// `mcp_git__exec` back and cannot run the call. The pairs never
 // reach the wire, and no other kind of map passes for them. Fake data only; no network.
 // Run from the repository root:  sh tests/checks/run.sh check-kiro-request-namespace-tools.mts
 const write = (line: string) => process.stdout.write(`${line}\n`);
@@ -52,15 +53,15 @@ const kiroToolNames = (payload: Json): string[] =>
   const map = payload._toolNameMap;
   check(
     "Kiro gets the flattened names",
-    kiroToolNames(payload).join(",") === "functions__exec,functions__read,mcp_git__exec,plain",
+    kiroToolNames(payload).join(",") === "exec,read,mcp_git__exec,plain",
     kiroToolNames(payload).join(",")
   );
   check("the identities are on the Kiro payload", map instanceof Map);
   check(
     "each namespace tool maps back to its namespace and name",
-    map?.get("functions__exec")?.namespace === "functions" &&
-      map?.get("functions__exec")?.name === "exec" &&
-      map?.get("functions__read")?.name === "read" &&
+    map?.get("exec")?.namespace === "functions" &&
+      map?.get("exec")?.name === "exec" &&
+      map?.get("read")?.name === "read" &&
       map?.get("mcp_git__exec")?.namespace === "mcp_git",
     JSON.stringify([...(map ?? new Map())])
   );
