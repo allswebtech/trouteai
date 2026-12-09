@@ -21,6 +21,7 @@ import {
   setReasoningCache,
 } from "../../src/lib/db/reasoningCache.ts";
 import { setIdleAwareInterval } from "@/lib/idleState";
+import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
 
 // ──────────────── Provider/Model Detection ────────────────
 
@@ -186,13 +187,26 @@ export function cacheReasoning(
   cacheReasoningByKey(toolCallId, provider, model, reasoning);
 }
 
+/**
+ * The REASONING_REPLAY_ENABLED switch (Settings, Feature flags; on by default). Off: no reasoning
+ * is stored and none is replayed; a provider that needs the field then gets the placeholder its
+ * translator already sends on a cache miss. A failed flag read keeps the default (on).
+ */
+function isReasoningReplayEnabled(): boolean {
+  try {
+    return isFeatureFlagEnabled("REASONING_REPLAY_ENABLED");
+  } catch {
+    return true;
+  }
+}
+
 export function cacheReasoningByKey(
   key: string,
   provider: string,
   model: string,
   reasoning: string
 ): void {
-  if (!key || !reasoning) return;
+  if (!key || !reasoning || !isReasoningReplayEnabled()) return;
 
   if (reasoning.length > MAX_ENTRY_BYTES) {
     reasoning = reasoning.slice(0, MAX_ENTRY_BYTES);
@@ -289,6 +303,7 @@ export function cacheReasoningFromAssistantMessage(
  * Memory first → DB fallback → null (miss).
  */
 export function lookupReasoning(toolCallId: string): string | null {
+  if (!isReasoningReplayEnabled()) return null;
   if (!toolCallId) {
     misses++;
     return null;

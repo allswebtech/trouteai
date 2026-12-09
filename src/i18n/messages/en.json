@@ -8674,6 +8674,9 @@
       "ALLOW_MULTI_CONNECTIONS_PER_COMPAT_NODE": {
         "description": "Allow more than one connection for each compatible provider."
       },
+      "REASONING_REPLAY_ENABLED": {
+        "description": "Keep the model's reasoning from earlier turns and send it back on later turns. Turn this off to stop storing and resending it."
+      },
       "RESPONSES_PASSTHROUGH_DROP_COMMENTARY": {
         "description": "Leave out the provider's inner running notes from streamed Responses answers before they reach your tool. Turn this off to receive them unchanged."
       },
