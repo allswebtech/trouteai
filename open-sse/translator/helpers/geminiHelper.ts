@@ -1,6 +1,8 @@
 // Gemini helper functions for translator
 
 import { safeParseJSON } from "./jsonUtil.ts";
+import { applyNumericBounds, mergeLiteralUnions } from "./schemaLiteralUnions.ts";
+import { coerceSchemaValueShapes } from "./schemaValueShapes.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -387,12 +389,13 @@ function inlineLocalSchemaRefs(
 
     budget.left -= countSchemaValues(resolved);
     activeRefs.add(ref);
-    const merged = {
-      ...toRecord(inlineLocalSchemaRefs(cloneSchemaValue(resolved), root, activeRefs, budget)),
-      ...rest,
-    };
+    const inlined = toRecord(
+      inlineLocalSchemaRefs(cloneSchemaValue(resolved), root, activeRefs, budget)
+    );
     activeRefs.delete(ref);
-    return inlineLocalSchemaRefs(merged, root, activeRefs, budget);
+    // The resolved part is fully inlined already; only the `$ref` siblings still need a pass.
+    // Walking the merged result again would re-traverse the whole expansion at every level.
+    return { ...inlined, ...toRecord(inlineLocalSchemaRefs(rest, root, activeRefs, budget)) };
   }
 
   return Object.fromEntries(
@@ -493,6 +496,11 @@ function convertEnumValuesToStrings(obj: unknown): void {
   if (record.enum && Array.isArray(record.enum)) {
     // Gemini only supports enum for string types, not integer
     if (record.type === "integer" || record.type === "number") {
+      // Keep the enum's range as the tightest constraint Gemini accepts on numbers.
+      applyNumericBounds(
+        record,
+        record.enum.filter((v: unknown): v is number => typeof v === "number")
+      );
       delete record.enum;
     } else {
       // Gemini rejects an empty string inside `enum` ("enum[N]: cannot be empty"). Some MCP
@@ -628,7 +636,14 @@ export function cleanJSONSchemaForAntigravity(schema: unknown): unknown {
   const root = cloneSchemaValue(schema);
   let cleaned = inlineLocalSchemaRefs(root, root);
 
-  // Phase 1: Convert and prepare
+  // Phase 0: schema positions holding a non-object (array-shaped `properties`, primitive
+  // property values, shorthand string / tuple `items`, strings inside anyOf); Gemini's proto
+  // rejects every one of them, and it has no boolean schemas either.
+  cleaned = coerceSchemaValueShapes(cleaned, { allowBooleanSchemas: false });
+
+  // Phase 1: Convert and prepare. All-literal unions merge into one typed schema first:
+  // flattenAnyOfOneOf would otherwise keep only the first literal.
+  mergeLiteralUnions(cleaned);
   convertConstToEnum(cleaned);
   convertEnumValuesToStrings(cleaned);
 
