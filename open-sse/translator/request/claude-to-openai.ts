@@ -1,6 +1,7 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
+import { meetsOpenAIStrictSchema } from "../helpers/openaiStrictSchema.ts";
 import {
   anthropicClientToolSchema,
   claudeReasoningEffort,
@@ -198,17 +199,21 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
         const name = typeof record.name === "string" ? record.name.trim() : "";
         if (!name) return null; // skip tools with empty/invalid name
 
+        // Kiro gets Anthropic's own client tools with their parameters.
+        const parameters =
+          (keepThinkingSignature ? anthropicClientToolSchema(record) : null) ??
+          normalizeToolSchema(record.input_schema);
         return {
           type: "function",
           function: {
             name,
             description: typeof record.description === "string" ? record.description : "", // fix: never null
-            // Kiro gets Anthropic's own client tools with their parameters.
-            parameters:
-              (keepThinkingSignature ? anthropicClientToolSchema(record) : null) ??
-              normalizeToolSchema(record.input_schema),
-            // The client's strict schema enforcement goes along.
-            ...(record.strict === true ? { strict: true } : {}),
+            parameters,
+            // The client's strict schema enforcement goes along only where OpenAI's strict mode
+            // takes the schema (Anthropic's allows optional properties; OpenAI's would 400).
+            ...(record.strict === true && meetsOpenAIStrictSchema(parameters)
+              ? { strict: true }
+              : {}),
           },
         };
       })

@@ -292,7 +292,8 @@ function emitFunctionCallPart(
   const fcArgs = stripGeminiPlaceholderArgs(
     fcName,
     normalizeToolCallArgs(part.functionCall.args || {}),
-    state.toolSchemas
+    state.toolSchemas,
+    rawToolName
   );
   const toolCallIndex = state.functionIndex++;
   const toolCall = {

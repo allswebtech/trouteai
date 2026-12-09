@@ -125,13 +125,14 @@ const messages = [{ role: "user", content: "hi" }];
     out.tools[0].strict === true && !("strict" in out.tools[1]) && !("strict" in out.tools[2]),
     JSON.stringify(out.tools.map((t: Rec) => t.strict))
   );
+  const strictOk = { type: "object", properties: {}, additionalProperties: false };
   const back = claudeToOpenAIRequest(
     "gpt-5",
     {
       messages,
       tools: [
-        { name: "a", input_schema: { type: "object", properties: {} }, strict: true },
-        { name: "b", input_schema: { type: "object", properties: {} } },
+        { name: "a", input_schema: strictOk, strict: true },
+        { name: "b", input_schema: strictOk },
       ],
     },
     false
@@ -139,6 +140,82 @@ const messages = [{ role: "user", content: "hi" }];
   check(
     "Claude -> OpenAI: strict true kept on function, missing left out",
     back.tools[0].function.strict === true && !("strict" in back.tools[1].function)
+  );
+}
+{
+  // OpenAI's strict mode refuses (400) a schema with an optional property or without
+  // additionalProperties:false at every object level; Anthropic's strict accepts them. Such a
+  // tool goes without the flag, so the request still works.
+  const nested = (inner: Rec) => ({
+    type: "object",
+    properties: { q: { type: "string" }, opts: inner },
+    required: ["q", "opts"],
+    additionalProperties: false,
+  });
+  const goodInner = {
+    type: "object",
+    properties: { n: { type: ["integer", "null"] } },
+    required: ["n"],
+    additionalProperties: false,
+  };
+  const cases: Array<[string, unknown, boolean]> = [
+    ["all required, closed objects", nested(goodInner), true],
+    [
+      "an optional property",
+      {
+        type: "object",
+        properties: { q: { type: "string" }, limit: { type: "integer" } },
+        required: ["q"],
+        additionalProperties: false,
+      },
+      false,
+    ],
+    ["no additionalProperties:false at the root", { type: "object", properties: {} }, false],
+    ["no input_schema at all", undefined, false],
+    ["a nested object left open", nested({ ...goodInner, additionalProperties: true }), false],
+    ["a nested optional property", nested({ ...goodInner, required: [] }), false],
+    [
+      "array items checked",
+      nested({ type: "array", items: { ...goodInner, required: [] } }),
+      false,
+    ],
+    ["anyOf branches checked", nested({ anyOf: [goodInner, { type: "null" }] }), true],
+    ["oneOf is refused by strict mode", nested({ oneOf: [goodInner, { type: "null" }] }), false],
+    [
+      "$defs checked",
+      { ...nested(goodInner), $defs: { x: { type: "object", properties: { a: {} } } } },
+      false,
+    ],
+  ];
+  for (const [label, schema, keep] of cases) {
+    const out = claudeToOpenAIRequest(
+      "gpt-5",
+      { messages, tools: [{ name: "t", input_schema: schema, strict: true }] },
+      false
+    ) as Rec;
+    const fnOut = out.tools[0].function;
+    check(
+      `Claude -> OpenAI strict, ${label}: ${keep ? "kept" : "left out"}`,
+      keep ? fnOut.strict === true : !("strict" in fnOut),
+      JSON.stringify(fnOut.strict)
+    );
+  }
+  let deep: Rec = goodInner;
+  for (let i = 0; i < 200; i++) deep = nested(deep);
+  let threw = false;
+  let deepOut: Rec = {};
+  try {
+    deepOut = claudeToOpenAIRequest(
+      "gpt-5",
+      { messages, tools: [{ name: "t", input_schema: deep, strict: true }] },
+      false
+    ) as Rec;
+  } catch {
+    threw = true;
+  }
+  check(
+    "Claude -> OpenAI strict, a very deep schema: no throw, flag left out",
+    !threw && !("strict" in deepOut.tools[0].function)
   );
 }
 {

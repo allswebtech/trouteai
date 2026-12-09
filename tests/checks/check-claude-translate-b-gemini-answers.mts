@@ -1,7 +1,8 @@
 // Gemini / Antigravity answers: buffered answers keep the cache-read and thinking token figures,
 // tool schemas lose the `errorMessage` and `cache_control` keywords Gemini refuses, and the
 // synthetic `reason` argument the schema cleaner adds to parameter-less tools never reaches the
-// client (streamed to Chat and Claude clients, and not streamed). No network.
+// client (streamed to Chat and Claude clients, and not streamed; tools declared without any
+// parameters; tool maps read from the client body or from the Gemini body as sent). No network.
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-claude-translate-b-gemini-answers.mts
 import { parseSSEToGeminiResponse } from "../../open-sse/handlers/sseParser/geminiResponse.ts";
 import { translateNonStreamingResponse } from "../../open-sse/handlers/responseTranslator.ts";
@@ -234,13 +235,70 @@ check(
   same(stripGeminiPlaceholderArgs("TaskList", { reason: "list tasks" }, schemas), {})
 );
 {
-  // A tool declared with no parameters at all has no schema in the map: its arguments are left
-  // as they are (the map's other users must not see an empty schema for it).
-  const args = { reason: "x" };
+  // A tool declared with no parameters at all (allowed by OpenAI) is sent with the placeholder
+  // too, so its injected reason goes. The map's other users never see an empty schema for it.
   check(
-    "a tool without any parameters: no schema, arguments untouched",
-    stripGeminiPlaceholderArgs("NoParams", args, schemas) === args
+    "a tool without any parameters: the injected reason is dropped",
+    same(stripGeminiPlaceholderArgs("NoParams", { reason: "x" }, schemas), {})
   );
+  check(
+    "a tool without any parameters gets no entry in the shared schema map",
+    schemas?.has("NoParams") === false && schemas?.has("TaskList") === true
+  );
+  const onlyNoParams = extractToolSchemaMap({
+    tools: [{ type: "function", function: { name: "get_time" } }],
+  });
+  check(
+    "only parameter-less tools: an empty shared map, the reason still dropped",
+    onlyNoParams?.size === 0 &&
+      same(stripGeminiPlaceholderArgs("get_time", { reason: "x" }, onlyNoParams), {}) &&
+      same(stripGeminiPlaceholderArgs("GET_TIME", { reason: "x" }, onlyNoParams), {})
+  );
+  const args = { when: "now", reason: "x" };
+  check(
+    "a parameter-less tool: only the reason key goes, other keys stay",
+    same(stripGeminiPlaceholderArgs("get_time", args, onlyNoParams), { when: "now" }) &&
+      args.reason === "x"
+  );
+  check("a body without tools still gives no map", extractToolSchemaMap({ messages: [] }) === null);
+}
+{
+  // The stream state reads the body as sent upstream, which for Gemini is already in Gemini
+  // shape (functionDeclarations, wrapped in `request` for Antigravity), under the sent names.
+  const sentTools = buildGeminiTools([
+    ...clientTools,
+    { type: "function", function: { name: "mcp__srv__list" } },
+  ]) as Rec[];
+  const sentNames = sentTools[0].functionDeclarations.map((d: Rec) => d.name);
+  const mcpSent = sentNames.find((n: string) => n !== "mcp__srv__list" && n.includes("srv"));
+  for (const [label, body] of [
+    ["Gemini", { contents: [], tools: sentTools }],
+    ["Antigravity", { project: "p", request: { contents: [], tools: sentTools } }],
+  ] as const) {
+    const sentMap = extractToolSchemaMap(body);
+    check(
+      `${label}-shaped body: no client schemas in the shared map`,
+      sentMap?.size === 0,
+      String(sentMap?.size)
+    );
+    const explain = { reason: "because" };
+    check(
+      `${label}-shaped body: injected reason dropped, a declared reason kept`,
+      same(stripGeminiPlaceholderArgs("TaskList", { reason: "x" }, sentMap), {}) &&
+        same(stripGeminiPlaceholderArgs("NoParams", { reason: "x" }, sentMap), {}) &&
+        stripGeminiPlaceholderArgs("Explain", explain, sentMap) === explain &&
+        same(
+          stripGeminiPlaceholderArgs("Deep", { path: "/a", options: { reason: "x" } }, sentMap),
+          { path: "/a", options: {} }
+        )
+    );
+    check(
+      `${label}-shaped body: a renamed tool is found by the name Gemini answered with`,
+      typeof mcpSent === "string" &&
+        same(stripGeminiPlaceholderArgs("mcp__srv__list", { reason: "x" }, sentMap, mcpSent), {}),
+      String(mcpSent)
+    );
+  }
 }
 check(
   "a tool name in another case still finds its schema",
@@ -367,6 +425,78 @@ const functionCallChunk = (name: string, args: Rec) => ({
   ) as Rec;
   const call = out.choices?.[0]?.message?.tool_calls?.[0];
   check("not streamed: arguments are {}", call?.function?.arguments === "{}", JSON.stringify(call));
+}
+{
+  // A parameter-less tool end to end: streamed to Chat and Claude clients, and not streamed.
+  const noParamTools = [{ type: "function", function: { name: "get_time" } }];
+  const chatState: Rec = {
+    ...initState(FORMATS.OPENAI),
+    toolSchemas: extractToolSchemaMap({ tools: noParamTools }),
+  };
+  const chatCall = flat(
+    geminiToOpenAIResponse(functionCallChunk("get_time", { reason: "r" }), chatState)
+  )
+    .flatMap((c) => c.choices?.[0]?.delta?.tool_calls ?? [])
+    .find((tc: Rec) => tc.function?.name === "get_time");
+  check(
+    "parameter-less tool streamed to a Chat client: arguments are {}",
+    chatCall?.function?.arguments === "{}",
+    JSON.stringify(chatCall)
+  );
+  const claudeState: Rec = {
+    ...initState(FORMATS.CLAUDE),
+    toolSchemas: extractToolSchemaMap({ tools: [{ name: "get_time" }] }),
+  };
+  const claudeDelta = flat(
+    geminiToClaudeResponse(functionCallChunk("get_time", { reason: "r" }), claudeState)
+  ).find((e) => e.delta?.type === "input_json_delta");
+  check(
+    "parameter-less tool streamed to a Claude client: tool input is {}",
+    claudeDelta?.delta?.partial_json === "{}",
+    JSON.stringify(claudeDelta)
+  );
+  const sentBody = { contents: [], tools: buildGeminiTools(noParamTools) };
+  const sentState: Rec = {
+    ...initState(FORMATS.CLAUDE),
+    toolSchemas: extractToolSchemaMap(sentBody),
+  };
+  const sentDelta = flat(
+    geminiToClaudeResponse(functionCallChunk("get_time", { reason: "r" }), sentState)
+  ).find((e) => e.delta?.type === "input_json_delta");
+  check(
+    "parameter-less tool, state from the Gemini body as sent: Claude tool input is {}",
+    sentDelta?.delta?.partial_json === "{}",
+    JSON.stringify(sentDelta)
+  );
+  const answer = {
+    candidates: [
+      {
+        content: {
+          role: "model",
+          parts: [{ functionCall: { name: "get_time", args: { reason: "r" } } }],
+        },
+        finishReason: "STOP",
+      },
+    ],
+  };
+  for (const [label, map] of [
+    ["client body", extractToolSchemaMap({ tools: noParamTools })],
+    ["Gemini body as sent", extractToolSchemaMap(sentBody)],
+  ] as const) {
+    const out = translateNonStreamingResponse(
+      structuredClone(answer),
+      FORMATS.GEMINI,
+      FORMATS.OPENAI,
+      null,
+      map
+    ) as Rec;
+    const call = out.choices?.[0]?.message?.tool_calls?.[0];
+    check(
+      `parameter-less tool not streamed (${label}): arguments are {}`,
+      call?.function?.arguments === "{}",
+      JSON.stringify(call)
+    );
+  }
 }
 {
   // Cost per call: the cleaned schema is built once per client schema object.

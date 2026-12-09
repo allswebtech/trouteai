@@ -79,6 +79,31 @@ const shape = (messages: Rec[]) =>
     shape(two.messages) === "a:a+b+c tool:b tool:a tool:c user user",
     shape(two.messages)
   );
+  {
+    // A very large conversation with a displaced result: no call-stack overflow, same array.
+    const big: Array<Record<string, unknown>> = [];
+    for (let k = 0; k < 200_000; k++) big.push({ role: "user", content: `m${k}` });
+    big.push({ role: "assistant", content: null, tool_calls: [tc("z")] });
+    big.push({ role: "user", content: "interrupt" });
+    big.push({ role: "tool", tool_call_id: "z", content: "late" });
+    const hugeBody = { messages: big };
+    let threw = "";
+    try {
+      repairDisplacedToolResults(hugeBody);
+    } catch (error) {
+      threw = String(error);
+    }
+    const tail = hugeBody.messages.slice(-3) as Array<Record<string, unknown>>;
+    check(
+      "200k messages with a displaced result: repaired in place, no throw",
+      !threw &&
+        hugeBody.messages === big &&
+        big.length === 200_003 &&
+        tail[1].role === "tool" &&
+        tail[2].content === "interrupt",
+      threw
+    );
+  }
   const claude = {
     messages: [
       {

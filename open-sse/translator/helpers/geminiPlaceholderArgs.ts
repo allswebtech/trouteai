@@ -14,6 +14,7 @@ import {
   GEMINI_PLACEHOLDER_SCHEMA,
 } from "./geminiHelper.ts";
 import { toGeminiParametersSchema } from "./geminiToolsSanitizer.ts";
+import { getGeminiToolDeclarations } from "../response/openai-responses/toolSchemas.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -32,14 +33,55 @@ function hasOwn(record: JsonRecord, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
 }
 
-/** The client's schema for `name`: the exact spelling first, then case-insensitive. */
-function findClientSchema(toolSchemas: ToolSchemaMap, name: string): JsonRecord | null {
-  if (!toolSchemas || toolSchemas.size === 0 || !name) return null;
-  const exact = toolSchemas.get(name);
-  if (exact) return exact;
+/** The entry for `name` in a map: the exact spelling first, then case-insensitive. */
+function findByName<T>(entries: Map<string, T>, name: string): T | null {
+  if (entries.size === 0 || !name) return null;
+  const exact = entries.get(name);
+  if (exact !== undefined) return exact;
   const lower = name.toLowerCase();
-  for (const [declared, schema] of toolSchemas) {
-    if (declared.toLowerCase() === lower) return schema;
+  for (const [declared, value] of entries) {
+    if (declared.toLowerCase() === lower) return value;
+  }
+  return null;
+}
+
+function hasName(names: Set<string>, name: string): boolean {
+  if (names.size === 0 || !name) return false;
+  if (names.has(name)) return true;
+  const lower = name.toLowerCase();
+  for (const declared of names) {
+    if (declared.toLowerCase() === lower) return true;
+  }
+  return false;
+}
+
+// What buildGeminiTools() sends for a tool declared without parameters, built on first use.
+let sentSchemaWithoutParameters: unknown;
+function sentSchemaForNoParameters(): unknown {
+  if (sentSchemaWithoutParameters === undefined) {
+    sentSchemaWithoutParameters = cleanJSONSchemaForAntigravity(
+      toGeminiParametersSchema(undefined)
+    );
+  }
+  return sentSchemaWithoutParameters;
+}
+
+/**
+ * The schema this tool was sent upstream with. The client's own schema is rebuilt as the request
+ * built it; a body already in Gemini shape gives the sent schema itself (by the name sent, which
+ * the answer restores, so both names are tried); a tool declared without parameters was sent
+ * with the cleaner's placeholder object.
+ */
+function findSentSchema(toolSchemas: ToolSchemaMap, name: string, sentName: string): unknown {
+  if (!toolSchemas) return null;
+  const raw = findByName(toolSchemas, name);
+  if (raw) return sentParametersSchema(raw);
+  const declarations = getGeminiToolDeclarations(toolSchemas);
+  if (!declarations) return null;
+  const sent = findByName(declarations.sent, sentName) ?? findByName(declarations.sent, name);
+  if (sent) return sent;
+  if (hasName(declarations.withoutSchema, name) || hasName(declarations.withoutSchema, sentName)) {
+    return sentSchemaForNoParameters();
   }
   return null;
 }
@@ -108,17 +150,19 @@ function stripAt(schema: unknown, value: unknown, depth: number): unknown {
 }
 
 /**
- * Remove the synthetic `reason` argument from a Gemini-family tool call. `toolSchemas` holds
- * the client's own parameter schemas by tool name. Returns `args` itself when the tool is
- * unknown or nothing was injected.
+ * Remove the synthetic `reason` argument from a Gemini-family tool call. `toolSchemas` is the
+ * request's map (extractToolSchemaMap); `toolName` is the restored client name and `sentName`
+ * the name Gemini answered with. Returns `args` itself when the tool is unknown or nothing was
+ * injected.
  */
 export function stripGeminiPlaceholderArgs(
   toolName: string,
   args: unknown,
-  toolSchemas: ToolSchemaMap
+  toolSchemas: ToolSchemaMap,
+  sentName: string = toolName
 ): unknown {
   if (!isRecord(args)) return args;
-  const raw = findClientSchema(toolSchemas, toolName);
-  if (!raw) return args;
-  return stripAt(sentParametersSchema(raw), args, 0);
+  const schema = findSentSchema(toolSchemas, toolName, sentName);
+  if (!schema) return args;
+  return stripAt(schema, args, 0);
 }

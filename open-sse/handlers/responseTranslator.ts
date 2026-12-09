@@ -438,7 +438,8 @@ export function translateNonStreamingResponse(
                           stripGeminiPlaceholderArgs(
                             restoredName,
                             normalizeToolCallArgs(fn.args || {}),
-                            toolSchemas
+                            toolSchemas,
+                            rawName
                           )
                         ),
                       },

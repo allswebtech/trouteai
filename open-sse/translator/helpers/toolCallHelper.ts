@@ -294,11 +294,12 @@ export function repairDisplacedToolResults(body) {
     const skip = new Set(ahead);
     const rebuilt = [];
     for (let j = 0; j < messages.length; j++) {
-      if (j === i) rebuilt.push(...hoisted);
+      if (j === i) for (const hoistedMsg of hoisted) rebuilt.push(hoistedMsg);
       if (!skip.has(j)) rebuilt.push(messages[j]);
     }
-    messages.length = 0;
-    messages.push(...rebuilt);
+    // Copied back by index, not spread into push(): a huge array would overflow the call stack.
+    for (let j = 0; j < rebuilt.length; j++) messages[j] = rebuilt[j];
+    messages.length = rebuilt.length;
     // The hoisted results now sit at i..; walk them again so they close their ids.
     i -= 1;
   }

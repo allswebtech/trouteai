@@ -57,6 +57,37 @@ check('args: JSON scalar "true" kept', coerceToolCallArguments("true") === "true
   check("ensureToolCallIds: type defaulted to function", a.type === "function");
 }
 
+// --- cost of validating replayed arguments: 500 calls, about 5 MB of arguments ---
+{
+  const text = 'const x = 1;\n\t"quoted" and unicode \u00e9 '.repeat(250);
+  const history = Array.from({ length: 500 }, (_, i) => ({
+    role: "assistant",
+    content: null,
+    tool_calls: [
+      {
+        id: `call_${i}`,
+        type: "function",
+        function: { name: "Write", arguments: JSON.stringify({ file_path: `/f${i}.ts`, text }) },
+      },
+    ],
+  }));
+  const megabytes =
+    history.reduce((n, m) => n + m.tool_calls[0].function.arguments.length, 0) / 1e6;
+  const runs = 10;
+  let total = 0;
+  for (let r = 0; r < runs + 2; r++) {
+    const body = { messages: structuredClone(history) };
+    const t0 = performance.now();
+    ensureToolCallIds(body, {});
+    if (r >= 2) total += performance.now() - t0;
+  }
+  const perRequest = total / runs;
+  write(
+    `INFO  ensureToolCallIds over ${megabytes.toFixed(1)} MB of arguments: ${perRequest.toFixed(2)} ms`
+  );
+  check("argument validation stays small per request", perRequest < 100, `${perRequest} ms`);
+}
+
 // --- fixMissingToolResponses: multi-call OpenAI turn, only the first answered ---
 {
   const body = {

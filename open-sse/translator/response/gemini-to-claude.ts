@@ -107,7 +107,12 @@ export function geminiToClaudeResponse(chunk, state) {
         });
 
         const argsStr = JSON.stringify(
-          stripGeminiPlaceholderArgs(restoredToolName, fc.args || {}, state.toolSchemas)
+          stripGeminiPlaceholderArgs(
+            restoredToolName,
+            fc.args || {},
+            state.toolSchemas,
+            rawToolName
+          )
         );
         results.push({
           type: "content_block_delta",
