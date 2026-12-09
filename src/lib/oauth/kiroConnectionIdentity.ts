@@ -30,6 +30,24 @@ function providerData(connection: KiroConnectionLike): Record<string, unknown> {
     : {};
 }
 
+/** True when the login carries a field that names the account itself, not its profile. */
+function hasAccountField(identity: KiroConnectionIdentity): boolean {
+  return Boolean(folded(identity.email) || trimmed(identity.clientId));
+}
+
+/** True when the connection and the login both have an e-mail or a client id and they differ. */
+function disagreesOnAccount(
+  connection: KiroConnectionLike,
+  identity: KiroConnectionIdentity
+): boolean {
+  const email = folded(identity.email);
+  const storedEmail = folded(connection.email);
+  if (email && storedEmail && email !== storedEmail) return true;
+  const clientId = trimmed(identity.clientId);
+  const storedClientId = trimmed(providerData(connection).clientId);
+  return Boolean(clientId && storedClientId && clientId !== storedClientId);
+}
+
 /** Find an existing Kiro account without comparing OAuth tokens or API keys. */
 export function findKiroConnectionByIdentity(
   connections: KiroConnectionLike[],
@@ -40,16 +58,18 @@ export function findKiroConnectionByIdentity(
     ? connections.filter((connection) => folded(connection.authType) === authType)
     : connections;
 
-  // A Q Developer profile is shared by every account of an organization (and Kiro's social
-  // profile by every Google/GitHub login), so it only identifies an account when exactly one
-  // connection has it. Several connections with the same profile: fall through to the client id /
-  // email / name instead of overwriting whichever came first.
+  // A Q Developer profile names the profile, not the account: every account of an organization
+  // shares one, and Kiro's fixed social profile is shared by every Google/GitHub login. So it
+  // picks a connection only when exactly one connection has it AND the new login also carries an
+  // account field (e-mail or client id) that does not disagree with that connection. A profile
+  // alone (a social login has no e-mail in its token) falls through to the client id / e-mail /
+  // name, and with none of those a new connection is made instead of overwriting another account.
   const profileArn = trimmed(identity.profileArn);
-  if (profileArn) {
+  if (profileArn && hasAccountField(identity)) {
     const matches = candidates.filter(
       (connection) => trimmed(providerData(connection).profileArn) === profileArn
     );
-    if (matches.length === 1) return matches[0];
+    if (matches.length === 1 && !disagreesOnAccount(matches[0], identity)) return matches[0];
   }
 
   const clientId = trimmed(identity.clientId);
