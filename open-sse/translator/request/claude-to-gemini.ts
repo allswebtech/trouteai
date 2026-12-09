@@ -6,6 +6,7 @@ import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import { buildGeminiTools, sanitizeGeminiToolName } from "../helpers/geminiToolsSanitizer.ts";
 import { capMaxOutputTokens, capThinkingBudget } from "../../../src/lib/modelCapabilities.ts";
 import { getModelSpec } from "../../../src/shared/constants/modelSpecs.ts";
+import { inferMediaMimeTypeFromUrl } from "../helpers/mediaMime.ts";
 
 /** A tool_use block's name; one that is not text is refused in plain words. */
 function toolUseName(block): string {
@@ -13,6 +14,63 @@ function toolUseName(block): string {
     throw invalidRequestError("Invalid request: the name of a tool_use block is not text.");
   }
   return block.name;
+}
+
+/**
+ * A Claude image whose source is an HTTPS URL. Only HTTPS: Gemini fetches a `fileUri` itself,
+ * and an `http:`, `data:` or `file:` value would only come back as a 400.
+ */
+function isUrlImageBlock(block): boolean {
+  return (
+    block?.type === "image" &&
+    block.source?.type === "url" &&
+    typeof block.source.url === "string" &&
+    /^https:\/\//i.test(block.source.url)
+  );
+}
+
+/**
+ * Gemini's inlineData takes base64 only; a remote image goes as `fileData`. A Claude URL source
+ * has no media type and Gemini refuses the `image/*` wildcard, so the type comes from the path.
+ */
+function urlImagePart(url: string) {
+  return { fileData: { fileUri: url, mimeType: inferMediaMimeTypeFromUrl(url) } };
+}
+
+/** A base64 Claude image as a Gemini inlineData part, or null when the source is not usable. */
+function base64ImagePart(block) {
+  const source = block?.source;
+  if (block?.type !== "image" || source?.type !== "base64") return null;
+  if (typeof source.data !== "string" || !source.data) return null;
+  return { inlineData: { mimeType: source.media_type, data: source.data } };
+}
+
+/** The stop strings of a Claude request (`stop_sequences`, or `stop` as some clients send). */
+function claudeStopSequences(body): string[] {
+  const raw = body.stop_sequences ?? body.stop;
+  const list = Array.isArray(raw) ? raw : [raw];
+  return list.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+}
+
+/**
+ * A tool_use id is unique only within one assistant turn; long agent sessions reuse an id for
+ * another tool later. A conversation-wide id -> name map (last one wins) then names an earlier
+ * functionResponse after the later tool, and Gemini refuses every following turn with 400
+ * INVALID_ARGUMENT. So each tool_use is queued under its id in order, and each tool_result takes
+ * the oldest one not yet answered.
+ */
+function createToolUseQueue() {
+  const pending = new Map<unknown, string[]>();
+  return {
+    push(id: unknown, name: string) {
+      const queue = pending.get(id);
+      if (queue) queue.push(name);
+      else pending.set(id, [name]);
+    },
+    take(id: unknown): string | undefined {
+      return pending.get(id)?.shift();
+    },
+  };
 }
 
 /**
@@ -69,6 +127,10 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
       result.generationConfig.maxOutputTokens = maxOutputTokens;
     }
   }
+  const stopSequences = claudeStopSequences(body);
+  if (stopSequences.length > 0) {
+    result.generationConfig.stopSequences = stopSequences;
+  }
 
   // ── System instruction ─────────────────────────────────────────
   if (body.system) {
@@ -105,8 +167,13 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
 
   // ── Convert messages ───────────────────────────────────────────
   if (body.messages && Array.isArray(body.messages)) {
+    const toolUseQueue = createToolUseQueue();
     for (const msg of body.messages) {
       const parts = [];
+      // Images a tool returned inside a tool_result. They go in front of the turn's first
+      // functionResponse: Gemini 4 refuses a tool-answer turn whose last part is not a
+      // functionResponse, and the Claude -> OpenAI -> Gemini route gives the same order.
+      const toolResultMedia = [];
 
       if (Array.isArray(msg.content)) {
         for (const block of msg.content) {
@@ -125,15 +192,18 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
               }
               break;
 
-            case "tool_use":
+            case "tool_use": {
+              const name = sanitizeToolName(toolUseName(block));
+              if (block.id) toolUseQueue.push(block.id, name);
               parts.push({
                 functionCall: {
                   ...(stripFunctionCallId ? {} : { id: block.id }),
-                  name: sanitizeToolName(toolUseName(block)),
+                  name,
                   args: block.input || {},
                 },
               });
               break;
+            }
 
             case "tool_result": {
               let content = block.content;
@@ -143,9 +213,23 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
                     "Invalid request: the content of a tool_result holds a null entry."
                   );
                 }
-                content = content
-                  .map((c) => (c.type === "text" ? c.text : JSON.stringify(c)))
-                  .join("\n");
+                // An image the tool returned (Read on a PNG, an MCP screenshot) becomes its
+                // own part; as JSON text Gemini would read the base64 as words.
+                const textParts = [];
+                let hasImage = false;
+                for (const c of content) {
+                  const media =
+                    base64ImagePart(c) ?? (isUrlImageBlock(c) ? urlImagePart(c.source.url) : null);
+                  if (media) {
+                    toolResultMedia.push(media);
+                    hasImage = true;
+                  } else {
+                    textParts.push(c.type === "text" ? c.text : JSON.stringify(c));
+                  }
+                }
+                content =
+                  textParts.join("\n") ||
+                  (hasImage ? "[tool returned an image; see attached]" : "");
               }
               let parsedContent = tryParseJSON(content);
               if (parsedContent === null) {
@@ -156,7 +240,9 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
               parts.push({
                 functionResponse: {
                   ...(stripFunctionCallId ? {} : { id: block.tool_use_id }),
-                  name: toolUseNames[block.tool_use_id] || "unknown",
+                  name:
+                    toolUseQueue.take(block.tool_use_id) ??
+                    (toolUseNames[block.tool_use_id] || "unknown"),
                   response: { result: parsedContent },
                 },
               });
@@ -172,12 +258,18 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
                     data: block.source.data,
                   },
                 });
+              } else if (isUrlImageBlock(block)) {
+                parts.push(urlImagePart(block.source.url));
               }
               break;
           }
         }
       } else if (typeof msg.content === "string" && msg.content) {
         parts.push({ text: msg.content });
+      }
+      if (toolResultMedia.length > 0) {
+        const firstResponse = parts.findIndex((part) => part.functionResponse);
+        parts.splice(firstResponse === -1 ? parts.length : firstResponse, 0, ...toolResultMedia);
       }
 
       if (parts.length > 0) {
