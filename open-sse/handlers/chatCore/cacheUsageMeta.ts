@@ -35,10 +35,13 @@ export function buildCacheUsageLogMeta(usage: Record<string, unknown> | null | u
     isReported(usage.cache_read_input_tokens) ||
     isReported(usage.cached_tokens) ||
     isReported(usage.cache_creation_input_tokens) ||
+    // `cache_write_tokens`: the cache-write spelling of OpenRouter-style gateways.
+    isReported(usage.cache_write_tokens) ||
     (!!promptTokenDetails &&
       (isReported(promptTokenDetails.cached_tokens) ||
         isReported(promptTokenDetails.cache_creation_tokens) ||
-        isReported(promptTokenDetails.cache_creation_input_tokens)));
+        isReported(promptTokenDetails.cache_creation_input_tokens) ||
+        isReported(promptTokenDetails.cache_write_tokens)));
   if (!hasCacheFields) return null;
   const cacheReadTokens = firstPositive(
     usage.cache_read_input_tokens,
@@ -48,7 +51,9 @@ export function buildCacheUsageLogMeta(usage: Record<string, unknown> | null | u
   const cacheCreationTokens = firstPositive(
     usage.cache_creation_input_tokens,
     promptTokenDetails?.cache_creation_tokens,
-    promptTokenDetails?.cache_creation_input_tokens
+    promptTokenDetails?.cache_creation_input_tokens,
+    promptTokenDetails?.cache_write_tokens,
+    usage.cache_write_tokens
   );
   return {
     cacheReadTokens,

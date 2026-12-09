@@ -37,24 +37,29 @@ function firstPositiveOrReported(...values: unknown[]): number | null {
 
 /**
  * A cache write reported inside the token details: `cache_creation_tokens`, or the
- * `cache_creation_input_tokens` spelling some OpenAI-compatible gateways use there. Prompt details
- * before input details; undefined when neither has one.
+ * `cache_creation_input_tokens` / `cache_write_tokens` spellings some OpenAI-compatible gateways
+ * use there. Prompt details before input details; undefined when neither has one.
  */
 export function nestedCacheCreationTokens(usage: unknown): number | undefined {
   const u = rec(usage);
   const prompt = rec(u.prompt_tokens_details);
   const input = rec(u.input_tokens_details);
-  const found = num(
+  // A 0 in one spelling must not hide the real count in another.
+  const found = firstPositiveOrReported(
     prompt.cache_creation_tokens,
     input.cache_creation_tokens,
     prompt.cache_creation_input_tokens,
-    input.cache_creation_input_tokens
+    input.cache_creation_input_tokens,
+    prompt.cache_write_tokens,
+    input.cache_write_tokens
   );
   return found === null ? undefined : found;
 }
 
 /**
- * Only the `cache_creation_input_tokens` spelling inside the token details. OpenAI-compatible
+ * Only the `cache_creation_input_tokens` spelling inside the token details, or the
+ * `cache_write_tokens` alias (inside the details or at the top level) that OpenRouter-style
+ * gateways send. OpenAI-compatible
  * gateways that use it count those tokens inside the prompt total, as OpenAI counts cached ones.
  * The usage extractors read this one and not `cache_creation_tokens`: our own Claude-to-OpenAI
  * usage writes that field with the write left out of the prompt total.
@@ -63,7 +68,10 @@ export function nestedCacheCreationInputTokens(usage: unknown): number | undefin
   const u = rec(usage);
   const found = num(
     rec(u.prompt_tokens_details).cache_creation_input_tokens,
-    rec(u.input_tokens_details).cache_creation_input_tokens
+    rec(u.input_tokens_details).cache_creation_input_tokens,
+    rec(u.prompt_tokens_details).cache_write_tokens,
+    rec(u.input_tokens_details).cache_write_tokens,
+    u.cache_write_tokens
   );
   return found === null ? undefined : found;
 }
@@ -82,7 +90,8 @@ export function readCacheFigures(usage: unknown): { read: number | null; creatio
   );
   const creation = firstPositiveOrReported(
     nestedCacheCreationTokens(u),
-    u.cache_creation_input_tokens
+    u.cache_creation_input_tokens,
+    u.cache_write_tokens
   );
   return { read, creation };
 }

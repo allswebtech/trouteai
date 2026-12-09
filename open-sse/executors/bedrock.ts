@@ -474,11 +474,25 @@ function convertStopReason(reason) {
 function usageFromBedrock(usage) {
   const input = Number(usage?.inputTokens || 0);
   const output = Number(usage?.outputTokens || 0);
-  return {
-    prompt_tokens: input,
+  // Converse reports prompt caching as cacheReadInputTokens / cacheWriteInputTokens and then
+  // counts only the uncached part in inputTokens. prompt_tokens is the whole prompt, as OpenAI
+  // counts it; the details name the cached and the written part (the write in the spelling the
+  // usage extractors read as "inside the prompt total").
+  const cacheRead = Number(usage?.cacheReadInputTokens) || 0;
+  const cacheWrite = Number(usage?.cacheWriteInputTokens) || 0;
+  const prompt = input + cacheRead + cacheWrite;
+  const result: Record<string, unknown> = {
+    prompt_tokens: prompt,
     completion_tokens: output,
-    total_tokens: Number(usage?.totalTokens || input + output),
+    total_tokens: Number(usage?.totalTokens || prompt + output),
   };
+  if (cacheRead > 0 || cacheWrite > 0) {
+    result.prompt_tokens_details = {
+      cached_tokens: cacheRead,
+      ...(cacheWrite > 0 ? { cache_creation_input_tokens: cacheWrite } : {}),
+    };
+  }
+  return result;
 }
 
 function contentBlocksToOpenAIMessage(blocks) {

@@ -49,7 +49,10 @@ export function getPromptCacheCreationTokens(tokens: unknown): number {
       tokenRecord.cache_creation_input_tokens ??
       promptDetails.cache_creation_tokens ??
       // Some OpenAI-compatible gateways spell the nested write count this way.
-      promptDetails.cache_creation_input_tokens
+      promptDetails.cache_creation_input_tokens ??
+      // OpenRouter-style gateways call it cache_write_tokens.
+      promptDetails.cache_write_tokens ??
+      tokenRecord.cache_write_tokens
   );
 }
 
@@ -179,8 +182,16 @@ export function getPromptCacheCreationTokensOrNull(tokens: unknown): number | nu
   const tokenRecord = asRecord(tokens);
   const promptDetails = getPromptTokenDetails(tokenRecord);
   if (
-    hasAnyKey(tokenRecord, ["cacheCreation", "cache_creation_input_tokens"]) ||
-    hasAnyKey(promptDetails, ["cache_creation_tokens", "cache_creation_input_tokens"])
+    hasAnyKey(tokenRecord, [
+      "cacheCreation",
+      "cache_creation_input_tokens",
+      "cache_write_tokens",
+    ]) ||
+    hasAnyKey(promptDetails, [
+      "cache_creation_tokens",
+      "cache_creation_input_tokens",
+      "cache_write_tokens",
+    ])
   ) {
     return getPromptCacheCreationTokens(tokens);
   }
