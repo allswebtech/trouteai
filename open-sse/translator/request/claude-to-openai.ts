@@ -98,9 +98,11 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     stream: stream,
   };
 
-  // Max tokens
+  // Max tokens. On to Kiro the tool floor stays, as on the direct Claude -> Kiro path: Kiro's own
+  // max-token fields and thinking length then match it, and the executor still cuts the answer
+  // at the client's max_tokens.
   if (body.max_tokens) {
-    result.max_tokens = adjustMaxTokens(body, { honorExplicitCap: true });
+    result.max_tokens = adjustMaxTokens(body, { honorExplicitCap: !keepThinkingSignature });
   }
 
   // Temperature

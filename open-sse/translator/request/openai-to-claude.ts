@@ -3,7 +3,7 @@ import { FORMATS } from "../formats.ts";
 // CLAUDE_SYSTEM_PROMPT import removed — no longer injected unconditionally
 import { supportsClaudeMaxEffort, supportsXHighEffort } from "../../config/providerModels.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
-import { sanitizeToolId } from "../helpers/schemaCoercion.ts";
+import { normalizeClaudeToolInputSchema, sanitizeToolId } from "../helpers/schemaCoercion.ts";
 import { safeParseJSON } from "../helpers/jsonUtil.ts";
 import { applyKimiCodingThinking } from "../helpers/claudeHelper.ts";
 import {
@@ -301,7 +301,12 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   // could exceed model caps (e.g. Opus 4.7's 128000 ceiling) and trigger
   // HTTP 400 from Anthropic.
   if (!isKimiCoding) {
-    const fitted = fitThinkingToMaxTokens(model, Number(result.max_tokens) || 0, result.thinking);
+    const fitted = fitThinkingToMaxTokens(
+      model,
+      Number(result.max_tokens) || 0,
+      result.thinking,
+      typeof routedProvider === "string" ? routedProvider : null
+    );
     result.max_tokens = fitted.maxTokens;
     if (fitted.thinking === undefined) {
       delete result.thinking;
@@ -469,10 +474,12 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
           string,
           unknown
         >;
-        const normalizedSchema =
+        const withProperties =
           rawSchema.type === "object" && !rawSchema.properties
             ? { ...rawSchema, properties: {} }
             : rawSchema;
+        // Anthropic refuses anyOf/oneOf/allOf at the root of input_schema before inference.
+        const normalizedSchema = normalizeClaudeToolInputSchema(withProperties);
 
         return {
           name: toolName,
@@ -618,6 +625,9 @@ function getContentBlocksFromMessage(
       type: "tool_result",
       tool_use_id: sanitizedToolUseId,
       content: hoisted.content,
+      // Some strict Anthropic-format proxies refuse a tool_result without is_error. An OpenAI
+      // tool message has no such flag, so it is false unless the caller set it.
+      is_error: msg.is_error === true,
       ...(cacheControl !== undefined && { cache_control: cacheControl }),
     });
   } else if (msg.role === "user") {
@@ -649,7 +659,7 @@ function getContentBlocksFromMessage(
             type: "tool_result",
             tool_use_id: toolUseId,
             content: hoisted.content,
-            ...(part.is_error && { is_error: part.is_error }),
+            is_error: part.is_error === true,
             ...(cacheControl !== undefined && { cache_control: cacheControl }),
           });
         } else if (part.type === "image_url") {

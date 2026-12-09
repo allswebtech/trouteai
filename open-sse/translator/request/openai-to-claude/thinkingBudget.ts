@@ -1,4 +1,5 @@
 import { capMaxOutputTokens } from "../../../../src/lib/modelCapabilities.ts";
+import { PROVIDER_MAX_TOKENS } from "../../../config/constants.ts";
 
 // Anthropic constraints for the thinking + max_tokens contract:
 //   - thinking.budget_tokens must be >= 1024 when thinking is enabled
@@ -7,13 +8,22 @@ import { capMaxOutputTokens } from "../../../../src/lib/modelCapabilities.ts";
 const MIN_CLAUDE_THINKING_BUDGET = 1024;
 const MIN_RESPONSE_ROOM = 1024;
 
-function safeCapMaxOutputTokens(model: string): number | null {
+function safeCapMaxOutputTokens(model: string, provider?: string | null): number | null {
+  let cap: number | null = null;
   try {
-    const cap = capMaxOutputTokens(model);
-    return typeof cap === "number" && cap > 0 ? cap : null;
+    // With the routed provider, a cap known only for that provider (its catalog entry or an
+    // operator override of max_output_tokens) is found too; the model-only lookup misses it.
+    const found = capMaxOutputTokens(provider ? { provider, model } : model);
+    cap = typeof found === "number" && found > 0 ? found : null;
   } catch {
-    return null;
+    cap = null;
   }
+  // The request handler clamps max_tokens to the provider's API ceiling after translation, so
+  // the budget is sized against that ceiling as well; otherwise budget_tokens ends >= max_tokens.
+  const providerCap =
+    provider && Object.hasOwn(PROVIDER_MAX_TOKENS, provider) ? PROVIDER_MAX_TOKENS[provider] : 0;
+  if (!(providerCap > 0)) return cap;
+  return cap === null ? providerCap : Math.min(cap, providerCap);
 }
 
 /**
@@ -32,6 +42,9 @@ function safeCapMaxOutputTokens(model: string): number | null {
  *     MIN_RESPONSE_ROOM reserved, so a capped model (e.g. Haiku) keeps room for
  *     the answer; if still below MIN, disable thinking entirely.
  *
+ * `provider` (the routed provider) scopes the cap lookup, so a cap that exists only for that
+ * provider bounds max_tokens + thinking instead of the request going out with no cap at all.
+ *
  * Worked example (real-world Opus 4.7 case that previously 400'd):
  *   caller max_tokens = 32000, reasoning_effort=high → budget = 131072,
  *   model cap = 128000.
@@ -43,9 +56,10 @@ function safeCapMaxOutputTokens(model: string): number | null {
 export function fitThinkingToMaxTokens(
   model: string,
   callerMaxTokens: number,
-  thinking: Record<string, unknown> | undefined
+  thinking: Record<string, unknown> | undefined,
+  provider?: string | null
 ): { maxTokens: number; thinking: Record<string, unknown> | undefined } {
-  const modelCap = safeCapMaxOutputTokens(model);
+  const modelCap = safeCapMaxOutputTokens(model, provider);
   const requestedBudget = Number(thinking?.budget_tokens) || 0;
 
   // No budgeted thinking — just cap max_tokens to the model output ceiling.

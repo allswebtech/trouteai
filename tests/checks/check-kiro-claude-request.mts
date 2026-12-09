@@ -51,9 +51,8 @@ const { resolveKiroModelAlias } =
 const { KIRO_UNSUPPORTED_CONTEXT_1M_MESSAGE } =
   await import("../../open-sse/translator/request/openai-to-kiro/kiroPayload.ts");
 const { kiroToolName, sanitizeKiroTools } = await import("../../open-sse/utils/kiroSanitizer.ts");
-const { INTERRUPTED_TOOL_RESULT } = await import(
-  "../../open-sse/translator/helpers/toolResultOrder.ts"
-);
+const { INTERRUPTED_TOOL_RESULT } =
+  await import("../../open-sse/translator/helpers/toolResultOrder.ts");
 const { KiroExecutor, kiroHelperPromptKey } = await import("../../open-sse/executors/kiro.ts");
 
 type Json = Record<string, any>;
@@ -242,6 +241,20 @@ function errorResultIds(body: Json | undefined): Set<string> {
   return new Set([...first].filter(([, isError]) => isError).map(([id]) => id));
 }
 
+/** Every tool id that has at least one tool_result with is_error true. */
+function anyErrorResultIds(body: Json | undefined): Set<string> {
+  const ids = new Set<string>();
+  for (const msg of Array.isArray(body?.messages) ? body.messages : []) {
+    if (!Array.isArray(msg?.content)) continue;
+    for (const block of msg.content) {
+      if (block?.type === "tool_result" && block.is_error && block.tool_use_id != null) {
+        ids.add(String(block.tool_use_id));
+      }
+    }
+  }
+  return ids;
+}
+
 /** The model id names an effort (-low ... -max): then R4 never applies. */
 function suffixEffort(model: string): string {
   try {
@@ -423,7 +436,8 @@ function comparePayloads(pair: Pair): Comparison {
   const interrupted = (entry: Json) => entry?.content?.[0]?.text === INTERRUPTED_TOOL_RESULT;
   for (const [, list] of toolResultLists(d)) {
     const wrong = list.find((entry) => interrupted(entry) && entry.status !== "error");
-    if (wrong) return fail(`the interrupted call ${wrong.toolUseId} reaches Kiro as ${show(wrong.status)}`);
+    if (wrong)
+      return fail(`the interrupted call ${wrong.toolUseId} reaches Kiro as ${show(wrong.status)}`);
   }
   const keptContent = new Map<string, string>();
   for (const [, list] of toolResultLists(d)) {
@@ -437,6 +451,9 @@ function comparePayloads(pair: Pair): Comparison {
       }
     }
   }
+  // A reused id: each result is paired with the call of its own turn, so a later turn's failed
+  // result with that id may be the one that says "error" (the old path says "success").
+  const anyErrorIds = anyErrorResultIds(seen);
   const refLists = new Map(toolResultLists(r));
   for (const [at, list] of toolResultLists(d)) {
     const other = refLists.get(at);
@@ -458,8 +475,8 @@ function comparePayloads(pair: Pair): Comparison {
         entry?.status === "error" &&
         other[j]?.status === "success" &&
         entry.toolUseId === other[j].toolUseId &&
-        errorIds.has(id) &&
-        keptContent.get(id) === JSON.stringify(entry.content)
+        (anyErrorIds.has(id) ||
+          (errorIds.has(id) && keptContent.get(id) === JSON.stringify(entry.content)))
       ) {
         entry.status = "success";
         rules.add("R3");
@@ -1441,7 +1458,9 @@ const S5 = "claude-sonnet-5";
     "unknown fields: the search result and the upload reach the model as text",
     !!res.direct.payload &&
       JSON.stringify(res.direct.payload).includes("[Search result: t (https://example.org)]") &&
-      JSON.stringify(res.direct.payload).includes("[A file was uploaded to the code execution container: file_022]"),
+      JSON.stringify(res.direct.payload).includes(
+        "[A file was uploaded to the code execution container: file_022]"
+      ),
     res.error
   );
   // A text block's `text` must be a string; these hold blocks or a number (the Anthropic API
@@ -1671,7 +1690,12 @@ const S5 = "claude-sonnet-5";
   // A model id Kiro cannot serve as asked: 404 not_found_error, as Anthropic's API answers an
   // unknown model, with "model", "not found" and the id in the message (chatCore answers it so
   // and marks no account).
-  for (const id of ["claude-sonnet-4.5[1m]", "claude-sonnet-4.5-thinking", "auto-kiro", "claude-sonnet-5-agentic"]) {
+  for (const id of [
+    "claude-sonnet-4.5[1m]",
+    "claude-sonnet-4.5-thinking",
+    "auto-kiro",
+    "claude-sonnet-5-agentic",
+  ]) {
     for (const direct of [true, false]) {
       let error: { statusCode?: unknown; errorType?: unknown; message?: unknown } = {};
       try {

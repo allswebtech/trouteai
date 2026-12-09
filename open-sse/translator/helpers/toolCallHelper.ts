@@ -105,6 +105,15 @@ function linkToolResults(
 }
 
 /**
+ * The id given to a Claude tool_use block the client sent without one. It depends only on where
+ * the block sits (message and position), so the same history gives the same id on every request:
+ * a random id would change the request bytes each turn and miss the provider's prompt cache.
+ */
+function historyToolCallId(messageIndex: number, callIndex: number): string {
+  return `call_noid_${messageIndex}_${callIndex}`;
+}
+
+/**
  * Normalise tool calls (type, string arguments, an id on every call) and pair the results of
  * each assistant turn with its calls.
  * @param options.use9CharId - When true, give every call a generated 9-char [a-zA-Z0-9] id (e.g.
@@ -162,7 +171,7 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
       // A non-text id is refused later with a typed 400; it is not made into text here.
       if (block.id != null && typeof block.id !== "string") return;
       const originalId = readToolId(block.id);
-      const id = originalId ?? generateToolCallId();
+      const id = originalId ?? historyToolCallId(i, index);
       if (originalId === undefined) generatedIds.add(id);
       pendingIds.add(id);
       if (block.id !== id) {
