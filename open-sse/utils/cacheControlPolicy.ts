@@ -113,6 +113,9 @@ const CACHING_PROVIDERS = new Set([
   "alibaba",
   "alibaba-cn",
   "qwen-cloud",
+  // Bedrock Converse caches only at explicit `cachePoint` blocks, which the Bedrock executor
+  // builds from the client's cache_control markers (Claude and Nova models).
+  "bedrock",
 ]);
 
 /**
@@ -135,6 +138,9 @@ const OPENAI_FORMAT_CACHE_CONTROL_PROVIDERS = new Set([
   "qwen-cloud",
   // Xiaomi MiMo honors OpenAI-format cache_control breakpoints.
   "xiaomi-mimo",
+  // The Bedrock executor turns these markers into Converse `cachePoint` blocks; it never sends
+  // the field itself.
+  "bedrock",
 ]);
 
 /**
