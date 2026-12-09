@@ -1779,9 +1779,14 @@ export function createSSEStream(options: StreamOptions = {}) {
                   const hadUpstreamReasoningContent =
                     typeof rawDelta?.reasoning_content === "string" &&
                     rawDelta.reasoning_content.length > 0;
-                  // Typed content-part arrays are folded into strings by
-                  // sanitizeStreamingChunk, so the raw line must not be forwarded.
-                  const hadArrayContent = Array.isArray(rawDelta?.content);
+                  // Typed content-part arrays and numeric content (in any choice) are folded
+                  // into strings by sanitizeStreamingChunk, so the raw line must not be forwarded.
+                  const hadArrayContent =
+                    Array.isArray(parsed.choices) &&
+                    parsed.choices.some((choice) => {
+                      const content = choice?.delta?.content;
+                      return Array.isArray(content) || typeof content === "number";
+                    });
 
                   parsed = sanitizeStreamingChunk(parsed);
                   if (

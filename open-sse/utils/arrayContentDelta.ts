@@ -44,7 +44,8 @@ function splitContentParts(parts: unknown[]): { text: string; thinking: string }
   return { text, thinking };
 }
 
-function normalizeArrayContentMessage(message: JsonRecord): void {
+/** Normalize the typed content of one Chat message in place (text and thinking parts only). */
+export function normalizeArrayContentMessage(message: JsonRecord): void {
   const parts = message.content;
   if (!Array.isArray(parts) || parts.length === 0) return;
   // A string cannot represent image, audio, or other structured parts, so leave those alone.
