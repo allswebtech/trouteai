@@ -272,7 +272,10 @@ function containsMalformedTextualToolCall(
   allowedToolNames?: Set<string> | null
 ): boolean {
   if (typeof text !== "string") return false;
-  const normalized = text.replace(/[\u200B-\u200D\uFEFF]/g, "");
+  // Strip only genuine zero-width separators (ZWSP U+200B, BOM U+FEFF) before scanning for
+  // a textual tool-call marker. Keep ZWNJ (U+200C) and ZWJ (U+200D): they are real content
+  // in Persian/Kurdish half-spaces, Arabic/Indic shaping and emoji sequences, never markers.
+  const normalized = text.replace(/[\u200B\uFEFF]/g, "");
 
   let searchIdx = 0;
   while (true) {
@@ -295,6 +298,9 @@ function containsMalformedTextualToolCall(
   }
   return false;
 }
+
+// Test-only: exercise the zero-width-aware textual tool-call detection in isolation.
+export const __test = { containsMalformedTextualToolCall };
 
 function extractAllowedToolNames(body: unknown): Set<string> | null {
   const record = asRecord(body);
