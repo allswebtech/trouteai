@@ -26,6 +26,7 @@ import {
   computeFinishReason,
   withAssistantRoleOnFirstDelta,
 } from "./openai-responses/synthesizeCompletedToolCalls.ts";
+import { normalizeResponsesContextUsage } from "../../utils/normalizeResponsesContextUsage.ts";
 
 // normalizeUpstreamFailure is re-exported for external importers (tests).
 export { normalizeUpstreamFailure } from "./openai-responses/pureHelpers.ts";
@@ -113,6 +114,8 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
     if (reasoningTokens) {
       state.usage.output_tokens_details = { reasoning_tokens: reasoningTokens };
     }
+    // Cache writes the Chat usage left out of its prompt count belong to the context size here.
+    state.usage = normalizeResponsesContextUsage(state.usage, u);
   }
 
   if (!chunk.choices?.length) {

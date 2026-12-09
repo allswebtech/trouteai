@@ -1,0 +1,133 @@
+// Responses clients read input_tokens as the whole context. A Chat usage that marks its cache writes
+// as left out of prompt_tokens (prompt_tokens_details.cache_creation_in_prompt: false, as the Claude
+// translation writes it) gets those writes added back to input_tokens and total_tokens at the
+// Responses boundary, named as a cache write inside the prompt total; the marker never reaches the
+// client, a second pass adds nothing, and a usage without the marker is unchanged.
+// Run from the repository root:
+//   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-cache-responses-context.mts
+process.on("warning", () => {});
+for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
+
+const { normalizeResponsesContextUsage, excludedCacheWriteTokens } =
+  await import("../../open-sse/utils/normalizeResponsesContextUsage.ts");
+const { openaiToOpenAIResponsesResponse } =
+  await import("../../open-sse/translator/response/openai-responses.ts");
+const { initState } = await import("../../open-sse/translator/index.ts");
+const { FORMATS } = await import("../../open-sse/translator/formats.ts");
+const { extractUsageFromResponse } = await import("../../open-sse/handlers/usageExtractor.ts");
+
+let failed = 0;
+const check = (name: string, ok: boolean, detail = "") => {
+  if (!ok) failed++;
+  process.stdout.write(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}\n`);
+};
+type Rec = Record<string, any>;
+
+const marked = {
+  prompt_tokens: 910,
+  completion_tokens: 135,
+  prompt_tokens_details: {
+    cached_tokens: 900,
+    cache_creation_tokens: 713_119,
+    cache_creation_in_prompt: false,
+  },
+};
+const responses = {
+  input_tokens: 910,
+  output_tokens: 135,
+  total_tokens: 1045,
+  input_tokens_details: { cached_tokens: 900 },
+};
+
+const out = normalizeResponsesContextUsage(responses, marked) as Rec;
+check(
+  "input_tokens holds the whole context",
+  out.input_tokens === 714_029,
+  String(out.input_tokens)
+);
+check("total_tokens follows", out.total_tokens === 714_164, String(out.total_tokens));
+check(
+  "the write is named inside the prompt total, cached kept",
+  out.input_tokens_details.cache_creation_input_tokens === 713_119 &&
+    out.input_tokens_details.cached_tokens === 900
+);
+check(
+  "the marker does not reach the client",
+  !JSON.stringify(out).includes("cache_creation_in_prompt")
+);
+check(
+  "a second pass adds nothing",
+  JSON.stringify(normalizeResponsesContextUsage(out, out)) === JSON.stringify(out)
+);
+check(
+  "the input is not mutated",
+  responses.input_tokens === 910 &&
+    !("cache_creation_input_tokens" in responses.input_tokens_details)
+);
+
+const unmarked = {
+  ...marked,
+  prompt_tokens_details: { cached_tokens: 900, cache_creation_tokens: 50 },
+};
+check("no marker: unchanged", normalizeResponsesContextUsage(responses, unmarked) === responses);
+check(
+  "marker true: unchanged",
+  excludedCacheWriteTokens({
+    prompt_tokens_details: { cache_creation_tokens: 5, cache_creation_in_prompt: true },
+  }) === 0
+);
+for (const bad of [
+  null,
+  undefined,
+  3,
+  "x",
+  [],
+  { prompt_tokens_details: { cache_creation_tokens: -1, cache_creation_in_prompt: false } },
+  { prompt_tokens_details: { cache_creation_tokens: "9", cache_creation_in_prompt: false } },
+]) {
+  check(`odd chat usage ${JSON.stringify(bad)} adds nothing`, excludedCacheWriteTokens(bad) === 0);
+}
+check(
+  "a Responses usage without a number input is left alone",
+  normalizeResponsesContextUsage({ output_tokens: 1 } as Rec, marked).input_tokens === undefined
+);
+check(
+  "no total: input + output + write",
+  (
+    normalizeResponsesContextUsage(
+      { input_tokens: 10, output_tokens: 2 },
+      { prompt_tokens_details: { cache_creation_tokens: 5, cache_creation_in_prompt: false } }
+    ) as Rec
+  ).total_tokens === 17
+);
+
+// The streamed Chat -> Responses translation applies it.
+const state = initState(FORMATS.OPENAI_RESPONSES) as Rec;
+openaiToOpenAIResponsesResponse(
+  { id: "c", object: "chat.completion.chunk", choices: [], usage: marked },
+  state
+);
+check(
+  "streamed: state usage carries the whole context",
+  state.usage?.input_tokens === 714_029,
+  JSON.stringify(state.usage)
+);
+const state2 = initState(FORMATS.OPENAI_RESPONSES) as Rec;
+openaiToOpenAIResponsesResponse(
+  { id: "c", object: "chat.completion.chunk", choices: [], usage: unmarked },
+  state2
+);
+check(
+  "streamed without the marker: as before",
+  state2.usage?.input_tokens === 910 && state2.usage?.total_tokens === 1045
+);
+
+// Billing reads the folded usage consistently: the write is priced once, not as plain input.
+const ex = extractUsageFromResponse({ object: "response", usage: out }, "openai") as Rec;
+check(
+  "the extractor sees prompt = whole context and the write",
+  ex.prompt_tokens === 714_029 && ex.cache_creation_input_tokens === 713_119
+);
+
+process.stdout.write(failed ? `\n${failed} check(s) FAILED\n` : "\nAll checks passed\n");
+process.exit(failed ? 1 : 0);

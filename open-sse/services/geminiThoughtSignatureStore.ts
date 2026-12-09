@@ -47,6 +47,34 @@ export function buildGeminiThoughtSignatureKey(namespace: unknown, toolCallId: u
   return toolCallId;
 }
 
+/**
+ * The model family that made (or will read) a thought signature. Each backend takes only its own
+ * signatures: a Claude signature replayed to Gemini, or the other way round, is refused with
+ * 400 "Corrupted thought signature", and Antigravity serves both families on one connection.
+ * Unknown models give null and keep the key they had.
+ */
+export function getThoughtSignatureModelFamily(model: unknown): "claude" | "gemini" | null {
+  if (typeof model !== "string" || model.length === 0) return null;
+  const normalized = model.toLowerCase();
+  if (normalized.includes("claude")) return "claude";
+  if (normalized.includes("gemini")) return "gemini";
+  return null;
+}
+
+/**
+ * The signature namespace (the connection id) scoped by model family, so a lookup from the other
+ * family misses instead of replaying a foreign signature. The store and the lookup must both use
+ * it. An empty namespace or an unknown family keeps the namespace unchanged.
+ */
+export function scopeGeminiThoughtSignatureNamespace<T extends string | null | undefined>(
+  namespace: T,
+  model: unknown
+): T | string {
+  if (typeof namespace !== "string" || namespace.length === 0) return namespace;
+  const family = getThoughtSignatureModelFamily(model);
+  return family ? `${namespace}:${family}` : namespace;
+}
+
 function pruneExpired() {
   const now = Date.now();
   for (const [key, value] of signatures.entries()) {
