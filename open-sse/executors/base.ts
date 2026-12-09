@@ -105,6 +105,7 @@ import {
   stripProxyToolPrefix,
 } from "./claudeIdentity.ts";
 import { withForcedResponsesUpstream } from "./forceResponsesUpstream.ts";
+import { resolveProviderUserAgentOverride } from "./providerUserAgentOverride.ts";
 import {
   mergeUpstreamExtraHeaders,
   setUserAgentHeader,
@@ -345,22 +346,34 @@ function clampNestedThinkingBudget(body: unknown, max: number): boolean {
 }
 
 /**
- * Strip the TRouteAI provider prefix from versioned built-in tool model
- * fields (e.g. `cc/claude-opus-4-8` → `claude-opus-4-8`). Versioned built-in
- * tool types carry an 8-digit date suffix (`advisor_20260301`, `bash_20250124`);
- * the real Claude CLI sends a bare model id there, never a prefixed one, so a
- * leaked TRouteAI prefix makes Anthropic reject the request. Mutates in place.
+ * Strip the TRouteAI provider prefix from tool model fields (e.g.
+ * `cc/claude-opus-4-8` → `claude-opus-4-8`). The real Claude CLI sends a bare
+ * model id there, never a prefixed one, so a leaked TRouteAI prefix makes
+ * Anthropic reject the request. Mutates in place.
+ *
+ * Two rules, for any tool carrying a string `model`:
+ * 1. Versioned built-in tool types (`type` ends in an 8-digit date, e.g.
+ *    `advisor_20260301`, `bash_20250124`): drop the last path segment, which
+ *    keeps the legacy behaviour for every provider prefix.
+ * 2. Any other tool whose model starts with one of our own Claude provider
+ *    prefixes (`cc/`, `claude/`): strip exactly that prefix. This covers the
+ *    non-versioned server tools (Task/subagent, web_search) that carry the same
+ *    prefixed model, while a foreign nesting such as `openrouter/anthropic/...`
+ *    is left untouched.
  */
+const CLAUDE_TOOL_MODEL_PREFIXES = ["cc/", "claude/"] as const;
+
 export function stripVersionedToolModelPrefix(tools: unknown): void {
   if (!Array.isArray(tools)) return;
   for (const t of tools as Array<Record<string, unknown>>) {
-    if (
-      typeof t.type === "string" &&
-      /^[a-z][a-z0-9_]*_\d{8}$/.test(t.type) &&
-      typeof t.model === "string" &&
-      t.model.includes("/")
-    ) {
-      t.model = t.model.split("/").pop();
+    if (!t || typeof t !== "object") continue;
+    if (typeof t.model !== "string") continue;
+    const model = t.model;
+    if (typeof t.type === "string" && /^[a-z][a-z0-9_]*_\d{8}$/.test(t.type) && model.includes("/")) {
+      t.model = model.split("/").pop();
+    } else {
+      const prefix = CLAUDE_TOOL_MODEL_PREFIXES.find((candidate) => model.startsWith(candidate));
+      if (prefix) t.model = model.slice(prefix.length);
     }
   }
 }
@@ -563,7 +576,7 @@ export class BaseExecutor {
     const providerId = this.config?.id || this.provider;
     if (providerId) {
       const envKey = `${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_USER_AGENT`;
-      const envUA = process.env[envKey]?.trim();
+      const envUA = resolveProviderUserAgentOverride(providerId, process.env[envKey]);
       if (envUA) {
         setUserAgentHeader(headers, envUA);
       }

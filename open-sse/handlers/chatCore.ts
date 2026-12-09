@@ -52,6 +52,7 @@ import {
   shouldUseNativeCodexPassthrough,
   redactPassthroughThinkingSignatures,
   isClaudeCodeSemanticPassthroughRequest,
+  stripUnpairedClaudeClientFields,
 } from "./chatCore/passthroughHelpers.ts";
 import { recoverAnthropicThinkingSignature } from "./chatCore/thinkingSignatureRecovery.ts";
 import {
@@ -2197,6 +2198,13 @@ export async function handleChatCore({
         }
       }
 
+      // Drop top-level fields Anthropic accepts only with their paired beta
+      // (e.g. the auto-mode `safeguards` field without dangerous-tool-use), on
+      // the first-party Anthropic passthrough that forwards the body verbatim.
+      if (provider === "claude" || provider === "anthropic") {
+        stripUnpairedClaudeClientFields(translatedBody, clientRawRequest?.headers ?? null);
+      }
+
       // Always extract role:"system" → top-level system.
       // The semantic passthrough correctly skips the Claude→OpenAI→Claude
       // round-trip, but even pure Claude bodies may carry system content as
@@ -2249,13 +2257,20 @@ export async function handleChatCore({
     } else {
       translatedBody = { ...body };
 
-      // Always disable tool name prefix in Claude passthrough.
+      // Disable the tool-name prefix only for genuine first-party Anthropic.
       // The proxy_ prefix was designed for OpenAI→Claude translation to avoid
-      // conflicts with Claude OAuth tools, but in the passthrough path the tools
-      // are already in Claude format. Applying the prefix turns "Bash" into
-      // "proxy_Bash", which Claude rejects ("No such tool available: proxy_Bash").
+      // conflicts with Claude's reserved tool namespace; a real Claude Code
+      // client talking to provider "claude" reaches this fallback and must keep
+      // its native tool names (turning "Bash" into "proxy_Bash" makes Anthropic
+      // reject it). But every OTHER provider that merely targets Claude's wire
+      // format is not sending native Claude tools: a third-party client's own
+      // ordinary function tool (e.g. a "web_fetch" declared by the client) would
+      // pass through unprefixed and collide with Claude's reserved names, so for
+      // those providers the prefix must stay on.
       if (targetFormat === FORMATS.CLAUDE) {
-        translatedBody._disableToolPrefix = true;
+        if (provider === "claude") {
+          translatedBody._disableToolPrefix = true;
+        }
         normalizeClaudeUpstreamMessages(translatedBody);
       }
 
