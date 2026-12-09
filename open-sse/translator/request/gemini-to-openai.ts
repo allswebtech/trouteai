@@ -3,6 +3,17 @@ import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 
+// The value to send for a Gemini `functionResponse`. The tool's own return lives under
+// `response.result`; read it by key presence, not truthiness, so a falsy primitive result
+// (0, false, "") survives instead of being swapped for the wrapper object. Falls back to the
+// whole `response` when there is no `result` key, or {} when the response is absent.
+function functionResponseResult(response: unknown): unknown {
+  if (response && typeof response === "object" && "result" in response) {
+    return (response as Record<string, unknown>).result;
+  }
+  return response ?? {};
+}
+
 // Convert Gemini request to OpenAI format
 export function geminiToOpenAIRequest(model, body, stream) {
   const result: {
@@ -159,9 +170,7 @@ function convertGeminiContent(content) {
       return {
         role: "tool",
         tool_call_id: part.functionResponse.id || part.functionResponse.name,
-        content: JSON.stringify(
-          part.functionResponse.response?.result || part.functionResponse.response || {}
-        ),
+        content: JSON.stringify(functionResponseResult(part.functionResponse.response)),
       };
     }
   }
