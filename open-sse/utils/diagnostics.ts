@@ -231,16 +231,12 @@ export function detectMalformedNonStream(resp: unknown): MalformedReason | null 
       ) {
         return true;
       }
-      // Extended-thinking block: valid when it carries visible thinking text OR a
-      // non-empty `signature` (cryptographic proof the thinking step ran, so it is a
-      // valid completion even when the thinking text is "").
-      if (
-        b.type === "thinking" &&
-        ((typeof b.thinking === "string" && (b.thinking as string).length > 0) ||
-          (typeof b.signature === "string" && (b.signature as string).length > 0))
-      ) {
-        return true;
-      }
+      // Extended-thinking block: valid output whenever the model entered the thinking
+      // phase, even with no visible thinking text and no `signature`. A long turn cut at
+      // the upstream's turn boundary can leave a content-less thinking-only body whose
+      // text (and, cut mid-think, its signature) never arrived: the block shows the turn
+      // produced output, so it is not an empty answer to turn into a 502.
+      if (b.type === "thinking") return true;
       // Redacted thinking and tool_use are valid structural output.
       if (b.type === "redacted_thinking") return true;
       if (b.type === "tool_use" && typeof b.id === "string" && (b.id as string).length > 0) {
@@ -253,7 +249,14 @@ export function detectMalformedNonStream(resp: unknown): MalformedReason | null 
     // content — is a real (if empty) completion, not a broken stream. Treat an empty
     // body with stop_reason "max_tokens"/"length" (or the "(empty response)" sentinel
     // already handled above) as valid so it is not falsely flagged malformed → 502.
-    if (body.stop_reason === "max_tokens" || body.stop_reason === "length") return null;
+    // "tool_use" with no block is the same legitimate empty stop: Claude Code's /model
+    // probe sends max_tokens 1 and can get content [] with stop_reason "tool_use".
+    if (
+      body.stop_reason === "max_tokens" ||
+      body.stop_reason === "length" ||
+      body.stop_reason === "tool_use"
+    )
+      return null;
     return "empty_choices";
   }
 
