@@ -1028,7 +1028,12 @@ export function createSSEStream(options: StreamOptions = {}) {
       `[STREAM] Empty Claude stream at flush - emitting error (${provider || "provider"}:${model || "unknown"})`
     );
     const errorBody = buildErrorBody(502, msg);
-    const errorEvent: Record<string, unknown> = { type: "error", error: errorBody.error };
+    // This frame is always emitted in Claude (Anthropic Messages) format, so its error must
+    // carry an Anthropic error type. buildErrorBody yields the OpenAI-style "server_error";
+    // a 502 empty-stream failure maps to Anthropic's "api_error" so Claude clients classify
+    // it correctly (and retry) instead of seeing an unknown type.
+    const claudeError = { ...asRecord(errorBody.error), type: "api_error" };
+    const errorEvent: Record<string, unknown> = { type: "error", error: claudeError };
     const errOutput = formatSSE(errorEvent, FORMATS.CLAUDE);
     reqLogger?.appendConvertedChunk?.(errOutput);
     clientPayloadCollector.push(errorEvent);
