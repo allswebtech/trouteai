@@ -27,7 +27,7 @@ import { INTERRUPTED_TOOL_RESULT } from "./helpers/toolResultOrder.ts";
 import { applyThinkingBudget } from "../services/thinkingBudget.ts";
 import { applyReasoningRuleDirective } from "@/lib/reasoningRouting/policy";
 import { getResolvedModelCapabilities, supportsReasoning } from "../services/modelCapabilities.ts";
-import { normalizeRoles } from "../services/roleNormalizer.ts";
+import { normalizeRoles, resolvePreserveDeveloperRole } from "../services/roleNormalizer.ts";
 import { hoistLeadingSystemMessage } from "./helpers/strictSystemHoist.ts";
 import {
   lookupReasoning,
@@ -179,7 +179,7 @@ function isReasoningOnlyReplayTarget(provider: unknown, model: unknown): boolean
 }
 
 /** @param options.normalizeToolCallId - When true, use 9-char tool call ids (e.g. Mistral); when false, leave ids as-is */
-/** @param options.preserveDeveloperRole - undefined/true: keep developer for OpenAI format (default); false: map to system */
+/** @param options.preserveDeveloperRole - true: keep developer for OpenAI format; false: map to system; undefined: provider default (resolvePreserveDeveloperRole) */
 /** @param options.preserveCacheControl - When true, preserve client-side cache_control markers (for Claude Code, etc.) */
 // Translate request: source -> openai -> target
 // Client-only assistant "echo" fields that strict OpenAI-compatible upstreams (e.g.
@@ -239,7 +239,9 @@ export function translateRequest(
   // that says the call was interrupted)
   fixMissingToolResponses(
     result,
-    targetFormat === FORMATS.KIRO ? { interrupted: INTERRUPTED_TOOL_RESULT } : {}
+    targetFormat === FORMATS.KIRO
+      ? { interrupted: INTERRUPTED_TOOL_RESULT, nextTurnOnly: true }
+      : {}
   );
 
   // Strip orphaned tool results (tool_result/role:tool with no matching tool_call). Kiro keeps
@@ -321,6 +323,22 @@ export function translateRequest(
                 }
               : credentials;
           result = toOpenAI(model, result, stream, step1Credentials);
+          // A Responses body only gets its messages in this step, after the first role pass.
+          // Normalize them now, before a non-OpenAI target consumes the pivot: Gemini,
+          // Antigravity, Kiro and others have no `developer` role and would drop those turns.
+          if (
+            sourceFormat === FORMATS.OPENAI_RESPONSES &&
+            targetFormat !== FORMATS.OPENAI &&
+            Array.isArray(result.messages)
+          ) {
+            result.messages = normalizeRoles(
+              result.messages,
+              provider || "",
+              model || "",
+              targetFormat,
+              preserveDeveloperRole
+            );
+          }
           // Log OpenAI intermediate format
           reqLogger?.logOpenAIRequest?.(result);
         }
@@ -389,6 +407,8 @@ export function translateRequest(
       preserveReasoningContent: isReasoner,
       // Moonshot's Chat API accepts its own OpenAI-compatible `video_url` block.
       preserveVideoUrl: normalizedProvider === "moonshot" || normalizedProvider === "kimi",
+      // The same decision normalizeRoles made above; never undo it here.
+      preserveDeveloperRole: resolvePreserveDeveloperRole(preserveDeveloperRole, provider),
     });
   }
 

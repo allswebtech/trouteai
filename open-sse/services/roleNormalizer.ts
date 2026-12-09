@@ -35,16 +35,34 @@ const PROVIDERS_WITHOUT_SYSTEM_ROLE = new Set([
  * Operators can still force preservation per-model via the dashboard
  * "Compatibility → preserveOpenAIDeveloperRole = true" toggle.
  */
-const PROVIDERS_PRESERVING_DEVELOPER_ROLE = new Set(["openai", "azure-openai", "azure", "github"]);
+const PROVIDERS_PRESERVING_DEVELOPER_ROLE = new Set(["openai", "azure-openai", "azure"]);
+
+// Custom OpenAI-compatible nodes point at arbitrary gateways that often reject `developer`, so
+// they keep `system` unless the per-model compat toggle opts in.
+const CUSTOM_OPENAI_COMPATIBLE_PREFIX = "openai-compatible-";
 
 function defaultPreserveDeveloperForProvider(provider: string): boolean {
   const id = provider.trim().toLowerCase();
   if (!id) return false;
   if (PROVIDERS_PRESERVING_DEVELOPER_ROLE.has(id)) return true;
-  // Treat any provider id containing "openai" as OpenAI-compatible enough
+  if (id.startsWith(CUSTOM_OPENAI_COMPATIBLE_PREFIX)) return false;
+  // Treat any other provider id containing "openai" as OpenAI-compatible enough
   // to preserve developer role by default (e.g. "azure-openai-gov").
   if (id.includes("openai")) return true;
   return false;
+}
+
+/**
+ * Whether an OpenAI-format target keeps the `developer` role: an explicit per-model compat
+ * value wins, otherwise the provider default. normalizeDeveloperRole and the final
+ * filterToOpenAIFormat pass both use it, so they never disagree.
+ */
+export function resolvePreserveDeveloperRole(
+  preserveDeveloperRole: boolean | undefined,
+  provider: string | null | undefined
+): boolean {
+  if (preserveDeveloperRole !== undefined) return preserveDeveloperRole;
+  return defaultPreserveDeveloperForProvider(provider ?? "");
 }
 
 /**
@@ -158,11 +176,7 @@ export function normalizeDeveloperRole(
   if (!Array.isArray(messages)) return messages;
 
   if (targetFormat === "openai") {
-    const effectivePreserve =
-      preserveDeveloperRole !== undefined
-        ? preserveDeveloperRole
-        : defaultPreserveDeveloperForProvider(provider ?? "");
-    if (effectivePreserve) return messages;
+    if (resolvePreserveDeveloperRole(preserveDeveloperRole, provider)) return messages;
   }
 
   return messages.map((msg: NormalizedMessage) => {
@@ -237,12 +251,29 @@ export function normalizeSystemRole(
   );
   if (firstUserIdx >= 0) {
     const userMsg = nonSystemMessages[firstUserIdx];
-    const userContent = extractTextFromContent(userMsg.content);
-
-    nonSystemMessages[firstUserIdx] = {
-      ...userMsg,
-      content: `[System Instructions]\n${systemContent}\n\n[User Message]\n${userContent}`,
-    };
+    // Flattening a first user message that carries images or other non-text parts would drop
+    // them, on exactly the vision models that need this fold. Prepend the instructions as a
+    // leading text part instead. String and text-only turns keep the flat fold.
+    if (
+      Array.isArray(userMsg.content) &&
+      userMsg.content.some(
+        (part: unknown) => (part as { type?: unknown } | null | undefined)?.type !== "text"
+      )
+    ) {
+      nonSystemMessages[firstUserIdx] = {
+        ...userMsg,
+        content: [
+          { type: "text", text: `[System Instructions]\n${systemContent}\n\n[User Message]` },
+          ...userMsg.content,
+        ],
+      };
+    } else {
+      const userContent = extractTextFromContent(userMsg.content);
+      nonSystemMessages[firstUserIdx] = {
+        ...userMsg,
+        content: `[System Instructions]\n${systemContent}\n\n[User Message]\n${userContent}`,
+      };
+    }
   } else {
     // No user message found — insert as a user message at the beginning
     nonSystemMessages.unshift({

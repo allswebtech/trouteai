@@ -171,7 +171,13 @@ function toolResultIdsOf(msg): string[] {
 // Claude tool_use blocks → role:"user" with tool_result content blocks.
 // With `interrupted` (Kiro), a Claude-format call gets a failed result that says it was
 // interrupted (the person pressed Stop) instead of an empty success.
-export function fixMissingToolResponses(body, opts: { interrupted?: string } = {}) {
+// With `nextTurnOnly` (Kiro) only the old rule applies: fill every call when the next message
+// answers none of them. Kiro's own turn builder handles partly answered and trailing tool turns
+// (it drops or demotes the unpaired calls), and an invented empty result would replace that.
+export function fixMissingToolResponses(
+  body,
+  opts: { interrupted?: string; nextTurnOnly?: boolean } = {}
+) {
   if (!body.messages || !Array.isArray(body.messages)) return body;
 
   const newMessages = [];
@@ -194,7 +200,11 @@ export function fixMissingToolResponses(body, opts: { interrupted?: string } = {
     // all answers nothing, so every id is filled.
     const answered = new Set<string>();
     let claudeResultMsg = null;
-    for (let j = i + 1; j < body.messages.length; j++) {
+    if (opts.nextTurnOnly) {
+      const nextMsg = body.messages[i + 1];
+      if (!nextMsg || hasToolResults(nextMsg, toolCallIds)) continue;
+    }
+    for (let j = i + 1; !opts.nextTurnOnly && j < body.messages.length; j++) {
       const ids = toolResultIdsOf(body.messages[j]);
       if (ids.length === 0) break;
       if (!claudeResultMsg && body.messages[j].role === "user") claudeResultMsg = body.messages[j];

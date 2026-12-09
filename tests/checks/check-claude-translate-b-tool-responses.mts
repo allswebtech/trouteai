@@ -80,9 +80,18 @@ check('args: JSON scalar "true" kept', coerceToolCallArguments("true") === "true
     "openai multi-call: missing t2/t3 filled",
     answeredIds.has("t1") && answeredIds.has("t2") && answeredIds.has("t3")
   );
-  check("openai multi-call: filled ones are empty", toolMsgs.every((m) => m.tool_call_id === "t1" || m.content === ""));
-  check("openai multi-call: real result kept", toolMsgs.find((m) => m.tool_call_id === "t1").content === "r1");
-  check("openai multi-call: user turn preserved once", body.messages.filter((m) => m.role === "user").length === 1);
+  check(
+    "openai multi-call: filled ones are empty",
+    toolMsgs.every((m) => m.tool_call_id === "t1" || m.content === "")
+  );
+  check(
+    "openai multi-call: real result kept",
+    toolMsgs.find((m) => m.tool_call_id === "t1").content === "r1"
+  );
+  check(
+    "openai multi-call: user turn preserved once",
+    body.messages.filter((m) => m.role === "user").length === 1
+  );
 }
 
 // --- fixMissingToolResponses: fully answered multi-call is a no-op ---
@@ -150,7 +159,10 @@ check('args: JSON scalar "true" kept', coerceToolCallArguments("true") === "true
   const resultIds = new Set(
     userMsgs[0].content.filter((b) => b.type === "tool_result").map((b) => b.tool_use_id)
   );
-  check("claude multi-call: u2 appended to existing user turn", resultIds.has("u1") && resultIds.has("u2"));
+  check(
+    "claude multi-call: u2 appended to existing user turn",
+    resultIds.has("u1") && resultIds.has("u2")
+  );
 }
 
 // --- fixMissingToolResponses: Claude trailing turn gets a fresh user message ---
@@ -186,6 +198,50 @@ check('args: JSON scalar "true" kept', coerceToolCallArguments("true") === "true
   check(
     "claude interrupted: filled result is an error with the interrupted text",
     last.content[0].is_error === true && last.content[0].content === "stopped by the user"
+  );
+}
+
+// Kiro keeps the old rule (nextTurnOnly): its own turn builder handles partly answered and
+// trailing tool turns, so nothing is invented for them.
+{
+  const tc = (id: string) => ({ id, type: "function", function: { name: "f", arguments: "{}" } });
+  const partial = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: null, tool_calls: [tc("a"), tc("b")] },
+      { role: "tool", tool_call_id: "a", content: "ok" },
+      { role: "user", content: "next" },
+    ],
+  };
+  const kiroPartial = fixMissingToolResponses(structuredClone(partial), { nextTurnOnly: true });
+  check("kiro rule: partly answered turn left alone", kiroPartial.messages.length === 4);
+  const other = fixMissingToolResponses(structuredClone(partial));
+  check("other targets: missing id filled", other.messages.length === 5);
+  const trailing = {
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: null, tool_calls: [tc("a")] },
+    ],
+  };
+  check(
+    "kiro rule: trailing turn left alone",
+    fixMissingToolResponses(structuredClone(trailing), { nextTurnOnly: true }).messages.length === 2
+  );
+  const none = {
+    messages: [
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "f", input: {} }] },
+      { role: "user", content: "moved on" },
+    ],
+  };
+  const k = fixMissingToolResponses(structuredClone(none), {
+    nextTurnOnly: true,
+    interrupted: "stopped",
+  });
+  check(
+    "kiro rule: unanswered turn still gets the interrupted result",
+    k.messages[1]?.content?.[0]?.content === "stopped" &&
+      k.messages[1].content[0].is_error === true,
+    JSON.stringify(k.messages[1])
   );
 }
 
