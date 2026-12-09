@@ -190,6 +190,7 @@ import {
   classifyProviderError,
   claudeAccountRefusedMessage,
   isClaudeUpstreamProvider,
+  isAnthropicRequestNotAllowed,
   PROVIDER_ERROR_TYPES,
   isEmptyContentResponse,
 } from "../services/errorClassifier.ts";
@@ -3601,12 +3602,31 @@ export async function handleChatCore({
     (!credentials?.accessToken || credentials.accessToken === credentials.apiKey) &&
     provider !== "gigachat";
 
+  // A Claude OAuth 403 "Request not allowed" is a per-request refusal, not a token problem, so a
+  // refresh + resend would only fail again. Detect it from the body (read off a clone, so the
+  // original response is left intact for the error path) and skip the refresh for it. Only runs
+  // on a Claude 403, never on the normal path.
+  let isClaudeRequestNotAllowed403 = false;
+  if (
+    providerResponse.status === HTTP_STATUS.FORBIDDEN &&
+    (isClaudeUpstreamProvider(provider) || isClaudeCodeCompatibleProvider(provider)) &&
+    typeof credentials?.refreshToken === "string" &&
+    credentials.refreshToken.length > 0
+  ) {
+    const body403 = await providerResponse
+      .clone()
+      .text()
+      .catch(() => "");
+    isClaudeRequestNotAllowed403 = isAnthropicRequestNotAllowed(body403);
+  }
+
   // Handle 401/403 - try token refresh using executor
   if (
     (providerResponse.status === HTTP_STATUS.UNAUTHORIZED ||
       providerResponse.status === HTTP_STATUS.FORBIDDEN) &&
     !hadStreamOptions && // Skip refresh if failure may be from stream_options removal, not auth
-    !isKeyOnlyAccount
+    !isKeyOnlyAccount &&
+    !isClaudeRequestNotAllowed403
   ) {
     // Fix A: wrap refreshCredentials in runWithOnPersist so the persist callback
     // executes INSIDE the per-connection mutex held by getAccessToken. This makes
