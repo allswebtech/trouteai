@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { commandCodeSessionId } from "./commandCode/sessionId.ts";
 
 import { isVisionModelId } from "@/shared/constants/visionModels";
 import { REGISTRY } from "../config/providerRegistry.ts";
@@ -667,10 +668,27 @@ export class CommandCodeExecutor extends BaseExecutor {
     return `${baseUrl}${this.config.chatPath || "/alpha/generate"}`;
   }
 
-  async execute({ model, body, stream, credentials, signal, upstreamExtraHeaders }: ExecuteInput) {
+  async execute({
+    model,
+    body,
+    stream,
+    credentials,
+    signal,
+    upstreamExtraHeaders,
+    clientHeaders,
+  }: ExecuteInput) {
     const apiKey = credentials?.apiKey || credentials?.accessToken;
     if (!apiKey) throw new Error("Command Code API key required");
 
+    const builtBody = buildCommandCodeBody(model, body, stream);
+    // Command Code keys its prompt cache on this id: one per conversation (and tenant), never
+    // one per request, sent the same in the header and the envelope `threadId`.
+    const sessionId = commandCodeSessionId({
+      body,
+      params: (builtBody.params as JsonRecord) ?? {},
+      clientHeaders,
+      tenantKey: credentials?.connectionId || apiKey,
+    });
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
@@ -679,11 +697,11 @@ export class CommandCodeExecutor extends BaseExecutor {
       "x-project-slug": "pi-cc",
       "x-taste-learning": "false",
       "x-co-flag": "false",
-      "x-session-id": randomUUID(),
+      "x-session-id": sessionId,
     };
     mergeUpstreamExtraHeaders(headers, upstreamExtraHeaders);
 
-    const transformedBody = buildCommandCodeBody(model, body, stream);
+    const transformedBody: JsonRecord = { threadId: sessionId, ...builtBody };
     const url = this.buildUrl();
     const upstream = await fetch(url, {
       method: "POST",
