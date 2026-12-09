@@ -13,6 +13,7 @@
 
 import { normalizePayloadForLog } from "@/lib/logPayloads";
 import { extractSSEErrorMessage } from "../sseParser.ts";
+import { parseJsonDocumentBehindEventStream } from "./nonStreamingJsonDocument.ts";
 import { readNonStreamingResponseBody } from "./nonStreamingResponseBody.ts";
 import {
   normalizeNonStreamingEventPayload,
@@ -118,6 +119,20 @@ export async function parseNonStreamingResponseBody(opts: {
     const parsedFromSSE = parseNonStreamingSSEPayload(streamPayload, targetFormat, model);
 
     if (!parsedFromSSE) {
+      // A forced-streaming upstream may answer a non-streaming client with one whole JSON
+      // document (chat completion, Responses object, Claude message or structured error) under
+      // the event-stream content type, sometimes with a trailing `data: [DONE]`. The SSE parser
+      // finds no frames in it; read it as the non-stream response it actually is before failing.
+      const jsonDoc = parseJsonDocumentBehindEventStream(rawBody, targetFormat);
+      if (jsonDoc) {
+        return {
+          kind: "ok",
+          responseBody: jsonDoc.body,
+          responsePayloadFormat: jsonDoc.format,
+          looksLikeSSE: true,
+          normalizedProviderPayload,
+        };
+      }
       // Some executors (e.g. the Devin/Windsurf CLI) always emit text/event-stream, signalling
       // failure with an error-only chunk (`data: {"error":{"message":"Devin CLI not found..."}}`)
       // that carries no `choices`. Surface that real, sanitized message instead of the generic 502
