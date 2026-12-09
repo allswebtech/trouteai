@@ -812,10 +812,11 @@ export class DefaultExecutor extends BaseExecutor {
     const tokenKey =
       body.max_completion_tokens !== undefined ? "max_completion_tokens" : "max_tokens";
 
+    // A positive cap the client set is its choice and stays as sent: raising it let a reasoning
+    // model spend the whole larger window on thinking. Only a missing or invalid cap gets the
+    // floor.
     if (typeof current !== "number" || current <= 0) {
       body[tokenKey] = target;
-    } else if (current < MIN_TOKENS && current < maxOutput) {
-      body[tokenKey] = MIN_TOKENS;
     }
     return body;
   }
