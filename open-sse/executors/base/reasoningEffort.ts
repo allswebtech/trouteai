@@ -39,6 +39,16 @@ export const MISTRAL_NO_REASONING_EFFORT_PATTERN = /devstral/i;
 export const GITHUB_REASONING_EFFORT_OPT_IN_PATTERN = /claude[-_.]?(?:opus|sonnet)[-_.]?4[-_.]6/i;
 export const GITHUB_NO_REASONING_EFFORT_PATTERN = /(claude|haiku|oswe)/i;
 const NVIDIA_GLM_52_PATTERN = /z-ai\/glm-5\.2\b/i;
+// Xiaomi MiMo V2.5 / V2.6 on the OpenCode Go gateway top out at high: xhigh/max/ultra
+// return 400 and `minimal` sits below the floor. The trailing (?:$|-) keeps the plain
+// V2 line (mimo-v2-flash) and later minors (mimo-v2.7) out.
+export const MIMO_V25_V26_PATTERN = /(?:^|\/|\b)mimo-v2\.[56](?:$|-)/i;
+// Cloudflare Workers AI models that reject a forced `none`: gpt-oss, qwen3.8, nemotron-3
+// and glm-4.7-flash answer 400 on it. They all accept `low`, and the field cannot be
+// dropped instead (an absent effort runs a heavier default tier). Other Workers AI
+// models keep `none`.
+export const CLOUDFLARE_NONE_REJECTING_MODEL_PATTERN =
+  /(?:^|\/)(?:gpt-oss-|qwen3\.8-|nemotron-3-|glm-4\.7-flash)/i;
 
 type ReasoningSanitizeLog = {
   info?: (tag: string, msg: string) => void;
@@ -240,14 +250,36 @@ export function sanitizeReasoningEffortForProvider(
   model: string | undefined,
   log?: ReasoningSanitizeLog | null
 ): unknown {
-  if (isNvidiaGlm52(provider, model)) {
-    return mapNvidiaGlm52ReasoningParams(body, provider, model, log);
-  }
-
   if (!body || typeof body !== "object" || Array.isArray(body)) return body;
   const b = body as Record<string, unknown>;
-  const c = readEffortCarriers(b);
-  if (c.effort === undefined) return body;
+
+  // Fold a top-level camel-case `reasoningEffort` into the canonical
+  // `reasoning_effort` (canonical wins when both are present) and drop the alias,
+  // so strict OpenAI-compatible gateways do not reject the unknown field. The fold
+  // runs before every path below, so even a passthrough returns the body without it.
+  let working = b;
+  if (
+    Object.prototype.hasOwnProperty.call(b, "reasoningEffort") &&
+    b.reasoningEffort !== undefined
+  ) {
+    const camel = b.reasoningEffort;
+    const next: Record<string, unknown> = { ...b };
+    delete next.reasoningEffort;
+    if (
+      typeof camel === "string" &&
+      !Object.prototype.hasOwnProperty.call(next, "reasoning_effort")
+    ) {
+      next.reasoning_effort = camel;
+    }
+    working = next;
+  }
+
+  if (isNvidiaGlm52(provider, model)) {
+    return mapNvidiaGlm52ReasoningParams(working, provider, model, log);
+  }
+
+  const c = readEffortCarriers(working);
+  if (c.effort === undefined) return working;
   const effortStr = typeof c.effort === "string" ? c.effort.toLowerCase() : "";
   const modelStr = model || "";
 
@@ -261,7 +293,42 @@ export function sanitizeReasoningEffortForProvider(
       "REASONING_SANITIZE",
       `${provider}/${modelStr}: removed unsupported reasoning_effort`
     );
-    return stripEffortValue(b, c);
+    return stripEffortValue(working, c);
+  }
+
+  // OpenCode Go caps MiMo V2.5/V2.6 at high: xhigh/max/ultra → high, minimal → low.
+  // supportsMaxEffortForProvider() does not cover these (not DeepSeek), so without this
+  // an xhigh would pass through and the gateway answers 400.
+  if (provider === "opencode-go" && MIMO_V25_V26_PATTERN.test(modelStr)) {
+    if (effortStr === "xhigh" || effortStr === "max" || effortStr === "ultra") {
+      log?.info?.(
+        "REASONING_SANITIZE",
+        `${provider}/${modelStr}: clamped reasoning_effort ${effortStr} → high (MiMo ceiling)`
+      );
+      return writeEffortValue(working, "high", c);
+    }
+    if (effortStr === "minimal") {
+      log?.info?.(
+        "REASONING_SANITIZE",
+        `${provider}/${modelStr}: clamped reasoning_effort minimal → low (MiMo floor)`
+      );
+      return writeEffortValue(working, "low", c);
+    }
+    return working;
+  }
+
+  // A forced `none` that specific Cloudflare Workers AI models reject becomes `low`
+  // (all of them accept it); dropping the field would restore a heavier default tier.
+  if (
+    provider === "cloudflare-ai" &&
+    effortStr === "none" &&
+    CLOUDFLARE_NONE_REJECTING_MODEL_PATTERN.test(modelStr)
+  ) {
+    log?.info?.(
+      "REASONING_SANITIZE",
+      `${provider}/${modelStr}: clamped reasoning_effort none → low (rejected by this Workers AI model)`
+    );
+    return writeEffortValue(working, "low", c);
   }
 
   // Native DeepSeek (api.deepseek.com) — V4 thinking mode accepts reasoning_effort
@@ -280,9 +347,9 @@ export function sanitizeReasoningEffortForProvider(
         "REASONING_SANITIZE",
         `deepseek/${modelStr}: normalized reasoning_effort ${effortStr} → ${mapped}`
       );
-      return writeEffortValue(b, mapped, c);
+      return writeEffortValue(working, mapped, c);
     }
-    return body;
+    return working;
   }
 
   const supportsXHigh = supportsXHighEffort(provider, modelStr);
@@ -297,7 +364,7 @@ export function sanitizeReasoningEffortForProvider(
       "REASONING_SANITIZE",
       `${provider}/${modelStr}: normalized reasoning_effort max → xhigh`
     );
-    return writeEffortValue(b, "xhigh", c);
+    return writeEffortValue(working, "xhigh", c);
   }
 
   if (shouldDowngradeXHigh || shouldDowngradeMax) {
@@ -305,8 +372,8 @@ export function sanitizeReasoningEffortForProvider(
       "REASONING_SANITIZE",
       `${provider}/${modelStr}: downgraded reasoning_effort ${effortStr} → high`
     );
-    return writeEffortValue(b, "high", c);
+    return writeEffortValue(working, "high", c);
   }
 
-  return body;
+  return working;
 }
