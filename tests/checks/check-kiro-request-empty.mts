@@ -59,7 +59,11 @@ const TOOLS = [
   {
     name: "Bash",
     description: "Run a command",
-    input_schema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+    input_schema: {
+      type: "object",
+      properties: { command: { type: "string" } },
+      required: ["command"],
+    },
   },
 ];
 const OPENAI_TOOLS = [
@@ -68,7 +72,11 @@ const OPENAI_TOOLS = [
     function: {
       name: "Bash",
       description: "Run a command",
-      parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+      parameters: {
+        type: "object",
+        properties: { command: { type: "string" } },
+        required: ["command"],
+      },
     },
   },
 ];
@@ -79,7 +87,11 @@ const call = (id: string, command: string) => ({
   name: "Bash",
   input: { command },
 });
-const result = (id: string, text: string) => ({ type: "tool_result", tool_use_id: id, content: text });
+const result = (id: string, text: string) => ({
+  type: "tool_result",
+  tool_use_id: id,
+  content: text,
+});
 
 /** A Claude Code session; `filler` decides what each assistant step's text blocks are. */
 function claudeSession(filler: (step: number) => Json[]): Json {
@@ -105,10 +117,22 @@ const EMPTY = (text = "(empty)") => ({ type: "text", text });
 // 1 + 2: the Claude path, direct and through the OpenAI format.
 for (const direct of [true, false]) {
   const path = direct ? "Claude direct" : "Claude via OpenAI";
-  const clean = claudeKiro(claudeSession(() => []), direct);
-  const copied = claudeKiro(claudeSession(() => [EMPTY()]), direct);
-  const padded = claudeKiro(claudeSession(() => [EMPTY("  (empty)\n")]), direct);
-  const doubled = claudeKiro(claudeSession(() => [EMPTY(), EMPTY()]), direct);
+  const clean = claudeKiro(
+    claudeSession(() => []),
+    direct
+  );
+  const copied = claudeKiro(
+    claudeSession(() => [EMPTY()]),
+    direct
+  );
+  const padded = claudeKiro(
+    claudeSession(() => [EMPTY("  (empty)\n")]),
+    direct
+  );
+  const doubled = claudeKiro(
+    claudeSession(() => [EMPTY(), EMPTY()]),
+    direct
+  );
   check(
     `${path}: a tool turn with no text still gets the filler`,
     withTool(clean, "toolu_1")?.content === "(empty)",
@@ -127,7 +151,10 @@ for (const direct of [true, false]) {
   );
 
   // 3: real text stays; "(empty)" inside longer text stays.
-  const mixed = claudeKiro(claudeSession((s) => (s === 2 ? [EMPTY(), EMPTY("Now run it.")] : [])), direct);
+  const mixed = claudeKiro(
+    claudeSession((s) => (s === 2 ? [EMPTY(), EMPTY("Now run it.")] : [])),
+    direct
+  );
   check(
     `${path}: real text next to a "(empty)" block stays alone`,
     withTool(mixed, "toolu_2")?.content === "Now run it.",
@@ -183,7 +210,9 @@ function openaiSession(text: (step: number) => unknown): Json {
     messages.push({
       role: "assistant",
       content: text(step),
-      tool_calls: [{ id, type: "function", function: { name: "Bash", arguments: `{"command":"ls ${step}"}` } }],
+      tool_calls: [
+        { id, type: "function", function: { name: "Bash", arguments: `{"command":"ls ${step}"}` } },
+      ],
     });
     messages.push({ role: "tool", tool_call_id: id, content: `file${step}.txt` });
   }
@@ -192,25 +221,32 @@ function openaiSession(text: (step: number) => unknown): Json {
 {
   const clean = openaiKiro(openaiSession(() => null));
   check(
-    "OpenAI: string content \"(empty)\" is not sent back (request unchanged)",
+    'OpenAI: string content "(empty)" is not sent back (request unchanged)',
     wire(openaiKiro(openaiSession(() => "(empty)"))) === wire(clean)
   );
   check(
-    "OpenAI: a text part \"(empty)\" is not sent back (request unchanged)",
+    'OpenAI: a text part "(empty)" is not sent back (request unchanged)',
     wire(openaiKiro(openaiSession(() => [{ type: "text", text: " (empty) " }]))) === wire(clean)
   );
   const mixed = openaiKiro(
-    openaiSession((s) => (s === 1 ? [{ type: "text", text: "(empty)" }, { type: "text", text: "Checking." }] : null))
+    openaiSession((s) =>
+      s === 1
+        ? [
+            { type: "text", text: "(empty)" },
+            { type: "text", text: "Checking." },
+          ]
+        : null
+    )
   );
   check(
-    "OpenAI: real text next to a \"(empty)\" part stays alone",
+    'OpenAI: real text next to a "(empty)" part stays alone',
     withTool(mixed, "call_1")?.content === "Checking.",
     JSON.stringify(withTool(mixed, "call_1")?.content)
   );
   check(
-    "OpenAI: \"(empty)\" inside a longer text is kept",
-    withTool(openaiKiro(openaiSession((s) => (s === 2 ? "Was (empty)." : null))), "call_2")?.content ===
-      "Was (empty)."
+    'OpenAI: "(empty)" inside a longer text is kept',
+    withTool(openaiKiro(openaiSession((s) => (s === 2 ? "Was (empty)." : null))), "call_2")
+      ?.content === "Was (empty)."
   );
   // Text between two results of one tool turn that is only "(empty)" adds no assistant turn.
   const parallel = (between: string) => ({
@@ -223,8 +259,8 @@ function openaiSession(text: (step: number) => unknown): Json {
         role: "assistant",
         content: null,
         tool_calls: [
-          { id: "a", type: "function", function: { name: "Bash", arguments: "{\"command\":\"ls\"}" } },
-          { id: "b", type: "function", function: { name: "Bash", arguments: "{\"command\":\"pwd\"}" } },
+          { id: "a", type: "function", function: { name: "Bash", arguments: '{"command":"ls"}' } },
+          { id: "b", type: "function", function: { name: "Bash", arguments: '{"command":"pwd"}' } },
         ],
       },
       { role: "tool", tool_call_id: "a", content: "x" },
@@ -234,7 +270,7 @@ function openaiSession(text: (step: number) => unknown): Json {
     ],
   });
   check(
-    "OpenAI: \"(empty)\" between two results of one tool turn is like no text there",
+    'OpenAI: "(empty)" between two results of one tool turn is like no text there',
     wire(openaiKiro(parallel("(empty)"))) === wire(openaiKiro(parallel("")))
   );
   check(
@@ -261,7 +297,10 @@ for (const direct of [true, false]) {
   const custom = withSwitch("Running a tool.", () => claudeKiro(session, direct));
   const blank = withSwitch("   ", () => claudeKiro(session, direct));
   const tooLong = withSwitch("x".repeat(41), () => claudeKiro(session, direct));
-  check(`${path}: switch unset keeps "(empty)" on tool turns`, withTool(unset, "toolu_2")?.content === "(empty)");
+  check(
+    `${path}: switch unset keeps "(empty)" on tool turns`,
+    withTool(unset, "toolu_2")?.content === "(empty)"
+  );
   check(
     `${path}: switch "none" sends an empty content on tool turns`,
     [1, 2, 3].every((s) => withTool(empty, `toolu_${s}`)?.content === ""),
@@ -287,16 +326,21 @@ for (const direct of [true, false]) {
   );
   // Real text on a tool turn is never replaced.
   const texted = withSwitch("none", () =>
-    claudeKiro(claudeSession((s) => (s === 1 ? [EMPTY("Let me look.")] : [])), direct)
+    claudeKiro(
+      claudeSession((s) => (s === 1 ? [EMPTY("Let me look.")] : [])),
+      direct
+    )
   );
-  check(`${path}: switch "none" keeps real text`, withTool(texted, "toolu_1")?.content === "Let me look.");
+  check(
+    `${path}: switch "none" keeps real text`,
+    withTool(texted, "toolu_1")?.content === "Let me look."
+  );
 }
 {
   // A tool use that no result answers is dropped (requests that lost a result before the
   // translators fill one in): its turn needs text again. Built on the turn builder directly.
-  const { KiroTurnBuilder } = await import(
-    "../../open-sse/translator/request/openai-to-kiro/kiroTurns.ts"
-  );
+  const { KiroTurnBuilder } =
+    await import("../../open-sse/translator/request/openai-to-kiro/kiroTurns.ts");
   const built = withSwitch("none", () => {
     const builder = new KiroTurnBuilder(OPENAI_TOOLS, MODEL);
     builder.setRole("user");
@@ -307,15 +351,17 @@ for (const direct of [true, false]) {
     builder.addUserText("Never mind");
     return builder.finish(0);
   });
-  const turn = built.history.find((h: Json) => h.assistantResponseMessage)?.assistantResponseMessage;
+  const turn = built.history.find(
+    (h: Json) => h.assistantResponseMessage
+  )?.assistantResponseMessage;
   check(
-    "Builder: switch \"none\", a tool turn whose tool use is dropped gets \"(empty)\" back",
+    'Builder: switch "none", a tool turn whose tool use is dropped gets "(empty)" back',
     turn?.content === "(empty)" && !turn?.toolUses,
     JSON.stringify(turn)
   );
   const openaiNone = withSwitch("none", () => openaiKiro(openaiSession(() => null)));
   check(
-    "OpenAI: switch \"none\" sends an empty content on tool turns",
+    'OpenAI: switch "none" sends an empty content on tool turns',
     [1, 2, 3].every((s) => withTool(openaiNone, `call_${s}`)?.content === ""),
     JSON.stringify(assistantTexts(openaiNone))
   );

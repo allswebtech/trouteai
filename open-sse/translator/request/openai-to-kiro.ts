@@ -358,7 +358,7 @@ export function buildKiroPayload(model, body, stream, credentials) {
   const clientStop = (Array.isArray(body.stop) ? body.stop : [body.stop]).filter(
     (s: unknown): s is string => typeof s === "string" && s.length > 0
   );
-  return assembleKiroPayload(
+  const payload = assembleKiroPayload(
     model,
     {
       tools,
@@ -378,6 +378,31 @@ export function buildKiroPayload(model, body, stream, credentials) {
     },
     credentials
   );
+  keepNamespaceToolIdentities(body, payload);
+  return payload;
+}
+
+/**
+ * A Responses request reaches Kiro through the OpenAI format: that step flattens each namespace
+ * tool to one qualified name (`functions__exec`) and keeps the `{namespace, name}` pairs on its
+ * result, off the wire. The Kiro payload is a new object, so the pairs go onto it the same way;
+ * without them the client gets the flattened name back and cannot run the call. No other request
+ * that reaches this step carries such a map.
+ */
+function keepNamespaceToolIdentities(body, payload): void {
+  const identities = body?._toolNameMap;
+  if (!(identities instanceof Map) || identities.size === 0) return;
+  if (!payload || typeof payload !== "object") return;
+  // Only `{namespace, name}` pairs: a name map of another kind must not pass for one.
+  for (const identity of identities.values()) {
+    if (typeof identity?.namespace !== "string" || typeof identity?.name !== "string") return;
+  }
+  Object.defineProperty(payload, "_toolNameMap", {
+    value: identities,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
 }
 
 register(FORMATS.OPENAI, FORMATS.KIRO, buildKiroPayload, null);
