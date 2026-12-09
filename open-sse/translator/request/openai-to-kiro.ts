@@ -6,10 +6,14 @@
  */
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
-import { serializeToolResultContent } from "./openai-to-kiro/messageHelpers.ts";
+import {
+  serializeToolResultContent,
+  splitToolErrorMarker,
+} from "./openai-to-kiro/messageHelpers.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import {
   KiroTurnBuilder,
+  isKiroEmptyPlaceholder,
   kiroSystemTurnSplit,
   wrapSystemReminder,
 } from "./openai-to-kiro/kiroTurns.ts";
@@ -59,11 +63,17 @@ function hasFollowingToolResult(messages, index: number): boolean {
   return false;
 }
 
+/**
+ * The assistant text of a message. A text block that is only "(empty)" is a copy of the
+ * gateway's own filler and is left out (kiroTurns.ts).
+ */
 function assistantText(msg): string {
-  if (typeof msg.content === "string") return msg.content.trim();
+  if (typeof msg.content === "string") {
+    return isKiroEmptyPlaceholder(msg.content) ? "" : msg.content.trim();
+  }
   if (!Array.isArray(msg.content)) return "";
   return msg.content
-    .filter((c) => c?.type === "text")
+    .filter((c) => c?.type === "text" && !isKiroEmptyPlaceholder(c.text))
     .map((c) => c.text || "")
     .join("\n")
     .trim();
@@ -77,10 +87,12 @@ function convertMessages(messages, builder: KiroTurnBuilder): number {
   const systemTurnSplit = kiroSystemTurnSplit(
     Array.isArray(messages) ? messages.map((m) => m?.role) : []
   );
+  // The gateway's own answer after the system turn (not a copy from the client: it is kept).
+  const systemAnswer = { role: "assistant", content: null };
   if (systemTurnSplit > 0) {
     messages = [
       ...messages.slice(0, systemTurnSplit),
-      { role: "assistant", content: "(empty)" },
+      systemAnswer,
       ...messages.slice(systemTurnSplit),
     ];
   }
@@ -129,7 +141,9 @@ function convertMessages(messages, builder: KiroTurnBuilder): number {
     // If role changes, flush pending
     builder.setRole(role);
 
-    if (role === "user") {
+    if (msg === systemAnswer) {
+      builder.addSystemTurnAnswer();
+    } else if (role === "user") {
       // Extract content
       let content = "";
       if (typeof msg.content === "string") {
@@ -161,8 +175,15 @@ function convertMessages(messages, builder: KiroTurnBuilder): number {
         // — the same failure mode that hit the Anthropic tool_result path.
         // Kiro's toolResult takes text only; images the tool returned were already added to the
         // turn's images above (a tool message is a user turn here).
-        const toolContent = serializeToolResultContent(msg.content);
-        builder.addToolResult(msg.tool_call_id, "success", toolContent);
+        // A failed run arrives with the error marker as its first line (Claude's `is_error`
+        // through the OpenAI format): Kiro has a status for it, the marker goes.
+        const toolResult = splitToolErrorMarker(msg.content);
+        const toolContent = serializeToolResultContent(toolResult.content);
+        builder.addToolResult(
+          msg.tool_call_id,
+          toolResult.isError ? "error" : "success",
+          toolContent
+        );
       } else if (content) {
         // Kiro/CodeWhisperer has no `system` role, so system messages are
         // normalized to `user`. Wrap their content in <system-reminder> tags so
@@ -175,17 +196,9 @@ function convertMessages(messages, builder: KiroTurnBuilder): number {
       let textContent = "";
       let toolUses = [];
 
+      textContent = assistantText(msg);
       if (Array.isArray(msg.content)) {
-        const textBlocks = msg.content.filter((c) => c.type === "text");
-        textContent = textBlocks
-          .map((b) => b.text)
-          .join("\n")
-          .trim();
-
-        const toolUseBlocks = msg.content.filter((c) => c.type === "tool_use");
-        toolUses = toolUseBlocks;
-      } else if (typeof msg.content === "string") {
-        textContent = msg.content.trim();
+        toolUses = msg.content.filter((c) => c.type === "tool_use");
       }
 
       if (msg.tool_calls && msg.tool_calls.length > 0) {
@@ -345,7 +358,7 @@ export function buildKiroPayload(model, body, stream, credentials) {
   const clientStop = (Array.isArray(body.stop) ? body.stop : [body.stop]).filter(
     (s: unknown): s is string => typeof s === "string" && s.length > 0
   );
-  return assembleKiroPayload(
+  const payload = assembleKiroPayload(
     model,
     {
       tools,
@@ -365,6 +378,31 @@ export function buildKiroPayload(model, body, stream, credentials) {
     },
     credentials
   );
+  keepNamespaceToolIdentities(body, payload);
+  return payload;
+}
+
+/**
+ * A Responses request reaches Kiro through the OpenAI format: that step flattens each namespace
+ * tool to one qualified name (`functions__exec`) and keeps the `{namespace, name}` pairs on its
+ * result, off the wire. The Kiro payload is a new object, so the pairs go onto it the same way;
+ * without them the client gets the flattened name back and cannot run the call. No other request
+ * that reaches this step carries such a map.
+ */
+function keepNamespaceToolIdentities(body, payload): void {
+  const identities = body?._toolNameMap;
+  if (!(identities instanceof Map) || identities.size === 0) return;
+  if (!payload || typeof payload !== "object") return;
+  // Only `{namespace, name}` pairs: a name map of another kind must not pass for one.
+  for (const identity of identities.values()) {
+    if (typeof identity?.namespace !== "string" || typeof identity?.name !== "string") return;
+  }
+  Object.defineProperty(payload, "_toolNameMap", {
+    value: identities,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
 }
 
 register(FORMATS.OPENAI, FORMATS.KIRO, buildKiroPayload, null);
