@@ -7,14 +7,18 @@
  *
  * Algorithm:
  *   1. Serialize request body with cch=00000 placeholder
- *   2. xxHash64(body_bytes, seed) & 0xFFFFF
- *   3. Zero-padded 5-char lowercase hex
- *   4. Replace cch=00000 with computed value
+ *   2. Hash a view of that body: every `model` string value emptied, every numeric
+ *      `max_tokens` member removed (see hashView)
+ *   3. xxHash64(view_bytes, seed) & 0xFFFFF
+ *   4. Zero-padded 5-char lowercase hex
+ *   5. Replace cch=00000 with computed value
+ *
+ * Seed and view match bodies Claude Code 2.1.252 and 2.1.322 sent to a loopback listener.
  */
 
 import xxhashInit from "xxhash-wasm";
 
-const CCH_SEED = 0x6e52736ac806831en;
+const CCH_SEED = 0x4d659218e32a3268n;
 const CCH_PATTERN = /\bcch=([0-9a-f]{5});/;
 
 let xxhashPromise: Promise<void> | null = null;
@@ -90,11 +94,20 @@ function findBillingCch(body: string): number {
   return at < range[1] ? at : -1;
 }
 
+// The client hashes the body with a plain text match, at any depth (tool schemas and string text
+// included): every `"model":"..."` value emptied, every numeric `max_tokens` member removed.
+const HASH_VIEW_MODEL = /"model":"[^"]*"/g;
+const HASH_VIEW_MAX_TOKENS = /"max_tokens":\d+,|,?"max_tokens":\d+/g;
+
+function hashView(body: string): string {
+  return body.replace(HASH_VIEW_MODEL, '"model":""').replace(HASH_VIEW_MAX_TOKENS, "");
+}
+
 export async function signRequestBody(bodyString: string): Promise<string> {
   const at = findBillingCch(bodyString);
   if (at < 0) return bodyString;
   const encoder = new TextEncoder();
-  const bodyBytes = encoder.encode(bodyString);
+  const bodyBytes = encoder.encode(hashView(bodyString));
   const token = await computeCCH(bodyBytes);
   return bodyString.slice(0, at) + `cch=${token};` + bodyString.slice(at + "cch=00000;".length);
 }

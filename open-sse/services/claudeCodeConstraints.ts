@@ -19,11 +19,14 @@
  * can be injected by per-model requestDefaults *after* the request is built, so
  * normalize here: pin temperature to 1 and drop top_p (Anthropic's "unset"
  * branch — which also preserves the "never send both temperature and top_p"
- * invariant).
+ * invariant). Only a body that carries a sampling value is changed: a body with
+ * neither (the client sent none, or a parameter filter removed it) stays without
+ * one, since newer models refuse `temperature` at any value.
  */
 export function enforceThinkingTemperature(body: Record<string, unknown>): void {
   const thinking = body.thinking as Record<string, unknown> | undefined;
   if (thinking?.type === "enabled" || thinking?.type === "adaptive") {
+    if (body.temperature === undefined && body.top_p === undefined) return;
     body.temperature = 1;
     if (body.top_p !== undefined) {
       delete body.top_p;

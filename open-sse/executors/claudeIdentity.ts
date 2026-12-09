@@ -10,6 +10,10 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { keepsMidConversationSystem } from "../handlers/chatCore/claudeSystemRole.ts";
+import {
+  isClaudeOAuthSummarizedThinkingUnredacted,
+  shouldSuppressRedactThinking,
+} from "./base/redactThinkingBeta.ts";
 
 import {
   CLAUDE_CODE_CLIENT_VERSION,
@@ -384,21 +388,29 @@ export function selectBetaFlags(
     (matchesModelPrefix(effectiveModel, CONTEXT_1M_BETA_MODEL_PREFIXES) ||
       keepsMidConversationSystem("claude", effectiveModel));
   const isContext1m = isFullAgent && isContext1mModel(effectiveModel);
+  // Top-level `speed` (fast mode) is refused with 400 unless its beta is on the same request.
+  // Claude Code sends the field for fast mode on and off; a body without it never gets the beta.
+  const hasSpeed = b.speed !== undefined && b.speed !== null;
 
   const flags: string[] = [];
   if (isFullAgent) flags.push("claude-code-20250219");
   flags.push("oauth-2025-04-20");
   if (isContext1m) flags.push("context-1m-2025-08-07");
   if (isOpusAgent) flags.push("mid-conversation-system-2026-04-07");
+  if (hasSpeed) flags.push("fast-mode-2026-02-01");
   // Thinking betas: gated on the client header. interleaved-thinking forces
   // interleaved-thinking semantics that conflict with a tool_choice-forced turn,
   // producing malformed opus tool_use streams when the client never asked for it.
   if (allowThinking) {
-    flags.push(
-      "interleaved-thinking-2025-05-14",
-      "redact-thinking-2026-02-12",
-      "thinking-token-count-2026-05-13"
-    );
+    flags.push("interleaved-thinking-2025-05-14");
+    // The redact beta is part of the Claude Code wire image, so a request that asks for
+    // summarized (readable) thinking keeps it unless the operator opted in to drop it.
+    if (!(
+      isClaudeOAuthSummarizedThinkingUnredacted() && shouldSuppressRedactThinking(b, clientBeta)
+    )) {
+      flags.push("redact-thinking-2026-02-12");
+    }
+    flags.push("thinking-token-count-2026-05-13");
   }
   flags.push("context-management-2025-06-27", "prompt-caching-scope-2026-01-05");
   if (hasStructuredOutput || isFullAgent) flags.push("advisor-tool-2026-03-01");
@@ -412,6 +424,30 @@ export function selectBetaFlags(
     flags.push("advanced-tool-use-2025-11-20", "effort-2025-11-24");
   }
   return flags.join(",");
+}
+
+/**
+ * Remove the billing-header line and the Claude Code sentinel from a Claude system-block array
+ * before they are re-prepended. When a client sent the sentinel and its own instructions in one
+ * block, strip only the sentinel prefix so the instructions survive; drop the block only when
+ * nothing remains. Keeps retries idempotent and avoids stacking that breaks prompt-cache prefix
+ * matching. Mutates `sysBlocks` in place.
+ */
+export function stripClaudeSystemPrefixBlocks(
+  sysBlocks: Array<Record<string, unknown>>,
+  sentinel: string
+): void {
+  for (let i = sysBlocks.length - 1; i >= 0; i--) {
+    const text = sysBlocks[i]?.text;
+    if (typeof text !== "string") continue;
+    if (text.startsWith("x-anthropic-billing-header:")) {
+      sysBlocks.splice(i, 1);
+    } else if (text.startsWith(sentinel)) {
+      const rest = text.slice(sentinel.length).replace(/^\s+/, "");
+      if (rest) sysBlocks[i] = { ...sysBlocks[i], text: rest };
+      else sysBlocks.splice(i, 1);
+    }
+  }
 }
 
 // ---------- Tool-name normalisation --------------------------------------

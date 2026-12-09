@@ -13,6 +13,7 @@ import { getRegistryEntry } from "../config/providerRegistry.ts";
 import { getModelTargetFormat } from "../config/providerModels.ts";
 import {
   applyClientAnthropicBeta,
+  CLAUDE_CODE_BETA,
   normalizeAnthropicHeaderVariants,
 } from "../config/anthropicHeaders.ts";
 import { isOfficialAnthropicBaseUrl } from "../utils/anthropicHost.ts";
@@ -515,6 +516,9 @@ export class DefaultExecutor extends BaseExecutor {
       applyClientAnthropicBeta(headers, clientBeta, {
         seedWhenAbsent: this.provider?.startsWith?.("anthropic-compatible-") === true,
         model,
+        // The plain API-key set no longer claims Claude Code on its own; a client that is Claude
+        // Code still sends its identity beta, and that one goes on.
+        alsoAllow: this.provider === "anthropic" ? [CLAUDE_CODE_BETA] : undefined,
       });
     }
 
