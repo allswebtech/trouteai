@@ -160,14 +160,20 @@ check(
 
 // Through the executor: the outbound body carries the derived key.
 const executor = new CodexExecutor();
+const preparedTurn1 = executor.withCodexClientIdentity({
+  model: "gpt-5.3-codex",
+  body: structuredClone(turn1),
+  stream: true,
+  credentials: creds,
+} as never) as { body: unknown; credentials: Record<string, unknown> };
 const out = (await executor.transformRequest(
   "gpt-5.3-codex",
-  structuredClone(turn1),
+  preparedTurn1.body,
   true,
-  creds as never
+  preparedTurn1.credentials as never
 )) as Record<string, unknown>;
 check(
-  "the executor writes the derived key",
+  "the executor writes the key derived from the body as the client sent it",
   out.prompt_cache_key === k1,
   String(out.prompt_cache_key)
 );
@@ -178,6 +184,173 @@ const outExplicit = (await executor.transformRequest(
   creds as never
 )) as Record<string, unknown>;
 check("the executor keeps a client key", outExplicit.prompt_cache_key === "client-key");
+
+// The session headers and prompt_cache_key carry one id for a conversation, as the official
+// client sends them, even when the transform changes what a derived key is built from (a tool
+// request with no system prompt gets the Codex instructions; a hoisted system prompt moves back
+// into input; Chat messages become input_text parts).
+const { CODEX_CHAT_DEFAULT_INSTRUCTIONS, CODEX_DEFAULT_INSTRUCTIONS } =
+  await import("../../open-sse/config/codexInstructions.ts");
+const tool = { type: "function", name: "read_file", parameters: { type: "object" } };
+const throughExecute = async (body: Record<string, unknown>) => {
+  const prepared = executor.withCodexClientIdentity({
+    model: "gpt-5.3-codex",
+    body,
+    stream: true,
+    credentials: creds,
+  } as never) as { body: unknown; credentials: Record<string, unknown> };
+  const outBody = (await executor.transformRequest(
+    "gpt-5.3-codex",
+    prepared.body,
+    true,
+    prepared.credentials as never
+  )) as Record<string, unknown>;
+  const headers = executor.buildHeaders(prepared.credentials as never, true) as Record<
+    string,
+    string
+  >;
+  return { outBody, headers };
+};
+for (const [name, body] of [
+  [
+    "a tool request with no system prompt",
+    { model: "gpt-5.3-codex", input: [msg("user", "List files")], tools: [tool] },
+  ],
+  [
+    "a translated request with a hoisted system prompt",
+    { model: "gpt-5.3-codex", instructions: "Be brief.", input: [msg("user", "Hi")] },
+  ],
+  [
+    "a Chat-style messages body",
+    {
+      model: "gpt-5.3-codex",
+      messages: [
+        { role: "system", content: "Repo rules" },
+        { role: "user", content: "Fix it" },
+      ],
+    },
+  ],
+] as const) {
+  const { outBody, headers } = await throughExecute(structuredClone(body) as never);
+  check(
+    `${name}: session_id header equals prompt_cache_key`,
+    typeof headers.session_id === "string" && headers.session_id === outBody.prompt_cache_key,
+    `${headers.session_id} / ${String(outBody.prompt_cache_key)}`
+  );
+}
+{
+  const t1 = await throughExecute(structuredClone(turn1));
+  const t2 = await throughExecute(structuredClone(turn2));
+  check(
+    "turns of one conversation keep one session id through the executor",
+    t1.headers.session_id === t2.headers.session_id &&
+      t1.outBody.prompt_cache_key === t2.outBody.prompt_cache_key
+  );
+}
+
+// A system prompt the Chat translation lifted into `instructions` goes back to the front of
+// `input` as a developer message on the translated path, so it stays in the cached prefix.
+{
+  const sent = {
+    model: "gpt-5.3-codex",
+    instructions: "You are a helpful SQL assistant.",
+    input: [msg("developer", "Second rule"), msg("user", "Count rows")],
+  };
+  const before = JSON.stringify(sent);
+  const outT = (await executor.transformRequest(
+    "gpt-5.3-codex",
+    sent,
+    true,
+    creds as never
+  )) as Record<string, unknown>;
+  const items = outT.input as Array<Record<string, unknown>>;
+  const first = items[0];
+  check(
+    "translated: the hoisted prompt leads input as a developer message",
+    first?.role === "developer" &&
+      JSON.stringify(first.content) ===
+        JSON.stringify([{ type: "input_text", text: "You are a helpful SQL assistant." }])
+  );
+  check(
+    "translated: later system/developer items keep their order",
+    items[1]?.role === "developer" && items[2]?.role === "user" && items.length === 3
+  );
+  check(
+    "translated: instructions become the neutral chat text",
+    outT.instructions === CODEX_CHAT_DEFAULT_INSTRUCTIONS
+  );
+  check("translated: the caller's body is not changed", JSON.stringify(sent) === before);
+  const again = (await executor.transformRequest(
+    "gpt-5.3-codex",
+    outT,
+    true,
+    creds as never
+  )) as Record<string, unknown>;
+  check(
+    "translated: a second transform (retry) adds no second copy",
+    (again.input as unknown[]).length === 3
+  );
+  const toolOut = (await executor.transformRequest(
+    "gpt-5.3-codex",
+    { ...structuredClone(sent), tools: [tool] },
+    true,
+    creds as never
+  )) as Record<string, unknown>;
+  check(
+    "translated with tools: the prompt moves too and instructions are the neutral text",
+    (toolOut.input as Array<Record<string, unknown>>)[0]?.role === "developer" &&
+      toolOut.instructions === CODEX_CHAT_DEFAULT_INSTRUCTIONS
+  );
+}
+{
+  const outNone = (await executor.transformRequest(
+    "gpt-5.3-codex",
+    { model: "gpt-5.3-codex", input: [msg("user", "List files")], tools: [tool] },
+    true,
+    creds as never
+  )) as Record<string, unknown>;
+  check(
+    "translated, no system prompt, tools: Codex instructions stay, nothing is added to input",
+    outNone.instructions === CODEX_DEFAULT_INSTRUCTIONS && (outNone.input as unknown[]).length === 1
+  );
+  const outBlank = (await executor.transformRequest(
+    "gpt-5.3-codex",
+    { model: "gpt-5.3-codex", instructions: "   ", input: [msg("user", "Hi")] },
+    true,
+    creds as never
+  )) as Record<string, unknown>;
+  check(
+    "translated, blank instructions: nothing is moved",
+    (outBlank.input as unknown[]).length === 1 &&
+      outBlank.instructions === CODEX_CHAT_DEFAULT_INSTRUCTIONS
+  );
+  const outNoInput = (await executor.transformRequest(
+    "gpt-5.3-codex",
+    { model: "gpt-5.3-codex", instructions: "Only a system prompt" },
+    true,
+    creds as never
+  )) as Record<string, unknown>;
+  check(
+    "translated, no input: the prompt becomes the only input item",
+    Array.isArray(outNoInput.input) &&
+      (outNoInput.input as Array<Record<string, unknown>>)[0]?.role === "developer"
+  );
+  const native = (await executor.transformRequest(
+    "gpt-5.3-codex",
+    {
+      model: "gpt-5.3-codex",
+      instructions: "Client instructions",
+      input: [msg("user", "Hi")],
+      _nativeCodexPassthrough: true,
+    },
+    true,
+    creds as never
+  )) as Record<string, unknown>;
+  check(
+    "native passthrough: instructions and input are left as sent",
+    native.instructions === "Client instructions" && (native.input as unknown[]).length === 1
+  );
+}
 
 const t0 = performance.now();
 for (let i = 0; i < 2000; i++) resolveCodexPromptCacheKey(creds, turn2);
