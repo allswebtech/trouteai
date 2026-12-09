@@ -125,6 +125,7 @@ export {
   stripStainlessHeadersForOpenAICompat,
 } from "./base/headers.ts";
 import { sanitizeReasoningEffortForProvider } from "./base/reasoningEffort.ts";
+import { stripRedactThinkingBetaForVisibleThinking } from "./base/redactThinkingBeta.ts";
 // Reasoning-effort sanitation extracted to a pure leaf; re-exported for external
 // importers (mimoThinking service + tests) that import it from "./base.ts".
 export { sanitizeReasoningEffortForProvider } from "./base/reasoningEffort.ts";
@@ -1395,6 +1396,12 @@ export class BaseExecutor {
             typeof tb?.model === "string" ? tb.model : model,
             betaKey ? headers[betaKey] : null
           );
+          // A client that asks for readable summarized thinking must not have it blanked by a
+          // redact-thinking beta we add on our own. Dropped here for API-key requests; an OAuth
+          // request keeps it, since the beta is part of the Claude Code wire fingerprint.
+          stripRedactThinkingBetaForVisibleThinking(headers, tb, clientHeaders ?? null, {
+            claudeOAuth: hasClaudeOAuthToken,
+          });
           if (Array.isArray(tb?.messages)) {
             tb.messages = normalizeTrailingAssistantTurn(
               tb.messages as Array<Record<string, unknown>>,
