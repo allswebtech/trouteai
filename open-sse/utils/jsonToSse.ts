@@ -62,6 +62,31 @@ function buildReasoningDelta(message: JsonRecord): JsonRecord | null {
   return Object.keys(delta).length > 0 ? delta : null;
 }
 
+function isToolCallIndex(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+/**
+ * Streamed tool calls are merged by `index`, so each call needs its own. A non-streamed reply
+ * has none: keep the first valid, unused index a call brings, and give the others (missing,
+ * invalid or repeated) the lowest free slot. Without this, two or more calls became one call.
+ */
+export function withToolCallIndexes(toolCalls: unknown[]): unknown[] {
+  const used = new Set<number>();
+  const keeps = toolCalls.map((call) => {
+    if (!isRecord(call) || !isToolCallIndex(call.index) || used.has(call.index)) return false;
+    used.add(call.index);
+    return true;
+  });
+  let nextFree = 0;
+  return toolCalls.map((call, position) => {
+    if (!isRecord(call) || keeps[position]) return call;
+    while (used.has(nextFree)) nextFree++;
+    used.add(nextFree);
+    return { ...call, index: nextFree };
+  });
+}
+
 function sseEvent(payload: JsonRecord): string {
   return `data: ${JSON.stringify(payload)}\n\n`;
 }
@@ -110,7 +135,7 @@ export function synthesizeOpenAiSseFromJson(jsonText: string): string {
       emitDelta({ content: message.content });
     }
     if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-      emitDelta({ tool_calls: message.tool_calls });
+      emitDelta({ tool_calls: withToolCallIndexes(message.tool_calls) });
     }
 
     const finishReason = normalizeOpenAICompatibleFinishReasonString(choice.finish_reason);
