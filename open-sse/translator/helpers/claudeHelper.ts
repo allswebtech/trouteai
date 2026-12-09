@@ -234,8 +234,11 @@ function markMessageCacheControl(msg: ClaudeMessage, ttl?: string): boolean {
   const content = ensureMessageContentArray(msg);
   if (content.length === 0) return false;
   const lastIndex = content.length - 1;
-  content[lastIndex].cache_control =
-    ttl !== undefined ? { type: "ephemeral", ttl } : { type: "ephemeral" };
+  // A copy: the caller's blocks can be shared with later combo targets.
+  content[lastIndex] = {
+    ...content[lastIndex],
+    cache_control: ttl !== undefined ? { type: "ephemeral", ttl } : { type: "ephemeral" },
+  };
   return true;
 }
 
@@ -494,11 +497,18 @@ export function prepareClaudeRequest(
         throw invalidRequestError("Invalid request: a message's content holds a null entry.");
       }
 
-      // Remove cache_control from content blocks (skip in passthrough mode)
-      if (Array.isArray(msg.content) && !preserveCacheControl) {
-        for (const block of msg.content) {
-          delete block.cache_control;
-        }
+      // Remove cache_control from content blocks (skip in passthrough mode). The blocks that
+      // carry one are copied: the caller's blocks can be shared with later combo targets.
+      if (
+        Array.isArray(msg.content) &&
+        !preserveCacheControl &&
+        msg.content.some((block) => block.cache_control !== undefined)
+      ) {
+        msg.content = msg.content.map((block) => {
+          if (block.cache_control === undefined) return block;
+          const { cache_control: _cacheControl, ...rest } = block;
+          return rest;
+        });
       }
 
       // Keep final assistant even if empty, otherwise check valid content
@@ -703,8 +713,11 @@ export function prepareClaudeRequest(
         // from reasoningCache, or NON_ANTHROPIC_THINKING_PLACEHOLDER when the cache misses.
         // Empty text counts as missing for kimi-coding, so never emit an empty field.
         let thinkingBlockIdx = 0;
-        for (const block of content) {
+        for (let b = 0; b < content.length; b++) {
+          let block = content[b];
           if (block.type === "thinking" || block.type === "redacted_thinking") {
+            // Rewritten below: a copy, as the caller's block can be shared with later targets.
+            block = content[b] = { ...block };
             if (isKimiCoding) {
               if (block.type === "redacted_thinking") {
                 block.type = "thinking";

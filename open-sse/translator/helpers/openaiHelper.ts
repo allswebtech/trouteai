@@ -188,6 +188,10 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
   // Codex clients send a top-level `client_metadata` object; OpenAI rejects it
   // with 400 "Unknown parameter: 'client_metadata'".
   delete body.client_metadata;
+  // The canonical top-level `effort` is folded onto `reasoning_effort` / `reasoning.effort`
+  // before translation (normalizeReasoningRequest); Chat Completions rejects the key itself
+  // with 400 "Unknown parameter: 'effort'".
+  delete body.effort;
 
   // Map max_output_tokens (from Vercel AI SDK) to max_tokens logic
   if (body.max_output_tokens !== undefined) {

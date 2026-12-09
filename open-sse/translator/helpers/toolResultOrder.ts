@@ -21,38 +21,68 @@ export type ToolTurnShape<T> = {
   resultId: (item: T) => unknown;
 };
 
+/** One tool call with a given id: the turn that made it and whether a result answers it yet. */
+export type ToolCallSlot<O> = { owner: O; position: number; answered: boolean };
+
 /**
- * Every tool result moved right after the assistant turn that issued its call (the first one
- * with that id), in that turn's call order; a result whose id matches no call is dropped, and of
- * two results for one call the first stays.
+ * The call a result at `position` answers, among the calls that share its id. A call id is only
+ * unique within one assistant turn (agent sessions reuse `call_0`-style ids across turns), so the
+ * result takes the latest call before it that has no result yet (its own turn, even when an
+ * earlier turn's result was compacted away), else the first unanswered call anywhere (a result
+ * sent before its call). Marks the call answered; undefined when every call already has one.
+ */
+export function claimToolCallSlot<O>(
+  slots: ToolCallSlot<O>[] | undefined,
+  position: number
+): ToolCallSlot<O> | undefined {
+  if (!slots) return undefined;
+  let chosen: ToolCallSlot<O> | undefined;
+  for (let k = slots.length - 1; k >= 0; k--) {
+    if (!slots[k].answered && slots[k].position < position) {
+      chosen = slots[k];
+      break;
+    }
+  }
+  chosen ??= slots.find((slot) => !slot.answered);
+  if (chosen) chosen.answered = true;
+  return chosen;
+}
+
+/**
+ * Every tool result moved right after the assistant turn that issued its call, in that turn's
+ * call order (a reused call id pairs per turn, see claimToolCallSlot); a result whose id matches
+ * no call is dropped, and of two results for one call the first stays.
  */
 export function regroupToolResults<T>(items: T[], shape: ToolTurnShape<T>): T[] {
-  // tool call id -> index of the assistant turn that issued it (first wins).
-  const callIdToAssistant = new Map<string, number>();
+  // tool call id -> every call with that id, in order.
+  const slotsByCallId = new Map<string, ToolCallSlot<number>[]>();
   items.forEach((item, idx) => {
     const ids = shape.callIds(item);
     if (!ids) return;
     for (const id of ids) {
-      if (id && !callIdToAssistant.has(String(id))) {
-        callIdToAssistant.set(String(id), idx);
-      }
+      if (!id) continue;
+      const key = String(id);
+      const slot = { owner: idx, position: idx, answered: false };
+      const slots = slotsByCallId.get(key);
+      if (slots) slots.push(slot);
+      else slotsByCallId.set(key, [slot]);
     }
   });
 
-  // Results per assistant index, keyed by call id (first result wins).
+  // Results per assistant index, keyed by call id.
   const resultsByAssistant = new Map<number, Map<string, T>>();
-  for (const item of items) {
-    if (!shape.isResult(item)) continue;
+  items.forEach((item, idx) => {
+    if (!shape.isResult(item)) return;
     const callId = String(shape.resultId(item) ?? "");
-    const assistantIdx = callIdToAssistant.get(callId);
-    if (assistantIdx === undefined) continue; // orphan -> drop
-    let group = resultsByAssistant.get(assistantIdx);
+    const slot = callId ? claimToolCallSlot(slotsByCallId.get(callId), idx) : undefined;
+    if (!slot) return; // orphan, or every call with this id is answered -> drop
+    let group = resultsByAssistant.get(slot.owner);
     if (!group) {
       group = new Map();
-      resultsByAssistant.set(assistantIdx, group);
+      resultsByAssistant.set(slot.owner, group);
     }
     if (!group.has(callId)) group.set(callId, item);
-  }
+  });
 
   // Rebuild: keep the other turns in order; attach each assistant turn's results
   // immediately after it, ordered by its own calls.
