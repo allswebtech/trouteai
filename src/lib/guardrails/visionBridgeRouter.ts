@@ -5,6 +5,7 @@
 
 import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS } from "@trouteai/open-sse/config/providerModels";
+import { getModelCatalogCacheVersion } from "@/lib/db/readCache";
 import { hasUsableCredentialsForModel } from "./visionBridgeCredentials";
 
 export interface VisionModelCandidate {
@@ -34,6 +35,23 @@ export interface VisionBridgeRouterConfig {
   minLatencySamples: number;
   /** Models to exclude from auto-routing */
   excludedModels: string[];
+  /**
+   * How long a "no usable vision model" outcome is remembered (ms); 0 turns it off and every
+   * call scans the catalog again.
+   */
+  noCandidateCacheTtlMs: number;
+}
+
+/**
+ * `TROUTEAI_VISION_BRIDGE_NEGATIVE_CACHE_MS`: how long "no usable vision model" is remembered.
+ * Empty, invalid or negative values keep the 30 s default; 0 turns the memory off.
+ */
+function readNoCandidateCacheTtlMs(): number {
+  const raw = process.env.TROUTEAI_VISION_BRIDGE_NEGATIVE_CACHE_MS;
+  if (raw == null || raw.trim() === "") return 30_000;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 30_000;
+  return Math.floor(parsed);
 }
 
 const DEFAULT_ROUTER_CONFIG: VisionBridgeRouterConfig = {
@@ -41,11 +59,25 @@ const DEFAULT_ROUTER_CONFIG: VisionBridgeRouterConfig = {
   selectionCacheTtlMs: 60_000, // 1 minute
   minLatencySamples: 5,
   excludedModels: [],
+  noCandidateCacheTtlMs: readNoCandidateCacheTtlMs(),
 };
+
+/** The describer used when no vision-capable model has usable credentials. */
+const NO_CANDIDATE_FALLBACK_MODEL = "openai/gpt-4o-mini";
 
 // In-memory latency tracker (would be Redis in production)
 const latencyStore = new Map<string, LatencyRecord[]>();
 const selectionCache = new Map<string, { modelId: string; expiresAt: number }>();
+
+/**
+ * Selection keys whose last scan found no usable vision model. The scan walks every model of
+ * every provider with a credential lookup each, on the request path, so an install that gets
+ * images and has no describer repeated it for every image. An entry holds until its time ends
+ * or a connection or setting is written (the model catalog version moves: a new account, a key,
+ * an account switched on or usable again), whichever comes first.
+ */
+const noCandidateCache = new Map<string, { until: number; catalogVersion: number }>();
+const NO_CANDIDATE_CACHE_MAX_KEYS = 64;
 
 /**
  * Record a latency measurement for a model.
@@ -65,6 +97,8 @@ export function recordLatency(modelId: string, latencyMs: number, success: boole
   }
 
   latencyStore.set(modelId, records);
+  // A model that answers again can pass the success-rate filter: scan again next time.
+  if (success) noCandidateCache.clear();
 }
 
 /**
@@ -233,6 +267,20 @@ export async function getBestVisionModel(
     return cached.modelId;
   }
 
+  const noCandidate =
+    fullConfig.noCandidateCacheTtlMs > 0 ? noCandidateCache.get(cacheKey) : undefined;
+  if (noCandidate) {
+    if (
+      noCandidate.until > Date.now() &&
+      noCandidate.catalogVersion === getModelCatalogCacheVersion()
+    ) {
+      return NO_CANDIDATE_FALLBACK_MODEL;
+    }
+    noCandidateCache.delete(cacheKey);
+  }
+  // Read before the scan: a write during it then makes the remembered outcome stale at once.
+  const catalogVersion = getModelCatalogCacheVersion();
+
   // Get all vision-capable candidates
   const candidates = await getVisionCapableModels(deps);
 
@@ -240,9 +288,19 @@ export async function getBestVisionModel(
   const best = selectBestModel(candidates, fullConfig);
 
   if (!best) {
-    // Fallback to default
-    return "openai/gpt-4o-mini";
+    if (fullConfig.noCandidateCacheTtlMs > 0) {
+      if (noCandidateCache.size >= NO_CANDIDATE_CACHE_MAX_KEYS) {
+        const oldest = noCandidateCache.keys().next().value;
+        if (oldest !== undefined) noCandidateCache.delete(oldest);
+      }
+      noCandidateCache.set(cacheKey, {
+        until: Date.now() + fullConfig.noCandidateCacheTtlMs,
+        catalogVersion,
+      });
+    }
+    return NO_CANDIDATE_FALLBACK_MODEL;
   }
+  noCandidateCache.delete(cacheKey);
 
   // Cache the selection
   selectionCache.set(cacheKey, {
@@ -287,6 +345,7 @@ export async function getFallbackModels(
  */
 export function clearSelectionCache(): void {
   selectionCache.clear();
+  noCandidateCache.clear();
 }
 
 /**
