@@ -300,6 +300,30 @@ function readNestedThinkingBudget(body: unknown): number | null {
 }
 
 /**
+ * Remove the billing-header line and the Claude Code sentinel from a Claude system-block array
+ * before they are re-prepended. When a client sent the sentinel and its own instructions in one
+ * block, strip only the sentinel prefix so the instructions survive; drop the block only when
+ * nothing remains. Keeps retries idempotent and avoids stacking that breaks prompt-cache prefix
+ * matching. Mutates `sysBlocks` in place.
+ */
+export function stripClaudeSystemPrefixBlocks(
+  sysBlocks: Array<Record<string, unknown>>,
+  sentinel: string
+): void {
+  for (let i = sysBlocks.length - 1; i >= 0; i--) {
+    const text = sysBlocks[i]?.text;
+    if (typeof text !== "string") continue;
+    if (text.startsWith("x-anthropic-billing-header:")) {
+      sysBlocks.splice(i, 1);
+    } else if (text.startsWith(sentinel)) {
+      const rest = text.slice(sentinel.length).replace(/^\s+/, "");
+      if (rest) sysBlocks[i] = { ...sysBlocks[i], text: rest };
+      else sysBlocks.splice(i, 1);
+    }
+  }
+}
+
+/**
  * Clamp every thinking budget in the body down to `max` (only lowers; never
  * raises a budget already below max). Mutates in place. Returns true when at
  * least one budget was actually lowered (i.e. a retry would send a different
@@ -1194,20 +1218,8 @@ export class BaseExecutor {
               : [];
 
           // Strip any pre-existing billing/sentinel before re-prepending — keeps
-          // retries idempotent and avoids stacking that breaks prompt-cache prefix
-          // matching.
-          for (let i = sysBlocks.length - 1; i >= 0; i--) {
-            const t = sysBlocks[i]?.text;
-            if (typeof t === "string" && t.startsWith("x-anthropic-billing-header:")) {
-              sysBlocks.splice(i, 1);
-            }
-          }
-          for (let i = sysBlocks.length - 1; i >= 0; i--) {
-            const t = sysBlocks[i]?.text;
-            if (typeof t === "string" && t.startsWith(SENTINEL)) {
-              sysBlocks.splice(i, 1);
-            }
-          }
+          // retries idempotent and avoids stacking that breaks prompt-cache prefix matching.
+          stripClaudeSystemPrefixBlocks(sysBlocks, SENTINEL);
           sysBlocks.unshift({ type: "text", text: billingLine }, { type: "text", text: SENTINEL });
           tb.system = sysBlocks;
 
@@ -1423,6 +1435,19 @@ export class BaseExecutor {
           bodyString = await signRequestBody(bodyString);
         }
 
+        // A reactive 400 retry below rebuilds the body from the live `transformedBody`. Re-apply
+        // the CLI fingerprint field order (the field order is itself a fingerprint) so the retried
+        // send keeps the first send's order instead of dropping to client/JSON order, then re-sign.
+        const serializeRetryBody = async (): Promise<string> => {
+          let retry = shouldFingerprint
+            ? applyFingerprint(this.provider, headers, transformedBody).bodyString
+            : JSON.stringify(transformedBody);
+          if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
+            retry = await signRequestBody(retry);
+          }
+          return retry;
+        };
+
         mergeUpstreamExtraHeaders(finalHeaders, upstreamExtraHeaders);
         if (this.provider === "cline" || this.provider === "clinepass") {
           applyClineProtocolHeaders(finalHeaders, {
@@ -1506,10 +1531,7 @@ export class BaseExecutor {
           if (/context[_-]management|context editing/i.test(errText)) {
             contextEditingDisabled = true;
             delete (transformedBody as Record<string, unknown>).context_management;
-            let retryBody = JSON.stringify(transformedBody);
-            if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
-              retryBody = await signRequestBody(retryBody);
-            }
+            const retryBody = await serializeRetryBody();
             log?.debug?.(
               "CONTEXT_EDITING",
               `Upstream 400 rejected context_management on ${urlWithoutQuery(url)} — retrying without it`
@@ -1545,10 +1567,7 @@ export class BaseExecutor {
             recordLearnedThinkingCap(this.provider, model, currentBudget ?? upstreamMax + 1);
             thinkingBudgetClampedMax = upstreamMax;
             if (clampNestedThinkingBudget(transformedBody, upstreamMax)) {
-              let retryBody = JSON.stringify(transformedBody);
-              if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
-                retryBody = await signRequestBody(retryBody);
-              }
+              const retryBody = await serializeRetryBody();
               log?.info?.(
                 "THINKING_BUDGET",
                 `Upstream 400 rejected thinking_budget on ${urlWithoutQuery(url)} — clamped to ${upstreamMax} and retrying (learned for ${this.provider}/${model})`
@@ -1576,10 +1595,7 @@ export class BaseExecutor {
           ) {
             strippedFields.add(offending);
             delete (transformedBody as Record<string, unknown>)[offending];
-            let retryBody = JSON.stringify(transformedBody);
-            if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
-              retryBody = await signRequestBody(retryBody);
-            }
+            const retryBody = await serializeRetryBody();
             log?.debug?.(
               "FIELD_400",
               `Upstream 400 rejected ${offending} on ${urlWithoutQuery(url)} — retrying without it`
@@ -1601,10 +1617,7 @@ export class BaseExecutor {
                   strippedFields.add(autoLearned);
                   addParamToBlocklist(this.provider, autoLearned, model);
                   delete (transformedBody as Record<string, unknown>)[autoLearned];
-                  let retryBody = JSON.stringify(transformedBody);
-                  if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
-                    retryBody = await signRequestBody(retryBody);
-                  }
+                  const retryBody = await serializeRetryBody();
                   log?.info?.(
                     "AUTO_LEARN",
                     `Auto-learned "${autoLearned}" for provider ${this.provider} (model: ${model}) from 400 on ${urlWithoutQuery(url)} — retrying`
