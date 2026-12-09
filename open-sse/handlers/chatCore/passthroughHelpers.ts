@@ -134,7 +134,8 @@ export function isAnthropicThinkingSignatureError({
  *
  * This helper is intentionally NOT used eagerly. Normal same-model requests must
  * retain their thinking history, cache shape, and current-model semantics.
- * Returns the original body reference when no safe recovery change is possible.
+ * Returns the original body reference when no safe recovery change is possible, including when
+ * removing the thinking would leave an assistant turn with no content.
  */
 export function stripHistoricalThinkingForSignatureRecovery<T>(body: T): T {
   if (!body || typeof body !== "object" || Array.isArray(body)) return body;
@@ -172,6 +173,7 @@ export function stripHistoricalThinkingForSignatureRecovery<T>(body: T): T {
   }
 
   let changed = false;
+  let leavesEmptyTurn = false;
   const recoveredMessages = messages.map((message, index) => {
     if (
       !message ||
@@ -184,11 +186,14 @@ export function stripHistoricalThinkingForSignatureRecovery<T>(body: T): T {
 
     const content = message.content.filter((block) => !isThinkingBlock(block));
     if (content.length === message.content.length) return message;
+    if (content.length === 0) leavesEmptyTurn = true;
     changed = true;
     return { ...message, content };
   });
 
-  if (!changed) return body;
+  // An assistant turn that held only thinking would be sent empty, which Anthropic refuses with
+  // a different 400. Keep the original signature error instead of retrying with that body.
+  if (!changed || leavesEmptyTurn) return body;
   return { ...record, messages: recoveredMessages } as T;
 }
 
@@ -253,7 +258,14 @@ export function isClaudeCodeSemanticPassthroughRequest({
   if (!isDirectClaudeCodeProvider) return false;
   if (sourceFormat !== FORMATS.CLAUDE) return false;
   if (targetFormat !== FORMATS.CLAUDE) return false;
+  return isClaudeCodeClientRequest(headers, userAgent);
+}
 
+/** Whether the request comes from Claude Code (its user agent, `x-app: cli` or session header). */
+export function isClaudeCodeClientRequest(
+  headers: Record<string, unknown> | Headers | null | undefined,
+  userAgent?: string | null
+): boolean {
   const headerUserAgent = getHeaderValueCaseInsensitive(headers, "user-agent");
   const ua = `${userAgent || ""} ${headerUserAgent || ""}`.toLowerCase();
   if (ua.includes("claude-code") || ua.includes("claude-cli")) return true;
