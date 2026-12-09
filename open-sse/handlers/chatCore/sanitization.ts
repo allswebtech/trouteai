@@ -8,8 +8,14 @@ export function sanitizeChatRequestBody(
 ): Record<string, unknown> {
   const prefersResponsesTokenField =
     sourceFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.OPENAI_RESPONSES;
+  // A Claude-format body is translated through claude-to-openai first, and that translator reads
+  // `max_tokens` — the field Claude clients send. Renaming it to max_output_tokens here (a
+  // Responses target) would drop the output cap before the translator sees it, so the upstream
+  // request would ship with no output limit. Leave Claude token fields alone; the Responses
+  // request normaliser renames them later on the translated body.
+  const skipResponsesTokenRename = sourceFormat === FORMATS.CLAUDE;
 
-  if (prefersResponsesTokenField) {
+  if (prefersResponsesTokenField && !skipResponsesTokenRename) {
     if (body.max_output_tokens === undefined) {
       if (body.max_completion_tokens !== undefined) {
         body.max_output_tokens = body.max_completion_tokens;
