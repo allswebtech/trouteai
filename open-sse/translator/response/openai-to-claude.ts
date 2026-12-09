@@ -4,6 +4,8 @@ import { FORMATS } from "../formats.ts";
 import { CLAUDE_OAUTH_TOOL_PREFIX } from "../request/openai-to-claude.ts";
 import { hasToolCallShim, applyToolCallShimToBuffer } from "../helpers/toolCallShim.ts";
 import { appendToolCallArgumentDelta } from "../../utils/toolCallArguments.ts";
+import { appendedArgumentText } from "../helpers/toolArgumentTail.ts";
+import { cacheCreationInPrompt } from "../helpers/usageCacheWrite.ts";
 import { randomUUID } from "node:crypto";
 import { convertFinishReason, toClaudeMessageId } from "../../utils/finishReason.ts";
 import {
@@ -33,9 +35,14 @@ export function claudeUsageFromOpenAI(usage: Record<string, unknown>): Record<st
   const cacheFields = claudeCacheFields(usage);
   const cacheReadTokens = cacheFields.cache_read_input_tokens ?? 0;
   const cacheCreateTokens = cacheFields.cache_creation_input_tokens ?? 0;
-  // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens
-  // Because OpenAI's prompt_tokens includes all prompt-side tokens
-  const inputTokens = Math.max(0, promptTokens - cacheReadTokens - cacheCreateTokens);
+  // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens, because OpenAI's
+  // prompt_tokens holds every prompt-side token; a usage that says the write is outside
+  // prompt_tokens (one made from a Claude answer) keeps it in.
+  const writeInPrompt = cacheCreationInPrompt(usage);
+  const inputTokens = Math.max(
+    0,
+    promptTokens - cacheReadTokens - (writeInPrompt ? cacheCreateTokens : 0)
+  );
   return {
     input_tokens: inputTokens,
     output_tokens: outputTokens,
@@ -535,7 +542,8 @@ export function openaiToClaudeResponse(chunk, state) {
           // corrected JSON at stop time.
           const existingArgs = toolInfo.argBuffer || "";
           const nextArgs = appendToolCallArgumentDelta(existingArgs, tc.function.arguments);
-          let deltaStr = nextArgs.slice(existingArgs.length);
+          // Taken from the short fragment: a slice of the grown buffer keeps all of it alive.
+          let deltaStr = appendedArgumentText(tc.function.arguments, existingArgs.length, nextArgs);
           toolInfo.argBuffer = nextArgs;
 
           if (toolInfo.shimmed || !deltaStr) {

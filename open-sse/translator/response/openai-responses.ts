@@ -6,6 +6,7 @@ import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { readCacheFigures } from "../../utils/cacheReport.ts";
 import { appendToolCallArgumentDelta } from "../../utils/toolCallArguments.ts";
+import { appendedArgumentText } from "../helpers/toolArgumentTail.ts";
 import { fallbackToolCallId } from "../helpers/toolCallHelper.ts";
 import { shouldParseTextualReasoningTags } from "../../handlers/responseSanitizer.ts";
 import {
@@ -575,8 +576,9 @@ function emitToolCall(state, emit, tc) {
     const existingRaw = state.funcArgsRaw[tcIdx] || "";
     const nextRaw = appendToolCallArgumentDelta(existingRaw, tc.function.arguments);
     state.funcArgsRaw[tcIdx] = nextRaw;
+    // Taken from the short fragment: a slice of the grown buffer keeps all of it alive.
     const emittedDelta = escapeJsonStringValues(
-      nextRaw.slice(existingRaw.length),
+      appendedArgumentText(tc.function.arguments, existingRaw.length, nextRaw),
       state.funcArgsEscape[tcIdx]
     );
     state.funcArgsBuf[tcIdx] = (state.funcArgsBuf[tcIdx] || "") + emittedDelta;

@@ -8,6 +8,8 @@ type OpenAIUsage = {
   prompt_tokens_details?: {
     cached_tokens?: number;
     cache_creation_tokens?: number;
+    // false: cache_creation_tokens is not part of prompt_tokens (a Claude upstream's figures).
+    cache_creation_in_prompt?: boolean;
   };
 };
 
@@ -277,6 +279,7 @@ export function claudeToOpenAIResponse(chunk, state) {
             }
             if (cacheCreationTokens > 0) {
               finalChunk.usage.prompt_tokens_details.cache_creation_tokens = cacheCreationTokens;
+              finalChunk.usage.prompt_tokens_details.cache_creation_in_prompt = false;
             }
           }
         }

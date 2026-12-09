@@ -16,6 +16,7 @@ import { claudeCacheFields, readCacheFigures } from "../utils/cacheReport.ts";
 import { stripEmptyOptionalToolArgs } from "../translator/response/openai-responses/pureHelpers.ts";
 import { matchTextualToolCall } from "./sseParser/geminiResponse.ts";
 import { stripGeminiPlaceholderArgs } from "../translator/helpers/geminiPlaceholderArgs.ts";
+import { cacheCreationInPrompt } from "../translator/helpers/usageCacheWrite.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -606,7 +607,11 @@ export function translateNonStreamingResponse(
         if (cachedTokens > 0 || cacheCreationTokens > 0) {
           const details: JsonRecord = {};
           if (cachedTokens > 0) details.cached_tokens = cachedTokens;
-          if (cacheCreationTokens > 0) details.cache_creation_tokens = cacheCreationTokens;
+          if (cacheCreationTokens > 0) {
+            details.cache_creation_tokens = cacheCreationTokens;
+            // prompt_tokens above leaves the write out; say so for a later step back to Claude.
+            details.cache_creation_in_prompt = false;
+          }
           usageOut.prompt_tokens_details = details;
         }
         result.usage = usageOut;
@@ -727,7 +732,10 @@ function convertOpenAINonStreamingToClaude(openaiResponse: JsonRecord): JsonReco
   const cacheRead = cacheFields.cache_read_input_tokens ?? 0;
   const cacheCreate = cacheFields.cache_creation_input_tokens ?? 0;
   const claudeUsage: JsonRecord = {
-    input_tokens: Math.max(0, promptTokens - cacheRead - cacheCreate),
+    input_tokens: Math.max(
+      0,
+      promptTokens - cacheRead - (cacheCreationInPrompt(usageSrc) ? cacheCreate : 0)
+    ),
     output_tokens: toNumber(usageSrc.completion_tokens, 0),
     ...cacheFields,
   };
