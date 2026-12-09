@@ -674,7 +674,14 @@ export function translateResponse(targetFormat, sourceFormat, chunk, state) {
       // (e.g., response.completed with total_tokens) in their flush handler.
       // Claude also defers its final events until usage arrives; its null call is
       // guarded by claudeFinalSent, so it is safe to flush it after Step 1 output too.
-      if (chunk === null && (results.length === 0 || sourceFormat === FORMATS.CLAUDE)) {
+      // Responses does the same when Step 1's own flush ends the turn without usage (a
+      // Gemini stream closed by its [DONE]); its null call is guarded by completedSent.
+      if (
+        chunk === null &&
+        (results.length === 0 ||
+          sourceFormat === FORMATS.CLAUDE ||
+          sourceFormat === FORMATS.OPENAI_RESPONSES)
+      ) {
         const converted = fromOpenAI(null, state);
         if (converted) {
           finalResults.push(...(Array.isArray(converted) ? converted : [converted]));

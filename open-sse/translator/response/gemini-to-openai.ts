@@ -17,7 +17,11 @@ import { stripAnsiCodes } from "../../utils/streamHelpers.ts";
 type GeminiToOpenAIState = {
   functionIndex: number;
   finishReason?: string;
-  /** stream.ts saw the upstream's own `data: [DONE]` line. */
+  /**
+   * Written by stream.ts for a Gemini or Antigravity stream: false from the start, true once the
+   * upstream's own `data: [DONE]` line came. Undefined means the stream does not track it, and
+   * then the end of the stream is neither closed nor flagged here.
+   */
   doneMarkerSeen?: boolean;
   /** The last counts Gemini reported; a later usage snapshot that omits one keeps it. */
   geminiCandidatesTokens?: number;
@@ -406,13 +410,14 @@ export function closeGeminiTurnOnDone(state) {
 /**
  * A Gemini stream that ended after it started but before any finishReason (and without the
  * upstream's own [DONE]) was cut, not finished: mark it as a failure, so the client gets an
- * error instead of a clean end with no finish_reason, and the call counts as failed. For an
- * OpenAI-format client; stream.ts calls it before it decides how the stream ends.
+ * error instead of a clean end with no finish_reason, and the call counts as failed. It acts
+ * only when stream.ts tracks the [DONE] line (state.doneMarkerSeen set to false or true).
  */
 export function flagTruncatedGeminiStream(state): void {
-  if (!state?.messageId || state.finishReason || state.upstreamError || state.doneMarkerSeen) {
-    return;
-  }
+  // Only a stream that tracks the [DONE] line (doneMarkerSeen false, not undefined) can tell a
+  // cut from an upstream that ends without one; any other stream keeps its plain end.
+  if (state?.doneMarkerSeen !== false) return;
+  if (!state.messageId || state.finishReason || state.upstreamError) return;
   state.upstreamError = {
     status: 502,
     type: "server_error",
@@ -424,7 +429,7 @@ export function flagTruncatedGeminiStream(state): void {
 // Convert Gemini response chunk to OpenAI format
 export function geminiToOpenAIResponse(chunk, state) {
   if (!chunk) {
-    if (state?.doneMarkerSeen) return closeGeminiTurnOnDone(state);
+    if (state?.doneMarkerSeen === true) return closeGeminiTurnOnDone(state);
     flagTruncatedGeminiStream(state);
     return null;
   }

@@ -7,7 +7,9 @@
 // - a Responses request to a strict non-OpenAI Chat upstream drops conversation_id
 //   (openai-responses.ts);
 // - a Gemini stream: usage snapshots carried across chunks (usage-only tails, thoughts once),
-//   the upstream's [DONE] closes the turn, a cut stream is flagged (response/gemini-to-openai.ts).
+//   the upstream's [DONE] closes the turn, a cut stream is flagged (response/gemini-to-openai.ts),
+//   both only when the stream tracks the [DONE] line (state.doneMarkerSeen false or true); a
+//   stream that does not track it ends as before, for Responses and Chat Completions clients.
 // No network. Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-claude-translate-gemini-fixes.mts
 for (const level of ["log", "info", "debug", "warn"] as const) console[level] = () => {};
@@ -27,6 +29,10 @@ const { openaiResponsesToOpenAIRequest } =
   await import("../../open-sse/translator/request/openai-responses.ts");
 const { geminiToOpenAIResponse, recordGeminiUsage, flagTruncatedGeminiStream } =
   await import("../../open-sse/translator/response/gemini-to-openai.ts");
+const { translateResponse, initState, initTranslators } =
+  await import("../../open-sse/translator/index.ts");
+const { FORMATS } = await import("../../open-sse/translator/formats.ts");
+await initTranslators();
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -285,7 +291,7 @@ const textCandidate = (text: string, finishReason?: string) => ({
   );
 }
 {
-  const state: any = { toolCalls: new Map() };
+  const state: any = { toolCalls: new Map(), doneMarkerSeen: false };
   geminiToOpenAIResponse(gchunk(textCandidate("partial")), state);
   geminiToOpenAIResponse(null, state);
   check(
@@ -307,12 +313,12 @@ const textCandidate = (text: string, finishReason?: string) => ({
   check("a second flush adds nothing", geminiToOpenAIResponse(null, state) === null);
 }
 {
-  const state: any = { toolCalls: new Map() };
+  const state: any = { toolCalls: new Map(), doneMarkerSeen: false };
   geminiToOpenAIResponse(null, state);
   check("a stream that never started is not flagged", state.upstreamError === undefined);
 }
 {
-  const state: any = { toolCalls: new Map() };
+  const state: any = { toolCalls: new Map(), doneMarkerSeen: false };
   geminiToOpenAIResponse(gchunk({ promptFeedback: { blockReason: "SAFETY" } }), state);
   flagTruncatedGeminiStream(state);
   check(
@@ -322,7 +328,7 @@ const textCandidate = (text: string, finishReason?: string) => ({
   );
 }
 {
-  const state: any = { toolCalls: new Map() };
+  const state: any = { toolCalls: new Map(), doneMarkerSeen: false };
   geminiToOpenAIResponse(gchunk(textCandidate("x")), state);
   geminiToOpenAIResponse(
     gchunk({ error: { code: 503, message: "busy", status: "UNAVAILABLE" } }),
@@ -359,6 +365,70 @@ const textCandidate = (text: string, finishReason?: string) => ({
     state.usage.prompt_tokens_details === undefined,
     json(state.usage)
   );
+}
+
+// ── The end of a Gemini stream, through translateResponse ─────────────────────
+// What a client sees at the final flush, for each way stream.ts may track the [DONE] line:
+// "untracked" (doneMarkerSeen never written), "no-done" (tracked, the upstream sent no
+// [DONE]) and "done" (tracked, it sent one). Only a tracked stream with no [DONE] and no
+// finishReason is a cut; everything else ends normally.
+{
+  const modes = ["untracked", "no-done", "done"] as const;
+  const wrap = (target: string, body: Record<string, unknown>) =>
+    target === FORMATS.ANTIGRAVITY ? { response: body } : body;
+  const endStream = (target: string, client: string, mode: string, finish?: string) => {
+    const state: any = initState(client);
+    if (mode !== "untracked") state.doneMarkerSeen = false;
+    const out: any[] = [];
+    out.push(
+      ...translateResponse(target, client, wrap(target, gchunk(textCandidate("one "))), state)
+    );
+    out.push(
+      ...translateResponse(
+        target,
+        client,
+        wrap(target, gchunk(textCandidate("two", finish))),
+        state
+      )
+    );
+    if (mode === "done") state.doneMarkerSeen = true;
+    out.push(...translateResponse(target, client, null, state));
+    return { state, out };
+  };
+  for (const target of [FORMATS.GEMINI, FORMATS.ANTIGRAVITY]) {
+    for (const mode of modes) {
+      for (const finish of [undefined, "STOP"]) {
+        const cut = mode === "no-done" && !finish;
+        const label = `${target}, ${mode}, ${finish ? "finishReason STOP" : "no finishReason"}`;
+
+        const responses = endStream(target, FORMATS.OPENAI_RESPONSES, mode, finish);
+        const completed = responses.out.filter((e) => e?.event === "response.completed");
+        const response = completed[0]?.data?.response;
+        check(
+          `Responses client (${label}): one response.completed, ${cut ? "failed 502" : "completed"}`,
+          completed.length === 1 &&
+            (cut
+              ? response?.status === "failed" && response?.error?.code === "502"
+              : response?.status === "completed" && response?.error === null),
+          json({ n: completed.length, status: response?.status, error: response?.error })
+        );
+
+        const chat = endStream(target, FORMATS.OPENAI, mode, finish);
+        const finishes = chat.out
+          .map((c) => c?.choices?.[0]?.finish_reason)
+          .filter((f) => typeof f === "string");
+        check(
+          `Chat client (${label}): ${cut ? "stream_early_eof, no finish" : "no error"}`,
+          cut
+            ? chat.state.upstreamError?.code === "stream_early_eof" && finishes.length === 0
+            : chat.state.upstreamError === undefined &&
+                finishes.length === (finish || mode === "done" ? 1 : 0) &&
+                (finishes.length === 0 || finishes[0] === "stop"),
+          json({ error: chat.state.upstreamError, finishes })
+        );
+      }
+    }
+  }
 }
 
 process.stdout.write(failed === 0 ? "PASS  all Gemini fix checks\n" : `FAIL  ${failed} check(s)\n`);
