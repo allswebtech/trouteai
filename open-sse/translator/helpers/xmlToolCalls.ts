@@ -11,8 +11,13 @@
  * `state._xmlInvokeBuffer` until a later chunk closes it.
  *
  * The two JSON shapes look like something a model could also write as an example in prose, so
- * they become a call only when they parse as {name, arguments-object} and, when the request's
- * tool names are known (`isDeclared`), only for a declared tool; anything else stays text.
+ * they are read only when the caller passes `isDeclared` (the request's tool names), and become
+ * a call only when they parse as {name, arguments-object} for a declared tool; anything else
+ * stays text. Without `isDeclared` only `<invoke>` is read.
+ *
+ * A held block is not scanned again from its start on every chunk: `state._xmlInvokeScan` keeps
+ * how far it was read (the tail for a closing tag split across chunks, the JSON depth and string
+ * state), so a long call costs time in proportion to its length, not to its length squared.
  */
 import { randomUUID } from "node:crypto";
 
@@ -22,7 +27,22 @@ export interface XmlToolCall {
   args: Record<string, unknown>;
 }
 
-type HoldState = { _xmlInvokeBuffer?: string };
+/** How far a held block was read, so the next chunk is scanned alone. */
+type HoldScan = {
+  kind: Candidate["type"];
+  /** Length of the held text this scan has read; a buffer of another length is not ours. */
+  heldLength: number;
+  /** invoke and tag: the last characters read, for a closing tag split across two chunks. */
+  tail: string;
+  /** tag and text: still before the first non-space character of the body, or inside a JSON body. */
+  body: "lead" | "json";
+  /** text: the JSON object scanner (as findJsonObjectEnd). */
+  depth: number;
+  inString: boolean;
+  escape: boolean;
+};
+
+type HoldState = { _xmlInvokeBuffer?: string; _xmlInvokeScan?: HoldScan | null };
 
 /** What one textual call at the head of the text gives: its length and a call or plain text. */
 type Consumed = { length: number; toolCall?: XmlToolCall; passthrough?: string };
@@ -40,10 +60,11 @@ const MAX_HELD_CHARS = 4_000_000;
 
 type Candidate = { type: "invoke" | "tag" | "text"; index: number; match?: RegExpMatchArray };
 
-function findEarliestCandidate(text: string): Candidate | null {
+function findEarliestCandidate(text: string, jsonShapes: boolean): Candidate | null {
   let earliest: Candidate | null = null;
   const invoke = text.match(INVOKE_START_RE);
   if (invoke) earliest = { type: "invoke", index: invoke.index!, match: invoke };
+  if (!jsonShapes) return earliest;
   const tag = text.indexOf(TOOL_CALL_TAG);
   if (tag !== -1 && (!earliest || tag < earliest.index)) earliest = { type: "tag", index: tag };
   const prefix = text.match(TOOL_CALL_TEXT_RE);
@@ -168,24 +189,67 @@ function parseToolCallText(
   return { length, toolCall: { id: newCallId(), ...call } };
 }
 
-/** False when a held JSON-shaped block already shows a body that is not a JSON object. */
-function jsonBodyMayFollow(held: string): boolean {
-  let body: string;
-  if (held.startsWith(TOOL_CALL_TAG)) body = held.slice(TOOL_CALL_TAG.length, 256);
-  else if (held.startsWith("TOOL_CALL")) {
-    const head = held.slice(0, 256);
-    const prefix = head.match(TOOL_CALL_TEXT_RE);
-    if (!prefix || prefix.index !== 0) return true;
-    body = head.slice(prefix[0].length);
-  } else return true;
-  const trimmed = body.trimStart();
-  return trimmed === "" || trimmed[0] === "{";
+/**
+ * Read `chunk` into a held block's scan. True when the block may now be complete, or shows it is
+ * prose after all: the caller then parses the whole held text once. False: it is still open.
+ * `bodyStart` skips the opening tag or prefix (only on the first read).
+ */
+function readIntoScan(scan: HoldScan, chunk: string, bodyStart = 0): boolean {
+  scan.heldLength += chunk.length;
+  if (scan.kind !== "text") {
+    const close = scan.kind === "invoke" ? INVOKE_END : TOOL_CALL_TAG_END;
+    const window = scan.tail + chunk;
+    if (window.indexOf(close) !== -1) return true;
+    scan.tail = window.slice(-(close.length - 1));
+    if (scan.kind === "invoke") return false;
+  }
+  let i = bodyStart;
+  if (scan.body === "lead") {
+    const rest = chunk.slice(i);
+    const trimmed = rest.trimStart();
+    if (!trimmed) return false;
+    // Only a JSON body can make a call: anything else is prose, released at once.
+    if (trimmed[0] !== "{") return true;
+    scan.body = "json";
+    i += rest.length - trimmed.length;
+  }
+  // A tag block ends only at its closing tag (searched above).
+  if (scan.kind === "tag") return false;
+  for (; i < chunk.length; i++) {
+    const c = chunk.charCodeAt(i);
+    if (scan.escape) scan.escape = false;
+    else if (scan.inString) {
+      if (c === 92 /* \ */) scan.escape = true;
+      else if (c === 34 /* " */) scan.inString = false;
+    } else if (c === 34) scan.inString = true;
+    else if (c === 123 /* { */) scan.depth++;
+    else if (c === 125 /* } */ && --scan.depth === 0) return true;
+  }
+  return false;
+}
+
+/** The scan of a block that starts `rest` and is still open (null if it cannot be followed). */
+function startScan(first: Candidate, rest: string): HoldScan | null {
+  const scan: HoldScan = {
+    kind: first.type,
+    heldLength: 0,
+    tail: "",
+    body: "lead",
+    depth: 0,
+    inString: false,
+    escape: false,
+  };
+  const headerLength = first.type === "tag" ? TOOL_CALL_TAG.length : first.match![0].length;
+  // The parser has just found it open, so this reads as open too; if not, the next chunk
+  // parses the whole held text instead.
+  return readIntoScan(scan, rest, headerLength) ? null : scan;
 }
 
 /**
  * Take the textual tool calls out of `text` (with what an earlier chunk left open in front).
  * Returns the text without them and the calls in order; an unfinished block waits in the state.
- * `isDeclared`, when given, says whether a name is one of the request's tools (JSON shapes only).
+ * `isDeclared`, when given, says whether a name is one of the request's tools; without it the
+ * JSON shapes are not read (see the file comment).
  */
 export function extractXmlInvokeBlocks(
   text: string,
@@ -194,29 +258,23 @@ export function extractXmlInvokeBlocks(
 ): { cleaned: string; toolCalls: XmlToolCall[] } {
   const toolCalls: XmlToolCall[] = [];
   const held = state._xmlInvokeBuffer || "";
+  const scan = state._xmlInvokeScan;
   state._xmlInvokeBuffer = "";
+  state._xmlInvokeScan = null;
 
-  // A held block can only close on a ">" (a closing tag) or a "}" (the end of a JSON object):
-  // without one in the new text nothing can change, so it is not scanned again (unless the new
-  // text shows that a JSON shape was prose after all).
-  if (
-    held &&
-    text.indexOf(">") === -1 &&
-    text.indexOf("}") === -1 &&
-    jsonBodyMayFollow(held + text)
-  ) {
+  // A held block reads only the new text; the whole held text is parsed once, when it may close.
+  if (held && scan && scan.heldLength === held.length && !readIntoScan(scan, text)) {
     const grown = held + text;
-    if (grown.length <= MAX_HELD_CHARS) {
-      state._xmlInvokeBuffer = grown;
-      return { cleaned: "", toolCalls };
-    }
-    return { cleaned: grown, toolCalls };
+    if (grown.length > MAX_HELD_CHARS) return { cleaned: grown, toolCalls };
+    state._xmlInvokeBuffer = grown;
+    state._xmlInvokeScan = scan;
+    return { cleaned: "", toolCalls };
   }
 
   let remaining = held + text;
   let cleaned = "";
   while (remaining.length > 0) {
-    const first = findEarliestCandidate(remaining);
+    const first = findEarliestCandidate(remaining, !!isDeclared);
     if (!first) {
       cleaned += remaining;
       break;
@@ -231,7 +289,10 @@ export function extractXmlInvokeBlocks(
           : parseToolCallText(rest, first.match!, isDeclared);
     if (!consumed) {
       if (rest.length > MAX_HELD_CHARS) cleaned += rest;
-      else state._xmlInvokeBuffer = rest;
+      else {
+        state._xmlInvokeBuffer = rest;
+        state._xmlInvokeScan = startScan(first, rest);
+      }
       break;
     }
     if (consumed.passthrough) cleaned += consumed.passthrough;

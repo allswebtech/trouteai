@@ -6,7 +6,8 @@
 //     and a result whose earlier twin was compacted away pairs with its own turn;
 //   - ownMessages copies messages and tool calls; prepareClaudeRequest does not edit the
 //     caller's content blocks (cache marks, thinking blocks);
-//   - the canonical top-level `effort` is not sent to OpenAI Chat targets.
+//   - the canonical top-level `effort` is not sent to OpenAI Chat targets;
+//   - OpenAI -> Claude: a result of no call, or a repeated one, stays as labelled user content.
 // No network: the helpers and translators are called directly.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-claude-translate-tool-pairing.mts
@@ -258,6 +259,64 @@ const claudeHistory = (withFirstResult: boolean) => ({
     "OpenAI -> Claude: both results of a reused id are kept",
     JSON.stringify(results) === JSON.stringify(["first", "second"]),
     JSON.stringify(results)
+  );
+}
+
+{
+  // A result of no call (its call compacted away) and a repeated one: what the tool returned
+  // stays in the prompt as labelled user content, images as image blocks, never serialized.
+  const png = { url: "data:image/png;base64,aW1hZ2U=" };
+  const out: any = openaiToClaudeRequest(
+    "claude-sonnet-4-5",
+    {
+      messages: [
+        { role: "user", content: "go" },
+        { role: "assistant", content: null, tool_calls: [call("call_a")] },
+        tool("call_a", "A"),
+        tool("call_a", "A again"),
+        {
+          role: "tool",
+          tool_call_id: "call_gone",
+          content: [
+            { type: "text", text: "old output" },
+            { type: "image_url", image_url: png },
+          ],
+        },
+        { role: "user", content: "next" },
+      ],
+    },
+    false
+  );
+  const blocks = out.messages.flatMap((m: any) => (Array.isArray(m.content) ? m.content : []));
+  const results = blocks.filter((b: any) => b.type === "tool_result");
+  const texts = blocks.filter((b: any) => b.type === "text").map((b: any) => b.text);
+  const wire = JSON.stringify(out.messages);
+  check(
+    "OpenAI -> Claude: one result per call, the repeat and the orphan kept as user text",
+    results.length === 1 &&
+      results[0].tool_use_id === "call_a" &&
+      texts.some((t: string) => t.includes("call_a") && t.endsWith("A again")) &&
+      texts.some((t: string) => t.includes("call_gone")) &&
+      texts.includes("old output") &&
+      texts.includes("next"),
+    wire
+  );
+  check(
+    "OpenAI -> Claude: an orphan's image stays an image block (no base64 in text)",
+    blocks.some((b: any) => b.type === "image") &&
+      !texts.some((t: string) => t.includes("aW1hZ2U=")),
+    wire
+  );
+  check(
+    "OpenAI -> Claude: the paired result comes right after its call",
+    out.messages.findIndex(
+      (m: any) => Array.isArray(m.content) && m.content.some((b: any) => b.type === "tool_result")
+    ) ===
+      out.messages.findIndex(
+        (m: any) => Array.isArray(m.content) && m.content.some((b: any) => b.type === "tool_use")
+      ) +
+        1,
+    wire
   );
 }
 

@@ -33,7 +33,8 @@ export { extractXmlInvokeBlocks, type XmlToolCall };
  * Whether a name is one of the request's tools, for the JSON-shaped textual tool calls: a call
  * to a tool the request does not have is prose (an example the model wrote), not a call.
  */
-function declaredToolCheck(state): (name: string) => boolean {
+/** Whether a name is one of the request's tools (`state.toolSchemas`), for extractXmlInvokeBlocks. */
+export function declaredToolCheck(state): (name: string) => boolean {
   const declared = declaredToolNames(state.toolSchemas);
   return (name) =>
     !!declared && (declared.exact.has(name) || declared.byLower.has(name.toLowerCase()));
@@ -41,12 +42,14 @@ function declaredToolCheck(state): (name: string) => boolean {
 
 /**
  * The client's name of a tool a textual tool call names: the spelling the request declared when
- * `declared` is known, else the Claude Code spelling of a known tool (restoreClaudeToolName). It
- * no longer turns "Read" into "read": that broke every such call for Claude Code, which
- * declares "Read".
+ * `declared` is given (null: the request declared none, so the Claude Code spelling of a known
+ * tool, see restoreClaudeToolName). A caller that does not pass `declared` gets the name as it
+ * came: it cannot tell "read" declared by OpenCode from "Read" declared by Claude Code. It no
+ * longer turns "Read" into "read": that broke every such call for Claude Code.
  */
 export function normalizeToolName(name: string, declared?: DeclaredToolNames | null): string {
-  return restoreClaudeToolName(name, declared ?? null);
+  if (declared === undefined) return name;
+  return restoreClaudeToolName(name, declared);
 }
 
 /**

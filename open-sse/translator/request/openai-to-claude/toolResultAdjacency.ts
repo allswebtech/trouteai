@@ -1,4 +1,5 @@
 import { claimToolCallSlot, type ToolCallSlot } from "../../helpers/toolResultOrder.ts";
+import { unpairedResultAsUserContent } from "../../helpers/claudeHelper.ts";
 
 type ClaudeContentBlock = Record<string, unknown>;
 type ClaudeMessage = {
@@ -9,7 +10,9 @@ type ClaudeMessage = {
 // Anthropic requires each user tool_result turn to immediately follow the
 // assistant turn containing the matching tool_use. OpenAI-compatible clients can
 // send intervening user text before a later role:"tool" message, so repair the
-// ordering here and drop true orphan results.
+// ordering here. A result that answers no call (its call was compacted away, or it repeats
+// one) stays where it was as labelled user content, its text, images and documents as they
+// are, so the model keeps what the tool returned (never a serialized block with base64 data).
 export function enforceToolResultAdjacency(messages: ClaudeMessage[]): ClaudeMessage[] {
   const slotsByToolUseId = indexAssistantToolUses(messages);
   const resultsByAssistant = new Map<ClaudeMessage, ClaudeContentBlock[]>();
@@ -64,8 +67,8 @@ function stripAndCollectToolResults(
   for (const block of msg.content) {
     if (block.type !== "tool_result") {
       remainingBlocks.push(block);
-    } else {
-      collectMatchedToolResult(block, position, slotsByToolUseId, resultsByAssistant);
+    } else if (!collectMatchedToolResult(block, position, slotsByToolUseId, resultsByAssistant)) {
+      remainingBlocks.push(...unpairedResultAsUserContent(block));
     }
   }
 
@@ -79,16 +82,17 @@ function collectMatchedToolResult(
   position: number,
   slotsByToolUseId: Map<string, ToolCallSlot<ClaudeMessage>[]>,
   resultsByAssistant: Map<ClaudeMessage, ClaudeContentBlock[]>
-): void {
+): boolean {
   const toolUseId = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
   const slot = toolUseId ? claimToolCallSlot(slotsByToolUseId.get(toolUseId), position) : undefined;
-  if (!slot) return;
+  if (!slot) return false;
 
   const grouped = resultsByAssistant.get(slot.owner) ?? [];
-  if (grouped.some((toolResult) => toolResult.tool_use_id === toolUseId)) return;
+  if (grouped.some((toolResult) => toolResult.tool_use_id === toolUseId)) return false;
 
   grouped.push(block);
   resultsByAssistant.set(slot.owner, grouped);
+  return true;
 }
 
 function insertAdjacentToolResults(

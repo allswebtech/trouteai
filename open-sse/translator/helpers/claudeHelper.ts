@@ -244,7 +244,7 @@ const TOOL_RESULT_CONTENT_AS_USER = new Set(["text", "image", "document"]);
  * says what it is, then what the tool returned (text, images, documents), so the context is kept
  * instead of being lost or sent as a reference Claude refuses.
  */
-function unpairedResultAsUserContent(block: ClaudeContentBlock): ClaudeContentBlock[] {
+export function unpairedResultAsUserContent(block: ClaudeContentBlock): ClaudeContentBlock[] {
   const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
   const head =
     `[A tool result${id ? ` (${id})` : ""}${block.is_error === true ? ", which failed" : ""}` +

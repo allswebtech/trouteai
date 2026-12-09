@@ -33,7 +33,7 @@ const check = (name: string, ok: boolean, detail = "") => {
   );
 }
 
-// T181: a large caller max_tokens with a LOW budget keeps the caller's output allowance.
+// A large caller max_tokens with a LOW budget keeps the caller's output allowance.
 // Old behavior shrank response room to 1024 and recomputed the target, collapsing
 // max_tokens to budget+1024 (here 2524) and throwing away the caller's 63500-token room.
 {
@@ -48,7 +48,7 @@ const check = (name: string, ok: boolean, detail = "") => {
   check("response room stays well above the 1024 minimum", room === 62500, `room=${room}`);
 }
 
-// T043: when the cap is too tight for any thinking, thinking is dropped and the caller's own
+// When the cap is too tight for any thinking, thinking is dropped and the caller's own
 // max_tokens is kept (clamped to the cap). Old behavior returned the bare model cap, which
 // raised a tiny request to the full ceiling.
 {
