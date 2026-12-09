@@ -281,6 +281,163 @@ const stream = (events: Rec[], toolSchemas?: Map<string, Rec>) => {
     JSON.stringify([...new Set(indexes)]) === "[0,1]",
     JSON.stringify(indexes)
   );
+
+  // The answer ends before the held call's output_item.done: the call is still sent, once, with
+  // its arguments (from the final snapshot when it has them), before the finish chunk.
+  const argChunks = (out: Rec[]) =>
+    out.filter((c) => c.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments);
+  const finishOf = (out: Rec[]) => out.filter((c) => c.choices?.[0]?.finish_reason);
+  const ends: [string, (name: string) => Rec, string][] = [
+    [
+      "completed without output[]",
+      () => ({ type: "response.completed", response: {} }),
+      "tool_calls",
+    ],
+    [
+      "completed with output[]",
+      (name) => ({
+        type: "response.completed",
+        response: {
+          output: [
+            {
+              type: "function_call",
+              call_id: `c_${name}`,
+              name,
+              arguments: '{"prompt":"snap","isolation":null}',
+            },
+          ],
+        },
+      }),
+      "tool_calls",
+    ],
+    [
+      "incomplete",
+      () => ({
+        type: "response.incomplete",
+        response: { incomplete_details: { reason: "max_output_tokens" } },
+      }),
+      "length",
+    ],
+    [
+      "response.done completed",
+      () => ({ type: "response.done", response: { status: "completed" } }),
+      "tool_calls",
+    ],
+    [
+      "response.done incomplete",
+      () => ({ type: "response.done", response: { status: "incomplete" } }),
+      "length",
+    ],
+  ];
+  for (const name of ["Task", "Agent"]) {
+    for (const [label, end, reason] of ends) {
+      const deltas = ['{"prompt":"p",', '"isolation":null}'];
+      const r = stream([...call(name, deltas).slice(0, 3), end(name)], schemas);
+      // Both are held: null "omit" values are removed for Task (its schema) and Agent alike.
+      const expected = label === "completed with output[]" ? '{"prompt":"snap"}' : '{"prompt":"p"}';
+      const finals = finishOf(r.out);
+      const lastArgs = r.out.indexOf(argChunks(r.out).at(-1) as Rec);
+      check(
+        `no output_item.done, ${label}: ${name} arguments sent once before the finish`,
+        args(r.out) === expected &&
+          argChunks(r.out).length === 1 &&
+          finals.length === 1 &&
+          finals[0].choices[0].finish_reason === reason &&
+          lastArgs >= 0 &&
+          lastArgs < r.out.indexOf(finals[0]),
+        `${args(r.out)} ${JSON.stringify(finals.map((c) => c.choices[0].finish_reason))}`
+      );
+    }
+  }
+  // Normal order, and the completed snapshot echoing the call: still exactly once.
+  for (const name of ["Task", "Agent"]) {
+    const deltas = ['{"prompt":"p",', '"x":1}'];
+    const normal = stream(
+      [
+        ...call(name, deltas),
+        {
+          type: "response.completed",
+          response: {
+            output: [
+              { type: "function_call", call_id: `c_${name}`, name, arguments: deltas.join("") },
+            ],
+          },
+        },
+      ],
+      schemas
+    );
+    check(
+      `normal order: ${name} arguments sent exactly once`,
+      args(normal.out) === '{"prompt":"p","x":1}' && argChunks(normal.out).length === 1,
+      args(normal.out)
+    );
+    // A late output_item.done after the completed event sends nothing again.
+    const late = stream(
+      [...call(name, deltas).slice(0, 3), { type: "response.completed", response: {} }].concat(
+        call(name, deltas).slice(3)
+      ),
+      schemas
+    );
+    const finalAt = late.out.indexOf(finishOf(late.out)[0]);
+    check(
+      `late output_item.done: ${name} arguments not repeated`,
+      args(late.out) === '{"prompt":"p","x":1}' &&
+        argChunks(late.out).length === 1 &&
+        finalAt === late.out.length - 1,
+      `${args(late.out)} finalAt=${finalAt}/${late.out.length}`
+    );
+  }
+  // A held call open at the end, plus another call only in the snapshot: both, in index order.
+  const mixed = stream(
+    [
+      ...call("Task", ['{"prompt":"a","isolation":null}']).slice(0, 2),
+      {
+        type: "response.completed",
+        response: {
+          output: [
+            { type: "function_call", call_id: "c_Task", name: "Task", arguments: "" },
+            { type: "function_call", call_id: "c_other", name: "Plain", arguments: '{"q":"b"}' },
+          ],
+        },
+      },
+    ],
+    schemas
+  );
+  const mixedCalls = mixed.out.flatMap((c) => c.choices?.[0]?.delta?.tool_calls ?? []);
+  check(
+    "held call then snapshot-only call keep indexes 0 and 1",
+    JSON.stringify(mixedCalls.map((t: Rec) => [t.index, t.function?.arguments])) ===
+      '[[0,""],[0,"{\\"prompt\\":\\"a\\"}"],[1,""],[1,"{\\"q\\":\\"b\\"}"]]' &&
+      finishOf(mixed.out).length === 1,
+    JSON.stringify(mixedCalls.map((t: Rec) => [t.index, t.function?.arguments]))
+  );
+  // A call whose name only comes in the final snapshot: header and arguments are sent there.
+  const deferred = stream(
+    [
+      {
+        type: "response.output_item.added",
+        item: { type: "function_call", call_id: "c_d", name: "" },
+      },
+      { type: "response.function_call_arguments.delta", delta: '{"q":"z"}' },
+      {
+        type: "response.completed",
+        response: {
+          output: [{ type: "function_call", call_id: "c_d", name: "Plain", arguments: "" }],
+        },
+      },
+    ],
+    schemas
+  );
+  const dCalls = deferred.out.flatMap((c) => c.choices?.[0]?.delta?.tool_calls ?? []);
+  check(
+    "unnamed call named by the snapshot is sent with its arguments",
+    dCalls.length === 1 &&
+      dCalls[0].id === "c_d" &&
+      dCalls[0].function?.name === "Plain" &&
+      dCalls[0].function?.arguments === '{"q":"z"}' &&
+      finishOf(deferred.out)[0]?.choices[0].finish_reason === "tool_calls",
+    JSON.stringify(dCalls)
+  );
 }
 
 // --- Chat -> Responses: text after a closed message goes to a fresh item -------------------------

@@ -31,6 +31,7 @@ import {
   computeFinishReason,
   withAssistantRoleOnFirstDelta,
 } from "./openai-responses/synthesizeCompletedToolCalls.ts";
+import { flushHeldToolCall } from "./openai-responses/heldToolCall.ts";
 
 // normalizeUpstreamFailure is re-exported for external importers (tests).
 export { normalizeUpstreamFailure } from "./openai-responses/pureHelpers.ts";
@@ -821,52 +822,15 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
 
 function openaiResponsesToOpenAIResponseStream(chunk, state) {
   if (!chunk) {
-    // The stream ended while a held tool call was still open: send its cleaned arguments,
-    // then the finish chunk, so the call is not lost.
-    if (
-      state.currentToolCallNeedsNormalization &&
-      state.currentToolCallArgsBuffer &&
-      state.currentToolCallName &&
-      !state.finishReasonSent
-    ) {
-      const toolSchema = state.toolSchemas?.get(state.currentToolCallName);
-      const argsToEmit = stripEmptyOptionalToolArgs(
-        state.currentToolCallArgsBuffer,
-        state.currentToolCallName,
-        toolSchema
-      );
-      const argsStr =
-        typeof argsToEmit === "string" ? argsToEmit : JSON.stringify(argsToEmit ?? {});
-      const toolIndex = state.toolCallIndex;
-      state.currentToolCallArgsBuffer = "";
-      state.currentToolCallNeedsNormalization = false;
-      state.finishReasonSent = true;
-      state.finishReason = "tool_calls";
-      const common = {
-        id: state.chatId || `chatcmpl-${Date.now()}`,
-        object: "chat.completion.chunk",
-        created: state.created || Math.floor(Date.now() / 1000),
-        model: state.model || "gpt-4",
-      };
-      return [
-        {
-          ...common,
-          choices: [
-            {
-              index: 0,
-              delta: { tool_calls: [{ index: toolIndex, function: { arguments: argsStr } }] },
-              finish_reason: null,
-            },
-          ],
-        },
-        { ...common, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
-      ];
-    }
+    // The stream ended while a held tool call was still open: send it, then the finish chunk,
+    // so the call is not lost.
+    const held = flushHeldToolCall(state);
     // Flush: send final chunk with finish_reason
     if (!state.finishReasonSent && state.started) {
       state.finishReasonSent = true;
       const finishReason = computeFinishReason(state);
-      return {
+      if (held.length > 0) state.finishReason = finishReason;
+      const finalChunk = {
         id: state.chatId || `chatcmpl-${Date.now()}`,
         object: "chat.completion.chunk",
         created: state.created || Math.floor(Date.now() / 1000),
@@ -879,8 +843,9 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
           },
         ],
       };
+      return held.length > 0 ? [...held, finalChunk] : finalChunk;
     }
-    return null;
+    return held.length > 0 ? held : null;
   }
 
   // Handle different event types from Responses API
@@ -1032,6 +997,8 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     const callId = item.call_id || state.currentToolCallId || fallbackToolCallId();
     const toolName = normalizeToolName(item.name);
     const toolSchema = state.toolSchemas?.get(toolName);
+    // Already sent when the answer ended before this event.
+    if (item.call_id && item.call_id === state.flushedHeldToolCallId) return null;
 
     // Track this call_id so response.completed doesn't synthesize a duplicate
     if (!state.toolCallIdsSeen) state.toolCallIdsSeen = new Set();
@@ -1192,6 +1159,8 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
       }
     }
 
+    // A held call whose output_item.done never came is sent first, once.
+    const held = flushHeldToolCall(state, data.response?.output);
     // #fix: synthesize tool call chunks from response.completed output[] for
     // providers that batch everything into response.completed without prior
     // incremental output_item.* events — including the dedup guard against
@@ -1201,7 +1170,7 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     const synthesized = incomplete
       ? null
       : synthesizeCompletedToolCalls(state, data.response?.output);
-    if (synthesized) return synthesized;
+    if (synthesized) return held.length > 0 ? [...held, ...synthesized] : synthesized;
 
     if (!state.finishReasonSent) {
       state.finishReasonSent = true;
@@ -1231,9 +1200,9 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
         finalChunk.usage = state.usage;
       }
 
-      return finalChunk;
+      return held.length > 0 ? [...held, finalChunk] : finalChunk;
     }
-    return null;
+    return held.length > 0 ? held : null;
   }
 
   if (eventType === "response.failed" || eventType === "error") {
