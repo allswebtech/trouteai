@@ -106,26 +106,22 @@ function collectRequiredToolNames(body: Body): Set<string> {
   return required;
 }
 
-// Keep the first `limit` tools, but never drop a required tool: required tools are kept
-// in their original order first, then the remaining slots are filled by position. When
-// nothing is required this is identical to a plain positional `slice(0, limit)`.
+// Keep the first `limit` tools, but never drop a required tool. The kept tools stay in their
+// original order (required ones are not moved to the front), so the tools[] prefix does not
+// change from turn to turn when a newly called tool becomes required, and the provider's prompt
+// cache keeps matching. When nothing is required this is a plain positional `slice(0, limit)`.
 function truncateToolsKeepingRequired(tools: unknown[], limit: number, body: Body): unknown[] {
   if (limit <= 0) return [];
   const required = collectRequiredToolNames(body);
   if (required.size === 0) return tools.slice(0, limit);
 
-  const kept: unknown[] = [];
-  const rest: unknown[] = [];
-  for (const tool of tools) {
+  const isRequired = (tool: unknown) => {
     const name = toolName(tool);
-    if (name !== null && required.has(name) && kept.length < limit) kept.push(tool);
-    else rest.push(tool);
-  }
-  for (const tool of rest) {
-    if (kept.length >= limit) break;
-    kept.push(tool);
-  }
-  return kept;
+    return name !== null && required.has(name);
+  };
+  let requiredRoom = Math.min(limit, tools.filter(isRequired).length);
+  let room = limit - requiredRoom;
+  return tools.filter((tool) => (isRequired(tool) ? requiredRoom-- > 0 : room-- > 0));
 }
 
 function truncateToolList(
@@ -140,11 +136,7 @@ function truncateToolList(
   if (knownLimit !== null) {
     if (bodyToSend.tools.length > knownLimit) {
       const originalCount = bodyToSend.tools.length;
-      const truncatedTools = truncateToolsKeepingRequired(
-        bodyToSend.tools,
-        knownLimit,
-        bodyToSend
-      );
+      const truncatedTools = truncateToolsKeepingRequired(bodyToSend.tools, knownLimit, bodyToSend);
       bodyToSend = { ...bodyToSend, tools: truncatedTools };
       log?.debug?.(
         "TOOL_LIMIT",

@@ -1,6 +1,10 @@
 import { FETCH_TIMEOUT_MS } from "../../config/constants.ts";
 import { getModelTimeoutMs } from "../../config/providerModels.ts";
 import {
+  raiseStartTimeoutForReasoning,
+  requestWantsHighReasoning,
+} from "../../executors/base/reasoningStartTimeout.ts";
+import {
   getLoggedInputTokens,
   getLoggedOutputTokens,
   getReasoningTokens,
@@ -89,42 +93,8 @@ function resolveProviderTimeoutMs(executor: unknown): number {
   }
 }
 
-// A high-effort reasoning turn can spend a long time thinking before it emits the first
-// response header, so a normal start timeout would 504 it prematurely. Give those requests
-// at least this floor for time-to-first-byte (it only ever raises, never lowers).
-const REASONING_START_TIMEOUT_MS = 180_000;
-
-const HIGH_REASONING_EFFORTS = new Set(["high", "xhigh", "max"]);
-
-function effortIsHigh(value: unknown): boolean {
-  return typeof value === "string" && HIGH_REASONING_EFFORTS.has(value.toLowerCase());
-}
-
-/**
- * Does this request ask for high-effort reasoning (and therefore a potentially slow first
- * byte)? Reads the effort from every carrier TRouteAI uses — top-level `reasoning_effort`,
- * OpenAI Responses `reasoning.effort`, Anthropic native `output_config.effort` — and treats
- * Claude extended thinking (`thinking.type === "enabled"`) the same way. Pure; the body is
- * read once per attempt, no per-request regex.
- */
-export function requestWantsHighReasoning(body: unknown): boolean {
-  if (!body || typeof body !== "object") return false;
-  const b = body as Record<string, unknown>;
-  if (effortIsHigh(b.reasoning_effort)) return true;
-  const reasoning = b.reasoning;
-  if (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning)) {
-    if (effortIsHigh((reasoning as Record<string, unknown>).effort)) return true;
-  }
-  const outputConfig = b.output_config;
-  if (outputConfig && typeof outputConfig === "object" && !Array.isArray(outputConfig)) {
-    if (effortIsHigh((outputConfig as Record<string, unknown>).effort)) return true;
-  }
-  const thinking = b.thinking;
-  if (thinking && typeof thinking === "object" && !Array.isArray(thinking)) {
-    if ((thinking as Record<string, unknown>).type === "enabled") return true;
-  }
-  return false;
-}
+// The high-effort reasoning floor is shared with the executor's own fetch-start timer.
+export { requestWantsHighReasoning };
 
 /**
  * Resolves the upstream header-response timeout in precedence order:
@@ -141,12 +111,8 @@ export function getExecutorTimeoutMs(
   model?: string,
   highReasoning?: boolean
 ): number {
-  const base =
-    resolveModelTimeoutOverride(provider, model) ?? resolveProviderTimeoutMs(executor);
-  if (highReasoning && base > 0 && base < REASONING_START_TIMEOUT_MS) {
-    return REASONING_START_TIMEOUT_MS;
-  }
-  return base;
+  const base = resolveModelTimeoutOverride(provider, model) ?? resolveProviderTimeoutMs(executor);
+  return raiseStartTimeoutForReasoning(base, highReasoning === true);
 }
 
 export function normalizeExecutorResult(

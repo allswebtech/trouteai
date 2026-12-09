@@ -54,9 +54,71 @@ check("no tool_choice/history → empty required", collectRequiredToolNames({}).
   };
   const out = truncateToolList(body, "openai", false);
   const outNames = names(out.tools as any[]);
-  check("truncated to the 128 cap", (out.tools as any[]).length === 128, `len=${(out.tools as any[]).length}`);
+  check(
+    "truncated to the 128 cap",
+    (out.tools as any[]).length === 128,
+    `len=${(out.tools as any[]).length}`
+  );
   check("forced last tool survived truncation", outNames.includes("tool_199"));
   check("positional head still kept", outNames.includes("tool_0"));
+}
+
+// The kept tools stay in their original order: a required tool is not moved to the front, so
+// the tools[] prefix the provider caches does not shift when a tool becomes required.
+{
+  const many = Array.from({ length: 200 }, (_, i) => ({
+    type: "function",
+    function: { name: `tool_${i}` },
+  }));
+  const plain = names(truncateToolList({ tools: many } as any, "openai", false).tools as any[]);
+  const withCalled = names(
+    truncateToolList(
+      {
+        tools: many,
+        messages: [
+          { role: "assistant", tool_calls: [{ type: "function", function: { name: "tool_150" } }] },
+        ],
+      } as any,
+      "openai",
+      false
+    ).tools as any[]
+  );
+  const expected = [...plain.slice(0, 127), "tool_150"];
+  check(
+    "order kept: positional head first, the called tool in its own place",
+    withCalled.join(",") === expected.join(","),
+    withCalled.slice(-3).join(",")
+  );
+  check(
+    "order kept: the first 127 tools are the same as without the called tool",
+    withCalled.slice(0, 127).join(",") === plain.slice(0, 127).join(",")
+  );
+  // More required tools than the cap: the first `limit` required ones by position, in order.
+  const allCalled = names(
+    truncateToolList(
+      {
+        tools: many,
+        messages: [
+          {
+            role: "assistant",
+            tool_calls: many.slice(50).map((t) => ({ type: "function", function: t.function })),
+          },
+        ],
+      } as any,
+      "openai",
+      false
+    ).tools as any[]
+  );
+  check(
+    "required beyond the cap: the first 128 required tools, in order",
+    allCalled.length === 128 &&
+      allCalled.join(",") ===
+        many
+          .slice(50, 178)
+          .map((t) => t.function.name)
+          .join(","),
+    `${allCalled[0]}..${allCalled[allCalled.length - 1]} len=${allCalled.length}`
+  );
 }
 
 // No truncation when under the cap: list unchanged (same reference ok).

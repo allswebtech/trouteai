@@ -1,4 +1,8 @@
 import { HTTP_STATUS, FETCH_TIMEOUT_MS } from "../config/constants.ts";
+import {
+  raiseStartTimeoutForReasoning,
+  requestWantsHighReasoning,
+} from "./base/reasoningStartTimeout.ts";
 import { getRegistryEntry } from "../config/providerRegistry.ts";
 import { dropUnissuedThinking } from "../translator/helpers/claudeHelper.ts";
 import {
@@ -370,7 +374,11 @@ export function stripVersionedToolModelPrefix(tools: unknown): void {
     if (!t || typeof t !== "object") continue;
     if (typeof t.model !== "string") continue;
     const model = t.model;
-    if (typeof t.type === "string" && /^[a-z][a-z0-9_]*_\d{8}$/.test(t.type) && model.includes("/")) {
+    if (
+      typeof t.type === "string" &&
+      /^[a-z][a-z0-9_]*_\d{8}$/.test(t.type) &&
+      model.includes("/")
+    ) {
       t.model = model.split("/").pop();
     } else {
       const prefix = CLAUDE_TOOL_MODEL_PREFIXES.find((candidate) => model.startsWith(candidate));
@@ -473,6 +481,13 @@ export class BaseExecutor {
 
   getCountTokensTimeoutMs() {
     return this.getTimeoutMs();
+  }
+
+  // The timer for the upstream's first response header. A high-effort reasoning request gets
+  // the same raised floor as the outer upstream-start timer in chatCore; otherwise this shorter
+  // timer would still abort it first.
+  getFetchStartTimeoutMs(body: unknown) {
+    return raiseStartTimeoutForReasoning(this.getTimeoutMs(), requestWantsHighReasoning(body));
   }
 
   buildUrl(
@@ -965,7 +980,7 @@ export class BaseExecutor {
 
       try {
         // Timeout only covers response start; stream stalls are handled downstream.
-        const fetchStartTimeoutMs = this.getTimeoutMs();
+        const fetchStartTimeoutMs = this.getFetchStartTimeoutMs(body);
         const fetchWithStartTimeout = async (requestUrl: string, requestOptions: RequestInit) => {
           const timeoutController = fetchStartTimeoutMs > 0 ? new AbortController() : null;
           let timeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -1704,7 +1719,7 @@ export class BaseExecutor {
         if (err.name === "TimeoutError") {
           log?.warn?.(
             "TIMEOUT",
-            `Fetch timeout after ${this.getTimeoutMs()}ms on ${urlWithoutQuery(url)}`
+            `Fetch timeout after ${this.getFetchStartTimeoutMs(body)}ms on ${urlWithoutQuery(url)}`
           );
         }
         lastError = err;
