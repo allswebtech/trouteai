@@ -100,6 +100,10 @@ const CACHING_PROVIDERS = new Set([
   "openai",
   "codex",
   "azure",
+  // Mistral caches the longest matching prefix by itself (64-token blocks, cached tokens billed
+  // at a tenth) and `prompt_cache_key` raises the hit chance. It rejects explicit cache_control
+  // markers, so it stays out of OPENAI_FORMAT_CACHE_CONTROL_PROVIDERS.
+  "mistral",
   // DashScope's OpenAI-compatible endpoints (Alibaba Model Studio and
   // Qwen Cloud pay-as-you-go, upstream "alicode"/"alicode-intl") natively honor
   // `cache_control: {type:"ephemeral"}` breakpoints. Without these entries
@@ -109,6 +113,9 @@ const CACHING_PROVIDERS = new Set([
   "alibaba",
   "alibaba-cn",
   "qwen-cloud",
+  // Bedrock Converse caches only at explicit `cachePoint` blocks, which the Bedrock executor
+  // builds from the client's cache_control markers (Claude and Nova models).
+  "bedrock",
 ]);
 
 /**
@@ -131,6 +138,9 @@ const OPENAI_FORMAT_CACHE_CONTROL_PROVIDERS = new Set([
   "qwen-cloud",
   // Xiaomi MiMo honors OpenAI-format cache_control breakpoints.
   "xiaomi-mimo",
+  // The Bedrock executor turns these markers into Converse `cachePoint` blocks; it never sends
+  // the field itself.
+  "bedrock",
 ]);
 
 /**
@@ -171,18 +181,38 @@ export function resolveConnectionCacheOverride(
 }
 
 /**
+ * OpenRouter serves every vendor's models under one provider id, so the model family decides.
+ * Only `anthropic/*` takes Anthropic-style `cache_control` breakpoints on its OpenAI-style chat
+ * endpoint (4 at most). Every other family stays stripped: strict upstreams behind OpenRouter
+ * reject unknown fields on content parts.
+ */
+function isOpenRouterAnthropicModel(providerId: string, model?: string | null): boolean {
+  return (
+    providerId === "openrouter" &&
+    typeof model === "string" &&
+    model.toLowerCase().startsWith("anthropic/")
+  );
+}
+
+/**
  * Whether `cache_control` markers should be PASSED THROUGH the OpenAI-format
  * translation for this provider (vs. stripped). Used to gate the request-side
  * passthrough so generic / implicit-cache OpenAI providers keep getting cleaned.
+ * `model` matters for providers that serve several vendors (OpenRouter).
  */
 export function providerHonorsOpenAIFormatCacheControl(
   provider: string | null | undefined,
-  connectionCacheOverride?: ConnectionCacheOverride | null
+  connectionCacheOverride?: ConnectionCacheOverride | null,
+  model?: string | null
 ): boolean {
   if (connectionCacheOverride?.cacheControlPassthrough === "openai-format") return true;
   if (connectionCacheOverride?.cacheControlPassthrough === "strip") return false;
   if (!provider) return false;
-  return OPENAI_FORMAT_CACHE_CONTROL_PROVIDERS.has(provider.toLowerCase());
+  const providerId = provider.toLowerCase();
+  return (
+    OPENAI_FORMAT_CACHE_CONTROL_PROVIDERS.has(providerId) ||
+    isOpenRouterAnthropicModel(providerId, model)
+  );
 }
 
 /**
@@ -205,18 +235,22 @@ export function isClaudeCodeClient(userAgent: string | null | undefined): boolea
  * Check if a provider supports prompt caching
  * Supports caching if:
  * 1. Provider is in the known caching providers list, OR
- * 2. Provider uses Claude protocol (detected via targetFormat)
+ * 2. Provider is OpenRouter and the model is an `anthropic/*` one, OR
+ * 3. Provider uses Claude protocol (detected via targetFormat)
  */
 export function providerSupportsCaching(
   provider: string | null | undefined,
   targetFormat?: string | null,
-  connectionCacheOverride?: ConnectionCacheOverride | null
+  connectionCacheOverride?: ConnectionCacheOverride | null,
+  model?: string | null
 ): boolean {
   if (typeof connectionCacheOverride?.supportsPromptCaching === "boolean") {
     return connectionCacheOverride.supportsPromptCaching;
   }
   if (!provider) return false;
-  if (CACHING_PROVIDERS.has(provider.toLowerCase())) return true;
+  const providerId = provider.toLowerCase();
+  if (CACHING_PROVIDERS.has(providerId)) return true;
+  if (isOpenRouterAnthropicModel(providerId, model)) return true;
   // All Claude-protocol providers support prompt caching
   if (targetFormat === "claude") return true;
   return false;
@@ -261,6 +295,7 @@ export function shouldPreserveCacheControl({
   targetFormat,
   settings,
   connectionCacheOverride,
+  targetModel,
 }: {
   userAgent: string | null | undefined;
   isCombo: boolean;
@@ -269,6 +304,8 @@ export function shouldPreserveCacheControl({
   targetFormat?: string | null;
   settings?: CacheControlSettings;
   connectionCacheOverride?: ConnectionCacheOverride | null;
+  /** The model sent upstream; decides for providers that serve several vendors (OpenRouter). */
+  targetModel?: string | null;
 }): boolean {
   // User override takes precedence
   if (settings?.alwaysPreserveClientCache === "always") {
@@ -284,7 +321,12 @@ export function shouldPreserveCacheControl({
   }
 
   // …talking to a provider that supports prompt caching.
-  return providerSupportsCaching(targetProvider, targetFormat, connectionCacheOverride);
+  return providerSupportsCaching(
+    targetProvider,
+    targetFormat,
+    connectionCacheOverride,
+    targetModel
+  );
 }
 
 /**

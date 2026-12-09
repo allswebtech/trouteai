@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { backupDbFileAwaited } from "@/lib/db/backup";
 import { isAuthenticated } from "@/shared/utils/apiAuth";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { databaseSettingsSchema } from "@/shared/validation/settingsSchemas";
@@ -39,6 +40,8 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: validation.error }, { status: 400 });
     }
 
+    // Snapshot the values from before the write, and wait for it.
+    await backupDbFileAwaited("pre-write");
     updateDatabaseSettings(validation.data);
 
     // Return merged settings (GET response pattern)

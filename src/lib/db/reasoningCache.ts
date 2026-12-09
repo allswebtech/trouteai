@@ -99,16 +99,24 @@ export function setReasoningCache(
  */
 export function getReasoningCache(
   toolCallId: string
-): { reasoning: string; provider: string; model: string } | null {
+): { reasoning: string; provider: string; model: string; expiresAtMs: number | null } | null {
   const db = getDbInstance();
   const row = db
     .prepare(
-      `SELECT reasoning, provider, model FROM reasoning_cache
+      `SELECT reasoning, provider, model, ${EXPIRES_AT_EPOCH_SQL} AS expires_epoch FROM reasoning_cache
        WHERE tool_call_id = ? AND ${EXPIRES_AT_EPOCH_SQL} > unixepoch('now')`
     )
-    .get(toolCallId) as { reasoning: string; provider: string; model: string } | undefined;
-
-  return row ?? null;
+    .get(toolCallId) as
+    | { reasoning: string; provider: string; model: string; expires_epoch: number | null }
+    | undefined;
+  if (!row) return null;
+  const epoch = Number(row.expires_epoch);
+  return {
+    reasoning: row.reasoning,
+    provider: row.provider,
+    model: row.model,
+    expiresAtMs: Number.isFinite(epoch) ? epoch * 1000 : null,
+  };
 }
 
 /**

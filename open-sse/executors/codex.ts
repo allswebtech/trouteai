@@ -19,11 +19,8 @@ import {
 } from "../config/codexInstructions.ts";
 import { FETCH_BODY_TIMEOUT_MS, HTTP_STATUS, PROVIDERS } from "../config/constants.ts";
 import { readCodexPeekChunk, buildCodexTimeoutSafePassthroughBody } from "./codex/bodyTimeout.ts";
-import {
-  getCodexClientVersion,
-  getCodexUserAgent,
-  normalizeCodexSessionId,
-} from "../config/codexClient.ts";
+import { resolveCodexPromptCacheKey } from "./codex/promptCacheKey.ts";
+import { getCodexClientVersion, getCodexUserAgent } from "../config/codexClient.ts";
 import {
   applyCodexClientIdentityHeaders,
   applyCodexClientMetadata,
@@ -212,6 +209,36 @@ function splitCodexReasoningSuffix(model: unknown): {
 
 export function getCodexUpstreamModel(model: unknown): string {
   return splitCodexReasoningSuffix(model).baseModel;
+}
+
+/**
+ * Chat Completions translation lifts the first system/developer message into `instructions`
+ * and drops it from `input`. GPT-5 and later Codex models do not cache `instructions`, so that
+ * hoist bills the system prompt again on every turn. Put the text back at the front of `input`
+ * as a developer message and keep only the short neutral instructions the backend requires.
+ * Our own default instructions are never moved.
+ */
+function restoreHoistedInstructionsToInput(body: Record<string, unknown>): void {
+  const instructions = body.instructions;
+  if (typeof instructions !== "string") return;
+  const trimmed = instructions.trim();
+  if (
+    !trimmed ||
+    trimmed === CODEX_CHAT_DEFAULT_INSTRUCTIONS.trim() ||
+    trimmed === CODEX_DEFAULT_INSTRUCTIONS.trim()
+  ) {
+    return;
+  }
+
+  const item = {
+    type: "message",
+    role: "developer",
+    content: [{ type: "input_text", text: instructions }],
+    status: "completed",
+  };
+  if (Array.isArray(body.input)) body.input.unshift(item);
+  else body.input = [item];
+  body.instructions = CODEX_CHAT_DEFAULT_INSTRUCTIONS;
 }
 
 /**
@@ -852,6 +879,33 @@ export class CodexExecutor extends BaseExecutor {
     super("codex", PROVIDERS.codex);
   }
 
+  /**
+   * Resolve the conversation's session id once, from the body as the client sent it, and attach
+   * it as the Codex client identity. The session headers, the turn metadata and
+   * `prompt_cache_key` (transformRequest) all read it from there.
+   */
+  withCodexClientIdentity<T extends ExecuteInput>(input: T): T {
+    const sessionId = this.getPromptCacheSessionId(
+      input.credentials,
+      input.body as Record<string, unknown> | null
+    );
+    const identity = createCodexClientIdentity(
+      sessionId,
+      input.credentials?.providerSpecificData ?? null
+    );
+    if (!identity) return input;
+    return {
+      ...input,
+      credentials: {
+        ...input.credentials,
+        providerSpecificData: {
+          ...(input.credentials?.providerSpecificData || {}),
+          codexClientIdentity: identity,
+        },
+      },
+    };
+  }
+
   async execute(input: ExecuteInput) {
     const requestBody = enforceCodexResponsesLiteParallelToolCalls(
       input.body,
@@ -859,24 +913,7 @@ export class CodexExecutor extends BaseExecutor {
       input.model
     );
     const requestInput = requestBody === input.body ? input : { ...input, body: requestBody };
-    const sessionId = this.getPromptCacheSessionId(
-      requestInput.credentials,
-      requestInput.body as Record<string, unknown> | null
-    );
-    const identity = createCodexClientIdentity(
-      sessionId,
-      requestInput.credentials?.providerSpecificData ?? null
-    );
-    const credentials = identity
-      ? {
-          ...requestInput.credentials,
-          providerSpecificData: {
-            ...(requestInput.credentials?.providerSpecificData || {}),
-            codexClientIdentity: identity,
-          },
-        }
-      : requestInput.credentials;
-    const nextInput = { ...requestInput, credentials };
+    const nextInput = this.withCodexClientIdentity(requestInput);
 
     if (!isCodexResponsesWebSocketRequired(nextInput.model, nextInput.credentials)) {
       const httpResult = await super.execute(nextInput);
@@ -1166,28 +1203,17 @@ export class CodexExecutor extends BaseExecutor {
   }
 
   /**
-   * Derive a stable session ID for prompt cache affinity.
-   * Priority: per-conversation session_id/conversation_id from request body → workspaceId.
+   * Derive a stable per-conversation session ID for prompt cache affinity.
    * The official Codex client uses conversation_id (a unique UUID per session), NOT
-   * the account-wide workspaceId. Using workspaceId caps cache hit-rate at ~49%
-   * because all conversations share the same cache partition.
+   * the account-wide workspaceId: with workspaceId all conversations share one cache
+   * partition. Order and fallbacks: resolveCodexPromptCacheKey (codex/promptCacheKey.ts).
    * Ref: openai/codex core/src/client.rs line 853
    */
   private getPromptCacheSessionId(
     credentials: ProviderCredentials | null | undefined,
     body: Record<string, unknown> | null
   ): string | null {
-    const promptCacheKey = normalizeCodexSessionId(body?.prompt_cache_key);
-    if (promptCacheKey) return promptCacheKey;
-
-    // Prefer per-session identifiers from the client request body
-    const sessionId = body?.session_id ?? body?.conversation_id;
-    const normalizedSessionId = normalizeCodexSessionId(sessionId);
-    if (normalizedSessionId) {
-      return normalizedSessionId;
-    }
-    // Fall back to workspaceId (account-wide) — better than nothing
-    return normalizeCodexSessionId(credentials?.providerSpecificData?.workspaceId) || null;
+    return resolveCodexPromptCacheKey(credentials, body);
   }
 
   /**
@@ -1341,6 +1367,9 @@ export class CodexExecutor extends BaseExecutor {
         body.instructions = "Follow the developer instructions in the conversation.";
       }
     } else {
+      // The Chat Completions translation lifts the client's system prompt into `instructions`;
+      // put it back at the front of `input` so it stays in the cached prefix.
+      restoreHoistedInstructionsToInput(body);
       // Translated: keep the full Codex tool instructions only for tool-capable
       // requests. Bare chat requests still need a neutral instructions value
       // because the Codex Responses backend rejects requests without it.
@@ -1465,7 +1494,13 @@ export class CodexExecutor extends BaseExecutor {
     //   let prompt_cache_key = Some(self.client.state.conversation_id.to_string());
     // IMPORTANT: Capture session/conversation IDs BEFORE deletion below.
     if (!body.prompt_cache_key) {
-      const cacheSessionId = this.getPromptCacheSessionId(credentials, body);
+      // execute() already resolved the conversation's key (from the body before this transform)
+      // for the session headers and client metadata. Reuse it: the steps above can change the
+      // fields a derived key is built from, and the official client sends one id for both.
+      const resolvedIdentity = credentials?.providerSpecificData?.codexClientIdentity as
+        CodexClientIdentity | null | undefined;
+      const cacheSessionId =
+        resolvedIdentity?.sessionId || this.getPromptCacheSessionId(credentials, body);
       if (cacheSessionId) {
         body.prompt_cache_key = cacheSessionId;
       }

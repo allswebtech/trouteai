@@ -169,6 +169,27 @@ export function reasoningBesideOutputSql(
  * @returns {Promise<number>} Cost in USD
  */
 /**
+ * The cache read of a usage object that was not flattened first (a stored answer's own usage):
+ * the nested OpenAI and Responses fields, then DeepSeek's flat one. Undefined when none is a count.
+ */
+function nestedCacheReadTokens(tokens: Record<string, unknown>): number | undefined {
+  const nested = (key: string) => {
+    const details = tokens[key];
+    return details && typeof details === "object"
+      ? (details as Record<string, unknown>).cached_tokens
+      : undefined;
+  };
+  for (const value of [
+    nested("prompt_tokens_details"),
+    nested("input_tokens_details"),
+    tokens.prompt_cache_hit_tokens,
+  ]) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  }
+  return undefined;
+}
+
+/**
  * Compute cost synchronously from a pre-fetched pricing record.
  * Use this when pricing has already been loaded (e.g. in batch analytics).
  */
@@ -196,7 +217,11 @@ export function computeCostFromPricing(
   let cost = 0;
   const inputTokens = tokens.input ?? tokens.prompt_tokens ?? tokens.input_tokens ?? 0;
   const cachedTokens =
-    tokens.cacheRead ?? tokens.cached_tokens ?? tokens.cache_read_input_tokens ?? 0;
+    tokens.cacheRead ??
+    tokens.cached_tokens ??
+    tokens.cache_read_input_tokens ??
+    nestedCacheReadTokens(tokens) ??
+    0;
   const cacheCreationTokens = tokens.cacheCreation ?? tokens.cache_creation_input_tokens ?? 0;
 
   // prompt_tokens from extractors already includes cache_read + cache_creation,

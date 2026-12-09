@@ -3,12 +3,22 @@ import { proxyAssignmentSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { createErrorResponse, createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
 import { requireManagementWriteAuth } from "@/app/api/v1/_helpers/managementWriteAuth";
+import { parseIntegerQueryParam } from "@/lib/api/queryIntegerParam";
 import { clearDispatcherCache } from "@trouteai/open-sse/utils/proxyDispatcher";
 
-function toPagination(searchParams: URLSearchParams) {
-  const limit = Math.max(1, Math.min(200, Number(searchParams.get("limit") || 100)));
-  const offset = Math.max(0, Number(searchParams.get("offset") || 0));
-  return { limit, offset };
+/** limit and offset, or the 400 answer when one is not an integer. */
+function toPagination(
+  searchParams: URLSearchParams
+): { ok: true; limit: number; offset: number } | { ok: false; response: Response } {
+  const parsedLimit = parseIntegerQueryParam(searchParams, "limit", 100);
+  if (parsedLimit.ok === false) return { ok: false, response: parsedLimit.response };
+  const parsedOffset = parseIntegerQueryParam(searchParams, "offset", 0);
+  if (parsedOffset.ok === false) return { ok: false, response: parsedOffset.response };
+  return {
+    ok: true,
+    limit: Math.max(1, Math.min(200, parsedLimit.value)),
+    offset: Math.max(0, parsedOffset.value),
+  };
 }
 
 export async function GET(request: Request) {
@@ -33,7 +43,9 @@ export async function GET(request: Request) {
     });
 
     const filtered = scopeId ? all.filter((entry) => entry.scopeId === scopeId) : all;
-    const { limit, offset } = toPagination(searchParams);
+    const pagination = toPagination(searchParams);
+    if (pagination.ok === false) return pagination.response;
+    const { limit, offset } = pagination;
     const items = filtered.slice(offset, offset + limit);
 
     return Response.json({

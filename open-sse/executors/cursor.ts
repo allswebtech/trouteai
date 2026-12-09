@@ -62,6 +62,7 @@ import * as fs from "node:fs";
 import * as zlib from "node:zlib";
 import { promisify } from "node:util";
 import { toolChoiceDirectiveLine, buildCursorOutputConstraints } from "./cursor/prompt.ts";
+import { resolveCursorWireConversationId } from "./cursor/conversationId.ts";
 import {
   bridgeCursorBuiltinTool,
   bridgeCursorNativeTodoWrite,
@@ -313,6 +314,10 @@ export type StreamCtx = {
   // True once we've emitted structured tool_calls from the inline Composer parser
   // (to avoid double-emitting if the block appears in multiple accumulated frames).
   composerInlineToolCallsEmitted: boolean;
+  // Prompt tokens of the previous segment when this turn resumed a stream that waited for tool
+  // results (0 otherwise), and this segment's own prompt estimate once usage is built.
+  priorSegmentPromptTokens: number;
+  promptTokens: number;
 };
 
 export function newStreamCtx(model: string, emit: (chunk: string) => void): StreamCtx {
@@ -336,6 +341,8 @@ export function newStreamCtx(model: string, emit: (chunk: string) => void): Stre
     composerVisibleEmittedLength: 0,
     composerToolParserState: isComposerModel(model) ? createStreamingState() : null,
     composerInlineToolCallsEmitted: false,
+    priorSegmentPromptTokens: 0,
+    promptTokens: 0,
   };
 }
 
@@ -356,12 +363,19 @@ export function buildCursorUsage(ctx: StreamCtx, body: { messages?: ChatMessage[
     ctx.tokenDelta > 0
       ? ctx.tokenDelta
       : estimateOutputTokens(ctx.totalText.length + ctx.thinkingText.length);
+  ctx.promptTokens = promptTokens;
   const usage: Record<string, unknown> = {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: promptTokens + completionTokens,
     estimated: true,
   };
+  // A turn that resumed a stream waiting for tool results: Cursor already holds the previous
+  // segment's prompt, so that part counts as cached (never more than this prompt).
+  const prior = ctx.priorSegmentPromptTokens;
+  if (Number.isFinite(prior) && prior > 0) {
+    usage.prompt_tokens_details = { cached_tokens: Math.min(promptTokens, prior) };
+  }
   if (ctx.thinkingText.length > 0) {
     usage.completion_tokens_details = {
       reasoning_tokens: estimateOutputTokens(ctx.thinkingText.length),
@@ -816,7 +830,8 @@ export class CursorExecutor extends BaseExecutor {
       max_completion_tokens?: unknown;
       stop?: unknown;
       response_format?: unknown;
-    }
+    },
+    wireConversationId?: string
   ): Promise<{ body: Uint8Array; blobStore: Map<string, Buffer> }> {
     const { userText, tools } = this.assembleTextAndTools(body);
     const images = await this.resolveRequestImages(body);
@@ -825,7 +840,7 @@ export class CursorExecutor extends BaseExecutor {
     const requestBody = buildAgentRequestBody({
       modelId: model,
       userText,
-      conversationId: body.conversation_id,
+      conversationId: wireConversationId ?? body.conversation_id,
       tools,
       blobStore,
       images,
@@ -1145,7 +1160,16 @@ export class CursorExecutor extends BaseExecutor {
     });
   }
 
-  async execute({ model, body, stream, credentials, signal, log, upstreamExtraHeaders }) {
+  async execute({
+    model,
+    body,
+    stream,
+    credentials,
+    signal,
+    log,
+    upstreamExtraHeaders,
+    clientHeaders,
+  }) {
     const url = this.buildUrl();
     const headers = this.buildHeaders(credentials);
     mergeUpstreamExtraHeaders(headers, upstreamExtraHeaders);
@@ -1155,6 +1179,13 @@ export class CursorExecutor extends BaseExecutor {
       typeof body.conversation_id === "string" && body.conversation_id
         ? body.conversation_id
         : crypto.randomUUID();
+    // conversationId above stays the session manager's per-request key; Cursor gets an id that
+    // stays the same for the whole client conversation, so it keeps the prompt cache.
+    const wireConversationId = resolveCursorWireConversationId(
+      body,
+      clientHeaders,
+      credentials?.connectionId
+    );
     const lastMessage = messages[messages.length - 1];
     const isToolFollowUp = lastMessage?.role === "tool";
 
@@ -1216,6 +1247,8 @@ export class CursorExecutor extends BaseExecutor {
     let session: CursorSession | undefined;
     let h2: H2Like;
     let blobStore: Map<string, Buffer>;
+    // Set only when the tool results go out on the waiting stream (an inline resume).
+    let resumedPromptTokens = 0;
 
     if (isToolFollowUp) {
       session = cursorSessionManager.acquire(conversationId);
@@ -1253,6 +1286,7 @@ export class CursorExecutor extends BaseExecutor {
           req: session.h2Req,
           initialBytes: Buffer.alloc(0),
         };
+        resumedPromptTokens = session.lastPromptTokens ?? 0;
       }
     }
 
@@ -1263,7 +1297,7 @@ export class CursorExecutor extends BaseExecutor {
       // parts (base64 / remote) into inlined cursor images.
       let built;
       try {
-        built = await this.buildRequest(model, body);
+        built = await this.buildRequest(model, body, wireConversationId);
       } catch (err) {
         // Image resolution failures (invalid / oversized / SSRF-blocked) are
         // client errors — return a sanitized 400 rather than a 500.
@@ -1320,6 +1354,8 @@ export class CursorExecutor extends BaseExecutor {
       if (errored || ctx.endReason !== "tool_calls" || ctx.requiresColdResume) {
         cursorSessionManager.close(sessionToUse);
       } else {
+        // The non-streamed path builds its usage after this, so estimate here when needed.
+        sessionToUse.lastPromptTokens = ctx.promptTokens || estimateInputTokens(body);
         cursorSessionManager.release(sessionToUse, "awaiting_tool_result");
       }
     };
@@ -1331,6 +1367,7 @@ export class CursorExecutor extends BaseExecutor {
         {
           start: async (controller) => {
             const ctx = newStreamCtx(model, (s) => controller.enqueue(enc.encode(s)));
+            ctx.priorSegmentPromptTokens = resumedPromptTokens;
             try {
               await this.driveH2(h2, ctx, mcpTools, blobStore, clientPlatform, todoHistory, signal);
               this.finalizeSseStream(ctx, body);
@@ -1361,6 +1398,7 @@ export class CursorExecutor extends BaseExecutor {
 
     // Non-streaming: drive to completion, return chat.completion JSON.
     const ctx = newStreamCtx(model, () => {});
+    ctx.priorSegmentPromptTokens = resumedPromptTokens;
     try {
       await this.driveH2(h2, ctx, mcpTools, blobStore, clientPlatform, todoHistory, signal);
     } catch (err) {

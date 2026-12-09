@@ -26,6 +26,8 @@ import {
   computeFinishReason,
   withAssistantRoleOnFirstDelta,
 } from "./openai-responses/synthesizeCompletedToolCalls.ts";
+import { normalizeResponsesContextUsage } from "../../utils/normalizeResponsesContextUsage.ts";
+import { resolveResponsesCacheUsageDetails } from "../../utils/resolveResponsesCacheUsageDetails.ts";
 
 // normalizeUpstreamFailure is re-exported for external importers (tests).
 export { normalizeUpstreamFailure } from "./openai-responses/pureHelpers.ts";
@@ -103,16 +105,18 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
       output_tokens,
       total_tokens: u.total_tokens ?? input_tokens + output_tokens,
     };
-    const cachedTokens =
-      u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens;
-    if (cachedTokens) {
-      state.usage.input_tokens_details = { cached_tokens: cachedTokens };
+    // Cache reads and writes both, so a write does not log as 0 on this hop.
+    const cacheDetails = resolveResponsesCacheUsageDetails(u);
+    if (cacheDetails) {
+      state.usage.input_tokens_details = cacheDetails;
     }
     const reasoningTokens =
       u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens;
     if (reasoningTokens) {
       state.usage.output_tokens_details = { reasoning_tokens: reasoningTokens };
     }
+    // Cache writes the Chat usage left out of its prompt count belong to the context size here.
+    state.usage = normalizeResponsesContextUsage(state.usage, u);
   }
 
   if (!chunk.choices?.length) {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { commandCodeSessionId } from "./commandCode/sessionId.ts";
 
 import { isVisionModelId } from "@/shared/constants/visionModels";
 import { REGISTRY } from "../config/providerRegistry.ts";
@@ -426,17 +427,57 @@ function applyEventToAggregateOrThrow(event: JsonRecord, state: AggregateState):
   applyEventToAggregate(event, state);
 }
 
+/** The first finite number among `keys` of `record`. */
+function firstNumberOf(record: JsonRecord, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = numberValue(record[key]);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+const COMMAND_CODE_CACHE_READ_KEYS = ["cacheReadTokens", "cache_read_tokens", "cachedTokens"];
+const COMMAND_CODE_CACHE_WRITE_KEYS = [
+  "cacheWriteTokens",
+  "cache_write_tokens",
+  "cacheCreationTokens",
+  "cache_creation_tokens",
+];
+
+/**
+ * Command Code's `inputTokens` is the whole prompt, cached reads and writes included, so it is
+ * prompt_tokens as it is (adding the reads again counted them twice). The cache parts go into the
+ * details: reads as cached_tokens, writes as a cache write inside the prompt total. Without
+ * `inputTokens` the prompt is the sum of the uncached, read and written parts.
+ */
 function usageFromCommandCode(usage: JsonRecord | null) {
   if (!usage) return undefined;
-  const details = isRecord(usage.inputTokenDetails) ? usage.inputTokenDetails : {};
+  const details = isRecord(usage.inputTokenDetails)
+    ? usage.inputTokenDetails
+    : isRecord(usage.input_token_details)
+      ? usage.input_token_details
+      : {};
+  const cacheRead = firstNumberOf(details, COMMAND_CODE_CACHE_READ_KEYS) ?? 0;
+  const cacheWrite = firstNumberOf(details, COMMAND_CODE_CACHE_WRITE_KEYS) ?? 0;
+  const noCache = firstNumberOf(details, ["noCacheTokens", "no_cache_tokens"]) ?? 0;
+  const input = numberValue(usage.inputTokens);
   const prompt =
-    (numberValue(usage.inputTokens) || 0) + (numberValue(details.cacheReadTokens) || 0);
+    input !== undefined
+      ? Math.max(input, cacheRead + cacheWrite)
+      : noCache + cacheRead + cacheWrite;
   const completion = numberValue(usage.outputTokens) || 0;
-  return {
+  const result: JsonRecord = {
     prompt_tokens: prompt,
     completion_tokens: completion,
     total_tokens: prompt + completion,
   };
+  if (cacheRead > 0 || cacheWrite > 0) {
+    result.prompt_tokens_details = {
+      cached_tokens: cacheRead,
+      ...(cacheWrite > 0 ? { cache_creation_input_tokens: cacheWrite } : {}),
+    };
+  }
+  return result;
 }
 
 function createStreamResponse(
@@ -667,10 +708,27 @@ export class CommandCodeExecutor extends BaseExecutor {
     return `${baseUrl}${this.config.chatPath || "/alpha/generate"}`;
   }
 
-  async execute({ model, body, stream, credentials, signal, upstreamExtraHeaders }: ExecuteInput) {
+  async execute({
+    model,
+    body,
+    stream,
+    credentials,
+    signal,
+    upstreamExtraHeaders,
+    clientHeaders,
+  }: ExecuteInput) {
     const apiKey = credentials?.apiKey || credentials?.accessToken;
     if (!apiKey) throw new Error("Command Code API key required");
 
+    const builtBody = buildCommandCodeBody(model, body, stream);
+    // Command Code keys its prompt cache on this id: one per conversation (and tenant), never
+    // one per request, sent the same in the header and the envelope `threadId`.
+    const sessionId = commandCodeSessionId({
+      body,
+      params: (builtBody.params as JsonRecord) ?? {},
+      clientHeaders,
+      tenantKey: credentials?.connectionId || apiKey,
+    });
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
@@ -679,11 +737,11 @@ export class CommandCodeExecutor extends BaseExecutor {
       "x-project-slug": "pi-cc",
       "x-taste-learning": "false",
       "x-co-flag": "false",
-      "x-session-id": randomUUID(),
+      "x-session-id": sessionId,
     };
     mergeUpstreamExtraHeaders(headers, upstreamExtraHeaders);
 
-    const transformedBody = buildCommandCodeBody(model, body, stream);
+    const transformedBody: JsonRecord = { threadId: sessionId, ...builtBody };
     const url = this.buildUrl();
     const upstream = await fetch(url, {
       method: "POST",

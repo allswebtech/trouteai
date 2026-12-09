@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
+import { backupDbFileAwaited } from "@/lib/db/backup";
 import {
-  getDatabaseSettings,
+  getUserDatabaseSettings,
   updateDatabaseSettings,
   type UserDatabaseSettings,
 } from "@/lib/db/databaseSettings";
 import { getSettings, updateSettings } from "@/lib/db/settings";
+import { invalidateCacheControlSettingsCache } from "@/lib/cacheControlSettings";
+import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error";
 import { isAuthenticated } from "@/shared/utils/apiAuth";
 import { z } from "zod";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
@@ -50,23 +53,23 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const dbSettings = getDatabaseSettings();
+    const dbSettings = getUserDatabaseSettings();
     const cache = dbSettings.cache ?? {};
-    // idempotencyWindowMs is not part of the databaseSettings "cache" section —
-    // it lives in the flat general settings (src/lib/db/settings.ts), which is
-    // where src/lib/idempotencyLayer.ts actually reads it from.
+    // idempotencyWindowMs and alwaysPreserveClientCache are not part of the databaseSettings
+    // "cache" section: they live in the flat general settings (src/lib/db/settings.ts), which is
+    // where src/lib/idempotencyLayer.ts and src/lib/cacheControlSettings.ts read them.
     const flatSettings = await getSettings();
     const config: Record<string, unknown> = {};
     for (const key of CACHE_CONFIG_KEYS) {
-      if (key === "idempotencyWindowMs") {
-        config[key] = flatSettings.idempotencyWindowMs ?? DEFAULTS[key];
+      if (key === "idempotencyWindowMs" || key === "alwaysPreserveClientCache") {
+        config[key] = flatSettings[key] ?? DEFAULTS[key];
       } else {
         config[key] = (cache as Record<string, unknown>)[key] ?? DEFAULTS[key];
       }
     }
     return NextResponse.json(config);
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    return NextResponse.json({ error: sanitizeErrorMessage(error) }, { status: 500 });
   }
 }
 
@@ -85,7 +88,8 @@ export async function PUT(request: NextRequest) {
 
     const validation = validateBody(cacheConfigUpdateSchema, rawBody);
     if (isValidationFailure(validation)) {
-      return validation.response;
+      // validateBody's failure carries the error payload, not a ready response.
+      return NextResponse.json({ error: validation.error }, { status: 400 });
     }
 
     const updates: Partial<UserDatabaseSettings["cache"]> = {};
@@ -106,9 +110,6 @@ export async function PUT(request: NextRequest) {
     if (body.promptCacheStrategy !== undefined) {
       updates.promptCacheStrategy = body.promptCacheStrategy;
     }
-    if (body.alwaysPreserveClientCache !== undefined) {
-      updates.alwaysPreserveClientCache = body.alwaysPreserveClientCache;
-    }
     if (body.modelCatalogCacheTtlMs !== undefined) {
       updates.modelCatalogCacheTtlMs = body.modelCatalogCacheTtlMs;
     }
@@ -116,16 +117,31 @@ export async function PUT(request: NextRequest) {
     // updateDatabaseSettings() calls invalidateDbCache("settings") internally,
     // which bumps the model-catalog cache version so in-flight responses pick
     // up the fresh TTL — no separate version bump needed here.
-    updateDatabaseSettings({ cache: updates });
+    if (Object.keys(updates).length > 0) {
+      // Snapshot the values from before the write, and wait for it.
+      await backupDbFileAwaited("pre-write");
+      updateDatabaseSettings({ cache: updates });
+    }
 
-    // idempotencyWindowMs is not part of the databaseSettings "cache" section —
-    // persist it through the flat general settings module instead (see GET).
+    // idempotencyWindowMs and alwaysPreserveClientCache are read from the flat general settings
+    // (see GET); written into the "cache" section they changed nothing at runtime.
+    const flatUpdates: Record<string, unknown> = {};
     if (body.idempotencyWindowMs !== undefined) {
-      await updateSettings({ idempotencyWindowMs: body.idempotencyWindowMs });
+      flatUpdates.idempotencyWindowMs = body.idempotencyWindowMs;
+    }
+    if (body.alwaysPreserveClientCache !== undefined) {
+      flatUpdates.alwaysPreserveClientCache = body.alwaysPreserveClientCache;
+    }
+    if (Object.keys(flatUpdates).length > 0) {
+      await updateSettings(flatUpdates);
+      // The cache-control mode is memoised; the next request must see the new one.
+      if (flatUpdates.alwaysPreserveClientCache !== undefined) {
+        invalidateCacheControlSettingsCache();
+      }
     }
 
     return NextResponse.json({ ok: true });
   } catch (error) {
-    return NextResponse.json({ error: String(error) }, { status: 500 });
+    return NextResponse.json({ error: sanitizeErrorMessage(error) }, { status: 500 });
   }
 }

@@ -47,6 +47,34 @@ export function buildGeminiThoughtSignatureKey(namespace: unknown, toolCallId: u
   return toolCallId;
 }
 
+/**
+ * The model family that made (or will read) a thought signature. Each backend takes only its own
+ * signatures: a Claude signature replayed to Gemini, or the other way round, is refused with
+ * 400 "Corrupted thought signature", and Antigravity serves both families on one connection.
+ * Unknown models give null and keep the key they had.
+ */
+export function getThoughtSignatureModelFamily(model: unknown): "claude" | "gemini" | null {
+  if (typeof model !== "string" || model.length === 0) return null;
+  const normalized = model.toLowerCase();
+  if (normalized.includes("claude")) return "claude";
+  if (normalized.includes("gemini")) return "gemini";
+  return null;
+}
+
+/**
+ * The signature namespace (the connection id) scoped by model family, so a lookup from the other
+ * family misses instead of replaying a foreign signature. The store and the lookup must both use
+ * it. An empty namespace or an unknown family keeps the namespace unchanged.
+ */
+export function scopeGeminiThoughtSignatureNamespace<T extends string | null | undefined>(
+  namespace: T,
+  model: unknown
+): T | string {
+  if (typeof namespace !== "string" || namespace.length === 0) return namespace;
+  const family = getThoughtSignatureModelFamily(model);
+  return family ? `${namespace}:${family}` : namespace;
+}
+
 function pruneExpired() {
   const now = Date.now();
   for (const [key, value] of signatures.entries()) {
@@ -133,6 +161,8 @@ export function storeGeminiThoughtSignature(toolCallId: unknown, signature: unkn
 
   const now = Date.now();
   pruneExpired();
+  // A key stored again is the newest one: Map.set on an existing key keeps its old place.
+  signatures.delete(toolCallId);
   signatures.set(toolCallId, {
     signature,
     expiresAt: now + MEMORY_TTL_MS,
@@ -156,7 +186,12 @@ export function getGeminiThoughtSignature(toolCallId: unknown) {
 
   pruneExpired();
   const entry = signatures.get(toolCallId);
-  if (entry) return entry.signature;
+  if (entry) {
+    // Recency bump: eviction drops the first key, so a signature still in use moves last.
+    signatures.delete(toolCallId);
+    signatures.set(toolCallId, entry);
+    return entry.signature;
+  }
 
   try {
     const db = getDbInstance();

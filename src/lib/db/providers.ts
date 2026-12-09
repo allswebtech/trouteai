@@ -11,12 +11,18 @@ import {
   migrateLegacyEncryptedString,
 } from "./encryption";
 import { createLazyRowProxy } from "./providers/lazyConnectionView";
-import { invalidateDbCache, getCachedRawProviderConnections } from "./readCache";
+import {
+  invalidateDbCache,
+  invalidateConnectionUpdate,
+  isTerminalConnectionStatusValue,
+  getCachedRawProviderConnections,
+} from "./readCache";
 import {
   removeConnectionHealth,
   removeConnectionIndex,
 } from "@trouteai/open-sse/services/apiKeyRotator.ts";
 import { invalidateReasoningRoutingRuleCache } from "./reasoningRoutingRules";
+import { deleteProviderLimitsCache } from "./providerLimits";
 import { normalizeProviderSpecificData } from "@/lib/providers/requestDefaults";
 import { bumpProxyConfigGeneration } from "./settings";
 import { webSessionCredentialKey, parseProviderSpecificData } from "./webSessionDedup";
@@ -766,7 +772,8 @@ export async function updateProviderConnection(id: string, data: JsonRecord) {
     _updateConnectionRow(db, id, encryptConnectionFields({ ...merged }));
   })();
   backupDbFile("pre-write");
-  invalidateDbCache("connections"); // Bust connections read cache
+  // Cooldown and error bookkeeping keeps the cached /v1/models answer; edits drop it.
+  invalidateConnectionUpdate(id, data, { testStatus: existingRecord.test_status });
   bumpProxyConfigGeneration();
 
   if (data.priority !== undefined) {
@@ -838,7 +845,11 @@ export async function clearConnectionErrorIfUnchanged(
   const applied = (result.changes ?? 0) > 0;
   if (applied) {
     backupDbFile("pre-write");
-    invalidateDbCache("connections");
+    // Error and cooldown fields only; the model list changes only when a terminal account
+    // (left out of the client list) becomes usable again.
+    invalidateDbCache("connections", id, {
+      skipModelCatalog: !isTerminalConnectionStatusValue(expected.testStatus),
+    });
     bumpProxyConfigGeneration();
   }
   return applied;
@@ -878,6 +889,9 @@ export async function touchConnectionLastUsed(
  * since the caller already verified the connection is eligible for reset.
  * Resets all backoff/error columns so the connection re-enters the selection pool.
  * Does invalidateDbCache + bumpProxyConfigGeneration since backoff affects priority.
+ * An account in a terminal state (banned, expired, credits exhausted) is left alone, so a
+ * status that changed after the caller's read is never set back to active; the write then
+ * touches only routing fields and keeps the cached /v1/models answer.
  */
 export async function resetConnectionBackoff(id: string): Promise<void> {
   if (!id) return;
@@ -893,12 +907,13 @@ export async function resetConnectionBackoff(id: string): Promise<void> {
       last_error_source = NULL,
       error_code = NULL,
       updated_at = @updatedAt
-    WHERE id = @id`
+    WHERE id = @id
+      AND LOWER(TRIM(IFNULL(test_status, ''))) NOT IN ('banned', 'expired', 'credits_exhausted')`
   ).run({
     updatedAt: now,
     id,
   });
-  invalidateDbCache("connections");
+  invalidateDbCache("connections", id, { skipModelCatalog: true });
   bumpProxyConfigGeneration();
 }
 
@@ -909,6 +924,8 @@ export async function deleteProviderConnection(id: string) {
 
   db.prepare("DELETE FROM quota_snapshots WHERE connection_id = ?").run(id);
   db.prepare("DELETE FROM provider_connections WHERE id = ?").run(id);
+  // The quota view must not keep serving the deleted connection's cached limits.
+  deleteProviderLimitsCache(id);
   removeConnectionHealth(id);
   removeConnectionIndex(id);
   bumpProxyConfigGeneration();
@@ -947,6 +964,7 @@ export async function deleteProviderConnections(ids: string[]): Promise<number> 
   })();
 
   for (const id of ids) {
+    deleteProviderLimitsCache(id);
     removeConnectionHealth(id);
     removeConnectionIndex(id);
   }
@@ -976,6 +994,7 @@ export async function deleteProviderConnectionsByProvider(providerId: string) {
 
   const result = db.prepare("DELETE FROM provider_connections WHERE provider = ?").run(providerId);
   for (const connectionId of connectionIds) {
+    deleteProviderLimitsCache(connectionId);
     removeConnectionHealth(connectionId);
     removeConnectionIndex(connectionId);
   }
