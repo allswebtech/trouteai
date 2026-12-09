@@ -324,3 +324,57 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
 
   return body;
 }
+
+/**
+ * Keep only the last `limit` cache_control breakpoints of an OpenAI-format body (tools first, then
+ * the message parts in order) and drop the earlier ones. A gateway that relays the markers to
+ * Anthropic as they are (OpenRouter) gets a 400 for more than 4. A later breakpoint covers a
+ * longer prefix, so the later ones stay. Copy-on-write: the caller's objects are never changed.
+ * Returns how many were dropped.
+ */
+export function limitOpenAICacheBreakpoints(body, limit = 4): number {
+  if (!body || typeof body !== "object") return 0;
+  const marked: Array<{ tool: number } | { message: number; part: number }> = [];
+  const isMarked = (value) =>
+    !!value && typeof value === "object" && value.cache_control !== undefined;
+  if (Array.isArray(body.tools)) {
+    body.tools.forEach((tool, index) => {
+      if (isMarked(tool)) marked.push({ tool: index });
+    });
+  }
+  if (Array.isArray(body.messages)) {
+    body.messages.forEach((msg, index) => {
+      if (!Array.isArray(msg?.content)) return;
+      msg.content.forEach((part, partIndex) => {
+        if (isMarked(part)) marked.push({ message: index, part: partIndex });
+      });
+    });
+  }
+  const excess = marked.length - limit;
+  if (excess <= 0) return 0;
+  const unmarked = (value) => {
+    const { cache_control: _dropped, ...rest } = value;
+    return rest;
+  };
+  let tools = null;
+  const messages = new Map();
+  for (const entry of marked.slice(0, excess)) {
+    if ("tool" in entry) {
+      tools ??= body.tools.slice();
+      tools[entry.tool] = unmarked(tools[entry.tool]);
+      continue;
+    }
+    let msg = messages.get(entry.message);
+    if (!msg) {
+      const original = body.messages[entry.message];
+      msg = { ...original, content: original.content.slice() };
+      messages.set(entry.message, msg);
+    }
+    msg.content[entry.part] = unmarked(msg.content[entry.part]);
+  }
+  if (tools) body.tools = tools;
+  if (messages.size > 0) {
+    body.messages = body.messages.map((msg, index) => messages.get(index) ?? msg);
+  }
+  return excess;
+}
