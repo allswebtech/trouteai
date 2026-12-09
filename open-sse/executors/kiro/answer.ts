@@ -16,6 +16,7 @@ import {
 import { estimateOutputTokens } from "../../utils/usageTracking.ts";
 import { claudeCharsPerToken } from "../../config/claudeTokens.ts";
 import { getModelContextLimit } from "../../../src/lib/modelCapabilities.ts";
+import { isInternalReasoningPlaceholder } from "../../utils/reasoningPlaceholder.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -292,17 +293,21 @@ function addKiroReasoningTokens(state: KiroStreamState, model: string) {
  */
 function kiroUsageFromMetadata(state: KiroStreamState, metricsOutput: number): UsageSummary | null {
   const meta = state.metadataUsage;
-  if (!meta || meta.inputTokens <= 0) return null;
+  if (!meta) return null;
+  const hasCache = meta.cacheReadTokens > 0 || meta.cacheCreationTokens > 0;
+  // Keep a frame that carries only cache counts (a fully cached prompt) instead of dropping it.
+  if (meta.inputTokens <= 0 && !hasCache) return null;
   const completion =
     metricsOutput > 0
       ? metricsOutput
       : meta.outputTokens > 0
         ? meta.outputTokens
         : state.usage?.completion_tokens || 0;
+  const prompt = meta.inputTokens > 0 ? meta.inputTokens : 0;
   return {
-    prompt_tokens: meta.inputTokens,
+    prompt_tokens: prompt,
     completion_tokens: completion,
-    total_tokens: meta.inputTokens + completion,
+    total_tokens: prompt + completion,
     ...(meta.cacheReadTokens > 0 && { cache_read_input_tokens: meta.cacheReadTokens }),
     ...(meta.cacheCreationTokens > 0 && {
       cache_creation_input_tokens: meta.cacheCreationTokens,
@@ -320,15 +325,6 @@ function fillKiroUsage(state: KiroStreamState, model: string) {
       ? Math.max(1, Math.ceil(contentLength / charsPerToken))
       : estimateOutputTokens(contentLength);
 
-  if (state.usage) {
-    // Keep real metricsEvent counts; only backfill a missing output count.
-    if (!state.usage.completion_tokens && estimatedOutputTokens > 0) {
-      state.usage.completion_tokens = estimatedOutputTokens;
-      state.usage.total_tokens = (state.usage.prompt_tokens || 0) + estimatedOutputTokens;
-    }
-    return;
-  }
-
   // Kiro reports how full the model's window is, not a token count. Use the model's own
   // window (1M for Claude Opus/Sonnet 5.x): a fixed 200k reported a fifth of the real input,
   // so agents such as Claude Code never compacted in time. The share already includes this
@@ -339,6 +335,24 @@ function fillKiroUsage(state: KiroStreamState, model: string) {
     state.contextUsagePercentage && state.contextUsagePercentage > 0
       ? Math.floor((state.contextUsagePercentage * windowTokens) / 100)
       : 0;
+
+  if (state.usage) {
+    // Keep real metricsEvent counts; only backfill a missing output count.
+    if (!state.usage.completion_tokens && estimatedOutputTokens > 0) {
+      state.usage.completion_tokens = estimatedOutputTokens;
+      state.usage.total_tokens = (state.usage.prompt_tokens || 0) + state.usage.completion_tokens;
+    }
+    // A cache-only usage frame set the cache counts but left the prompt at zero: fill it from the
+    // context-usage share, so an answer served from Kiro's cache still reports its input while its
+    // cache counts are kept. A frame that already gave a prompt count is left untouched.
+    if (!(state.usage.prompt_tokens > 0) && contextTokens > 0) {
+      state.usage.prompt_tokens = Math.max(0, contextTokens - (state.usage.completion_tokens || 0));
+      state.usage.total_tokens =
+        (state.usage.prompt_tokens || 0) + (state.usage.completion_tokens || 0);
+    }
+    return;
+  }
+
   const estimatedInputTokens =
     contextTokens > 0 ? Math.max(0, contextTokens - estimatedOutputTokens) : 0;
 
@@ -349,6 +363,28 @@ function fillKiroUsage(state: KiroStreamState, model: string) {
     completion_tokens: estimatedOutputTokens,
     total_tokens: contextTokens > 0 ? contextTokens : estimatedOutputTokens,
   };
+}
+
+/** The text a model writes for an earlier turn it sees as "(empty)" in the history. */
+export const KIRO_EMPTY_MARK = "(empty)";
+
+/**
+ * How many spaces and line breaks around the mark still count as the mark. A held run is never
+ * longer than the mark plus this, so a long run of spaces is not kept back (and not re-scanned
+ * on every frame): past it, the run goes out as ordinary text.
+ */
+export const KIRO_EMPTY_MARK_SPACE_LIMIT = 64;
+
+/**
+ * Whether a text run can still turn out to be exactly "(empty)" (spaces around it allowed): it
+ * is empty or spaces, a start of the mark, or the mark with spaces after it, and not longer
+ * than the mark with KIRO_EMPTY_MARK_SPACE_LIMIT spaces.
+ */
+export function couldBeEmptyMark(text: string): boolean {
+  if (text.length > KIRO_EMPTY_MARK.length + KIRO_EMPTY_MARK_SPACE_LIMIT) return false;
+  const lead = text.trimStart();
+  if (KIRO_EMPTY_MARK.startsWith(lead)) return true;
+  return lead.startsWith(KIRO_EMPTY_MARK) && lead.slice(KIRO_EMPTY_MARK.length).trim() === "";
 }
 
 /** Where a writer puts the bytes of the client's stream. */
@@ -501,6 +537,14 @@ export function kiroAnswerStream(
   // An answer part (visible text or a tool call) was written in this attempt: a refusal after it
   // is passed on, never asked again.
   let answerPart = false;
+  // The client got a content block in this answer (text, thinking or a tool call), across
+  // attempts: what went out before a re-ask stays out.
+  let clientPart = false;
+  // The current text run (the text between two other parts): held while it can still be
+  // "(empty)" (runText), or going out as it comes (runOpen). See emitText.
+  let runText = "";
+  let runOpen = false;
+  let emptyMarksLeftOut = 0;
   const releaseSignature = () => {
     if (!heldSignature) return;
     const signature = heldSignature;
@@ -508,16 +552,48 @@ export function kiroAnswerStream(
     out().signature(signature);
   };
 
-  const emitText = (text: string) => {
-    if (!text) return;
+  const passText = (text: string) => {
     // Whitespace before the first answer part is not one: it neither releases the held
     // signature nor stops a re-ask (a signed block must not stand before a dropped attempt). It
     // is still written; the writers keep spaces before the first text block (rule of 1.1.3).
     if (answerPart || text.trim() !== "") {
       releaseSignature();
       answerPart = true;
+      clientPart = true;
     }
     out().text(text);
+  };
+  // A model that sees its earlier tool turns as "(empty)" in the history copies it, and writes
+  // "(empty)" as text before its next tool call; passed on, the client sends it back and the
+  // pattern feeds itself. So the start of each text run is held while the run can still be
+  // exactly "(empty)", and a run that is only that is left out. Any other start goes out at
+  // once: ordinary text is not delayed.
+  const emitText = (text: string) => {
+    if (!text) return;
+    if (runOpen) {
+      passText(text);
+      return;
+    }
+    runText += text;
+    if (couldBeEmptyMark(runText)) return;
+    const held = runText;
+    runText = "";
+    runOpen = true;
+    passText(held);
+  };
+  // The text run ends: thinking, a tool call, the finish or an error follows. A held "(empty)"
+  // is left out, except when it is the whole answer: a Claude client takes an answer with no
+  // content block as an error, and a wanted empty reply must not become one.
+  const endTextRun = (atFinish = false) => {
+    runOpen = false;
+    if (!runText) return;
+    const held = runText;
+    runText = "";
+    if (held.trim() === KIRO_EMPTY_MARK && !(atFinish && !clientPart)) {
+      emptyMarksLeftOut++;
+      return;
+    }
+    passText(held);
   };
   // Visible text goes through here. With limits it stops at the first stop sequence (holding
   // back a tail that may be the start of one) or at the max_tokens estimate.
@@ -578,7 +654,9 @@ export function kiroAnswerStream(
   };
   // Reasoning (native frames and the inline split) is counted once per piece written.
   const writeReasoning = (text: string) => {
+    endTextRun();
     releaseSignature();
+    if (!isInternalReasoningPlaceholder(text)) clientPart = true;
     out().reasoning(text, false);
     state.reasoningChunkCount = (state.reasoningChunkCount ?? 0) + 1;
     state.reasoningChars = (state.reasoningChars ?? 0) + text.length;
@@ -646,11 +724,13 @@ export function kiroAnswerStream(
   function logStreamShape() {
     console.log(
       `[Kiro] ${attemptModels[attemptModels.length - 1]} stream: thinking ${state.reasoningChars || 0} chars` +
-        `, longest gap between chunks ${Math.round((state.maxChunkGapMs || 0) / 100) / 10}s`
+        `, longest gap between chunks ${Math.round((state.maxChunkGapMs || 0) / 100) / 10}s` +
+        (emptyMarksLeftOut > 0 ? `, "(empty)" texts left out ${emptyMarksLeftOut}` : "")
     );
   }
   const finishEarly = (): true => {
     if (!state.finishEmitted) {
+      endTextRun(true);
       state.finishEmitted = true;
       logCredits();
       releaseSignature();
@@ -702,6 +782,9 @@ export function kiroAnswerStream(
     buffer = new ByteQueue();
     heldSignature = "";
     heldText = "";
+    // Text the refused attempt held back (only ever a start of "(empty)") goes with it.
+    runText = "";
+    runOpen = false;
     out().dropAttempt();
     thinkingExpected = next.thinkingExpected;
     if (next.model && next.model !== attemptModels[attemptModels.length - 1]) {
@@ -803,6 +886,7 @@ export function kiroAnswerStream(
               console.warn(
                 `[Kiro] ${model} answer stopped by ${state.exception}: frames ${JSON.stringify(state.frameCounts)}; sent to the client as an error`
               );
+              endTextRun();
               state.finishEmitted = true;
               releaseSignature();
               out().error(kiroStreamErrorOf(exceptionType, text, p?.reason));
@@ -879,6 +963,8 @@ export function kiroAnswerStream(
               typeof rp?.redactedContent === "string" ? (rp.redactedContent as string) : "";
             if (redacted) {
               state.hasReasoningContent = true;
+              endTextRun();
+              clientPart = true;
               releaseSignature();
               out().redacted(redacted);
             }
@@ -944,8 +1030,10 @@ export function kiroAnswerStream(
               // Text held back as a possible start of a stop sequence goes out before the tool call: a
               // stop sequence cannot run across it, and it must not follow the tool block.
               if (gated && !cut && heldText) writeText("", true);
+              endTextRun();
               releaseSignature();
               answerPart = true;
+              clientPart = true;
               toolIndex = state.toolCallIndex++;
               state.seenToolIds.set(toolCallId, toolIndex);
               state.totalContentLength += String(toolName).length;
@@ -1037,30 +1125,43 @@ export function kiroAnswerStream(
           // Extract usage data from metricsEvent payload
           const metrics = event.payload?.metricsEvent || event.payload;
           if (metrics && typeof metrics === "object") {
-            const inputTokens =
-              typeof (metrics as JsonRecord).inputTokens === "number"
-                ? ((metrics as JsonRecord).inputTokens as number)
-                : 0;
-            const outputTokens =
-              typeof (metrics as JsonRecord).outputTokens === "number"
-                ? ((metrics as JsonRecord).outputTokens as number)
-                : 0;
-
-            const cacheReadTokens =
-              typeof (metrics as JsonRecord).cacheReadTokens === "number"
-                ? ((metrics as JsonRecord).cacheReadTokens as number)
-                : 0;
-
-            const cacheCreationTokens =
-              typeof (metrics as JsonRecord).cacheCreationTokens === "number"
-                ? ((metrics as JsonRecord).cacheCreationTokens as number)
-                : 0;
+            const m = metrics as JsonRecord;
+            // A Kiro usage frame carries either the Bedrock spelling (inputTokens / outputTokens)
+            // or the OpenAI one (prompt_tokens / completion_tokens); read whichever is present.
+            const firstNumber = (...values: unknown[]) =>
+              (values.find((v) => typeof v === "number" && Number.isFinite(v) && v >= 0) as
+                number | undefined) || 0;
+            const inputTokens = firstNumber(m.inputTokens, m.prompt_tokens);
+            const outputTokens = firstNumber(m.outputTokens, m.completion_tokens);
+            const cacheReadTokens = firstNumber(
+              m.cacheReadInputTokens,
+              m.cacheReadTokens,
+              m.cache_read_input_tokens
+            );
+            const cacheCreationTokens = firstNumber(
+              m.cacheWriteInputTokens,
+              m.cacheCreationTokens,
+              m.cache_creation_input_tokens
+            );
 
             if (inputTokens > 0 || outputTokens > 0) {
               state.usage = {
                 prompt_tokens: inputTokens,
                 completion_tokens: outputTokens,
                 total_tokens: inputTokens + outputTokens,
+                ...(cacheReadTokens > 0 && { cache_read_input_tokens: cacheReadTokens }),
+                ...(cacheCreationTokens > 0 && {
+                  cache_creation_input_tokens: cacheCreationTokens,
+                }),
+              };
+            } else if (cacheReadTokens > 0 || cacheCreationTokens > 0) {
+              // Cache counts can arrive on a frame with no input/output totals (an answer served
+              // entirely from Kiro's prompt cache). Keep them instead of dropping the whole frame;
+              // ensureKiroUsage then fills the totals from the context-usage share.
+              state.usage = {
+                prompt_tokens: state.usage?.prompt_tokens || 0,
+                completion_tokens: state.usage?.completion_tokens || 0,
+                total_tokens: state.usage?.total_tokens || 0,
                 ...(cacheReadTokens > 0 && { cache_read_input_tokens: cacheReadTokens }),
                 ...(cacheCreationTokens > 0 && {
                   cache_creation_input_tokens: cacheCreationTokens,
@@ -1116,6 +1217,8 @@ export function kiroAnswerStream(
         (text) => writeText(text),
         (reasoning) => {
           if (!reasoning) return;
+          endTextRun();
+          if (!isInternalReasoningPlaceholder(reasoning)) clientPart = true;
           out().reasoning(reasoning, true);
         }
       );
@@ -1123,6 +1226,8 @@ export function kiroAnswerStream(
 
     // Text held back as a possible start of a stop sequence that never completed.
     if (gated && !cut) writeText("", true);
+    // The last text run ends with the answer (or with its error).
+    endTextRun(true);
 
     // Already finished early (stop sequence / max_tokens): nothing more to send.
     if (state.finishEmitted) return;
