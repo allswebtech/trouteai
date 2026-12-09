@@ -1,6 +1,9 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
-import { isAbortFinishReason } from "../../utils/finishReason.ts";
+import {
+  isAbortFinishReason,
+  normalizeOpenAICompatibleFinishReason,
+} from "../../utils/finishReason.ts";
 import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
 
 function normalizeToolName(name: string): string {
@@ -184,11 +187,11 @@ export function geminiToClaudeResponse(chunk, state) {
       stopReason = "tool_use";
     } else if (reason === "max_tokens" || reason === "length") {
       stopReason = "max_tokens";
-    } else if (reason === "safety" || reason === "recitation" || reason === "blocklist") {
-      // Content blocked by Gemini safety. Any text streamed before this finish
-      // reason has already been emitted to the client — this is unavoidable in
-      // SSE streaming. Map to end_turn (Claude has no "content blocked" reason).
-      stopReason = "end_turn";
+    } else if (normalizeOpenAICompatibleFinishReason(reason) === "content_filter") {
+      // Content blocked by Gemini (safety, recitation, a blocklist, prohibited content). Text
+      // streamed before it has already reached the client; "refusal" is Claude's own name for
+      // a blocked turn, where end_turn would read as a complete answer.
+      stopReason = "refusal";
     } else if (isAbortFinishReason(reason)) {
       // Aborted/malformed tool call (e.g. MALFORMED_FUNCTION_CALL,
       // UNEXPECTED_TOOL_CALL). Surface as tool_use rather than a clean end_turn

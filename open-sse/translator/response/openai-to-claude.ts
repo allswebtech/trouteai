@@ -2,8 +2,18 @@ import { register } from "../registry.ts";
 import { claudeCacheFields } from "../../utils/cacheReport.ts";
 import { FORMATS } from "../formats.ts";
 import { CLAUDE_OAUTH_TOOL_PREFIX } from "../request/openai-to-claude.ts";
-import { hasToolCallShim, applyToolCallShimToBuffer } from "../helpers/toolCallShim.ts";
+import {
+  applyToolCallShimToBuffer,
+  findToolCallSchema,
+  hasToolCallShim,
+} from "../helpers/toolCallShim.ts";
 import { appendToolCallArgumentDelta } from "../../utils/toolCallArguments.ts";
+import {
+  containsOrMayEndWithThinkOpenTag,
+  flushThinkBuffer,
+  initThinkState,
+  processStreamingThinkDelta,
+} from "../../utils/thinkTagParser.ts";
 import { randomUUID } from "node:crypto";
 import { convertFinishReason, toClaudeMessageId } from "../../utils/finishReason.ts";
 import {
@@ -222,6 +232,50 @@ export function structuredToolCallsOnly(provider: unknown, model: unknown): bool
   );
 }
 
+// Split reasoning that an OpenAI-compatible upstream inlines in `content` as <think>...</think>
+// (DeepSeek-R1 mirrors, QwQ, MiniMax on OpenAI-format tiers) so a Claude client gets a thinking
+// block instead of raw markup in the text. Only on routes shouldParseTextualReasoningTags allows
+// (via initThinkState): parsing every provider's text would cut replies that mention a literal
+// <think>. A tag split across chunks is held until it can be decided, and what is still held is
+// flushed with the finish chunk. Null when the route is not allowed or no tag was seen yet.
+function splitInlineThinkContent(
+  content: unknown,
+  state,
+  model: unknown,
+  finishing: boolean
+): { content: string; reasoning: string } | null {
+  if (!state.thinkState) {
+    if (typeof content !== "string" || !content) return null;
+    state.thinkState = initThinkState(
+      true,
+      state.provider,
+      typeof model === "string" ? model : undefined
+    );
+  }
+  const ctx = state.thinkState;
+  if (!ctx.enabled) return null;
+
+  let nextContent = "";
+  let reasoning = "";
+  if (typeof content === "string" && content) {
+    if (ctx.active || containsOrMayEndWithThinkOpenTag(content)) {
+      ctx.active = true;
+      const { reasoningDelta, contentDelta } = processStreamingThinkDelta(content, ctx);
+      reasoning += reasoningDelta || "";
+      nextContent += contentDelta || "";
+    } else {
+      nextContent = content;
+    }
+  }
+  if (finishing && ctx.active) {
+    const { reasoningDelta, contentDelta } = flushThinkBuffer(ctx);
+    reasoning += reasoningDelta || "";
+    nextContent += contentDelta || "";
+  }
+  if (!ctx.active) return null;
+  return { content: nextContent, reasoning };
+}
+
 export function openaiToClaudeResponse(chunk, state) {
   // Flush: emit the deferred final events if a trailing usage chunk never came.
   if (!chunk) {
@@ -295,6 +349,16 @@ export function openaiToClaudeResponse(chunk, state) {
     });
   }
 
+  // Inline <think>...</think> in content (allowed textual-reasoning routes only), first, so its
+  // reasoning goes through the thinking branch below and only the answer reaches the text path.
+  const inlineThink = splitInlineThinkContent(
+    delta?.content,
+    state,
+    chunk?.model || state.model,
+    Boolean(choice.finish_reason)
+  );
+  const content = inlineThink ? inlineThink.content : delta?.content;
+
   // Handle reasoning_content (thinking) - GLM, DeepSeek, etc.
   // Also supports 'reasoning' field alias and reasoning_details[] (StepFun/OpenRouter)
   let reasoningContent = delta?.reasoning_content || delta?.reasoning;
@@ -307,6 +371,10 @@ export function openaiToClaudeResponse(chunk, state) {
       }
     }
     if (parts.length > 0) reasoningContent = parts.join("");
+  }
+  if (inlineThink?.reasoning) {
+    reasoningContent =
+      (typeof reasoningContent === "string" ? reasoningContent : "") + inlineThink.reasoning;
   }
   if (
     typeof reasoningContent === "string" &&
@@ -387,10 +455,10 @@ export function openaiToClaudeResponse(chunk, state) {
   // the model echoed it through ordinary content. Only the content
   // block emission is skipped when nothing meaningful remains; the chunk
   // may still carry tool_calls / finish_reason below, which must still run.
-  if (delta?.content) {
+  if (content) {
     const strippedContent = takeTextAfterLeadingWhitespace(
       state,
-      stripInternalReasoningPlaceholder(delta.content),
+      stripInternalReasoningPlaceholder(content),
       !!state.textBlockStarted,
       !!state._xmlInvokeBuffer
     );
@@ -496,7 +564,9 @@ export function openaiToClaudeResponse(chunk, state) {
           blockIndex: state.nextBlockIndex++,
           // Shimmed tools buffer their raw args and emit a single corrected
           // input_json_delta at content_block_stop time (see finish handler).
-          shimmed: incomingName ? hasToolCallShim(incomingName) : false,
+          shimmed: incomingName
+            ? hasToolCallShim(incomingName, findToolCallSchema(incomingName, state.toolSchemas))
+            : false,
           argBuffer: "",
           startEmitted: false,
         });
@@ -508,7 +578,10 @@ export function openaiToClaudeResponse(chunk, state) {
         if (tc.id && !toolInfo.id) toolInfo.id = tc.id;
         if (incomingName && !toolInfo.startEmitted && !toolInfo.name) {
           toolInfo.name = incomingName;
-          toolInfo.shimmed = hasToolCallShim(incomingName);
+          toolInfo.shimmed = hasToolCallShim(
+            incomingName,
+            findToolCallSchema(incomingName, state.toolSchemas)
+          );
         }
 
         // Emit content_block_start once we have a name. If arguments arrive before
@@ -605,7 +678,11 @@ export function openaiToClaudeResponse(chunk, state) {
       // For shimmed tools, emit one corrective input_json_delta with the
       // fully patched JSON before closing the block.
       if (toolInfo.shimmed) {
-        const patched = applyToolCallShimToBuffer(toolInfo.name, toolInfo.argBuffer || "");
+        const patched = applyToolCallShimToBuffer(
+          toolInfo.name,
+          toolInfo.argBuffer || "",
+          findToolCallSchema(toolInfo.name, state.toolSchemas)
+        );
         results.push({
           type: "content_block_delta",
           index: toolInfo.blockIndex,
