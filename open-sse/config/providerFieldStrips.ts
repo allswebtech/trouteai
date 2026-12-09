@@ -16,6 +16,10 @@ export const KNOWN_OFFENDING_FIELDS: readonly string[] = [
   // Codex → GLM or Ollama Cloud), whose strict endpoint rejects it as an extra
   // field. Retrying without it is safe because it only changes output style.
   "verbosity",
+  // A strict OpenAI-compatible upstream that does not implement reasoning_effort
+  // rejects the top-level field with a 400. Retrying once without it falls back to
+  // the model's default effort, which is strictly better than failing the request.
+  "reasoning_effort",
 ];
 
 /** Return the first known-offending field literally named in a 400 body, or null. */

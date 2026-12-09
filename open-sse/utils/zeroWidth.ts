@@ -1,0 +1,34 @@
+/**
+ * Zero-width character cleanup for model output.
+ *
+ * The request side obfuscates configurable agent words by inserting a U+200D ZERO WIDTH
+ * JOINER after their first letter (`c‍ursor`, see `services/claudeCodeObfuscation.ts`),
+ * and the response side removes zero-width code points again so an echoed word, tool name
+ * or path is not corrupted. Removing every U+200B..U+200D would also delete U+200C ZERO
+ * WIDTH NON-JOINER and U+200D where they belong to the text itself: the Persian and Kurdish
+ * half-space (می‌روم, کتاب‌ها), Arabic and Indic shaping, and emoji ZWJ sequences
+ * (👨‍👩‍👧).
+ *
+ * The obfuscator only ever places a joiner between two ASCII word characters, so a joiner
+ * is removed only there. A joiner at the edge of the string is removed as well when its
+ * other neighbour is an ASCII word character, so an obfuscated word split across streaming
+ * deltas (`c‍` + `ursor`) is still cleaned. A joiner next to non-ASCII text, and a
+ * delta that is nothing but a joiner (an emoji sequence split by the tokenizer), pass
+ * through untouched.
+ *
+ * U+200B ZERO WIDTH SPACE and U+FEFF have no shaping role and are always removed.
+ */
+
+const ANY_ZERO_WIDTH = /[​-‍﻿]/;
+const ZERO_WIDTH_SPACE_OR_BOM = /[​﻿]/g;
+const JOINER_BETWEEN_ASCII_WORD_CHARS =
+  /(?<=[A-Za-z0-9_])[‌‍]+(?=[A-Za-z0-9_]|$)|^[‌‍]+(?=[A-Za-z0-9_])/g;
+
+/**
+ * Strip the zero-width markers used for agent-word obfuscation while keeping ZWNJ/ZWJ that
+ * are part of the text (Persian half-space, Arabic/Indic shaping, emoji sequences).
+ */
+export function stripObfuscationZeroWidth(text: string): string {
+  if (!text || !ANY_ZERO_WIDTH.test(text)) return text;
+  return text.replace(ZERO_WIDTH_SPACE_OR_BOM, "").replace(JOINER_BETWEEN_ASCII_WORD_CHARS, "");
+}

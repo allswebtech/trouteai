@@ -14,6 +14,7 @@ import {
   buildDefaultAllowClaudeMessage,
 } from "./chatCore/claudeClassifierCompat.ts";
 import { applyClientUsageBuffer } from "./chatCore/clientUsageBuffer.ts";
+import { dropBillingLine, shouldDropBillingLine } from "./chatCore/claudeBillingLine.ts";
 import { noteMissingModel } from "../services/missingModel.ts";
 import { buildPostCallGuardrailContext } from "./chatCore/postCallGuardrailContext.ts";
 import { semanticCacheParams, storeSemanticCacheResponse } from "./chatCore/semanticCacheStore.ts";
@@ -52,6 +53,7 @@ import {
   shouldUseNativeCodexPassthrough,
   redactPassthroughThinkingSignatures,
   isClaudeCodeSemanticPassthroughRequest,
+  stripUnpairedClaudeClientFields,
 } from "./chatCore/passthroughHelpers.ts";
 import { recoverAnthropicThinkingSignature } from "./chatCore/thinkingSignatureRecovery.ts";
 import {
@@ -78,10 +80,14 @@ import { checkHeapPressureGuard } from "../utils/heapPressure.ts";
 import { normalizeHeaders } from "../utils/headers.ts";
 import { resolveChatCoreRequestFormat } from "./chatCore/requestFormat.ts";
 import { resolveChatCoreTargetFormat } from "./chatCore/targetFormat.ts";
-import { defaultClaudeToolType } from "./chatCore/claudeToolDefaults.ts";
+import { normalizeClaudeToolsForDispatch } from "./chatCore/claudeToolDefaults.ts";
 import { injectSystemPrompt, injectCustomSystemPrompt } from "../services/systemPrompt.ts";
 import { translateRequest, needsTranslation } from "../translator/index.ts";
 import { FORMATS } from "../translator/formats.ts";
+import {
+  isClaudeRequestNotAllowed403,
+  shouldDisableClaudeToolPrefix,
+} from "./chatCore/claudeRequestGates.ts";
 import { collectCustomToolNamesForSourceFormat } from "../translator/request/openai-responses/additionalTools.ts";
 import { sanitizeKiroTools } from "../utils/kiroSanitizer.ts";
 import { splitMisplacedToolResults } from "../translator/helpers/claudeHelper.ts";
@@ -2180,6 +2186,12 @@ export async function handleChatCore({
       translatedBody = { ...body };
       translatedBody._disableToolPrefix = true;
 
+      // A Claude Code client's own per-turn billing line breaks a non-Anthropic host's
+      // prompt-cache prefix and means nothing to it.
+      if (shouldDropBillingLine(provider, effectiveModel)) {
+        dropBillingLine(translatedBody);
+      }
+
       // Sanitize historical thinking-block signatures for Anthropic-native Claude OAuth.
       // Only Anthropic's first-party API validates these signatures (token-bound); third-party
       // Claude-shape providers do not. See redactPassthroughThinkingSignatures.
@@ -2194,6 +2206,13 @@ export async function handleChatCore({
         if (translatedBody.temperature !== undefined && translatedBody.top_p !== undefined) {
           delete translatedBody.top_p;
         }
+      }
+
+      // Drop top-level fields Anthropic accepts only with their paired beta
+      // (e.g. the auto-mode `safeguards` field without dangerous-tool-use), on
+      // the first-party Anthropic passthrough that forwards the body verbatim.
+      if (provider === "claude" || provider === "anthropic") {
+        stripUnpairedClaudeClientFields(translatedBody, clientRawRequest?.headers ?? null);
       }
 
       // Always extract role:"system" → top-level system.
@@ -2248,13 +2267,20 @@ export async function handleChatCore({
     } else {
       translatedBody = { ...body };
 
-      // Always disable tool name prefix in Claude passthrough.
+      // Disable the tool-name prefix only for genuine first-party Anthropic.
       // The proxy_ prefix was designed for OpenAI→Claude translation to avoid
-      // conflicts with Claude OAuth tools, but in the passthrough path the tools
-      // are already in Claude format. Applying the prefix turns "Bash" into
-      // "proxy_Bash", which Claude rejects ("No such tool available: proxy_Bash").
-      if (targetFormat === FORMATS.CLAUDE) {
+      // conflicts with Claude's reserved tool namespace; a real Claude Code
+      // client talking to provider "claude" reaches this fallback and must keep
+      // its native tool names (turning "Bash" into "proxy_Bash" makes Anthropic
+      // reject it). But every OTHER provider that merely targets Claude's wire
+      // format is not sending native Claude tools: a third-party client's own
+      // ordinary function tool (e.g. a "web_fetch" declared by the client) would
+      // pass through unprefixed and collide with Claude's reserved names, so for
+      // those providers the prefix must stay on.
+      if (shouldDisableClaudeToolPrefix(targetFormat, provider)) {
         translatedBody._disableToolPrefix = true;
+      }
+      if (targetFormat === FORMATS.CLAUDE) {
         normalizeClaudeUpstreamMessages(translatedBody);
       }
 
@@ -2415,12 +2441,14 @@ export async function handleChatCore({
   }
 
   // Claude: strict Anthropic-compatible gateways (e.g. MiniMax) reject tool
-  // definitions that omit the required `type` discriminator with HTTP 400. Default
-  // a missing `type` to "custom" before dispatch, mirroring Anthropic's own
-  // inference, so legacy Claude-format tool payloads survive strict gateways.
+  // definitions that omit the required `type` discriminator with HTTP 400, so default
+  // a missing `type` to "custom" before dispatch. The inverse gateways (DeepSeek's
+  // Anthropic endpoint, agentrouter) reject an explicit `type: "custom"`, so strip it
+  // for those. The helper picks the right direction from the resolved provider.
   if (targetFormat === FORMATS.CLAUDE && Array.isArray(translatedBody.tools)) {
-    translatedBody.tools = defaultClaudeToolType(
-      translatedBody.tools
+    translatedBody.tools = normalizeClaudeToolsForDispatch(
+      translatedBody.tools,
+      provider
     ) as typeof translatedBody.tools;
   }
 
@@ -2904,6 +2932,7 @@ export async function handleChatCore({
                     model: modelToCall,
                     signal: streamController.signal,
                     log,
+                    body: bodyToSend,
                     execute: (signal) =>
                       runWithCapture(providerRequestCapture, () =>
                         executor.execute({
@@ -3137,6 +3166,7 @@ export async function handleChatCore({
                         model: modelToCall,
                         signal: streamController.signal,
                         log,
+                        body,
                         execute: (signal) =>
                           runWithCapture(providerRequestCapture, () =>
                             executor.execute({
@@ -3601,12 +3631,21 @@ export async function handleChatCore({
     (!credentials?.accessToken || credentials.accessToken === credentials.apiKey) &&
     provider !== "gigachat";
 
+  // A Claude OAuth 403 "Request not allowed" is a per-request refusal, not a token problem, so a
+  // refresh + resend would only fail again. Only a Claude 403 is read, never the normal path.
+  const isRequestNotAllowed403 = await isClaudeRequestNotAllowed403(
+    providerResponse,
+    provider,
+    credentials
+  );
+
   // Handle 401/403 - try token refresh using executor
   if (
     (providerResponse.status === HTTP_STATUS.UNAUTHORIZED ||
       providerResponse.status === HTTP_STATUS.FORBIDDEN) &&
     !hadStreamOptions && // Skip refresh if failure may be from stream_options removal, not auth
-    !isKeyOnlyAccount
+    !isKeyOnlyAccount &&
+    !isRequestNotAllowed403
   ) {
     // Fix A: wrap refreshCredentials in runWithOnPersist so the persist callback
     // executes INSIDE the per-connection mutex held by getAccessToken. This makes

@@ -62,6 +62,17 @@ function isClaudeFormatReasoningProvider(provider?: string | null): boolean {
   return entry?.format === "claude";
 }
 
+/**
+ * An explicitly-requested extended-thinking alias (`claude-sonnet-5-thinking`,
+ * `claude-opus-4-6-thinking-1m`, `gpt-5.6-luna-free-thinking`, …) runs the same cold reasoning
+ * warm-up that earns high-effort codex targets their unconditional bump. The client asked for
+ * extended thinking, so the first non-ping event is gated behind it regardless of prompt size.
+ */
+function isExtendedThinkingModel(model?: string | null): boolean {
+  const normalized = (model || "").toLowerCase();
+  return /(^|-)thinking(-|$)/.test(normalized);
+}
+
 function isCodexGpt5x(provider?: string | null, model?: string | null): boolean {
   const normalizedProvider = (provider || "").toLowerCase();
   const normalizedModel = (model || "").toLowerCase();
@@ -114,6 +125,7 @@ export function resolveStreamReadinessTimeout(
   const estimatedChars = estimateBodyChars(input.body);
   const codexGpt5x = isCodexGpt5x(input.provider, input.model);
   const codexHighReasoning = codexGpt5x && isHighReasoningEffort(input.model, input.body);
+  const extendedThinking = isExtendedThinkingModel(input.model);
 
   if (itemCount > VERY_LARGE_ITEM_THRESHOLD) {
     timeoutMs += 45_000;
@@ -157,9 +169,16 @@ export function resolveStreamReadinessTimeout(
   // first SSE event — enough that the default 80s readiness window 504s before
   // the upstream speaks. Mirror the codex_gpt_5_5_high_reasoning bump so this
   // class of provider cannot be misidentified as a stalled connection.
-  if (isClaudeFormatReasoningProvider(input.provider) && !codexHighReasoning) {
+  if (isClaudeFormatReasoningProvider(input.provider) && !codexHighReasoning && !extendedThinking) {
     timeoutMs += 30_000;
     reasons.push("claude_format_heavy_reasoning");
+  }
+
+  // An explicitly-requested extended-thinking target warms up before the first event on any
+  // provider, so it gets the same unconditional reasoning budget as a high-effort codex target.
+  if (extendedThinking && !codexHighReasoning) {
+    timeoutMs += 30_000;
+    reasons.push("extended_thinking");
   }
 
   timeoutMs = Math.min(timeoutMs, maxTimeoutMs);

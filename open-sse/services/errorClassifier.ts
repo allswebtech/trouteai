@@ -183,6 +183,14 @@ export function isClaudeAccountDisabled(errorText: string): boolean {
   return CLAUDE_ACCOUNT_DISABLED_REGEX.test(String(errorText || ""));
 }
 
+// A per-request Anthropic 403 "Request not allowed": the request itself is refused on an
+// otherwise healthy OAuth token, so it must not trigger a token refresh or a generic 403 ban.
+const ANTHROPIC_REQUEST_NOT_ALLOWED_REGEX = /\brequest not allowed\b/i;
+
+export function isAnthropicRequestNotAllowed(errorText: string): boolean {
+  return ANTHROPIC_REQUEST_NOT_ALLOWED_REGEX.test(String(errorText || ""));
+}
+
 /** The Claude providers: a Claude subscription (claude) and an Anthropic API key (anthropic). */
 export function isClaudeUpstreamProvider(provider?: string | null): boolean {
   const p = (provider || "").toLowerCase();

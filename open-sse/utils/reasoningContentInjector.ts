@@ -67,10 +67,18 @@ export function shouldInjectReasoningContentPlaceholder(
   );
 }
 
-function hasNonEmptyReasoningContent(message: JsonRecord): boolean {
+function isNonEmptyReasoningCarrier(value: unknown): boolean {
+  if (typeof value === "string") return value.trim().length > 0;
+  return Array.isArray(value) && value.length > 0;
+}
+
+// Serde-based upstreams (DeepSeek, Kimi, GLM) alias `reasoning` to `reasoning_content`, so a
+// message that already carries either field — as a non-empty string or a non-empty array — must
+// not get a second one, or the body is rejected with `400 duplicate field reasoning_content`.
+function hasAnyReasoningCarrier(message: JsonRecord): boolean {
   return (
-    typeof message.reasoning_content === "string" &&
-    (message.reasoning_content as string).trim().length > 0
+    isNonEmptyReasoningCarrier(message.reasoning_content) ||
+    isNonEmptyReasoningCarrier(message.reasoning)
   );
 }
 
@@ -98,7 +106,7 @@ export function injectReasoningContentForThinkingModel(body: unknown): unknown {
   let modified = false;
   const messages = record.messages.map((message) => {
     if (!isAssistantMessage(message)) return message;
-    if (hasNonEmptyReasoningContent(message)) return message;
+    if (hasAnyReasoningCarrier(message)) return message;
     modified = true;
     return { ...message, reasoning_content: PLACEHOLDER };
   });

@@ -25,3 +25,46 @@ export function defaultClaudeToolType(tools: unknown): unknown {
     return tool;
   });
 }
+
+/**
+ * The inverse of {@link defaultClaudeToolType}: some Claude-wire-compatible gateways
+ * (DeepSeek's Anthropic endpoint, agentrouter) reject a tool whose `type` is the
+ * explicit `"custom"` discriminator with HTTP 400 — they only accept custom tools
+ * when the field is absent. Drop a `type: "custom"` so those gateways take the tool,
+ * while leaving built-in tool types (computer_*, bash_*, web_search_*, …) untouched.
+ *
+ * Non-array input and non-object entries are returned unchanged; a stripped entry is a
+ * new object so the caller's original tool is not mutated.
+ */
+export function stripClaudeCustomToolType(tools: unknown): unknown {
+  if (!Array.isArray(tools)) return tools;
+  return tools.map((tool) => {
+    if (tool && typeof tool === "object" && !Array.isArray(tool)) {
+      const rec = tool as UnknownRecord;
+      if (rec.type === "custom") {
+        const { type: _type, ...rest } = rec;
+        return rest;
+      }
+    }
+    return tool;
+  });
+}
+
+// Providers on the Claude wire format whose endpoint rejects an explicit
+// `type: "custom"` tool discriminator (it must be omitted for a custom tool).
+const CLAUDE_CUSTOM_TYPE_REJECTING_PROVIDERS = new Set<string>(["agentrouter", "deepseek"]);
+
+/**
+ * Normalize a Claude tool array for the resolved dispatch target: strip the explicit
+ * `"custom"` type for gateways that reject it, otherwise default a missing type to
+ * `"custom"` (what Anthropic's own API infers and strict gateways like MiniMax require).
+ */
+export function normalizeClaudeToolsForDispatch(
+  tools: unknown,
+  provider: string | null | undefined
+): unknown {
+  if (provider && CLAUDE_CUSTOM_TYPE_REJECTING_PROVIDERS.has(provider)) {
+    return stripClaudeCustomToolType(tools);
+  }
+  return defaultClaudeToolType(tools);
+}

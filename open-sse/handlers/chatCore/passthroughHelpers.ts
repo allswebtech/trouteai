@@ -1,6 +1,30 @@
 import { FORMATS } from "../../translator/formats.ts";
 import { isClaudeCodeCompatibleProvider } from "../../services/claudeCodeCompatible.ts";
+import { mergeClientAnthropicBeta } from "../../config/anthropicHeaders.ts";
 import { getHeaderValueCaseInsensitive } from "./headers.ts";
+
+const SAFEGUARDS_PAIRED_BETA = "dangerous-tool-use-2026-09-03";
+
+/**
+ * Drop top-level request fields that Anthropic's Messages API accepts only next
+ * to their paired beta, on the native first-party Claude passthrough that
+ * forwards the client body verbatim. `safeguards` is Claude Code's auto-mode
+ * classifier field; without `dangerous-tool-use-2026-09-03` on the outgoing
+ * request Anthropic rejects the whole request ("safeguards: Extra inputs are
+ * not permitted"). On a combo that single rejection turns one step into an
+ * intermittent empty stream and can empty the combo. The executor forwards a
+ * client beta only through `mergeClientAnthropicBeta`, so the same merge decides
+ * here: keep the field when its beta travels with it, drop it otherwise (the
+ * client then falls back to its own classifier). Mutates `body` in place.
+ */
+export function stripUnpairedClaudeClientFields(
+  body: Record<string, unknown>,
+  clientHeaders: Headers | Record<string, unknown> | null | undefined
+): void {
+  const clientBeta = getHeaderValueCaseInsensitive(clientHeaders, "anthropic-beta");
+  const forwarded = mergeClientAnthropicBeta("", clientBeta).toLowerCase().split(",");
+  if (!forwarded.includes(SAFEGUARDS_PAIRED_BETA)) delete body.safeguards;
+}
 
 export function shouldUseNativeCodexPassthrough({
   provider,

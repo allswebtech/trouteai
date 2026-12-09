@@ -64,6 +64,8 @@ import {
   getUnsupportedReasoningValue,
   hasUnsupportedReasoningSignal,
 } from "./reasoningFields.ts";
+import { normalizeArrayContentChunk } from "./arrayContentDelta.ts";
+import { stripObfuscationZeroWidth } from "./zeroWidth.ts";
 import { applyThinkTag, flushThink, initThinkState } from "./thinkTagParser.ts";
 import { flushTruncatedClaudeStream } from "../translator/response/openai-to-claude.ts";
 import { kiroAnthropicActivity } from "../translator/response/kiro-to-claude.ts";
@@ -272,7 +274,7 @@ function containsMalformedTextualToolCall(
   allowedToolNames?: Set<string> | null
 ): boolean {
   if (typeof text !== "string") return false;
-  const normalized = text.replace(/[\u200B-\u200D\uFEFF]/g, "");
+  const normalized = stripObfuscationZeroWidth(text);
 
   let searchIdx = 0;
   while (true) {
@@ -295,6 +297,9 @@ function containsMalformedTextualToolCall(
   }
   return false;
 }
+
+// Test-only: exercise the zero-width-aware textual tool-call detection in isolation.
+export const __test = { containsMalformedTextualToolCall };
 
 function extractAllowedToolNames(body: unknown): Set<string> | null {
   const record = asRecord(body);
@@ -869,7 +874,13 @@ export function createSSEStream(options: StreamOptions = {}) {
   let idleTimer: ReturnType<typeof setInterval> | null = null;
   let streamTimedOut = false;
   const claudeEmptyResponseLifecycle = createClaudeEmptyResponseLifecycle();
-  const passthroughEventPrefix = createSSEEventPrefixBuffer();
+  // `event:` framing is part of the stream protocol only for Responses API and Claude Messages
+  // passthrough; a plain Chat Completions client gets no `event:` lines (and no client gets the
+  // upstream's `id:`/`retry:`/`:` comment lines).
+  const passthroughEventPrefix = createSSEEventPrefixBuffer({
+    forwardEvent:
+      clientResponseFormat === FORMATS.OPENAI_RESPONSES || clientResponseFormat === FORMATS.CLAUDE,
+  });
   const multilineSseDataLineNormalizer = createSSEDataLineNormalizer();
 
   const clearIdleTimer = () => {
@@ -1000,7 +1011,12 @@ export function createSSEStream(options: StreamOptions = {}) {
       `[STREAM] Empty Claude stream at flush - emitting error (${provider || "provider"}:${model || "unknown"})`
     );
     const errorBody = buildErrorBody(502, msg);
-    const errorEvent: Record<string, unknown> = { type: "error", error: errorBody.error };
+    // This frame is always emitted in Claude (Anthropic Messages) format, so its error must
+    // carry an Anthropic error type. buildErrorBody yields the OpenAI-style "server_error";
+    // a 502 empty-stream failure maps to Anthropic's "api_error" so Claude clients classify
+    // it correctly (and retry) instead of seeing an unknown type.
+    const claudeError = { ...asRecord(errorBody.error), type: "api_error" };
+    const errorEvent: Record<string, unknown> = { type: "error", error: claudeError };
     const errOutput = formatSSE(errorEvent, FORMATS.CLAUDE);
     reqLogger?.appendConvertedChunk?.(errOutput);
     clientPayloadCollector.push(errorEvent);
@@ -1760,6 +1776,12 @@ export function createSSEStream(options: StreamOptions = {}) {
                     parsed?.id != null && typeof parsed.id !== "string";
                   const rawDelta = parsed.choices?.[0]?.delta;
                   const hadReasoningAlias = hasUnsupportedReasoningSignal(rawDelta);
+                  const hadUpstreamReasoningContent =
+                    typeof rawDelta?.reasoning_content === "string" &&
+                    rawDelta.reasoning_content.length > 0;
+                  // Typed content-part arrays are folded into strings by
+                  // sanitizeStreamingChunk, so the raw line must not be forwarded.
+                  const hadArrayContent = Array.isArray(rawDelta?.content);
 
                   parsed = sanitizeStreamingChunk(parsed);
                   if (
@@ -1818,12 +1840,21 @@ export function createSSEStream(options: StreamOptions = {}) {
                   }
 
                   // Track whether we need to re-serialize (separate from injectedUsage
-                  // to avoid blocking subsequent finish_reason / usage mutations)
+                  // to avoid blocking subsequent finish_reason / usage mutations).
+                  // sanitizeStreamingChunk can mirror reasoning_details[].text into
+                  // reasoning_content when the upstream also sent a `reasoning` string, and
+                  // that string makes hasUnsupportedReasoningSignal return false. So also
+                  // re-serialize when sanitize added a reasoning_content the upstream delta
+                  // did not carry, or the raw line would reach the client without it.
                   const needsReserialization =
+                    hadArrayContent ||
                     splitMixedReasoningContent ||
                     thinkParsed ||
                     hadReasoningAlias ||
-                    (delta?.content === "" && delta?.reasoning_content);
+                    (delta?.content === "" && delta?.reasoning_content) ||
+                    (!hadUpstreamReasoningContent &&
+                      typeof delta?.reasoning_content === "string" &&
+                      delta.reasoning_content.length > 0);
 
                   // Track if we saw tool calls & accumulate for call log
                   if (delta?.tool_calls && delta.tool_calls.length > 0) {
@@ -2024,6 +2055,11 @@ export function createSSEStream(options: StreamOptions = {}) {
 
           const parsed = parseSSELine(trimmed);
           if (!parsed) continue;
+
+          // OpenAI-format upstreams may stream delta.content as typed part arrays (thinking
+          // chunks); the translators and strict Responses clients expect a string. Fold it back
+          // into the OpenAI shape before the content tracking and translation below.
+          if (targetFormat === FORMATS.OPENAI) normalizeArrayContentChunk(parsed);
 
           // Drop replayed Responses-API events (identical/lower sequence_number
           // re-sent on an upstream reconnect) so their deltas are not glued twice into
@@ -2582,6 +2618,9 @@ export function createSSEStream(options: StreamOptions = {}) {
           if (buffer.trim()) {
             const parsed = parseSSELine(buffer.trim());
             if (parsed && !parsed.done) {
+              // Same as the live loop: a typed content-part array in an unterminated last
+              // frame is folded back into the OpenAI string shape before translation.
+              if (targetFormat === FORMATS.OPENAI) normalizeArrayContentChunk(parsed);
               providerPayloadCollector.push(parsed);
               // Extract usage from remaining buffer — if the usage-bearing event
               // (e.g. response.completed) is the last SSE line, it ends up here

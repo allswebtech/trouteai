@@ -1,6 +1,10 @@
 import { FETCH_TIMEOUT_MS } from "../../config/constants.ts";
 import { getModelTimeoutMs } from "../../config/providerModels.ts";
 import {
+  raiseStartTimeoutForReasoning,
+  requestWantsHighReasoning,
+} from "../../executors/base/reasoningStartTimeout.ts";
+import {
   getLoggedInputTokens,
   getLoggedOutputTokens,
   getReasoningTokens,
@@ -89,17 +93,26 @@ function resolveProviderTimeoutMs(executor: unknown): number {
   }
 }
 
+// The high-effort reasoning floor is shared with the executor's own fetch-start timer.
+export { requestWantsHighReasoning };
+
 /**
  * Resolves the upstream header-response timeout in precedence order:
  * model-level override (registry `RegistryModel.timeoutMs`) → provider-level
  * override (`executor.getTimeoutMs()`) → global `FETCH_TIMEOUT_MS` default.
  * `provider`/`model` are optional so existing single-argument call sites
- * keep resolving to the provider/global chain unchanged.
+ * keep resolving to the provider/global chain unchanged. When `highReasoning` is
+ * set and the resolved timeout is a finite positive value below the reasoning floor,
+ * the floor wins (raise only — a disabled timeout of 0 and larger values are kept).
  */
-export function getExecutorTimeoutMs(executor: unknown, provider?: string, model?: string): number {
-  const modelOverride = resolveModelTimeoutOverride(provider, model);
-  if (modelOverride !== undefined) return modelOverride;
-  return resolveProviderTimeoutMs(executor);
+export function getExecutorTimeoutMs(
+  executor: unknown,
+  provider?: string,
+  model?: string,
+  highReasoning?: boolean
+): number {
+  const base = resolveModelTimeoutOverride(provider, model) ?? resolveProviderTimeoutMs(executor);
+  return raiseStartTimeoutForReasoning(base, highReasoning === true);
 }
 
 export function normalizeExecutorResult(
@@ -137,6 +150,7 @@ export async function executeWithUpstreamStartTimeout<T>({
   model,
   signal,
   log,
+  body,
   execute,
 }: {
   executor: unknown;
@@ -144,9 +158,18 @@ export async function executeWithUpstreamStartTimeout<T>({
   model: string;
   signal: AbortSignal;
   log?: { warn?: (tag: string, message: string) => void } | null;
+  // The request body sent upstream, read once to decide whether this is a high-effort
+  // reasoning turn that needs the longer start timeout. Optional: omit to keep the
+  // provider/global timeout chain unchanged.
+  body?: unknown;
   execute: (signal: AbortSignal) => Promise<T>;
 }): Promise<T> {
-  const timeoutMs = getExecutorTimeoutMs(executor, provider, model);
+  const timeoutMs = getExecutorTimeoutMs(
+    executor,
+    provider,
+    model,
+    body === undefined ? undefined : requestWantsHighReasoning(body)
+  );
   if (timeoutMs <= 0) return execute(signal);
   if (signal.aborted) throw createAbortError(signal);
 
