@@ -523,8 +523,9 @@ export function translateNonStreamingResponse(
   else if (targetFormat === FORMATS.CLAUDE) {
     const root = toRecord(responseBody);
     const contentBlocks = Array.isArray(root.content) ? root.content : [];
-    // A refusal has no content blocks; it is still an answer for the client.
-    if (contentBlocks.length > 0 || root.stop_reason === "refusal") {
+    // An answer with no content blocks (a refusal, or one cut at max_tokens before any block)
+    // is still an answer: it gets translated so the client sees its finish reason.
+    if (contentBlocks.length > 0 || (root.stop_reason != null && root.stop_reason !== "")) {
       let textContent = "";
       let thinkingContent = "";
       const toolCalls: JsonRecord[] = [];
@@ -568,6 +569,10 @@ export function translateNonStreamingResponse(
       if (finishReason === "tool_use") finishReason = "tool_calls";
       if (finishReason === "refusal") finishReason = "content_filter";
       if (finishReason === "stop_sequence") finishReason = "stop";
+      // A cut answer is "length" for Chat clients, as on the streamed path.
+      if (finishReason === "max_tokens" || finishReason === "model_context_window_exceeded") {
+        finishReason = "length";
+      }
 
       const result: JsonRecord = {
         id: `chatcmpl-${toString(root.id, String(Date.now()))}`,
