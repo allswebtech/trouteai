@@ -6,7 +6,10 @@
  */
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
-import { serializeToolResultContent } from "./openai-to-kiro/messageHelpers.ts";
+import {
+  serializeToolResultContent,
+  splitToolErrorMarker,
+} from "./openai-to-kiro/messageHelpers.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import {
   KiroTurnBuilder,
@@ -172,8 +175,15 @@ function convertMessages(messages, builder: KiroTurnBuilder): number {
         // — the same failure mode that hit the Anthropic tool_result path.
         // Kiro's toolResult takes text only; images the tool returned were already added to the
         // turn's images above (a tool message is a user turn here).
-        const toolContent = serializeToolResultContent(msg.content);
-        builder.addToolResult(msg.tool_call_id, "success", toolContent);
+        // A failed run arrives with the error marker as its first line (Claude's `is_error`
+        // through the OpenAI format): Kiro has a status for it, the marker goes.
+        const toolResult = splitToolErrorMarker(msg.content);
+        const toolContent = serializeToolResultContent(toolResult.content);
+        builder.addToolResult(
+          msg.tool_call_id,
+          toolResult.isError ? "error" : "success",
+          toolContent
+        );
       } else if (content) {
         // Kiro/CodeWhisperer has no `system` role, so system messages are
         // normalized to `user`. Wrap their content in <system-reminder> tags so

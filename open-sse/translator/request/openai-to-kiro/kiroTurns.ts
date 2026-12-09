@@ -16,7 +16,7 @@
 import { v5 as uuidv5 } from "uuid";
 import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
 import { ImageInputError, modelCannotSeeMessage } from "../../../utils/imageInput.ts";
-import { normalizeKiroToolSchema, parseToolInput } from "./messageHelpers.ts";
+import { TOOL_ERROR_MARKER, normalizeKiroToolSchema, parseToolInput } from "./messageHelpers.ts";
 import { kiroToolName } from "../../../utils/kiroSanitizer.ts";
 import { invalidRequestError } from "../../helpers/claudeRequestParts.ts";
 
@@ -130,6 +130,64 @@ export function kiroToolTurnText(env: NodeJS.ProcessEnv = process.env): string {
   const value = String(env.TROUTEAI_KIRO_TOOL_TURN_TEXT ?? "").trim();
   if (!value || value.length > 40) return KIRO_EMPTY_PLACEHOLDER;
   return value.toLowerCase() === "none" ? "" : value;
+}
+
+type KiroOrphanToolResult = {
+  toolUseId?: unknown;
+  status?: string;
+  content?: Array<{ text?: string }>;
+};
+
+/**
+ * The text for a tool result that cannot go to Kiro as a toolResults entry. The status is lost
+ * with the entry, so a failed run says so on its first line.
+ */
+function orphanToolResultText(result: KiroOrphanToolResult): string {
+  const id = typeof result?.toolUseId === "string" ? result.toolUseId : "";
+  const text = Array.isArray(result?.content)
+    ? result.content.map((c) => (typeof c?.text === "string" ? c.text : "")).join("\n")
+    : "";
+  const body = result?.status === "error" ? `${TOOL_ERROR_MARKER}\n${text}` : text;
+  return id ? `[Tool Result (${id})]\n${body}` : `[Tool Result]\n${body}`;
+}
+
+/**
+ * Keep in `toolResults` only the results that answer a tool use of `previousTurn`, one per tool
+ * use; the others are appended to the message text, in their order.
+ */
+function demoteUnpairedToolResults(
+  userInputMessage: KiroHistoryItem,
+  previousTurn: KiroHistoryItem | undefined
+): void {
+  const context = userInputMessage.userInputMessageContext;
+  const toolUses = previousTurn?.assistantResponseMessage?.toolUses;
+  const useIds = new Set<unknown>(
+    Array.isArray(toolUses) ? toolUses.map((use) => use?.toolUseId) : []
+  );
+  const paired: KiroOrphanToolResult[] = [];
+  const unpaired: KiroOrphanToolResult[] = [];
+  // One result per tool use: a second one with the same id (a result the client sent twice, or the
+  // gateway's placeholder and the late real result) is text too, so both texts are kept and the
+  // call has one answer.
+  const pairedIds = new Set<string>();
+  for (const result of context.toolResults as KiroOrphanToolResult[]) {
+    const id = result?.toolUseId;
+    if (typeof id === "string" && id && useIds.has(id) && !pairedIds.has(id)) {
+      pairedIds.add(id);
+      paired.push(result);
+    } else unpaired.push(result);
+  }
+  if (unpaired.length === 0) return;
+
+  const texts = unpaired.map(orphanToolResultText).join("\n\n");
+  const originalContent = userInputMessage.content || "";
+  userInputMessage.content = originalContent ? `${originalContent}\n\n${texts}` : texts;
+  if (paired.length > 0) {
+    context.toolResults = paired;
+    return;
+  }
+  delete context.toolResults;
+  if (Object.keys(context).length === 0) delete userInputMessage.userInputMessageContext;
 }
 
 const NAMESPACE_KIRO_TOOLUSE = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
@@ -589,6 +647,23 @@ export class KiroTurnBuilder {
       mergedHistory.unshift(syntheticUserTurn);
     }
 
+    // Kiro checks that every toolResults entry answers a tool use of the assistant turn right
+    // before it. An entry that does not (a truncated history, a stray or repeated result, an
+    // assistant turn that is missing) goes into the message text, so its content is kept and only
+    // the pairing is dropped. This runs before the tool uses are checked below: a tool use whose
+    // only result was not next to it is then left without one, and is dropped too.
+    for (let i = 0; i < mergedHistory.length; i++) {
+      if (mergedHistory[i].userInputMessage?.userInputMessageContext?.toolResults) {
+        demoteUnpairedToolResults(mergedHistory[i].userInputMessage, mergedHistory[i - 1]);
+      }
+    }
+    if (currentMessage?.userInputMessage?.userInputMessageContext?.toolResults) {
+      demoteUnpairedToolResults(
+        currentMessage.userInputMessage,
+        mergedHistory[mergedHistory.length - 1]
+      );
+    }
+
     // A tool use that no result answers anywhere (a client that lost one of
     // two parallel results, or a conversation that ends on the tool call) gets the same 400
     // "Expected toolResult blocks". Such a tool use is dropped; its assistant text stays.
@@ -614,74 +689,6 @@ export class KiroTurnBuilder {
         // that carries tool uses).
         if (!item.assistantResponseMessage.content) {
           item.assistantResponseMessage.content = KIRO_EMPTY_PLACEHOLDER;
-        }
-      }
-    }
-
-    // Ensure assistant exists before toolResults. Kiro API validates that every
-    // toolResults array has a preceding assistantResponseMessage with toolUses.
-    // When the assistant message is missing (truncated conversation), we strip
-    // the orphaned toolResults and convert them to text to preserve context.
-    for (let i = 0; i < mergedHistory.length; i++) {
-      const item = mergedHistory[i];
-      if (!item.userInputMessage?.userInputMessageContext?.toolResults) continue;
-
-      const prev = mergedHistory[i - 1];
-      const hasPrecedingAssistant =
-        prev?.assistantResponseMessage?.toolUses &&
-        prev.assistantResponseMessage.toolUses.length > 0;
-
-      if (!hasPrecedingAssistant) {
-        const toolResults = item.userInputMessage.userInputMessageContext.toolResults as Array<{
-          toolUseId?: string;
-          content?: Array<{ text?: string }>;
-        }>;
-        const toolResultTexts = toolResults
-          .map((tr) => {
-            const id = tr.toolUseId || "";
-            const text = tr.content?.map((c) => c.text || "").join("\n") || "";
-            return id ? `[Tool Result (${id})]\n${text}` : `[Tool Result]\n${text}`;
-          })
-          .join("\n\n");
-
-        const originalContent = item.userInputMessage.content || "";
-        item.userInputMessage.content = originalContent
-          ? `${originalContent}\n\n${toolResultTexts}`
-          : toolResultTexts;
-        delete item.userInputMessage.userInputMessageContext.toolResults;
-
-        if (Object.keys(item.userInputMessage.userInputMessageContext).length === 0) {
-          delete item.userInputMessage.userInputMessageContext;
-        }
-      }
-    }
-
-    // Also check currentMessage for orphaned toolResults (not in history)
-    if (currentMessage?.userInputMessage?.userInputMessageContext?.toolResults) {
-      const lastHistory = mergedHistory[mergedHistory.length - 1];
-      const hasPrecedingAssistant =
-        lastHistory?.assistantResponseMessage?.toolUses &&
-        lastHistory.assistantResponseMessage.toolUses.length > 0;
-
-      if (!hasPrecedingAssistant) {
-        const toolResults = currentMessage.userInputMessage.userInputMessageContext
-          .toolResults as Array<{ toolUseId?: string; content?: Array<{ text?: string }> }>;
-        const toolResultTexts = toolResults
-          .map((tr) => {
-            const id = tr.toolUseId || "";
-            const text = tr.content?.map((c) => c.text || "").join("\n") || "";
-            return id ? `[Tool Result (${id})]\n${text}` : `[Tool Result]\n${text}`;
-          })
-          .join("\n\n");
-
-        const originalContent = currentMessage.userInputMessage.content || "";
-        currentMessage.userInputMessage.content = originalContent
-          ? `${originalContent}\n\n${toolResultTexts}`
-          : toolResultTexts;
-        delete currentMessage.userInputMessage.userInputMessageContext.toolResults;
-
-        if (Object.keys(currentMessage.userInputMessage.userInputMessageContext).length === 0) {
-          delete currentMessage.userInputMessage.userInputMessageContext;
         }
       }
     }

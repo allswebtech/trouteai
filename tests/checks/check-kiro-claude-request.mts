@@ -19,7 +19,9 @@
 //      additionalModelRequestFields.max_tokens) stay equal.
 //   R3 a tool_result with `is_error: true` reaches Kiro with status "error" on the direct path and
 //      "success" on the old one (only those results); so does the result of a call the client sent
-//      no result for (INTERRUPTED_TOOL_RESULT), which both paths word the same.
+//      no result for (INTERRUPTED_TOOL_RESULT), which both paths word the same. Such a result that
+//      goes as text (no tool use of the turn before it) has a "[tool_error: true]" line after its
+//      header on the direct path only (and the conversation id may differ with that text).
 //   R4 adaptive thinking whose output_config.effort is missing (or empty, or not a string), on a
 //      model id that names no effort: the direct path asks for "high", so it is compared with the
 //      old path given the same body plus output_config.effort "high" (what Claude Code sends).
@@ -465,6 +467,30 @@ function comparePayloads(pair: Pair): Comparison {
         rules.add("R3");
       }
     });
+  }
+
+  // R3 for a result that goes as text (it answers no tool use of the turn before it): on the
+  // direct path a failed one says so on the line after its "[Tool Result ...]" header, on the old
+  // path it is a success and has no such line. Only a user turn whose text is the old one with
+  // those lines added. The conversation id is a hash of the first question's text, which may be
+  // such a turn: when the payloads are equal apart from it, the id may differ too.
+  const MARKER_LINE = /(\[Tool Result(?: \([^)\n]*\))?\]\n)\[tool_error: true\]\n/g;
+  const userTurns = (p: Json): Json[] => [...history(p).map((h) => h?.userInputMessage), current(p)];
+  const refTurns = userTurns(r);
+  let markerLines = false;
+  userTurns(d).forEach((turn, i) => {
+    const other = refTurns[i];
+    if (typeof turn?.content !== "string" || typeof other?.content !== "string") return;
+    if (turn.content === other.content) return;
+    const unmarked = turn.content.replace(MARKER_LINE, "$1");
+    if (unmarked === turn.content || unmarked !== other.content) return;
+    turn.content = unmarked;
+    markerLines = true;
+    rules.add("R3");
+  });
+  if (markerLines && d.conversationState && r.conversationState) {
+    const withoutId = (p: Json) => JSON.stringify({ ...p, conversationState: { ...p.conversationState, conversationId: "" } });
+    if (withoutId(d) === withoutId(r)) d.conversationState.conversationId = r.conversationState.conversationId;
   }
 
   // R5, and no history name over Kiro's limit on the direct path.
