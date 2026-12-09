@@ -328,13 +328,25 @@ export function quotaSnapshotChanged(
  * use up, so it is left out: read as 0 % it blocked a funded account after every usage sync.
  */
 function isOpenBalanceWindow(q: Record<string, any>): boolean {
-  return q.unlimited === true && safePercentage(q.remainingPercentage) === undefined && !(q.total > 0);
+  return (
+    q.unlimited === true && safePercentage(q.remainingPercentage) === undefined && !(q.total > 0)
+  );
+}
+
+/**
+ * A window whose remaining fraction the upstream did not report (Antigravity's
+ * `fractionReported: false`, written as 0 %). Unknown is not used up: read as 0 % it marked every
+ * fresh account exhausted. Such a window is left out of the cache and its snapshots, so it
+ * neither blocks an account nor hides a window that was reported.
+ */
+function isUnreportedWindow(q: Record<string, any>): boolean {
+  return q.fractionReported === false;
 }
 
 function normalizeQuotas(rawQuotas: Record<string, any>): Record<string, QuotaInfo> {
   const result: Record<string, QuotaInfo> = {};
   for (const [key, q] of Object.entries(rawQuotas)) {
-    if (q && typeof q === "object" && !isOpenBalanceWindow(q)) {
+    if (q && typeof q === "object" && !isOpenBalanceWindow(q) && !isUnreportedWindow(q)) {
       result[key] = {
         remainingPercentage:
           safePercentage(q.remainingPercentage) ??
@@ -520,7 +532,14 @@ export function setQuotaCache(
 
   if (entry && rawQuotas) {
     for (const [windowKey, quotaInfo] of Object.entries(rawQuotas)) {
-      if (!quotaInfo || typeof quotaInfo !== "object" || isOpenBalanceWindow(quotaInfo)) continue;
+      if (
+        !quotaInfo ||
+        typeof quotaInfo !== "object" ||
+        isOpenBalanceWindow(quotaInfo) ||
+        isUnreportedWindow(quotaInfo)
+      ) {
+        continue;
+      }
       const remainingPercentage =
         safePercentage(quotaInfo.remainingPercentage) ??
         (quotaInfo.total > 0
