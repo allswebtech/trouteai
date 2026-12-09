@@ -15,6 +15,7 @@ import {
 import { collectResponsesTools } from "./openai-responses/additionalTools.ts";
 import { flattenNamespaceToolName } from "./openai-responses/namespaceFlatten.ts";
 import { openaiToOpenAIResponsesRequest } from "./openai-responses/toResponses.ts";
+import { chatStrictFrom } from "../helpers/toolStrict.ts";
 import {
   JsonRecord,
   RESPONSES_STORE_MARKER,
@@ -201,6 +202,32 @@ export function openaiResponsesToOpenAIRequest(
 
   // Group items by conversation turn
   let currentAssistantMsg: JsonRecord | null = null;
+  // Some clients send an `*_output` item without `call_id`. It answers a call of the latest
+  // group of calls before it that no output names (outputs that name their call are counted
+  // over the whole input first, as they can come after the id-less one), oldest first, so the
+  // real output reaches the model instead of being dropped. An output never reaches back to an
+  // older turn's call.
+  const namedOutputIds = new Set<string>();
+  for (const value of rawInputItems) {
+    const rec = toRecord(value);
+    if (rec.type !== "function_call_output" && rec.type !== "custom_tool_call_output") continue;
+    const callId = toString(rec.call_id);
+    if (callId.trim()) namedOutputIds.add(callId);
+  }
+  let turnCallIds: string[] = [];
+  let lastItemWasCall = false;
+  const noteToolCall = (rawCallId: unknown) => {
+    if (!lastItemWasCall) turnCallIds = [];
+    lastItemWasCall = true;
+    const callId = toString(rawCallId);
+    if (callId.trim() && !namedOutputIds.has(callId)) turnCallIds.push(callId);
+  };
+  const claimToolCallId = (rawCallId: unknown): string => {
+    lastItemWasCall = false;
+    const callId = toString(rawCallId);
+    if (callId.trim()) return callId;
+    return turnCallIds.shift() ?? callId;
+  };
 
   // Upstream providers reject messages:[] with "400: at least one message is required".
   // When the client sends input:[] (empty), inject a placeholder user message — mirrors
@@ -211,6 +238,14 @@ export function openaiResponsesToOpenAIRequest(
       : rawInputItems;
   for (const itemValue of inputItems) {
     const item = toRecord(itemValue);
+    // Anything but a call (or a reasoning item between calls) ends the current group of calls.
+    if (
+      item.type !== "function_call" &&
+      item.type !== "custom_tool_call" &&
+      item.type !== "reasoning"
+    ) {
+      lastItemWasCall = false;
+    }
 
     // Determine item type - Droid CLI sends role-based items without 'type' field
     // Fallback: if no type but has role property, treat as message
@@ -300,6 +335,7 @@ export function openaiResponsesToOpenAIRequest(
         },
       });
       currentAssistantMsg.tool_calls = toolCalls;
+      noteToolCall(item.call_id);
       continue;
     }
 
@@ -313,7 +349,7 @@ export function openaiResponsesToOpenAIRequest(
       // Add tool result immediately
       messages.push({
         role: "tool",
-        tool_call_id: toString(item.call_id),
+        tool_call_id: claimToolCallId(item.call_id),
         content: toolOutputContentToString(item.output),
       });
       continue;
@@ -347,6 +383,7 @@ export function openaiResponsesToOpenAIRequest(
         },
       });
       currentAssistantMsg.tool_calls = toolCalls;
+      noteToolCall(item.call_id);
       continue;
     }
 
@@ -369,7 +406,7 @@ export function openaiResponsesToOpenAIRequest(
       }
       messages.push({
         role: "tool",
-        tool_call_id: toString(item.call_id),
+        tool_call_id: claimToolCallId(item.call_id),
         content: toolContent,
       });
       continue;
@@ -465,7 +502,7 @@ export function openaiResponsesToOpenAIRequest(
                           type: "object",
                           properties: {},
                         }),
-                  strict: sub.strict,
+                  ...chatStrictFrom(sub),
                 },
               };
             });
@@ -557,7 +594,7 @@ export function openaiResponsesToOpenAIRequest(
                 required: ["input"],
                 additionalProperties: false,
               },
-              strict: tool.strict,
+              ...chatStrictFrom(tool),
             },
           };
         }
@@ -567,7 +604,7 @@ export function openaiResponsesToOpenAIRequest(
             name,
             description: toString(tool.description),
             parameters: tool.parameters,
-            strict: tool.strict,
+            ...chatStrictFrom(tool),
           },
         };
       });
@@ -583,15 +620,23 @@ export function openaiResponsesToOpenAIRequest(
       }
     }
   }
-  result.messages = messages.filter((m) => {
+  result.messages = messages.flatMap((m) => {
     const rec = toRecord(m);
-    // Drop ANY tool result whose tool_call_id has no matching tool_call —
-    // including empty/missing ids (the previous `&& rec.tool_call_id` guard let
-    // empty-id orphans slip through and triggered an upstream 400).
-    if (rec.role === "tool") {
-      return allToolCallIds.has(String(rec.tool_call_id ?? ""));
-    }
-    return true;
+    if (rec.role !== "tool") return [m];
+    const toolCallId = String(rec.tool_call_id ?? "");
+    if (allToolCallIds.has(toolCallId)) return [m];
+    // A tool result without a matching tool call is never sent as `role:"tool"` (strict
+    // upstreams answer 400). Without an id it cannot be attributed and is dropped.
+    if (!toolCallId.trim()) return [];
+    // A stateless continuation (`previous_response_id` and only `*_output` items) carries the
+    // output of a call that lives in the earlier server-side response. It stays as labelled
+    // user text: dropping it made the model run the tool again.
+    return [
+      {
+        role: "user",
+        content: `[The result of an earlier tool call (${toolCallId}); the call itself is not in this request]\n${toString(rec.content)}`,
+      },
+    ];
   });
 
   // Translate tool_choice object format: Responses {type,name} → Chat {type,function:{name}}
@@ -672,6 +717,12 @@ export function openaiResponsesToOpenAIRequest(
   // every destination, OpenAI or not — a strict non-OpenAI upstream (NVIDIA) 400s on the
   // unrecognized field. Strip it for any non-OpenAI destination.
   if (!isOpenAIDestination) delete result.prompt_cache_key;
+  // `conversation_id` is the same kind of session field: a strict non-OpenAI Chat upstream
+  // refuses it with a 400. OpenAI and Codex read it, and so does the Cursor executor (its
+  // conversation id), so those keep it.
+  if (!isOpenAIDestination && toString(credentialRecord.provider) !== "cursor") {
+    delete result.conversation_id;
+  }
   delete result.input;
   delete result.instructions;
   delete result.include;
@@ -691,7 +742,11 @@ export function openaiResponsesToOpenAIRequest(
     const reasoningRec = toRecord(root.reasoning);
     const effort = toString(reasoningRec.effort);
     if (effort && result.reasoning_effort === undefined) {
-      result.reasoning_effort = normalizeResponsesReasoningEffort(effort);
+      result.reasoning_effort = normalizeResponsesReasoningEffort(
+        effort,
+        model,
+        credentialRecord._targetFormat
+      );
     }
     if (
       credentialRecord._copilotClient === true &&

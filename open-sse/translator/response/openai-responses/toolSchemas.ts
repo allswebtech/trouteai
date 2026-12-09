@@ -1,6 +1,6 @@
 // Pure, stateless helper: build a Map<toolName, parametersSchema> from a request body's
-// `tools[]` (Chat Completions `{type:"function",function:{name,parameters}}` shape or
-// Responses API `{type:"function",name,parameters}` shape). Used to thread each tool's
+// `tools[]` (Chat Completions `{type:"function",function:{name,parameters}}` shape, Responses
+// API `{type:"function",name,parameters}` shape, or Claude `{name,input_schema}`). Used to thread each tool's
 // JSON Schema into response-side normalization (stripEmptyOptionalToolArgs) so
 // it can be schema-aware instead of allowlist-only. No stream state, no host import.
 
@@ -24,7 +24,8 @@ export function extractToolSchemaMap(body: unknown): Map<string, JsonRecord> | n
       typeof fn?.name === "string" ? fn.name : typeof item.name === "string" ? item.name : ""
     ).trim();
     if (!name) continue;
-    const schema = asRecord(fn?.parameters ?? item.parameters);
+    // Claude-format tools (a Claude client) declare theirs as `input_schema`.
+    const schema = asRecord(fn?.parameters ?? item.parameters ?? item.input_schema);
     if (schema) map.set(name, schema);
   }
   return map.size > 0 ? map : null;

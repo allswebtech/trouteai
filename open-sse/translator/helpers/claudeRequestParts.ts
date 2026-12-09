@@ -140,14 +140,17 @@ export function normalizeOpenAIReasoningEffort(
  * told otherwise), or undefined. Priority: thinking disabled (with `keepMax`) >
  * output_config.effort (Claude Code) >
  * thinking.budget_tokens (Claude native). Budget buckets match the reverse mapping in
- * thinkingBudget.ts::setCustomBudget. "max" stays "max" only with `keepMax` (Kiro).
+ * thinkingBudget.ts::setCustomBudget. An output_config.effort "max" is passed on as "max" for
+ * every target: the provider-aware sanitizer that every request goes through at dispatch
+ * (sanitizeReasoningEffortForProvider) keeps it where the provider takes it (Ollama Cloud,
+ * DeepSeek through opencode-go, Kimi K3) and makes it xhigh or high elsewhere.
  */
 export function claudeReasoningEffort(body, keepMax: boolean): string | undefined {
   // Thinking switched off wins over any effort: Claude Code sends `thinking: {type:
   // "disabled"}` together with `output_config.effort` (thinking off in a session, and every
   // session-title call), and the Messages API then answers without thinking.
   if (keepMax && body.thinking?.type === "disabled") return "none";
-  const outputEffort = normalizeOpenAIReasoningEffort(body.output_config?.effort, keepMax) || "";
+  const outputEffort = normalizeOpenAIReasoningEffort(body.output_config?.effort, true) || "";
   if (outputEffort) return outputEffort;
   if (body.thinking?.type === "enabled" && typeof body.thinking.budget_tokens === "number") {
     const budget = body.thinking.budget_tokens;
@@ -209,7 +212,10 @@ export function documentBlockParts(block): DocumentParts {
     return { text: wrap("text document", source.data), images: [] };
   }
   // A document given as content blocks: its text, and its images.
-  if (source.type === "content" && (typeof source.content === "string" || Array.isArray(source.content))) {
+  if (
+    source.type === "content" &&
+    (typeof source.content === "string" || Array.isArray(source.content))
+  ) {
     const images = (Array.isArray(source.content) ? source.content : [])
       .filter((c) => c?.type === "image" && c.source?.type === "base64")
       .map((c) => ({ mediaType: String(c.source.media_type), data: String(c.source.data) }));
@@ -353,7 +359,49 @@ function otherBlockText(block: JsonRecord): string | null {
 
 /** A text part (with the client's cache breakpoint when kept) or an image given by URL. */
 export type ClaudeContentPart =
-  { type: "text"; text: unknown; cache_control?: unknown } | { type: "image"; url: string };
+  | { type: "text"; text: unknown; cache_control?: unknown }
+  | { type: "image"; url: string }
+  | {
+      type: "file";
+      file: { file_data: string; filename?: string };
+      cache_control?: unknown;
+    };
+
+/**
+ * A Claude `document` block for an upstream that takes OpenAI Chat input: a base64 document (a
+ * PDF from Claude Code) becomes the Chat Completions `file` part, which OpenAI reads natively
+ * and the Gemini translator turns into inline data; a text or content document becomes its
+ * text, and a URL document a line with the URL (a `file` part carries base64 data only).
+ */
+function documentAsChatPart(
+  block: JsonRecord,
+  preserveCacheControl: boolean
+): ClaudeContentPart | null {
+  const source = (block.source || {}) as JsonRecord;
+  const title = typeof block.title === "string" && block.title ? block.title : "";
+  let part: ClaudeContentPart | null = null;
+  if (source.type === "base64" && typeof source.data === "string" && source.data) {
+    const mediaType =
+      typeof source.media_type === "string" && source.media_type
+        ? source.media_type
+        : "application/pdf";
+    part = {
+      type: "file",
+      file: {
+        file_data: `data:${mediaType};base64,${source.data}`,
+        ...(title ? { filename: title } : {}),
+      },
+    };
+  } else if (source.type === "text" || source.type === "content") {
+    part = { type: "text", text: documentBlockParts(block).text };
+  } else if (source.type === "url" && typeof source.url === "string" && source.url) {
+    part = { type: "text", text: `[Document${title ? `: ${title}` : ""}] ${source.url}` };
+  }
+  if (part && part.type !== "image" && preserveCacheControl && block.cache_control !== undefined) {
+    part.cache_control = block.cache_control;
+  }
+  return part;
+}
 
 /** One Claude message's content blocks, read. */
 export type ClaudeContentRead = {
@@ -367,6 +415,8 @@ export type ClaudeContentRead = {
   reasoningSignature: string;
   /** Kiro's encrypted reasoning (redacted_thinking data), "" when none or not kept. */
   reasoningRedacted: string;
+  /** Types of the blocks that were left out (no OpenAI form and not read as text). */
+  omittedTypes: string[];
 };
 
 /**
@@ -395,6 +445,7 @@ export function readClaudeContent(
   let reasoningContent: string | null = null;
   let reasoningSignature = "";
   let reasoningRedacted = "";
+  const omittedTypes: string[] = [];
 
   for (const block of blocks as JsonRecord[]) {
     if (block == null) {
@@ -485,6 +536,7 @@ export function readClaudeContent(
       // Kiro has no document input (CodeWhisperer's user message takes text and images only):
       // a text document goes in as text, a PDF as its extracted text (or, with no text, a
       // note that it was attached and cannot be read).
+      // Other upstreams get the document itself (documentAsChatPart).
       case "document":
         if (opts.documentsAsText) {
           const doc = documentBlockParts(block);
@@ -492,6 +544,9 @@ export function readClaudeContent(
           for (const im of doc.images) {
             parts.push({ type: "image", url: `data:${im.mediaType};base64,${im.data}` });
           }
+        } else {
+          const part = documentAsChatPart(block, preserveCacheControl);
+          if (part) parts.push(part);
         }
         break;
 
@@ -546,7 +601,10 @@ export function readClaudeContent(
                 parts.push({ type: "image", url: `data:${im.mediaType};base64,${im.data}` });
                 hasImage = true;
               }
-            } else if (opts.documentsAsText && (c.type === "search_result" || c.type === "tool_reference")) {
+            } else if (
+              opts.documentsAsText &&
+              (c.type === "search_result" || c.type === "tool_reference")
+            ) {
               textParts.push(otherBlockText(c) as string);
               hasText = true;
             }
@@ -572,11 +630,11 @@ export function readClaudeContent(
         break;
       }
 
-      default:
-        if (opts.documentsAsText) {
-          const text = otherBlockText(block);
-          if (text) parts.push({ type: "text", text });
-        }
+      default: {
+        const text = opts.documentsAsText ? otherBlockText(block) : null;
+        if (text) parts.push({ type: "text", text });
+        else if (typeof block.type === "string" && block.type) omittedTypes.push(block.type);
+      }
     }
   }
 
@@ -587,5 +645,6 @@ export function readClaudeContent(
     reasoningContent,
     reasoningSignature,
     reasoningRedacted,
+    omittedTypes,
   };
 }

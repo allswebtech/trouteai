@@ -1,6 +1,7 @@
 // OpenAI helper functions for translator
 
 import { invalidRequestError } from "./claudeRequestParts.ts";
+import { geminiFunctionParameters } from "./geminiFunctionParameters.ts";
 
 // Valid OpenAI content block types
 // `input_audio` / `audio_url` so audio
@@ -27,6 +28,10 @@ export interface FilterToOpenAIFormatOptions {
   preserveVideoUrl?: boolean;
   /** Keep `reasoning_content` on tool-call assistant turns (reasoning-replay providers). */
   preserveReasoningContent?: boolean;
+}
+
+function hasToolCalls(msg: { tool_calls?: unknown }): boolean {
+  return Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
 }
 
 export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {}) {
@@ -58,7 +63,14 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
     // reasoning blobs inflate context on every subsequent agentic turn (O(n^2)).
     // Exception: reasoning-replay providers must keep client-provided
     // reasoning_content (they 400 without it), so preserve it when requested.
-    if (msg.role === "assistant" && msg.tool_calls) {
+    // An empty `tool_calls: []` carries no tool calls: the key is dropped (several providers
+    // answer 400 on an empty array) and the turn goes through the content normalization below.
+    if (msg.role === "assistant" && Array.isArray(msg.tool_calls) && !hasToolCalls(msg)) {
+      const { tool_calls: _emptyToolCalls, ...withoutToolCalls } = msg;
+      msg = withoutToolCalls;
+    }
+
+    if (msg.role === "assistant" && hasToolCalls(msg)) {
       if (!preserveReasoningContent && msg.reasoning_content !== undefined) {
         const { reasoning_content, ...cleanMsg } = msg;
         return cleanMsg;
@@ -165,7 +177,7 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
     // Always keep tool messages
     if (msg.role === "tool") return true;
     // Always keep assistant messages with tool_calls
-    if (msg.role === "assistant" && msg.tool_calls) return true;
+    if (msg.role === "assistant" && hasToolCalls(msg)) return true;
     // Moonshot partial assistant messages are output prefixes, and an empty
     // prefix is valid when `name` supplies the constrained value.
     if (msg.role === "assistant" && msg.partial === true) return true;
@@ -188,6 +200,10 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
   // Codex clients send a top-level `client_metadata` object; OpenAI rejects it
   // with 400 "Unknown parameter: 'client_metadata'".
   delete body.client_metadata;
+  // The canonical top-level `effort` is folded onto `reasoning_effort` / `reasoning.effort`
+  // before translation (normalizeReasoningRequest); Chat Completions rejects the key itself
+  // with 400 "Unknown parameter: 'effort'".
+  delete body.effort;
 
   // Map max_output_tokens (from Vercel AI SDK) to max_tokens logic
   if (body.max_output_tokens !== undefined) {
@@ -226,7 +242,7 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
             function: {
               name: fn.name,
               description: String(fn.description ?? ""),
-              parameters: fn.parameters || { type: "object", properties: {} },
+              parameters: geminiFunctionParameters(fn) || { type: "object", properties: {} },
             },
           }));
         }

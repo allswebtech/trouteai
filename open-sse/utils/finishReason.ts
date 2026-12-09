@@ -61,6 +61,19 @@ export function isMalformedToolCallFinishReason(value: unknown): boolean {
   return MALFORMED_TOOL_CALL_FINISH_REASONS.has(value.toLowerCase());
 }
 
+// Claude stop_reason values with an exact OpenAI equivalent: the same end state under another
+// name. Sent raw on an OpenAI-format answer they read as a provider fault to a strict OpenAI
+// client, which then throws away a complete answer. Abort reasons (isAbortFinishReason) stay
+// raw on purpose: turning those into a clean "stop" would hide a failed turn.
+const CLAUDE_TO_OPENAI_FINISH_REASONS = new Map([
+  ["end_turn", "stop"],
+  ["stop_sequence", "stop"],
+  ["pause_turn", "stop"],
+  ["refusal", "content_filter"],
+  ["tool_use", "tool_calls"],
+  ["model_context_window_exceeded", "length"],
+]);
+
 export function normalizeOpenAICompatibleFinishReason(value: unknown): unknown {
   if (typeof value !== "string") return value;
 
@@ -68,6 +81,8 @@ export function normalizeOpenAICompatibleFinishReason(value: unknown): unknown {
   if (OPENAI_FINISH_REASONS.has(normalized)) return normalized;
   if (normalized === "max_tokens") return "length";
   if (SAFETY_FINISH_REASONS.has(normalized)) return "content_filter";
+  const claudeEquivalent = CLAUDE_TO_OPENAI_FINISH_REASONS.get(normalized);
+  if (claudeEquivalent) return claudeEquivalent;
 
   return normalized;
 }

@@ -338,9 +338,18 @@ function applyObfuscateWords(body: RequestBody, op: ObfuscateWordsOp): void {
       if (typeof content === "string") {
         msg.content = obfuscateWithList(content, words);
       } else if (Array.isArray(content)) {
-        for (const block of content as Array<Record<string, unknown>>) {
-          if (typeof block.text === "string") {
-            block.text = obfuscateWithList(block.text, words);
+        // The service checks a signature over a turn that carries thinking; changing a text
+        // block next to it gives "Invalid signature in thinking block" on the next request, so
+        // such a turn is left exactly as it is.
+        const blocks = content as Array<Record<string, unknown>>;
+        const hasThinking = blocks.some(
+          (block) => block?.type === "thinking" || block?.type === "redacted_thinking"
+        );
+        if (!hasThinking) {
+          for (const block of blocks) {
+            if (typeof block?.text === "string") {
+              block.text = obfuscateWithList(block.text, words);
+            }
           }
         }
       }

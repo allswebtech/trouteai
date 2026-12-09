@@ -29,6 +29,7 @@ import { applyReasoningRuleDirective } from "@/lib/reasoningRouting/policy";
 import { getResolvedModelCapabilities, supportsReasoning } from "../services/modelCapabilities.ts";
 import { normalizeRoles } from "../services/roleNormalizer.ts";
 import { hoistLeadingSystemMessage } from "./helpers/strictSystemHoist.ts";
+import { acceptsInlineToolAdditions, hoistToolAdditions } from "./helpers/claudeDeferredTools.ts";
 import {
   lookupReasoning,
   recordReplay,
@@ -98,7 +99,8 @@ function promoteStrayReasoningEffort(body) {
   if (body.reasoning !== undefined) return body;
   if (body.reasoning_effort === undefined) return body;
 
-  const effort = normalizeResponsesReasoningEffort(body.reasoning_effort);
+  // With the model, so "max" stays "max" for a model that takes it (GPT-5.6 on Codex).
+  const effort = normalizeResponsesReasoningEffort(body.reasoning_effort, body.model);
   if (effort) {
     body.reasoning = { effort };
   }
@@ -216,7 +218,13 @@ export function translateRequest(
     copilotClient?: boolean;
   }
 ) {
-  let result = body;
+  // Claude Code's inline tool_addition blocks reach only Anthropic-native targets; everywhere
+  // else their definitions move into tools[] (copy-on-write).
+  const hoistDeferredTools =
+    sourceFormat === FORMATS.CLAUDE &&
+    !(targetFormat === FORMATS.CLAUDE && acceptsInlineToolAdditions(provider));
+  let result =
+    hoistDeferredTools && body && typeof body === "object" ? hoistToolAdditions(body) : body;
   const use9CharId = options?.normalizeToolCallId === true;
   const preserveDeveloperRole = options?.preserveDeveloperRole;
   const connectionCacheOverride = resolveConnectionCacheOverride(
@@ -311,12 +319,16 @@ export function translateRequest(
           const preserveCacheControl =
             options?.preserveCacheControl === true &&
             providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride);
+          // The routed provider lets claudeToOpenAIRequest keep service_tier only for targets
+          // that take it.
+          const hasStep1Provider = provider != null;
           const step1Credentials =
-            options?.copilotClient || hasTargetHint || preserveCacheControl
+            options?.copilotClient || hasTargetHint || hasStep1Provider || preserveCacheControl
               ? {
                   ...(credentials && typeof credentials === "object" ? credentials : {}),
                   ...(options?.copilotClient ? { _copilotClient: true } : {}),
                   ...(hasTargetHint ? { _targetFormat: targetFormat } : {}),
+                  ...(hasStep1Provider ? { _provider: provider } : {}),
                   ...(preserveCacheControl ? { _preserveCacheControl: true } : {}),
                 }
               : credentials;
@@ -662,7 +674,14 @@ export function translateResponse(targetFormat, sourceFormat, chunk, state) {
       // (e.g., response.completed with total_tokens) in their flush handler.
       // Claude also defers its final events until usage arrives; its null call is
       // guarded by claudeFinalSent, so it is safe to flush it after Step 1 output too.
-      if (chunk === null && (results.length === 0 || sourceFormat === FORMATS.CLAUDE)) {
+      // Responses does the same when Step 1's own flush ends the turn without usage (a
+      // Gemini stream closed by its [DONE]); its null call is guarded by completedSent.
+      if (
+        chunk === null &&
+        (results.length === 0 ||
+          sourceFormat === FORMATS.CLAUDE ||
+          sourceFormat === FORMATS.OPENAI_RESPONSES)
+      ) {
         const converted = fromOpenAI(null, state);
         if (converted) {
           finalResults.push(...(Array.isArray(converted) ? converted : [converted]));

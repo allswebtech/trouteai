@@ -77,21 +77,26 @@ export function applyKimiCodingThinking(
   }
 }
 
+// Only text, thinking and redacted_thinking blocks can be blank; every other typed block is real
+// content: media, tool blocks, container_upload and block types newer than this code. A list of
+// known types here silently deleted such turns (and could leave `messages: []`).
+function isNonEmptyClaudeBlock(block: ClaudeContentBlock): boolean {
+  switch (block?.type) {
+    case "text":
+      return typeof block.text === "string" && block.text.trim() !== "";
+    case "thinking":
+      return typeof block.thinking === "string" && block.thinking.trim() !== "";
+    case "redacted_thinking":
+      return typeof block.data === "string" && block.data.trim() !== "";
+    default:
+      return typeof block?.type === "string" && block.type.length > 0;
+  }
+}
+
 // Check if message has valid non-empty content
 export function hasValidContent(msg: ClaudeMessage): boolean {
   if (typeof msg.content === "string" && msg.content.trim()) return true;
-  if (Array.isArray(msg.content)) {
-    return msg.content.some(
-      (block) =>
-        (block.type === "text" && block.text?.trim()) ||
-        block.type === "tool_use" ||
-        block.type === "tool_result" ||
-        // Media-only user turns are real content — dropping them
-        // silently deletes vision input on the CC bridge / Claude paths.
-        block.type === "image" ||
-        block.type === "document"
-    );
-  }
+  if (Array.isArray(msg.content)) return msg.content.some(isNonEmptyClaudeBlock);
   return false;
 }
 
@@ -153,8 +158,18 @@ export function splitMisplacedToolResults(messages: ClaudeMessage[]): ClaudeMess
 // Fix tool_use/tool_result ordering for Claude API
 // 1. Assistant message with tool_use: remove text AFTER tool_use (Claude doesn't allow)
 // 2. Merge consecutive same-role messages
+// 3. Reconcile tool_result blocks against the immediately previous tool_use message
 export function fixToolUseOrdering(messages: ClaudeMessage[]): ClaudeMessage[] {
-  if (messages.length <= 1) return messages;
+  if (messages.length === 0) return messages;
+  if (
+    messages.length === 1 &&
+    !(
+      Array.isArray(messages[0]?.content) &&
+      messages[0].content.some((block) => block?.type === "tool_result")
+    )
+  ) {
+    return messages;
+  }
 
   // Pass 1: Fix assistant messages with tool_use - remove text after tool_use
   for (const msg of messages) {
@@ -218,7 +233,107 @@ export function fixToolUseOrdering(messages: ClaudeMessage[]): ClaudeMessage[] {
     }
   }
 
+  reconcileToolResults(merged);
   return merged;
+}
+
+const TOOL_RESULT_CONTENT_AS_USER = new Set(["text", "image", "document"]);
+
+/**
+ * A tool_result that answers no call of the turn right before it, as user content: a line that
+ * says what it is, then what the tool returned (text, images, documents), so the context is kept
+ * instead of being lost or sent as a reference Claude refuses.
+ */
+export function unpairedResultAsUserContent(block: ClaudeContentBlock): ClaudeContentBlock[] {
+  const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+  const head =
+    `[A tool result${id ? ` (${id})` : ""}${block.is_error === true ? ", which failed" : ""}` +
+    "; it does not answer a tool call of the turn before it]";
+  const content = block.content;
+  let out: ClaudeContentBlock[];
+  if (Array.isArray(content) && content.length > 0) {
+    const kept = content.filter(
+      (c) =>
+        c &&
+        typeof c === "object" &&
+        TOOL_RESULT_CONTENT_AS_USER.has(c.type) &&
+        (c.type !== "text" || (typeof c.text === "string" && c.text.trim() !== ""))
+    );
+    out = [{ type: "text", text: head }, ...kept];
+  } else {
+    const text = typeof content === "string" ? content : "";
+    out = [{ type: "text", text: text ? `${head}\n${text}` : head }];
+  }
+  // A cache marker the client put on the result stays at the same place in the prompt.
+  if (block.cache_control !== undefined) {
+    const last = out.length - 1;
+    out[last] = { ...out[last], cache_control: block.cache_control };
+  }
+  return out;
+}
+
+/**
+ * Claude takes a tool_result only for a tool_use of the assistant message right before it, one
+ * result per call, and the results before any other block of the user turn. A compacted or
+ * cross-model history can keep a result whose call is gone or sits in an earlier turn, repeat
+ * one, or leave a call of the last turn unanswered; any of these is a 400 on every later
+ * request. A user turn that is already valid is not touched (its bytes, and the prompt cache,
+ * stay as they are). Otherwise: the paired results keep their order, an unanswered call gets an
+ * empty result, and an unpaired or repeated result becomes user text after them.
+ */
+function reconcileToolResults(messages: ClaudeMessage[]): void {
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue;
+    const previous = messages[i - 1];
+    const callIds: string[] = [];
+    if (previous?.role === "assistant" && Array.isArray(previous.content)) {
+      for (const block of previous.content) {
+        if (block?.type === "tool_use" && typeof block.id === "string" && block.id) {
+          if (!callIds.includes(block.id)) callIds.push(block.id);
+        }
+      }
+    }
+    if (callIds.length === 0 && !msg.content.some((block) => block?.type === "tool_result")) {
+      continue;
+    }
+
+    const valid = new Set(callIds);
+    const answered = new Set<string>();
+    let needsRepair = false;
+    let sawOther = false;
+    for (const block of msg.content) {
+      if (block?.type !== "tool_result") {
+        sawOther = true;
+        continue;
+      }
+      const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+      if (sawOther || !valid.has(id) || answered.has(id)) needsRepair = true;
+      else answered.add(id);
+    }
+    if (!needsRepair && answered.size === callIds.length) continue;
+
+    const paired: ClaudeContentBlock[] = [];
+    const other: ClaudeContentBlock[] = [];
+    const used = new Set<string>();
+    for (const block of msg.content) {
+      if (block?.type !== "tool_result") {
+        other.push(block);
+        continue;
+      }
+      const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+      if (valid.has(id) && !used.has(id)) {
+        used.add(id);
+        paired.push(block);
+      } else {
+        other.push(...unpairedResultAsUserContent(block));
+      }
+    }
+    for (const id of callIds) {
+      if (!used.has(id)) paired.push({ type: "tool_result", tool_use_id: id, content: "" });
+    }
+    msg.content = [...paired, ...other];
+  }
 }
 
 function ensureMessageContentArray(msg: ClaudeMessage): ClaudeContentBlock[] {
@@ -234,8 +349,11 @@ function markMessageCacheControl(msg: ClaudeMessage, ttl?: string): boolean {
   const content = ensureMessageContentArray(msg);
   if (content.length === 0) return false;
   const lastIndex = content.length - 1;
-  content[lastIndex].cache_control =
-    ttl !== undefined ? { type: "ephemeral", ttl } : { type: "ephemeral" };
+  // A copy: the caller's blocks can be shared with later combo targets.
+  content[lastIndex] = {
+    ...content[lastIndex],
+    cache_control: ttl !== undefined ? { type: "ephemeral", ttl } : { type: "ephemeral" },
+  };
   return true;
 }
 
@@ -327,6 +445,90 @@ export function dropUnissuedThinking(body: ClaudeRequestBody): void {
   }
 }
 
+/** Thinking that only Anthropic can read back: redacted, or carrying a signature. */
+function isOpaqueThinking(block: ClaudeContentBlock | null | undefined): boolean {
+  if (!block || typeof block !== "object") return false;
+  return (
+    block.type === "redacted_thinking" ||
+    (block.type === "thinking" && typeof block.signature === "string" && block.signature !== "")
+  );
+}
+
+/**
+ * An Anthropic-compatible server can serve a model of another family (GLM, DeepSeek, ...)
+ * through the Messages API. Signed or redacted thinking from an earlier Claude answer means
+ * nothing to such a model and some of them reject it, so it is dropped there; an assistant turn
+ * left empty is removed. Claude models behind such a server keep it (the id after the last
+ * "/" starts with "claude-", or has ".claude-" as Bedrock-style ids do). Whether manual
+ * thinking can stay on without the block is decided afterwards by dropUnissuedThinking.
+ */
+export function dropIncompatibleClaudeThinking(
+  body: ClaudeRequestBody,
+  provider: string | null,
+  model: string | null
+): void {
+  if (!provider?.startsWith("anthropic-compatible-") || !model) return;
+  const modelId = model.slice(model.lastIndexOf("/") + 1).trim();
+  if (/(?:^|\.)claude-/i.test(modelId)) return;
+  const messages = body.messages;
+  if (!Array.isArray(messages)) return;
+  for (let k = messages.length - 1; k >= 0; k--) {
+    const msg = messages[k];
+    if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    if (!msg.content.some(isOpaqueThinking)) continue;
+    const kept = msg.content.filter((b) => !isOpaqueThinking(b));
+    if (kept.length > 0) msg.content = kept;
+    else messages.splice(k, 1);
+  }
+}
+
+/** Trim the last text block; a tail text block that trims to empty is removed (repeat). */
+function trimFinalTextBlocks(content: ClaudeContentBlock[]): ClaudeContentBlock[] {
+  const blocks = [...content];
+  let tail = blocks[blocks.length - 1];
+  while (tail?.type === "text") {
+    const text = typeof tail.text === "string" ? tail.text.trimEnd() : "";
+    if (text) {
+      if (text !== tail.text) blocks[blocks.length - 1] = { ...tail, text };
+      break;
+    }
+    blocks.pop();
+    tail = blocks[blocks.length - 1];
+  }
+  return blocks;
+}
+
+/**
+ * Anthropic reads an assistant-last turn as a prefill and rejects it with 400 "final assistant
+ * content cannot end with trailing whitespace". Client edits and compression can leave such a
+ * tail. Only the final text is trimmed; a tail text block that trims to empty is removed, and a
+ * turn left empty is dropped (unless it is the only message). A non-text tail (tool_use,
+ * thinking) is left alone. The caller's message objects are not changed.
+ */
+export function normalizeClaudeFinalAssistantWhitespace(
+  messages: ClaudeMessage[]
+): ClaudeMessage[] {
+  const last = Array.isArray(messages) ? messages[messages.length - 1] : undefined;
+  if (!last || last.role !== "assistant") return messages;
+  let content: string | ClaudeContentBlock[];
+  let changed: boolean;
+  if (typeof last.content === "string") {
+    content = last.content.trimEnd();
+    changed = content !== last.content;
+  } else if (Array.isArray(last.content)) {
+    content = trimFinalTextBlocks(last.content);
+    changed =
+      content.length !== last.content.length ||
+      content.some((block, i) => block !== (last.content as ClaudeContentBlock[])[i]);
+  } else {
+    return messages;
+  }
+  if (!changed) return messages;
+  const rest = messages.slice(0, -1);
+  if (content.length === 0) return rest.length > 0 ? rest : messages;
+  return [...rest, { ...last, content } as ClaudeMessage];
+}
+
 export function prepareClaudeRequest(
   body: ClaudeRequestBody,
   provider: string | null = null,
@@ -405,16 +607,26 @@ export function prepareClaudeRequest(
     // Pass 1: remove cache_control + filter empty messages
     // In passthrough mode, preserve existing cache_control markers
     for (let i = 0; i < len; i++) {
-      const msg = body.messages[i];
+      // The passes below write `content` on the message: a copy, as the caller's message objects
+      // can be shared with later combo targets (blocks are copied where they are rewritten).
+      const original = body.messages[i];
+      const msg = original && typeof original === "object" ? { ...original } : original;
       if (Array.isArray(msg?.content) && msg.content.some((block) => block == null)) {
         throw invalidRequestError("Invalid request: a message's content holds a null entry.");
       }
 
-      // Remove cache_control from content blocks (skip in passthrough mode)
-      if (Array.isArray(msg.content) && !preserveCacheControl) {
-        for (const block of msg.content) {
-          delete block.cache_control;
-        }
+      // Remove cache_control from content blocks (skip in passthrough mode). The blocks that
+      // carry one are copied: the caller's blocks can be shared with later combo targets.
+      if (
+        Array.isArray(msg.content) &&
+        !preserveCacheControl &&
+        msg.content.some((block) => block.cache_control !== undefined)
+      ) {
+        msg.content = msg.content.map((block) => {
+          if (block.cache_control === undefined) return block;
+          const { cache_control: _cacheControl, ...rest } = block;
+          return rest;
+        });
       }
 
       // Keep final assistant even if empty, otherwise check valid content
@@ -429,7 +641,9 @@ export function prepareClaudeRequest(
     // Also filter tool_result blocks with missing tool_use_id
     for (const msg of filtered) {
       if (Array.isArray(msg.content)) {
-        if (msg.content.some((b) => b.type === "tool_use" && b.name && typeof b.name !== "string")) {
+        if (
+          msg.content.some((b) => b.type === "tool_use" && b.name && typeof b.name !== "string")
+        ) {
           throw invalidRequestError("Invalid request: the name of a tool_use block is not text.");
         }
         msg.content = msg.content.filter(
@@ -487,6 +701,10 @@ export function prepareClaudeRequest(
     // Each tool_use must have tool_result in the NEXT message (not same message with other content)
     filtered = fixToolUseOrdering(filtered);
 
+    // Before the thinking and cache passes below, so they see the turns that are sent.
+    body.messages = filtered;
+    dropIncompatibleClaudeThinking(body, provider, model);
+    filtered = normalizeClaudeFinalAssistantWhitespace(body.messages);
     body.messages = filtered;
 
     // Check if thinking is enabled AND last message is from user
@@ -613,8 +831,11 @@ export function prepareClaudeRequest(
         // from reasoningCache, or NON_ANTHROPIC_THINKING_PLACEHOLDER when the cache misses.
         // Empty text counts as missing for kimi-coding, so never emit an empty field.
         let thinkingBlockIdx = 0;
-        for (const block of content) {
+        for (let b = 0; b < content.length; b++) {
+          let block = content[b];
           if (block.type === "thinking" || block.type === "redacted_thinking") {
+            // Rewritten below: a copy, as the caller's block can be shared with later targets.
+            block = content[b] = { ...block };
             if (isKimiCoding) {
               if (block.type === "redacted_thinking") {
                 block.type = "thinking";
@@ -689,7 +910,13 @@ export function prepareClaudeRequest(
     }
   }
 
-  if (supportsRedactedThinking) dropUnissuedThinking(body);
+  if (supportsRedactedThinking) {
+    dropUnissuedThinking(body);
+    // A dropped thinking block can leave a text block with trailing whitespace at the end.
+    if (Array.isArray(body.messages)) {
+      body.messages = normalizeClaudeFinalAssistantWhitespace(body.messages);
+    }
+  }
 
   // 3. Tools: remove all cache_control, add only to last non-deferred tool with ttl 1h
   // Tools with defer_loading=true cannot have cache_control (API rejects it)

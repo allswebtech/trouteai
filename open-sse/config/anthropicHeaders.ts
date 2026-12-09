@@ -181,6 +181,27 @@ export function mergeClientAnthropicBeta(
   return baseList.join(",");
 }
 
+/**
+ * Merge the client's negotiated `anthropic-beta` into an outgoing header set. `seedWhenAbsent` is
+ * for Anthropic-format upstreams with no beta set of their own (`anthropic-compatible-*`): the
+ * header then starts empty, so the allowlist still decides what goes and nothing the client did
+ * not send is added. A merge that leaves nothing sets no header. Mutates `headers`.
+ */
+export function applyClientAnthropicBeta(
+  headers: Record<string, string>,
+  clientBeta: string | null | undefined,
+  options: { seedWhenAbsent?: boolean; model?: string | null } = {}
+): void {
+  if (typeof clientBeta !== "string" || !clientBeta.trim()) return;
+  const existingKey = Object.keys(headers).find((key) => key.toLowerCase() === "anthropic-beta");
+  const key = existingKey ?? (options.seedWhenAbsent ? "anthropic-beta" : null);
+  if (!key) return;
+  const merged = mergeClientAnthropicBeta(headers[key] ?? "", clientBeta, undefined, {
+    model: options.model,
+  });
+  if (merged) headers[key] = merged;
+}
+
 const MCP_CLIENT_BETA_RE = /^mcp-client-\d{4}-\d{2}-\d{2}$/i;
 
 /**

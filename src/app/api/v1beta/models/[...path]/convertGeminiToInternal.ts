@@ -15,6 +15,8 @@
  * `open-sse/translator/request/gemini-to-openai.ts`.
  */
 
+import { geminiFunctionParameters } from "@trouteai/open-sse/translator/helpers/geminiFunctionParameters.ts";
+
 interface GeminiFunctionCall {
   name?: string;
   args?: Record<string, unknown>;
@@ -199,7 +201,7 @@ export function convertGeminiToInternal(
           function: {
             name: func.name || "",
             description: func.description || "",
-            parameters: func.parameters || { type: "object", properties: {} },
+            parameters: geminiFunctionParameters(func) || { type: "object", properties: {} },
           },
         });
       }

@@ -2,6 +2,7 @@
 // Extracted verbatim from codex.ts. Self-contained (console.debug only).
 
 import { stripUnsupportedRegexPatterns } from "../../translator/helpers/schemaCoercion.ts";
+import { readToolStrict, restoreToolStrict } from "../../translator/helpers/toolStrict.ts";
 
 // Responses-API hosted tool types that OpenAI/Codex executes server-side.
 // These arrive shaped as `{ type, ...params }` with no `function` object and no `name` —
@@ -128,12 +129,9 @@ export function normalizeCodexTools(
             !Array.isArray(functionObject.parameters)
           ? functionObject.parameters
           : { type: "object", properties: {} };
-    const strict =
-      typeof tool.strict === "boolean"
-        ? tool.strict
-        : typeof functionObject?.strict === "boolean"
-          ? functionObject.strict
-          : undefined;
+    // The client's declared strict (a boolean, or LangChain's null opt-out) is kept as is:
+    // on Responses an omitted strict means strict-normalized.
+    const strict = readToolStrict(tool);
 
     // Codex/OpenAI Responses API rejects `pattern` fields using regex lookaround
     // (e.g. `^(?=.*@).+$`) with a 400 "regex lookaround is not supported" error.
@@ -148,7 +146,7 @@ export function normalizeCodexTools(
     tool.name = name.slice(0, 128);
     if (description) tool.description = description;
     tool.parameters = sanitizedParameters;
-    if (strict !== undefined) tool.strict = strict;
+    restoreToolStrict(tool, strict);
 
     validToolNames.add(name);
     return true;

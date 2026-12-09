@@ -1,4 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { FORMATS } from "../translator/formats.ts";
+import { declaredToolNames, restoreClaudeToolName } from "../translator/helpers/claudeToolName.ts";
+import {
+  applyToolCallShimToBuffer,
+  findToolCallSchema,
+  hasToolCallShim,
+} from "../translator/helpers/toolCallShim.ts";
 import {
   buildGeminiThoughtSignatureKey,
   storeGeminiThoughtSignature,
@@ -15,6 +22,17 @@ import { claudeCacheFields } from "../utils/cacheReport.ts";
 import { matchTextualToolCall } from "./sseParser/geminiResponse.ts";
 
 type JsonRecord = Record<string, unknown>;
+
+// Claude stop_reason -> OpenAI finish_reason. An unknown value reads as a normal stop.
+const CLAUDE_STOP_TO_OPENAI_FINISH: Record<string, string> = Object.assign(Object.create(null), {
+  end_turn: "stop",
+  stop_sequence: "stop",
+  pause_turn: "stop",
+  tool_use: "tool_calls",
+  max_tokens: "length",
+  model_context_window_exceeded: "length",
+  refusal: "content_filter",
+});
 
 function toRecord(value: unknown): JsonRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
@@ -134,12 +152,15 @@ function findBestMessageText(output: unknown[]): {
  * Handles different provider response formats (Gemini, Claude, etc.)
  *
  * @param toolNameMap - Optional Map<prefixedName, originalName> for Claude OAuth tool name stripping
+ * @param toolSchemas - Optional Map<toolName, parameters schema> of the request's tools, so tool
+ *   arguments a model sent as JSON in a string are decoded for a Claude client
  */
 export function translateNonStreamingResponse(
   responseBody: unknown,
   targetFormat: string,
   sourceFormat: string,
-  toolNameMap?: Map<string, string> | null
+  toolNameMap?: Map<string, string> | null,
+  toolSchemas?: Map<string, JsonRecord> | null
 ): unknown {
   // If already in source format, return as-is
   if (targetFormat === sourceFormat) {
@@ -526,11 +547,10 @@ export function translateNonStreamingResponse(
         message.content = "";
       }
 
-      let finishReason = toString(root.stop_reason, "stop");
-      if (finishReason === "end_turn") finishReason = "stop";
-      if (finishReason === "tool_use") finishReason = "tool_calls";
-      if (finishReason === "refusal") finishReason = "content_filter";
-      if (finishReason === "stop_sequence") finishReason = "stop";
+      // The same mapping as the streamed Claude -> OpenAI path, so a client in another format
+      // (Gemini: MAX_TOKENS, SAFETY) sees why the answer stopped instead of a raw Claude value.
+      const finishReason =
+        CLAUDE_STOP_TO_OPENAI_FINISH[toString(root.stop_reason, "end_turn")] ?? "stop";
 
       const result: JsonRecord = {
         id: `chatcmpl-${toString(root.id, String(Date.now()))}`,
@@ -576,7 +596,7 @@ export function translateNonStreamingResponse(
 
   // Phase 3: Translate from OpenAI back to Client Source format
   if (sourceFormat === FORMATS.CLAUDE && sourceFormat !== targetFormat) {
-    return convertOpenAINonStreamingToClaude(toRecord(intermediateOpenAI));
+    return convertOpenAINonStreamingToClaude(toRecord(intermediateOpenAI), toolSchemas);
   }
 
   // Gemini-family clients (Gemini, Antigravity): the streaming SSE path already
@@ -613,7 +633,10 @@ function resolveReasoningText(messageObj: JsonRecord): string {
 /**
  * Helper to convert an OpenAI chat.completion JSON object to Claude format for non-streaming.
  */
-function convertOpenAINonStreamingToClaude(openaiResponse: JsonRecord): JsonRecord {
+function convertOpenAINonStreamingToClaude(
+  openaiResponse: JsonRecord,
+  toolSchemas?: Map<string, JsonRecord> | null
+): JsonRecord {
   const choices = openaiResponse.choices as unknown[] | undefined;
   const isChoicesArray = Array.isArray(choices);
   if (!isChoicesArray && openaiResponse.object !== "chat.completion") {
@@ -635,11 +658,9 @@ function convertOpenAINonStreamingToClaude(openaiResponse: JsonRecord): JsonReco
   if (reasoningText) {
     const signature =
       typeof messageObj.reasoning_signature === "string" ? messageObj.reasoning_signature : "";
-    content.push({
-      type: "thinking",
-      thinking: reasoningText,
-      ...(signature ? { signature } : {}),
-    });
+    // Strict Claude clients expect a signature field on every thinking block; "" when the
+    // upstream gave none (a replay drops such a block, as it was never issued by Anthropic).
+    content.push({ type: "thinking", thinking: reasoningText, signature });
   }
 
   // Text block only when there is text; a placeholder only when nothing else is returned.
@@ -657,14 +678,18 @@ function convertOpenAINonStreamingToClaude(openaiResponse: JsonRecord): JsonReco
   }
 
   if (Array.isArray(messageObj.tool_calls)) {
+    const declared = declaredToolNames(toolSchemas);
     for (const tool of messageObj.tool_calls) {
       const toolObj = toRecord(tool);
       const fn = toRecord(toolObj.function);
+      // The spelling the request declared ("bash" back as "Bash"), as on the streamed path.
+      const name = restoreClaudeToolName(toString(fn.name), declared);
       content.push({
         type: "tool_use",
-        id: toString(toolObj.id, `call_${Date.now()}`),
-        name: toString(fn.name),
-        input: parseFunctionCallArgs(fn.arguments),
+        // A call without an id gets a random one: a timestamp gives two calls the same id.
+        id: toString(toolObj.id) || `toolu_${randomUUID().replace(/-/g, "")}`,
+        name,
+        input: parseToolUseInput(name, fn.arguments, findToolCallSchema(name, toolSchemas)),
       });
     }
   }
@@ -737,6 +762,26 @@ function parseFunctionCallArgs(args: unknown): Record<string, unknown> {
     return toRecord(JSON.parse(args || "{}"));
   } catch {
     return {};
+  }
+}
+
+/**
+ * A Claude tool_use input: the parsed arguments, with the same repairs the streamed answer gets
+ * (the tool's shim, and JSON-in-a-string values decoded where its schema says array or object).
+ */
+function parseToolUseInput(
+  name: string,
+  rawArguments: unknown,
+  schema: JsonRecord | undefined
+): Record<string, unknown> {
+  const parsed = parseFunctionCallArgs(rawArguments);
+  if (!hasToolCallShim(name, schema)) return parsed;
+  // The raw text when there is one: a whole-arguments JSON string is unwrapped by the repair.
+  const raw = typeof rawArguments === "string" ? rawArguments : JSON.stringify(parsed);
+  try {
+    return toRecord(JSON.parse(applyToolCallShimToBuffer(name, raw, schema)));
+  } catch {
+    return parsed;
   }
 }
 

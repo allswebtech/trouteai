@@ -5,6 +5,7 @@
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-kiro-effort.mts   (one line per case, exits 1 on a failure)
 import { buildKiroPayload } from "../../open-sse/translator/request/openai-to-kiro.ts";
 import { initTranslators, translateRequest } from "../../open-sse/translator/index.ts";
+import { sanitizeRequestForResolvedTarget } from "../../open-sse/services/targetRequestSanitizer.ts";
 
 type Case = { name: string; model: string; body: Record<string, unknown>; want: string | null };
 
@@ -141,8 +142,9 @@ for (const [model, effort, want] of [
   const got = k?.additionalModelRequestFields?.output_config?.effort ?? null;
   check(`Claude Code ${model} effort ${effort} via claude->kiro`, got === want, `effort=${got}`);
 }
-// Other OpenAI targets still get "xhigh" for "max" (OpenAI has no "max").
-const toOpenAI = translateRequest(
+// Other OpenAI targets still get "xhigh" for "max" (OpenAI has no "max"): the translator passes
+// "max" on and the sanitizer every request goes through at dispatch fits it to the provider.
+const toOpenAITranslated = translateRequest(
   "claude",
   "openai",
   "gpt-5.5",
@@ -156,6 +158,10 @@ const toOpenAI = translateRequest(
   null,
   "openai"
 ) as Record<string, any>;
+const toOpenAI = sanitizeRequestForResolvedTarget(toOpenAITranslated, {
+  provider: "openai",
+  model: "gpt-5.5",
+}) as Record<string, any>;
 check(
   "claude->openai keeps max -> xhigh for OpenAI",
   toOpenAI.reasoning_effort === "xhigh",
@@ -171,12 +177,9 @@ for (const [model, wantSent] of [
   ["gpt-5.6-sol", true],
   ["claude-haiku-4.5", true],
 ] as const) {
-  const payload = buildKiroPayload(
-    model,
-    { messages, temperature: 0.3, top_p: 0.9 },
-    false,
-    { providerSpecificData: {} }
-  ) as Record<string, any>;
+  const payload = buildKiroPayload(model, { messages, temperature: 0.3, top_p: 0.9 }, false, {
+    providerSpecificData: {},
+  }) as Record<string, any>;
   const cfg = payload?.inferenceConfig;
   const sent = cfg?.temperature !== undefined || cfg?.topP !== undefined;
   check(

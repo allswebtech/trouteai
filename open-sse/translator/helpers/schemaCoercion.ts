@@ -541,13 +541,91 @@ export function stripInvalidSchemaConstructs(schema: unknown): unknown {
   return result;
 }
 
+// Composition keywords Anthropic refuses at the root of a tool input_schema ("input_schema does
+// not support oneOf, allOf, or anyOf at the top level"). Nested ones are valid and stay.
+const CLAUDE_ROOT_UNION_KEYWORDS = ["anyOf", "oneOf", "allOf"] as const;
+
+/** Whether a union branch can add object properties to the flattened root. */
+function unionBranchCanBeObject(branch: JsonRecord): boolean {
+  const type = branch.type;
+  if (type === undefined) return true;
+  if (typeof type === "string") return type === "object";
+  return Array.isArray(type) && type.includes("object");
+}
+
+/** Append the string names of `branchRequired` not seen yet. */
+function mergeRequiredNames(target: string[], seen: Set<string>, branchRequired: unknown): void {
+  if (!Array.isArray(branchRequired)) return;
+  for (const name of branchRequired) {
+    if (typeof name !== "string" || seen.has(name)) continue;
+    seen.add(name);
+    target.push(name);
+  }
+}
+
+/** Whether a tool schema has anyOf / oneOf / allOf at its root. */
+export function hasRootLevelSchemaUnion(schema: unknown): boolean {
+  return isPlainObject(schema) && CLAUDE_ROOT_UNION_KEYWORDS.some((key) => hasOwn(schema, key));
+}
+
+/**
+ * Flatten a root-level anyOf / oneOf / allOf into a plain object schema, which Anthropic accepts.
+ * Without this one such tool (common from MCP servers) fails every request that carries the tool
+ * list, and a fallback to another account cannot help. Object-like branches give their
+ * properties (the first branch wins on a name clash), the root becomes `type: "object"`, and only
+ * allOf adds `required`: anyOf / oneOf branches are alternatives, so their requirements would
+ * refuse calls the original schema accepts. A schema without a root union is returned as is.
+ */
+export function normalizeClaudeToolInputSchema(schema: unknown): unknown {
+  if (!hasRootLevelSchemaUnion(schema)) return schema;
+
+  const source = schema as JsonRecord;
+  const result: JsonRecord = { ...source };
+  const properties: JsonRecord = isPlainObject(source.properties) ? { ...source.properties } : {};
+  const required: string[] = [];
+  const requiredSeen = new Set<string>();
+  mergeRequiredNames(required, requiredSeen, source.required);
+
+  for (const keyword of CLAUDE_ROOT_UNION_KEYWORDS) {
+    if (!hasOwn(result, keyword)) continue;
+    const branches = result[keyword];
+    // Dropped even when malformed: the keyword itself is what Anthropic refuses.
+    delete result[keyword];
+    if (!Array.isArray(branches)) continue;
+    for (const branch of branches) {
+      if (!isPlainObject(branch) || !unionBranchCanBeObject(branch)) continue;
+      if (isPlainObject(branch.properties)) {
+        for (const [name, propertySchema] of Object.entries(branch.properties)) {
+          if (hasOwn(properties, name)) continue;
+          // defineProperty: a property named "__proto__" stays a property, not the prototype.
+          Object.defineProperty(properties, name, {
+            value: propertySchema,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        }
+      }
+      if (keyword === "allOf") mergeRequiredNames(required, requiredSeen, branch.required);
+    }
+  }
+
+  result.type = "object";
+  result.properties = properties;
+  if (required.length > 0) result.required = required;
+  else delete result.required;
+  return result;
+}
+
 export function sanitizeClaudeToolSchema(schema: unknown): unknown {
   // stripInvalidSchemaConstructs now also coerces numeric-string constraints, so
   // it is the single pass for the Claude path. We deliberately do NOT compose
   // coerceSchemaNumericFields: it strips the valid `default` keyword (
   // a translator concern) which on the native / passthrough surface would
   // silently alter tool schemas that were previously forwarded verbatim.
-  return stripInvalidSchemaConstructs(schema);
+  // The root-union flattening runs last, on the already repaired shape (an index-keyed anyOf
+  // object is an array again by then).
+  return normalizeClaudeToolInputSchema(stripInvalidSchemaConstructs(schema));
 }
 
 export function sanitizeClaudeToolSchemas(tools: unknown): unknown {

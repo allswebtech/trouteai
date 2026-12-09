@@ -4,6 +4,7 @@ import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import { fixToolPairs } from "../../services/contextManager.ts";
 import { normalizeEffort } from "@/shared/reasoning/effortStandardization";
+import { geminiFunctionParameters } from "../helpers/geminiFunctionParameters.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -38,7 +39,7 @@ export function antigravityToOpenAIRequest(model, body, stream) {
     const config = req.generationConfig;
     if (config.maxOutputTokens) {
       const tempBody = { max_tokens: config.maxOutputTokens, tools: req.tools };
-      result.max_tokens = adjustMaxTokens(tempBody);
+      result.max_tokens = adjustMaxTokens(tempBody, { honorExplicitCap: true });
     }
     if (config.temperature !== undefined) {
       result.temperature = config.temperature;
@@ -111,7 +112,7 @@ export function antigravityToOpenAIRequest(model, body, stream) {
             function: {
               name: func.name,
               description: func.description || "",
-              parameters: cleanSchemaPreservingRequired(func.parameters) || {
+              parameters: cleanSchemaPreservingRequired(geminiFunctionParameters(func)) || {
                 type: "object",
                 properties: {},
               },

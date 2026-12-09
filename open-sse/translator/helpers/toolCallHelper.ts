@@ -24,7 +24,102 @@ function generateToolCallId9(): string {
   return s;
 }
 
-/** @param options.use9CharId - When true, normalize ids to 9-char [a-zA-Z0-9] (e.g. Mistral); when false, only fix type/arguments, leave ids as-is */
+type ToolBlock = Record<string, unknown>;
+type ToolMessage = { role?: unknown; content?: unknown; tool_call_id?: unknown };
+
+function readToolId(value: unknown): string | undefined {
+  if (value == null) return undefined;
+  const id = String(value);
+  return id.trim() ? id : undefined;
+}
+
+/**
+ * Give the results that follow one assistant turn the ids of its calls. A result that names a
+ * call keeps it (or gets the call's new id when the provider needs generated ids): a result's
+ * position says nothing when another one names its call. The other results, in the order they
+ * came, then take a call the client sent without an id (`generatedIds`: no result can name it):
+ * a result without an id, or one that names no call of this turn. A result without an id that
+ * finds no such call takes the next unanswered call. Other results of unknown calls are left
+ * alone. Claude-format blocks that change are copies: the caller's content can be shared with
+ * later combo targets.
+ */
+function linkToolResults(
+  messages: ToolMessage[],
+  start: number,
+  pendingIds: Set<string>,
+  remappedIds: Map<string, string>,
+  generatedIds: Set<string>
+): void {
+  const loose: Array<{ setId: (id: string) => void; named: boolean }> = [];
+  const link = (value: unknown, setId: (id: string) => void) => {
+    const originalId = readToolId(value);
+    if (originalId === undefined) {
+      loose.push({ setId, named: false });
+      return;
+    }
+    const id = remappedIds.get(originalId) ?? originalId;
+    if (pendingIds.delete(id)) {
+      if (value !== id) setId(id);
+    } else if (generatedIds.size > 0) {
+      loose.push({ setId, named: true });
+    }
+  };
+
+  for (let i = start; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.role === "assistant" || pendingIds.size === 0) break;
+    if (msg.role === "tool") {
+      link(msg.tool_call_id, (id) => {
+        msg.tool_call_id = id;
+      });
+    } else if (msg.role === "user" && Array.isArray(msg.content)) {
+      const content = msg.content as ToolBlock[];
+      let ownedContent: ToolBlock[] | undefined;
+      content.forEach((block, index) => {
+        if (block?.type !== "tool_result") return;
+        link(block.tool_use_id, (id) => {
+          if (!ownedContent) msg.content = ownedContent = [...content];
+          ownedContent[index] = { ...block, tool_use_id: id };
+        });
+      });
+    }
+  }
+
+  if (loose.length === 0) return;
+  const unnamed: Array<(id: string) => void> = [];
+  for (const result of loose) {
+    const id = [...pendingIds].find((pending) => generatedIds.has(pending));
+    if (id !== undefined) {
+      pendingIds.delete(id);
+      result.setId(id);
+    } else if (!result.named) {
+      unnamed.push(result.setId);
+    }
+  }
+  for (const setId of unnamed) {
+    const next = pendingIds.values().next();
+    if (next.done) break;
+    pendingIds.delete(next.value);
+    setId(next.value);
+  }
+}
+
+/**
+ * The id given to a Claude tool_use block the client sent without one. It depends only on where
+ * the block sits (message and position), so the same history gives the same id on every request:
+ * a random id would change the request bytes each turn and miss the provider's prompt cache.
+ */
+function historyToolCallId(messageIndex: number, callIndex: number): string {
+  return `call_noid_${messageIndex}_${callIndex}`;
+}
+
+/**
+ * Normalise tool calls (type, string arguments, an id on every call) and pair the results of
+ * each assistant turn with its calls.
+ * @param options.use9CharId - When true, give every call a generated 9-char [a-zA-Z0-9] id (e.g.
+ *   Mistral) and move its results to it; when false, keep the client's ids and fill only
+ *   missing ones.
+ */
 export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
   if (!body.messages || !Array.isArray(body.messages)) return body;
 
@@ -38,12 +133,16 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
 
   for (let i = 0; i < body.messages.length; i++) {
     const msg = body.messages[i];
-    if (msg.role !== "assistant" || !msg.tool_calls || !Array.isArray(msg.tool_calls)) continue;
+    if (msg.role !== "assistant") continue;
+    const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    const content = Array.isArray(msg.content) ? msg.content : [];
+    if (calls.length === 0 && !content.some((block) => block?.type === "tool_use")) continue;
 
-    const used9 = new Set<string>();
-    const newIdsInOrder: string[] = [];
+    const pendingIds = new Set<string>();
+    const remappedIds = new Map<string, string>();
+    const generatedIds = new Set<string>();
 
-    for (const tc of msg.tool_calls) {
+    for (const tc of calls) {
       if (tc == null) throw invalidRequestError("Invalid request: tool_calls holds a null entry.");
       if (!tc.type) {
         tc.type = "function";
@@ -51,37 +150,38 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
       if (tc.function?.arguments && typeof tc.function.arguments !== "string") {
         tc.function.arguments = JSON.stringify(tc.function.arguments);
       }
+      const originalId = readToolId(tc.id);
+      let id: string;
       if (use9CharId) {
-        let newId: string;
         do {
-          newId = generateToolCallId9();
-        } while (used9.has(newId));
-        used9.add(newId);
-        newIdsInOrder.push(newId);
-        tc.id = newId;
+          id = generateToolCallId9();
+        } while (pendingIds.has(id));
+        if (originalId !== undefined) remappedIds.set(originalId, id);
       } else {
-        // Leave id as-is, only ensure it exists for later tool message matching
-        const id =
-          tc.id != null && String(tc.id).trim() !== "" ? String(tc.id) : generateToolCallId();
-        tc.id = id;
-        newIdsInOrder.push(id);
+        id = originalId ?? generateToolCallId();
       }
+      if (originalId === undefined) generatedIds.add(id);
+      tc.id = id;
+      pendingIds.add(id);
     }
 
-    // Tool responses (role "tool") follow in same order as tool_calls; set tool_call_id by index.
-    // Stop when we hit another assistant so we only link tool messages that immediately follow this one.
-    if (newIdsInOrder.length > 0) {
-      let idx = 0;
-      for (let j = i + 1; j < body.messages.length; j++) {
-        const later = body.messages[j];
-        if (later.role === "assistant") break;
-        if (later.role !== "tool") continue;
-        if (idx < newIdsInOrder.length) {
-          later.tool_call_id = newIdsInOrder[idx];
-          idx++;
-        }
+    let ownedContent: ToolBlock[] | undefined;
+    content.forEach((block, index) => {
+      if (block?.type !== "tool_use") return;
+      // A non-text id is refused later with a typed 400; it is not made into text here.
+      if (block.id != null && typeof block.id !== "string") return;
+      const originalId = readToolId(block.id);
+      const id = originalId ?? historyToolCallId(i, index);
+      if (originalId === undefined) generatedIds.add(id);
+      pendingIds.add(id);
+      if (block.id !== id) {
+        ownedContent ??= [...content];
+        ownedContent[index] = { ...block, id };
       }
-    }
+    });
+    if (ownedContent) msg.content = ownedContent;
+
+    linkToolResults(body.messages, i + 1, pendingIds, remappedIds, generatedIds);
   }
 
   return body;
