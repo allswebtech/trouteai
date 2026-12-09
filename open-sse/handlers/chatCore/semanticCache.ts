@@ -7,6 +7,8 @@ import {
 } from "@/lib/semanticCache";
 import { calculateCost } from "@/lib/usage/costCalculator";
 import { trackPendingRequest } from "@/lib/usageDb";
+import { finalizePendingRequestById } from "@/lib/usage/usageHistory";
+import type { PendingRequestScope } from "@/lib/usage/pendingRequestScope";
 import { synthesizeOpenAiSseFromJson } from "../../utils/jsonToSse.ts";
 import { attachTRouteAIMetaHeaders } from "@/domain/trouteaiResponseMeta";
 import { extractUsageFromResponse } from "../usageExtractor.ts";
@@ -55,6 +57,28 @@ function clientFormatOf(
   }).clientResponseFormat;
 }
 
+/**
+ * Close the pending entry of the request a hit answers. By its id when the caller has one: two
+ * requests in flight for the same model and connection are told apart, and the entry is found
+ * even when it was registered under the connection the credentials named. A request with no
+ * entry (no connection) only gets its counter taken back, as before.
+ */
+function finishPendingHit(
+  scope: PendingRequestScope | null | undefined,
+  cached: unknown,
+  fallback: { model: string; provider: string; connectionId: string | null }
+): void {
+  if (scope?.id && finalizePendingRequestById(scope.id, { status: 200, clientResponse: cached })) {
+    return;
+  }
+  trackPendingRequest(
+    scope?.model ?? fallback.model,
+    scope?.provider ?? fallback.provider,
+    scope ? scope.connectionId : fallback.connectionId,
+    false
+  );
+}
+
 export async function checkSemanticCache({
   semanticCacheEnabled,
   body,
@@ -73,6 +97,7 @@ export async function checkSemanticCache({
   requestedModel = null,
   cacheParams,
   clientResponseFormat,
+  pendingScope,
 }: {
   semanticCacheEnabled: boolean;
   // Only the fields this read path actually touches are named; everything else
@@ -97,6 +122,8 @@ export async function checkSemanticCache({
   cacheParams?: string | null;
   /** The wire format the client reads; worked out from the endpoint when not given. */
   clientResponseFormat?: string | null;
+  /** The pending entry of this request, so a hit closes exactly that one. */
+  pendingScope?: PendingRequestScope | null;
 }) {
   if (semanticCacheEnabled && isCacheableForRead(body, clientRawRequest?.headers)) {
     const signature = generateSignature(
@@ -146,7 +173,7 @@ export async function checkSemanticCache({
         clientResponse: cached,
         cacheSource: "semantic",
       });
-      trackPendingRequest(model, provider, connectionId, false);
+      finishPendingHit(pendingScope, cached, { model, provider, connectionId });
       const cachedSse = stream ? synthesizeOpenAiSseFromJson(JSON.stringify(cached)) : "";
       const headers: Record<string, string> = {
         "Content-Type": cachedSse ? "text/event-stream" : "application/json",
