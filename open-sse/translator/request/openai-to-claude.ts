@@ -6,7 +6,10 @@ import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { sanitizeToolId } from "../helpers/schemaCoercion.ts";
 import { safeParseJSON } from "../helpers/jsonUtil.ts";
 import { applyKimiCodingThinking } from "../helpers/claudeHelper.ts";
-import { isAdaptiveThinkingOnly } from "../../../src/shared/constants/modelSpecs.ts";
+import {
+  getDefaultThinkingBudget,
+  isAdaptiveThinkingOnly,
+} from "../../../src/shared/constants/modelSpecs.ts";
 import { fitThinkingToMaxTokens } from "./openai-to-claude/thinkingBudget.ts";
 import { enforceToolResultAdjacency } from "./openai-to-claude/toolResultAdjacency.ts";
 import { sanitizeToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
@@ -17,6 +20,11 @@ const NULL_CONTENT_ENTRY = "Invalid request: a message's content holds a null en
 // Reasoning-effort levels Anthropic accepts on `output_config.effort`. Used to steer
 // adaptive-only Claude models (Opus 4.7+/Fable 5) without ever emitting a manual budget.
 const ADAPTIVE_EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+// Budget for `thinking: { type: "enabled" }` sent without a positive budget_tokens (the
+// DeepSeek/GLM-style shape) when the model has no default of its own. 1024 is Anthropic's
+// minimum, so the request stays valid without taking much of the output allowance.
+const FALLBACK_ENABLED_THINKING_BUDGET = 1024;
 
 // Prefix for Claude OAuth tool names to avoid conflicts
 // Can be disabled per-request via body._disableToolPrefix = true
@@ -185,7 +193,11 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   // For models that don't force thinking (haiku, older sonnets), preserve temperature.
   // Note: Opus 4.7+/Fable 5 already drop sampling params upstream of the translator via
   // the registry `unsupportedParams` strip; this covers the remaining 4.x families.
-  const modelForcesThinking = /claude-(?:opus|sonnet)-4/i.test(String(model));
+  // Only the OAuth provider (or an unknown one) forces thinking server-side; the API-key
+  // `anthropic` provider and anthropic-compatible servers keep the caller's temperature.
+  const modelForcesThinking =
+    (routedProvider === undefined || routedProvider === null || routedProvider === "claude") &&
+    /claude-(?:opus|sonnet)-4/i.test(String(model));
   if (body.temperature !== undefined && !modelForcesThinking) {
     result.temperature = body.temperature;
   }
@@ -209,9 +221,16 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   if (isKimiCoding) {
     applyKimiCodingThinking(result, body);
   } else if (body.thinking) {
+    const thinkingType = body.thinking.type || "enabled";
+    // Anthropic needs a positive budget_tokens for `enabled`; `{ type: "enabled" }` alone (or a
+    // 0 budget) is a 400, so it gets the model's default budget.
+    const budgetTokens =
+      thinkingType === "enabled" && !(Number(body.thinking.budget_tokens) > 0)
+        ? getDefaultThinkingBudget(model) || FALLBACK_ENABLED_THINKING_BUDGET
+        : body.thinking.budget_tokens;
     result.thinking = {
-      type: body.thinking.type || "enabled",
-      ...(body.thinking.budget_tokens && { budget_tokens: body.thinking.budget_tokens }),
+      type: thinkingType,
+      ...(budgetTokens && { budget_tokens: budgetTokens }),
       ...(body.thinking.max_tokens && { max_tokens: body.thinking.max_tokens }),
     };
   } else if (body.reasoning_effort) {
@@ -264,6 +283,15 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
     }
   }
 
+  // A forced tool call (tool_choice "required" or a named tool) cannot be combined with
+  // extended thinking: Anthropic answers 400. The forced choice is what the caller asked for,
+  // so thinking goes. Kimi Coding sets its own thinking rules above.
+  if (!isKimiCoding && body.tool_choice) {
+    const forced = convertOpenAIToolChoice(body.tool_choice, disableToolPrefix);
+    const forcedType = (forced as Record<string, unknown>).type;
+    if (forcedType && forcedType !== "auto" && forcedType !== "none") delete result.thinking;
+  }
+
   // Fit thinking budget within the model's output cap and ensure
   // max_tokens > budget_tokens for all thinking configurations.
   // Replaces the previous unconditional `budget + 8192` inflation, which
@@ -286,7 +314,8 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   // `body.reasoning_effort` (manual budget or adaptive effort), drop temperature
   // defensively. The model-name strip earlier already covers Claude OAuth's
   // forced-thinking case (claude-opus-4.x / claude-sonnet-4.x).
-  if (result.thinking && result.temperature !== undefined) {
+  // `thinking: { type: "disabled" }` turns thinking off, so temperature is allowed there.
+  if (result.thinking && result.thinking.type !== "disabled" && result.temperature !== undefined) {
     delete result.temperature;
   }
 
@@ -304,9 +333,10 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
     // for system-level instructions, and it must reach the Claude system field, not become an assistant turn.
     for (const msg of body.messages) {
       if (msg.role === "system" || msg.role === "developer") {
-        systemParts.push(
-          typeof msg.content === "string" ? msg.content : normalizeContentToString(msg.content)
-        );
+        const text =
+          typeof msg.content === "string" ? msg.content : normalizeContentToString(msg.content);
+        // Anthropic rejects an empty text block (400), so an empty system turn adds nothing.
+        if (text) systemParts.push(text);
       }
     }
 
