@@ -17,6 +17,7 @@ import {
   removeConnectionIndex,
 } from "@trouteai/open-sse/services/apiKeyRotator.ts";
 import { invalidateReasoningRoutingRuleCache } from "./reasoningRoutingRules";
+import { deleteProviderLimitsCache } from "./providerLimits";
 import { normalizeProviderSpecificData } from "@/lib/providers/requestDefaults";
 import { bumpProxyConfigGeneration } from "./settings";
 import { webSessionCredentialKey, parseProviderSpecificData } from "./webSessionDedup";
@@ -909,6 +910,8 @@ export async function deleteProviderConnection(id: string) {
 
   db.prepare("DELETE FROM quota_snapshots WHERE connection_id = ?").run(id);
   db.prepare("DELETE FROM provider_connections WHERE id = ?").run(id);
+  // The quota view must not keep serving the deleted connection's cached limits.
+  deleteProviderLimitsCache(id);
   removeConnectionHealth(id);
   removeConnectionIndex(id);
   bumpProxyConfigGeneration();
@@ -947,6 +950,7 @@ export async function deleteProviderConnections(ids: string[]): Promise<number> 
   })();
 
   for (const id of ids) {
+    deleteProviderLimitsCache(id);
     removeConnectionHealth(id);
     removeConnectionIndex(id);
   }
@@ -976,6 +980,7 @@ export async function deleteProviderConnectionsByProvider(providerId: string) {
 
   const result = db.prepare("DELETE FROM provider_connections WHERE provider = ?").run(providerId);
   for (const connectionId of connectionIds) {
+    deleteProviderLimitsCache(connectionId);
     removeConnectionHealth(connectionId);
     removeConnectionIndex(connectionId);
   }

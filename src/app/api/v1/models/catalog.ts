@@ -8,7 +8,7 @@ import {
   getCachedProviderNodes,
   getModelIsHidden,
   getModelAliases,
-  getDatabaseSettings,
+  getUserDatabaseSettings,
 } from "@/lib/localDb";
 import { createLazyConnectionView } from "@/lib/db/providers/lazyConnectionView";
 import { extractAliasBackedModels } from "./aliasBackedModels";
@@ -192,11 +192,12 @@ async function buildCatalogPayload(
   built.headers.forEach((value, key) => {
     headers[key] = value;
   });
-  // Read the configurable cache TTL from database settings.
+  // Read the configurable cache TTL from database settings: the user settings only, without
+  // the database statistics and integrity scans the full settings view runs.
   // Falls back to the hardcoded default if not set or on error.
   let cacheTTL = CATALOG_CACHE_TTL_MS_DEFAULT;
   try {
-    const dbSettings = await getDatabaseSettings();
+    const dbSettings = getUserDatabaseSettings();
     cacheTTL = dbSettings.cache?.modelCatalogCacheTtlMs ?? CATALOG_CACHE_TTL_MS_DEFAULT;
   } catch {
     // Swallow — use default TTL on DB error

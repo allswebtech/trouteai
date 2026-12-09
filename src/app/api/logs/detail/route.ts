@@ -4,6 +4,7 @@
  */
 import { NextRequest, NextResponse } from "next/server";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
+import { parseIntegerQueryParam } from "@/lib/api/queryIntegerParam";
 import {
   getRequestDetailLogs,
   getRequestDetailLogCount,
@@ -19,8 +20,12 @@ export async function GET(req: NextRequest) {
   if (authError) return authError;
 
   const url = new URL(req.url);
-  const limit = Math.min(Number(url.searchParams.get("limit") ?? 50), 200);
-  const offset = Number(url.searchParams.get("offset") ?? 0);
+  const parsedLimit = parseIntegerQueryParam(url.searchParams, "limit", 50);
+  if (parsedLimit.ok === false) return parsedLimit.response;
+  const parsedOffset = parseIntegerQueryParam(url.searchParams, "offset", 0);
+  if (parsedOffset.ok === false) return parsedOffset.response;
+  const limit = Math.max(1, Math.min(parsedLimit.value, 200));
+  const offset = Math.max(0, parsedOffset.value);
 
   const logs = getRequestDetailLogs(limit, offset);
   const total = getRequestDetailLogCount();
