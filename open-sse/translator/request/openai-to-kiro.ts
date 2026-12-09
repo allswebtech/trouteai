@@ -10,6 +10,7 @@ import { serializeToolResultContent } from "./openai-to-kiro/messageHelpers.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import {
   KiroTurnBuilder,
+  isKiroEmptyPlaceholder,
   kiroSystemTurnSplit,
   wrapSystemReminder,
 } from "./openai-to-kiro/kiroTurns.ts";
@@ -59,11 +60,17 @@ function hasFollowingToolResult(messages, index: number): boolean {
   return false;
 }
 
+/**
+ * The assistant text of a message. A text block that is only "(empty)" is a copy of the
+ * gateway's own filler and is left out (kiroTurns.ts).
+ */
 function assistantText(msg): string {
-  if (typeof msg.content === "string") return msg.content.trim();
+  if (typeof msg.content === "string") {
+    return isKiroEmptyPlaceholder(msg.content) ? "" : msg.content.trim();
+  }
   if (!Array.isArray(msg.content)) return "";
   return msg.content
-    .filter((c) => c?.type === "text")
+    .filter((c) => c?.type === "text" && !isKiroEmptyPlaceholder(c.text))
     .map((c) => c.text || "")
     .join("\n")
     .trim();
@@ -77,10 +84,12 @@ function convertMessages(messages, builder: KiroTurnBuilder): number {
   const systemTurnSplit = kiroSystemTurnSplit(
     Array.isArray(messages) ? messages.map((m) => m?.role) : []
   );
+  // The gateway's own answer after the system turn (not a copy from the client: it is kept).
+  const systemAnswer = { role: "assistant", content: null };
   if (systemTurnSplit > 0) {
     messages = [
       ...messages.slice(0, systemTurnSplit),
-      { role: "assistant", content: "(empty)" },
+      systemAnswer,
       ...messages.slice(systemTurnSplit),
     ];
   }
@@ -129,7 +138,9 @@ function convertMessages(messages, builder: KiroTurnBuilder): number {
     // If role changes, flush pending
     builder.setRole(role);
 
-    if (role === "user") {
+    if (msg === systemAnswer) {
+      builder.addSystemTurnAnswer();
+    } else if (role === "user") {
       // Extract content
       let content = "";
       if (typeof msg.content === "string") {
@@ -175,17 +186,9 @@ function convertMessages(messages, builder: KiroTurnBuilder): number {
       let textContent = "";
       let toolUses = [];
 
+      textContent = assistantText(msg);
       if (Array.isArray(msg.content)) {
-        const textBlocks = msg.content.filter((c) => c.type === "text");
-        textContent = textBlocks
-          .map((b) => b.text)
-          .join("\n")
-          .trim();
-
-        const toolUseBlocks = msg.content.filter((c) => c.type === "tool_use");
-        toolUses = toolUseBlocks;
-      } else if (typeof msg.content === "string") {
-        textContent = msg.content.trim();
+        toolUses = msg.content.filter((c) => c.type === "tool_use");
       }
 
       if (msg.tool_calls && msg.tool_calls.length > 0) {

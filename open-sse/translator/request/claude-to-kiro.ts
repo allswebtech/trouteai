@@ -33,6 +33,8 @@ import {
 } from "../helpers/toolResultOrder.ts";
 import { serializeToolResultContent } from "./openai-to-kiro/messageHelpers.ts";
 import {
+  KIRO_EMPTY_PLACEHOLDER,
+  isKiroEmptyPlaceholder,
   kiroSystemTurnSplit,
   wrapSystemReminder,
   type KiroToolUseInput,
@@ -75,12 +77,15 @@ function userText(parts: ClaudeContentPart[]): string {
     .join("\n");
 }
 
-/** Assistant text of a message's parts (images in an assistant turn are not sent). */
+/**
+ * Assistant text of a message's parts (images in an assistant turn are not sent). A text block
+ * that is only "(empty)" is a copy of the gateway's own filler and is left out (kiroTurns.ts).
+ */
 function assistantText(parts: ClaudeContentPart[]): string {
-  if (parts.length === 1 && parts[0].type === "text") return partText(parts[0]).trim();
   return parts
     .filter((p) => p.type === "text")
     .map(partText)
+    .filter((text) => !isKiroEmptyPlaceholder(text))
     .join("\n")
     .trim();
 }
@@ -100,7 +105,14 @@ function messageTurns(msg): Turn[] {
 
   if (typeof msg.content === "string") {
     return role === "assistant"
-      ? [{ role, text: msg.content.trim(), toolUses: [], thinking: null }]
+      ? [
+          {
+            role,
+            text: isKiroEmptyPlaceholder(msg.content) ? "" : msg.content.trim(),
+            toolUses: [],
+            thinking: null,
+          },
+        ]
       : [{ role, text: msg.content, images: [] }];
   }
   if (!Array.isArray(msg.content)) return [];
@@ -193,13 +205,11 @@ function requestTurns(body): Turn[] {
 /** Feed the turns to the Kiro builder; returns the system-turn split (see kiroSystemTurnSplit). */
 function feedTurns(turns: Turn[], builder: KiroTurnBuilder): number {
   const systemTurnSplit = kiroSystemTurnSplit(turns.map((t) => t.role));
+  // The gateway's own answer after the system turn (not a copy from the client: it is kept).
+  const systemAnswer: Turn = { role: "assistant", text: "", toolUses: [], thinking: null };
   const walked: Turn[] =
     systemTurnSplit > 0
-      ? [
-          ...turns.slice(0, systemTurnSplit),
-          { role: "assistant", text: "(empty)", toolUses: [], thinking: null },
-          ...turns.slice(systemTurnSplit),
-        ]
+      ? [...turns.slice(0, systemTurnSplit), systemAnswer, ...turns.slice(systemTurnSplit)]
       : turns;
 
   for (const turn of walked) {
@@ -211,6 +221,8 @@ function feedTurns(turns: Turn[], builder: KiroTurnBuilder): number {
         turn.isError ? "error" : "success",
         serializeToolResultContent(turn.text)
       );
+    } else if (turn === systemAnswer) {
+      builder.addSystemTurnAnswer();
     } else if (turn.role === "assistant") {
       if (turn.thinking) builder.offerThinking(turn.thinking);
       if (turn.text) builder.addAssistantText(turn.text);

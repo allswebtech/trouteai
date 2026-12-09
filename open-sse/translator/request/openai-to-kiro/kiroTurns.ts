@@ -103,6 +103,35 @@ export function kiroSystemTurnSplit(roles: readonly unknown[]): number {
   return split ? firstNonSystem : 0;
 }
 
+/**
+ * The text the gateway writes for an assistant turn that has no text of its own. The model sees
+ * many of its earlier turns as this text plus a tool use, and copies it: it starts writing
+ * "(empty)" as real text before its next tool call, and the client sends that back as real text.
+ */
+export const KIRO_EMPTY_PLACEHOLDER = "(empty)";
+
+/**
+ * Is this assistant text block only the placeholder? Such a block was copied from the gateway's
+ * own filler and is not sent back: the turn then gets the same filler it would get with no text,
+ * so the copy Kiro has cached for that turn does not change.
+ */
+export function isKiroEmptyPlaceholder(text: unknown): boolean {
+  return typeof text === "string" && text.trim() === KIRO_EMPTY_PLACEHOLDER;
+}
+
+/**
+ * The content of an earlier assistant turn that carries tool uses and no text.
+ * `TROUTEAI_KIRO_TOOL_TURN_TEXT` sets it: unset (the default) keeps "(empty)", `none` sends an
+ * empty content, any other value (at most 40 characters) is sent as it is. Read on every request.
+ * Whether Kiro takes an empty assistant content, and which text the model does not copy, is
+ * measured with a real account before the default changes.
+ */
+export function kiroToolTurnText(env: NodeJS.ProcessEnv = process.env): string {
+  const value = String(env.TROUTEAI_KIRO_TOOL_TURN_TEXT ?? "").trim();
+  if (!value || value.length > 40) return KIRO_EMPTY_PLACEHOLDER;
+  return value.toLowerCase() === "none" ? "" : value;
+}
+
 const NAMESPACE_KIRO_TOOLUSE = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
 
 /**
@@ -162,6 +191,7 @@ export class KiroTurnBuilder {
 
   /** Assistant text held back until the open tool-result batch is complete. */
   deferAssistantText(text: string): void {
+    if (isKiroEmptyPlaceholder(text)) return;
     this.deferredAssistantContent.push(text);
   }
 
@@ -175,7 +205,18 @@ export class KiroTurnBuilder {
     this.currentRole = null;
   }
 
+  /**
+   * The gateway's own "(empty)" answer after the split system turn (kiroSystemTurnSplit). It is
+   * kept as it always was, also when the client's next assistant message merges into it, so the
+   * bytes Kiro cached for that turn stay the same.
+   */
+  addSystemTurnAnswer(): void {
+    this.pendingAssistantContent.push(KIRO_EMPTY_PLACEHOLDER);
+  }
+
   addAssistantText(text: string): void {
+    // A turn whose only text is the placeholder still gets it below (no text at all).
+    if (isKiroEmptyPlaceholder(text)) return;
     this.pendingAssistantContent.push(text);
   }
 
@@ -200,9 +241,14 @@ export class KiroTurnBuilder {
 
   /** The assistant turn ends with tool uses: it is closed now and carries them. */
   addToolUses(toolUses: KiroToolUseInput[]): void {
+    // Only a turn with no text at all gets the tool-turn text (not the system-turn answer).
+    const noText = this.currentRole === "assistant" && this.pendingAssistantContent.length === 0;
     this.flushPending();
     const lastMsg = this.history[this.history.length - 1];
     if (lastMsg?.assistantResponseMessage) {
+      if (noText && lastMsg.assistantResponseMessage.content === KIRO_EMPTY_PLACEHOLDER) {
+        lastMsg.assistantResponseMessage.content = kiroToolTurnText();
+      }
       lastMsg.assistantResponseMessage.toolUses = toolUses.map((use, idx) => ({
         toolUseId: use.id || uuidv5(`${use.name}:${idx}`, NAMESPACE_KIRO_TOOLUSE),
         // The name the tool list gives the tool (sanitizeKiroTools shortens one over 64
@@ -562,7 +608,14 @@ export class KiroTurnBuilder {
       );
       if (answered.length === toolUses.length) continue;
       if (answered.length > 0) item.assistantResponseMessage.toolUses = answered;
-      else delete item.assistantResponseMessage.toolUses;
+      else {
+        delete item.assistantResponseMessage.toolUses;
+        // A turn with no tool use left needs text (an empty tool-turn text was only for a turn
+        // that carries tool uses).
+        if (!item.assistantResponseMessage.content) {
+          item.assistantResponseMessage.content = KIRO_EMPTY_PLACEHOLDER;
+        }
+      }
     }
 
     // Ensure assistant exists before toolResults. Kiro API validates that every
