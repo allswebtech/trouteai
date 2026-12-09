@@ -122,8 +122,11 @@ function userIdSession(value: unknown): string | undefined {
   }
 }
 
-/** The session the client names, or undefined. An account or user id alone is never one. */
-function clientSession(
+/**
+ * The session the client names, or undefined. An account or user id alone is never one. Also
+ * used by the Cursor executor, which keys its upstream conversation the same way.
+ */
+export function clientSession(
   body: unknown,
   clientHeaders: Record<string, string> | null | undefined
 ): string | undefined {

@@ -62,6 +62,7 @@ import * as fs from "node:fs";
 import * as zlib from "node:zlib";
 import { promisify } from "node:util";
 import { toolChoiceDirectiveLine, buildCursorOutputConstraints } from "./cursor/prompt.ts";
+import { resolveCursorWireConversationId } from "./cursor/conversationId.ts";
 import {
   bridgeCursorBuiltinTool,
   bridgeCursorNativeTodoWrite,
@@ -829,7 +830,8 @@ export class CursorExecutor extends BaseExecutor {
       max_completion_tokens?: unknown;
       stop?: unknown;
       response_format?: unknown;
-    }
+    },
+    wireConversationId?: string
   ): Promise<{ body: Uint8Array; blobStore: Map<string, Buffer> }> {
     const { userText, tools } = this.assembleTextAndTools(body);
     const images = await this.resolveRequestImages(body);
@@ -838,7 +840,7 @@ export class CursorExecutor extends BaseExecutor {
     const requestBody = buildAgentRequestBody({
       modelId: model,
       userText,
-      conversationId: body.conversation_id,
+      conversationId: wireConversationId ?? body.conversation_id,
       tools,
       blobStore,
       images,
@@ -1158,7 +1160,16 @@ export class CursorExecutor extends BaseExecutor {
     });
   }
 
-  async execute({ model, body, stream, credentials, signal, log, upstreamExtraHeaders }) {
+  async execute({
+    model,
+    body,
+    stream,
+    credentials,
+    signal,
+    log,
+    upstreamExtraHeaders,
+    clientHeaders,
+  }) {
     const url = this.buildUrl();
     const headers = this.buildHeaders(credentials);
     mergeUpstreamExtraHeaders(headers, upstreamExtraHeaders);
@@ -1168,6 +1179,13 @@ export class CursorExecutor extends BaseExecutor {
       typeof body.conversation_id === "string" && body.conversation_id
         ? body.conversation_id
         : crypto.randomUUID();
+    // conversationId above stays the session manager's per-request key; Cursor gets an id that
+    // stays the same for the whole client conversation, so it keeps the prompt cache.
+    const wireConversationId = resolveCursorWireConversationId(
+      body,
+      clientHeaders,
+      credentials?.connectionId
+    );
     const lastMessage = messages[messages.length - 1];
     const isToolFollowUp = lastMessage?.role === "tool";
 
@@ -1279,7 +1297,7 @@ export class CursorExecutor extends BaseExecutor {
       // parts (base64 / remote) into inlined cursor images.
       let built;
       try {
-        built = await this.buildRequest(model, body);
+        built = await this.buildRequest(model, body, wireConversationId);
       } catch (err) {
         // Image resolution failures (invalid / oversized / SSRF-blocked) are
         // client errors — return a sanitized 400 rather than a 500.
