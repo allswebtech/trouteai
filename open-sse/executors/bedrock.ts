@@ -45,17 +45,32 @@ function decodeBase64(value) {
   return Uint8Array.from(Buffer.from(value, "base64"));
 }
 
-// Converse prompt caching works only at explicit `cachePoint` blocks, and only on model families
-// that support it; other models reject the block.
-const BEDROCK_CACHE_POINT_MODEL = /anthropic\.claude|amazon\.nova/i;
+// Converse prompt caching works only at explicit `cachePoint` blocks, and only on the model
+// families that support it: Claude 3.5 Haiku, 3.7 Sonnet, the 4.x family and later, and Nova
+// Micro / Lite / Pro / Premier. Older models (Claude 3 Haiku / Sonnet / Opus, 3.5 Sonnet, v2,
+// Instant) answer a cache point with a ValidationException, so they get none.
+const BEDROCK_CACHE_POINT_MODEL =
+  /anthropic\.claude-(?:3-5-haiku|3-7-sonnet|(?:sonnet|opus|haiku)-(?:[4-9]|\d{2,}))|amazon\.nova-(?:2-)?(?:micro|lite|pro|premier)/i;
+// A one-hour cache point is taken only by Claude 4.5 and later; elsewhere the marker caches with
+// the default five minutes instead of failing the request.
+const BEDROCK_CACHE_POINT_1H_MODEL =
+  /anthropic\.claude-(?:sonnet|opus|haiku)-(?:4-[5-9]|[5-9]|\d{2,})/i;
 // Converse takes at most 4 cache points per request.
 const BEDROCK_MAX_CACHE_POINTS = 4;
 
+/** What the model takes: no cache points (false), or cache points with or without a 1h ttl. */
+export function bedrockCachePointSupport(model): false | { ttl1h: boolean } {
+  const id = String(model);
+  if (!BEDROCK_CACHE_POINT_MODEL.test(id)) return false;
+  return { ttl1h: BEDROCK_CACHE_POINT_1H_MODEL.test(id) };
+}
+
 /** A client `cache_control` marker as a Converse cache point, or null for no marker. */
-function cachePointFor(cacheControl) {
-  if (!cacheControl || typeof cacheControl !== "object") return null;
+function cachePointFor(cacheControl, support) {
+  if (!support || !cacheControl || typeof cacheControl !== "object") return null;
   const ttl = cacheControl.ttl;
-  return { cachePoint: { type: "default", ...(ttl === "5m" || ttl === "1h" ? { ttl } : {}) } };
+  const kept = ttl === "5m" || (ttl === "1h" && support.ttl1h) ? ttl : null;
+  return { cachePoint: { type: "default", ...(kept ? { ttl: kept } : {}) } };
 }
 
 function isCachePointBlock(block) {
@@ -131,7 +146,9 @@ function textBlocksFromContent(content, options = {}) {
     pushPart(part);
     // A cache_control marker becomes a cache point right after the block it marks; a part that
     // produced no block has nothing to mark.
-    const cachePoint = options.cachePoints ? cachePointFor(asRecord(part).cache_control) : null;
+    const cachePoint = options.cachePoints
+      ? cachePointFor(asRecord(part).cache_control, options.cachePoints)
+      : null;
     if (cachePoint && blocks.length > before) blocks.push(cachePoint);
   }
 
@@ -152,7 +169,7 @@ function systemBlocksFromOpenAI(messages, cachePoints = false) {
     // The parts of one system message are joined into one block, so a marker on any of them
     // caches through the end of that message.
     const cachePoint = cachePoints
-      ? cachePointFor(message.cache_control || firstPartCacheControl(message.content))
+      ? cachePointFor(message.cache_control || firstPartCacheControl(message.content), cachePoints)
       : null;
     if (cachePoint) blocks.push(cachePoint);
   }
@@ -338,7 +355,10 @@ function messagesFromOpenAI(messages, cachePoints = false) {
       ];
       // Converse has no cache point inside a tool result; it goes right after it.
       const cachePoint = cachePoints
-        ? cachePointFor(message.cache_control || firstPartCacheControl(message.content))
+        ? cachePointFor(
+            message.cache_control || firstPartCacheControl(message.content),
+            cachePoints
+          )
         : null;
       if (cachePoint) content.push(cachePoint);
       converted.push({ role: "user", content });
@@ -380,7 +400,9 @@ function messagesFromOpenAI(messages, cachePoints = false) {
       content.push({ text: " " });
     }
     // A marker on the message itself (string content) caches through the end of the message.
-    const messageCachePoint = cachePoints ? cachePointFor(message.cache_control) : null;
+    const messageCachePoint = cachePoints
+      ? cachePointFor(message.cache_control, cachePoints)
+      : null;
     if (messageCachePoint && !isCachePointBlock(content[content.length - 1])) {
       content.push(messageCachePoint);
     }
@@ -437,7 +459,7 @@ export function openAIToBedrockConverse(model, body) {
   else if (typeof request.stop === "string" && request.stop)
     inferenceConfig.stopSequences = [request.stop];
 
-  const cachePoints = BEDROCK_CACHE_POINT_MODEL.test(String(model));
+  const cachePoints = bedrockCachePointSupport(model);
   const payload = {
     modelId: model,
     messages: messagesFromOpenAI(messages, cachePoints),

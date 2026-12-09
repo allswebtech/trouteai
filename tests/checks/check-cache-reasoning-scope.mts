@@ -42,16 +42,13 @@ check(
   rc.requiresReasoningReplay({ provider: "other", model: "deepseek-v4.1-flash-free" })
 );
 check(
-  "command-code needs replay",
-  rc.requiresReasoningReplay({ provider: "command-code", model: "anything" })
+  "command-code does not ask for replay: its requests carry no reasoning",
+  !rc.requiresReasoningReplay({ provider: "command-code", model: "anything" }) &&
+    !rc.requiresReasoningReplay({ provider: "command-code", model: "claude-opus-5" })
 );
 check(
-  "command-code obeys the strict switch",
-  !rc.requiresReasoningReplay({
-    provider: "command-code",
-    model: "anything",
-    allowLegacyFallback: false,
-  })
+  "a DeepSeek v4 model through command-code still matches the model pattern",
+  rc.requiresReasoningReplay({ provider: "command-code", model: "deepseek-v4.1-flash" })
 );
 
 // ── Scopes ──

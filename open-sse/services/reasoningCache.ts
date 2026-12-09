@@ -46,8 +46,9 @@ const REASONING_REPLAY_PROVIDERS = new Set([
   // 400s with "Param Incorrect: The reasoning_content in the thinking mode
   // must be passed back to the API."
   "xiaomi-mimo",
-  // Command Code serves DeepSeek models under its own id, with the same replay contract.
-  "command-code",
+  // Command Code is not here: its request builder sends assistant turns as text and tool calls
+  // only, so a replayed reasoning would never reach it, and listing it would only add a cache
+  // lookup to every tool-call turn of every Command Code model.
 ]);
 
 const REASONING_REPLAY_MODEL_PATTERNS = [

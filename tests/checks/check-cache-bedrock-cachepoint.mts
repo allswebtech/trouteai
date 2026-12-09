@@ -6,7 +6,8 @@
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-cache-bedrock-cachepoint.mts
 for (const level of ["log", "info", "debug", "warn"] as const) console[level] = () => {};
 
-const { openAIToBedrockConverse } = await import("../../open-sse/executors/bedrock.ts");
+const { openAIToBedrockConverse, bedrockCachePointSupport } =
+  await import("../../open-sse/executors/bedrock.ts");
 const { translateRequest } = await import("../../open-sse/translator/index.ts");
 const policy = await import("../../open-sse/utils/cacheControlPolicy.ts");
 
@@ -197,6 +198,73 @@ const stripped = translateRequest(
 check(
   "without the preserve decision the markers are stripped as before",
   all(openAIToBedrockConverse(CLAUDE, stripped)) === 0
+);
+
+// Only the model families that take a cache point get one: older Claude models and other
+// Nova ids answer a cachePoint block with a ValidationException.
+const supported = [
+  "anthropic.claude-3-5-haiku-20241022-v1:0",
+  "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+  "anthropic.claude-sonnet-4-20250514-v1:0",
+  "anthropic.claude-opus-4-1-20250805-v1:0",
+  "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+  "anthropic.claude-opus-5-5",
+  "amazon.nova-micro-v1:0",
+  "us.amazon.nova-lite-v1:0",
+  "amazon.nova-pro-v1:0",
+  "amazon.nova-premier-v1:0",
+  "amazon.nova-2-lite-v1:0",
+];
+const unsupported = [
+  "anthropic.claude-3-haiku-20240307-v1:0",
+  "anthropic.claude-3-sonnet-20240229-v1:0",
+  "anthropic.claude-3-opus-20240229-v1:0",
+  "anthropic.claude-3-5-sonnet-20240620-v1:0",
+  "anthropic.claude-3-5-sonnet-20241022-v2:0",
+  "anthropic.claude-v2:1",
+  "anthropic.claude-instant-v1",
+  "amazon.nova-canvas-v1:0",
+  "amazon.nova-reel-v1:0",
+  "meta.llama3-70b-instruct-v1:0",
+];
+check(
+  "cache points only for the families that take them",
+  supported.every((m) => all(openAIToBedrockConverse(m, structuredClone(body))) > 0) &&
+    unsupported.every((m) => all(openAIToBedrockConverse(m, structuredClone(body))) === 0),
+  JSON.stringify({
+    missing: supported.filter((m) => all(openAIToBedrockConverse(m, structuredClone(body))) === 0),
+    wrong: unsupported.filter((m) => all(openAIToBedrockConverse(m, structuredClone(body))) > 0),
+  })
+);
+// A one-hour marker keeps its ttl only on Claude 4.5 and later; elsewhere the point caches with
+// the default five minutes (no ttl field) instead of failing the request.
+const ttlOf = (model: string) => {
+  const conv = openAIToBedrockConverse(model, structuredClone(body));
+  const point = (conv.messages[0].content as Block[]).find((b) => b.cachePoint)
+    ?.cachePoint as Block;
+  return point ? (point.ttl ?? "none") : "no point";
+};
+check(
+  "a 1h ttl only where the model takes it",
+  ttlOf("us.anthropic.claude-sonnet-4-5-20250929-v1:0") === "1h" &&
+    ttlOf("anthropic.claude-opus-5-5") === "1h" &&
+    ttlOf("anthropic.claude-sonnet-4-20250514-v1:0") === "none" &&
+    ttlOf("anthropic.claude-3-7-sonnet-20250219-v1:0") === "none" &&
+    ttlOf("amazon.nova-pro-v1:0") === "none",
+  JSON.stringify({
+    s45: ttlOf("us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+    o55: ttlOf("anthropic.claude-opus-5-5"),
+    s4: ttlOf("anthropic.claude-sonnet-4-20250514-v1:0"),
+    s37: ttlOf("anthropic.claude-3-7-sonnet-20250219-v1:0"),
+    nova: ttlOf("amazon.nova-pro-v1:0"),
+  })
+);
+check(
+  "the support helper says the same",
+  bedrockCachePointSupport("anthropic.claude-3-haiku-20240307-v1:0") === false &&
+    (bedrockCachePointSupport("anthropic.claude-haiku-4-5-20251001-v1:0") as { ttl1h: boolean })
+      ?.ttl1h === true &&
+    (bedrockCachePointSupport("amazon.nova-lite-v1:0") as { ttl1h: boolean })?.ttl1h === false
 );
 
 process.stdout.write(
