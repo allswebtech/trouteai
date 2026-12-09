@@ -22,8 +22,8 @@
  *  - ids that already start with `claude` or `anthropic` (with or without a
  *    following `/`, case-insensitive) — would double-prefix or shadow the base id.
  *  - `no-think/…` aliases and reasoning-effort variants (`-low`/`-medium`/`-high`/
- *    `-xhigh` suffix) — v1 only mirrors base ids; effort/no-think discovery is a
- *    separate concern.
+ *    `-xhigh` suffix, and `-max` on a Claude id) — v1 only mirrors base ids;
+ *    effort/no-think discovery is a separate concern.
  *  - entries the caller's `isEnabled` predicate rejects.
  */
 
@@ -34,6 +34,10 @@ export const CC_DISCOVERY_COMBO_PREFIX = "claude/combo/";
 const ALREADY_CLAUDE_RE = /^(?:claude|anthropic)(?:\/|$)/i;
 // Ids that already carry a reasoning-effort suffix — v1 only mirrors base ids.
 const EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low)$/i;
+// Kiro's "-max" effort variant of a Claude model. Only on Claude ids: other models have real
+// base ids that end in "-max".
+const CLAUDE_MAX_VARIANT_RE = /-max$/i;
+const CLAUDE_NAME_RE = /claude/i;
 const NO_THINKING_PREFIX = "no-think/";
 // Built-in `auto`/`auto/*` combos are synthesized by createBuiltinAutoCombo, NOT
 // stored in the DB combos table — the request-path resolver (getComboByName) can't
@@ -66,6 +70,7 @@ function isMirrorableId(id: string): boolean {
   if (id.length === 0) return false;
   if (ALREADY_CLAUDE_RE.test(id)) return false;
   if (id.startsWith(NO_THINKING_PREFIX)) return false;
+  if (CLAUDE_MAX_VARIANT_RE.test(id) && CLAUDE_NAME_RE.test(id)) return false;
   return !EFFORT_SUFFIX_RE.test(id);
 }
 
