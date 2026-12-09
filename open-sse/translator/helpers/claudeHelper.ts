@@ -77,21 +77,26 @@ export function applyKimiCodingThinking(
   }
 }
 
+// Only text, thinking and redacted_thinking blocks can be blank; every other typed block is real
+// content: media, tool blocks, container_upload and block types newer than this code. A list of
+// known types here silently deleted such turns (and could leave `messages: []`).
+function isNonEmptyClaudeBlock(block: ClaudeContentBlock): boolean {
+  switch (block?.type) {
+    case "text":
+      return typeof block.text === "string" && block.text.trim() !== "";
+    case "thinking":
+      return typeof block.thinking === "string" && block.thinking.trim() !== "";
+    case "redacted_thinking":
+      return typeof block.data === "string" && block.data.trim() !== "";
+    default:
+      return typeof block?.type === "string" && block.type.length > 0;
+  }
+}
+
 // Check if message has valid non-empty content
 export function hasValidContent(msg: ClaudeMessage): boolean {
   if (typeof msg.content === "string" && msg.content.trim()) return true;
-  if (Array.isArray(msg.content)) {
-    return msg.content.some(
-      (block) =>
-        (block.type === "text" && block.text?.trim()) ||
-        block.type === "tool_use" ||
-        block.type === "tool_result" ||
-        // Media-only user turns are real content — dropping them
-        // silently deletes vision input on the CC bridge / Claude paths.
-        block.type === "image" ||
-        block.type === "document"
-    );
-  }
+  if (Array.isArray(msg.content)) return msg.content.some(isNonEmptyClaudeBlock);
   return false;
 }
 

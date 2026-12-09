@@ -209,7 +209,10 @@ export function documentBlockParts(block): DocumentParts {
     return { text: wrap("text document", source.data), images: [] };
   }
   // A document given as content blocks: its text, and its images.
-  if (source.type === "content" && (typeof source.content === "string" || Array.isArray(source.content))) {
+  if (
+    source.type === "content" &&
+    (typeof source.content === "string" || Array.isArray(source.content))
+  ) {
     const images = (Array.isArray(source.content) ? source.content : [])
       .filter((c) => c?.type === "image" && c.source?.type === "base64")
       .map((c) => ({ mediaType: String(c.source.media_type), data: String(c.source.data) }));
@@ -409,6 +412,8 @@ export type ClaudeContentRead = {
   reasoningSignature: string;
   /** Kiro's encrypted reasoning (redacted_thinking data), "" when none or not kept. */
   reasoningRedacted: string;
+  /** Types of the blocks that were left out (no OpenAI form and not read as text). */
+  omittedTypes: string[];
 };
 
 /**
@@ -437,6 +442,7 @@ export function readClaudeContent(
   let reasoningContent: string | null = null;
   let reasoningSignature = "";
   let reasoningRedacted = "";
+  const omittedTypes: string[] = [];
 
   for (const block of blocks as JsonRecord[]) {
     if (block == null) {
@@ -592,7 +598,10 @@ export function readClaudeContent(
                 parts.push({ type: "image", url: `data:${im.mediaType};base64,${im.data}` });
                 hasImage = true;
               }
-            } else if (opts.documentsAsText && (c.type === "search_result" || c.type === "tool_reference")) {
+            } else if (
+              opts.documentsAsText &&
+              (c.type === "search_result" || c.type === "tool_reference")
+            ) {
               textParts.push(otherBlockText(c) as string);
               hasText = true;
             }
@@ -618,11 +627,11 @@ export function readClaudeContent(
         break;
       }
 
-      default:
-        if (opts.documentsAsText) {
-          const text = otherBlockText(block);
-          if (text) parts.push({ type: "text", text });
-        }
+      default: {
+        const text = opts.documentsAsText ? otherBlockText(block) : null;
+        if (text) parts.push({ type: "text", text });
+        else if (typeof block.type === "string" && block.type) omittedTypes.push(block.type);
+      }
     }
   }
 
@@ -633,5 +642,6 @@ export function readClaudeContent(
     reasoningContent,
     reasoningSignature,
     reasoningRedacted,
+    omittedTypes,
   };
 }

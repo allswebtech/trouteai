@@ -1,6 +1,7 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
+import { chatStrictFrom } from "../helpers/toolStrict.ts";
 import {
   anthropicClientToolSchema,
   claudeReasoningEffort,
@@ -160,6 +161,19 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
         keepThinkingSignature
       );
       if (converted) {
+        // Hook context (Claude Code's SessionStart / PreToolUse) comes as role "system" in the
+        // middle of the messages: valid for Anthropic, but OpenAI-compatible upstreams refuse a
+        // system turn after the first message ("System message must be at the beginning"). So
+        // one after the first message becomes "user", content unchanged. Kiro handles its own
+        // system turns (and its prompt cache depends on their shape), so it keeps them.
+        if (
+          !keepThinkingSignature &&
+          !Array.isArray(converted) &&
+          converted.role === "system" &&
+          result.messages.length > 0
+        ) {
+          converted.role = "user";
+        }
         // Handle array of messages (multiple tool results)
         if (Array.isArray(converted)) {
           result.messages.push(...converted);
@@ -209,6 +223,8 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
             parameters:
               (keepThinkingSignature ? anthropicClientToolSchema(record) : null) ??
               normalizeToolSchema(record.input_schema),
+            // Only a boolean strict carries over; omitted stays omitted (non-strict on Chat).
+            ...chatStrictFrom(record),
           },
         };
       })
@@ -267,6 +283,11 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     if (budget !== undefined) result._kiroThinkingBudget = budget;
   }
 
+  // Keep a client-sent tier across the step: usage records read it from the client's body, so
+  // dropping it here made the reported tier and the tier actually served differ.
+  const serviceTier = resolveOpenAIServiceTier(body.service_tier, credentials);
+  if (serviceTier) result.service_tier = serviceTier;
+
   return result;
 }
 
@@ -279,6 +300,46 @@ const OPENAI_TOOL_TURNS = {
   isResult: (msg: JsonRecord) => msg.role === "tool",
   resultId: (msg: JsonRecord) => msg.tool_call_id,
 };
+
+// OpenAI service_tier values. Anthropic's "standard_only" maps to "default"; "fast" is the alias
+// the Codex path already takes for "priority".
+const OPENAI_SERVICE_TIERS = new Set(["auto", "default", "flex", "priority", "scale"]);
+const CLAUDE_TO_OPENAI_SERVICE_TIER = new Map([
+  ["standard_only", "default"],
+  ["fast", "priority"],
+]);
+// Only targets known to take a top-level service_tier get it; strict OpenAI-compatible gateways
+// refuse unknown fields with a 400.
+const SERVICE_TIER_PROVIDERS = new Set(["openai", "codex"]);
+
+/** The client's service_tier to keep across the Claude -> OpenAI step, or undefined to drop it. */
+function resolveOpenAIServiceTier(tier: unknown, credentials: unknown): string | undefined {
+  if (typeof tier !== "string" || tier.length > 64) return undefined;
+  const provider =
+    credentials !== null && typeof credentials === "object" && !Array.isArray(credentials)
+      ? (credentials as JsonRecord)._provider
+      : undefined;
+  if (typeof provider !== "string" || !SERVICE_TIER_PROVIDERS.has(provider)) return undefined;
+  const normalized = tier.trim().toLowerCase();
+  const mapped = CLAUDE_TO_OPENAI_SERVICE_TIER.get(normalized) ?? normalized;
+  return OPENAI_SERVICE_TIERS.has(mapped) ? mapped : undefined;
+}
+
+// A block type for the notice below: only the type is echoed, cut down to [a-z0-9_-] and 64
+// characters, never the block's data, so a crafted `type` cannot put instructions in the prompt.
+function sanitizeBlockType(type: string): string {
+  return type
+    .slice(0, 256)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "")
+    .slice(0, 64);
+}
+
+/** One line per left-out block type, for a turn that holds nothing else. */
+function omittedBlocksNotice(types: string[]): string {
+  const safe = new Set(types.map((type) => sanitizeBlockType(type) || "unsupported"));
+  return [...safe].map((type) => `[${type} block omitted: not supported on this route]`).join("\n");
+}
 
 // Convert single Claude message - returns single message or array of messages
 function convertClaudeMessage(
@@ -379,6 +440,12 @@ function convertClaudeMessage(
         ...(reasoningSignature ? { reasoning_signature: reasoningSignature } : {}),
         ...(reasoningRedacted ? { reasoning_redacted: reasoningRedacted } : {}),
       };
+    }
+
+    // Only blocks without an OpenAI form (container_upload, newer types): the turn stays with a
+    // notice instead of vanishing, which could also leave the upstream `messages: []`.
+    if (read.omittedTypes.length > 0) {
+      return { role, content: omittedBlocksNotice(read.omittedTypes) };
     }
   }
 
