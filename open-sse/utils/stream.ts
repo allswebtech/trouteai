@@ -488,6 +488,9 @@ type ClaudeEmptyResponseLifecycle = {
   hasError: boolean;
   // The message ended with stop_reason "refusal": an answer with no content, not an empty one.
   refused?: boolean;
+  // The message finished cleanly with stop_reason "end_turn" or "stop_sequence" and no content:
+  // a legitimate empty answer, not a broken stream, so it stays a 200 (never an injected error).
+  cleanFinish?: boolean;
   syntheticContentInjected: boolean;
   warningLogged: boolean;
 };
@@ -535,6 +538,7 @@ function updateClaudeEmptyResponseLifecycle(
     case "message_delta":
       lifecycle.hasMessageDelta = true;
       if (isClaudeRefusalDelta(payload)) lifecycle.refused = true;
+      if (isClaudeCleanFinishDelta(payload)) lifecycle.cleanFinish = true;
       break;
     case "message_stop":
       lifecycle.hasMessageStop = true;
@@ -552,6 +556,14 @@ function isClaudeRefusalDelta(payload: unknown): boolean {
   return !!delta && typeof delta === "object" && delta.stop_reason === "refusal";
 }
 
+// A clean terminal stop reason: the model finished on its own or hit a stop sequence. A Claude
+// stream that ends this way with no content block is a valid empty answer, not a broken stream.
+function isClaudeCleanFinishDelta(payload: unknown): boolean {
+  const delta = (payload as JsonRecord | null)?.delta as JsonRecord | undefined;
+  if (!delta || typeof delta !== "object") return false;
+  return delta.stop_reason === "end_turn" || delta.stop_reason === "stop_sequence";
+}
+
 function hasClaudeAssistantLifecycle(lifecycle: ClaudeEmptyResponseLifecycle): boolean {
   return lifecycle.hasMessageStart || lifecycle.hasMessageDelta || lifecycle.hasMessageStop;
 }
@@ -561,19 +573,29 @@ function shouldInjectClaudeEmptyResponseBeforeCurrentEvent(
   payload: unknown
 ): boolean {
   const type = getClaudeEventType(payload);
-  if (!type || lifecycle.hasError || lifecycle.hasContentBlock || lifecycle.refused) return false;
+  if (
+    !type ||
+    lifecycle.hasError ||
+    lifecycle.hasContentBlock ||
+    lifecycle.refused ||
+    lifecycle.cleanFinish
+  )
+    return false;
   if (!hasClaudeAssistantLifecycle(lifecycle)) return false;
   if (type === "message_delta") {
-    // A refusal is the model's answer. An `event:` line alone does not carry the stop reason
-    // yet: its data line is judged when it arrives.
+    // A refusal or a clean end_turn/stop_sequence is the model's answer, not a broken stream.
+    // An `event:` line alone does not carry the stop reason yet: its data line is judged
+    // when it arrives.
     const delta = (payload as JsonRecord).delta;
-    if (delta === undefined || isClaudeRefusalDelta(payload)) return false;
+    if (delta === undefined || isClaudeRefusalDelta(payload) || isClaudeCleanFinishDelta(payload))
+      return false;
   }
   return type === "message_delta" || type === "message_stop";
 }
 
 function shouldInjectClaudeEmptyResponseOnFlush(lifecycle: ClaudeEmptyResponseLifecycle): boolean {
-  if (lifecycle.hasError || lifecycle.hasContentBlock || lifecycle.refused) return false;
+  if (lifecycle.hasError || lifecycle.hasContentBlock || lifecycle.refused || lifecycle.cleanFinish)
+    return false;
   return hasClaudeAssistantLifecycle(lifecycle);
 }
 
