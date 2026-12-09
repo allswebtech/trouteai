@@ -127,17 +127,18 @@ export function stripEmptyTextBlocks(content: unknown[] | undefined): unknown[] 
  * Normalize content to string form.
  * Handles both string and array-of-blocks forms (Cursor, Codex 2.x, etc.).
  */
-export function normalizeContentToString(content: string | unknown[] | null | undefined): string {
+export function normalizeContentToString(
+  content: string | unknown[] | Record<string, unknown> | null | undefined
+): string {
   if (!content) return "";
   if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    if (content.some((b) => b == null)) throw invalidRequestError(NULL_CONTENT_ENTRY);
-    return (content as Array<Record<string, unknown>>)
-      .filter((b) => b.type === "text")
-      .map((b) => String(b.text ?? ""))
-      .join("\n");
-  }
-  return "";
+  // A single content block sent as a bare object (not wrapped in an array) keeps its text.
+  const blocks = Array.isArray(content) ? content : [content];
+  if (blocks.some((b) => b == null)) throw invalidRequestError(NULL_CONTENT_ENTRY);
+  return (blocks as Array<Record<string, unknown>>)
+    .filter((b) => b && b.type === "text")
+    .map((b) => String(b.text ?? ""))
+    .join("\n");
 }
 
 // Convert OpenAI request to Claude format
@@ -562,8 +563,11 @@ function getContentBlocksFromMessage(
       if (msg.content) {
         blocks.push({ type: "text", text: msg.content });
       }
-    } else if (Array.isArray(msg.content)) {
-      for (const part of msg.content) {
+    } else if (msg.content && typeof msg.content === "object") {
+      // Accept a single content block sent as a bare object, not just an array, so its text
+      // (or tool_result/image) is not silently dropped.
+      const parts = Array.isArray(msg.content) ? msg.content : [msg.content];
+      for (const part of parts) {
         if (part == null) throw invalidRequestError(NULL_CONTENT_ENTRY);
         if (part.type === "text" && part.text) {
           blocks.push({ type: "text", text: part.text });
