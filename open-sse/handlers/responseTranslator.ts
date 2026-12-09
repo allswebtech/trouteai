@@ -15,6 +15,7 @@ import { newResponseId } from "../utils/responseId.ts";
 import { claudeCacheFields, readCacheFigures } from "../utils/cacheReport.ts";
 import { stripEmptyOptionalToolArgs } from "../translator/response/openai-responses/pureHelpers.ts";
 import { matchTextualToolCall } from "./sseParser/geminiResponse.ts";
+import { stripGeminiPlaceholderArgs } from "../translator/helpers/geminiPlaceholderArgs.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -432,7 +433,13 @@ export function translateNonStreamingResponse(
                       type: "function",
                       function: {
                         name: restoredName,
-                        arguments: JSON.stringify(normalizeToolCallArgs(fn.args || {})),
+                        arguments: JSON.stringify(
+                          stripGeminiPlaceholderArgs(
+                            restoredName,
+                            normalizeToolCallArgs(fn.args || {}),
+                            toolSchemas
+                          )
+                        ),
                       },
                     });
                   }

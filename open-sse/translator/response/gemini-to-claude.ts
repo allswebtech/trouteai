@@ -1,6 +1,7 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { caseInsensitiveToolNameLookup } from "../helpers/toolCallHelper.ts";
+import { stripGeminiPlaceholderArgs } from "../helpers/geminiPlaceholderArgs.ts";
 import { isAbortFinishReason } from "../../utils/finishReason.ts";
 import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
 
@@ -105,7 +106,9 @@ export function geminiToClaudeResponse(chunk, state) {
           },
         });
 
-        const argsStr = JSON.stringify(fc.args || {});
+        const argsStr = JSON.stringify(
+          stripGeminiPlaceholderArgs(restoredToolName, fc.args || {}, state.toolSchemas)
+        );
         results.push({
           type: "content_block_delta",
           index: idx,

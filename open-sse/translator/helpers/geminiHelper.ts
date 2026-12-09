@@ -26,6 +26,10 @@ export const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
   // Codex's multi-agent tools mark their `message` parameter schema with a non-standard
   // `encrypted: true` annotation; Gemini answers 400 "Unknown name \"encrypted\"".
   "encrypted",
+  // The ajv-errors `errorMessage` keyword some tool generators emit, and Anthropic's
+  // prompt-caching marker leaking into a tool schema: Gemini answers 400 "Unknown name" to both.
+  "errorMessage",
+  "cache_control",
   // NOTE: `pattern` is intentionally NOT in this set. Antigravity (Gemini-derived
   // surface) accepts `pattern` on string constraints, and glob/grep/file-search
   // tools depend on it to express their argument regex. Removing it produced
@@ -628,6 +632,13 @@ function flattenTypeArrays(obj: unknown): void {
   forEachSubschema(record, flattenTypeArrays);
 }
 
+/** The property Phase 6 adds to an empty object schema (taken out of answers by geminiPlaceholderArgs.ts). */
+export const GEMINI_PLACEHOLDER_KEY = "reason";
+export const GEMINI_PLACEHOLDER_SCHEMA = Object.freeze({
+  type: "string",
+  description: "Brief explanation of why you are calling this tool",
+});
+
 // Clean JSON Schema for Antigravity API compatibility - removes unsupported keywords recursively
 // Reference: CLIProxyAPI/internal/util/gemini_schema.go
 export function cleanJSONSchemaForAntigravity(schema: unknown): unknown {
@@ -682,20 +693,17 @@ export function cleanJSONSchemaForAntigravity(schema: unknown): unknown {
 
   cleanupRequired(cleaned);
 
-  // Phase 6: Add placeholder for empty object schemas (Antigravity requirement).
+  // Phase 6: Add placeholder for empty object schemas. It stays on the request: Gemini rejects an
+  // OBJECT with empty `properties` and Claude on Antigravity needs one required property. The
+  // model fills it, so geminiPlaceholderArgs.ts drops it from the tool-call arguments again.
   function addPlaceholders(obj: unknown): void {
     if (!obj || typeof obj !== "object") return;
 
     const record = obj as JsonRecord;
     if (record.type === "object") {
       if (!record.properties || Object.keys(toRecord(record.properties)).length === 0) {
-        record.properties = {
-          reason: {
-            type: "string",
-            description: "Brief explanation of why you are calling this tool",
-          },
-        };
-        record.required = ["reason"];
+        record.properties = { [GEMINI_PLACEHOLDER_KEY]: { ...GEMINI_PLACEHOLDER_SCHEMA } };
+        record.required = [GEMINI_PLACEHOLDER_KEY];
       }
     }
 
