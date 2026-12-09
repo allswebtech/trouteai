@@ -239,7 +239,7 @@ export function applyThinkingBudget(
       return setCustomBudget(processed, cfg.customBudget ?? DEFAULT_THINKING_CONFIG.customBudget);
 
     case ThinkingMode.ADAPTIVE:
-      return applyAdaptiveBudget(processed, cfg);
+      return hasExplicitReasoningEffort(body) ? processed : applyAdaptiveBudget(processed, cfg);
 
     default:
       return processed;
@@ -326,7 +326,34 @@ function setCustomBudget(body: unknown, budget: number) {
 }
 
 /**
- * ADAPTIVE mode: scale budget based on request complexity
+ * Whether the client chose an effort itself (OpenAI reasoning_effort, Responses reasoning.effort,
+ * Claude output_config.effort, or a known thinking level): adaptive mode then leaves it as sent
+ * instead of replacing it with its own scaled budget. Read on the body as the client sent it,
+ * before normalizeThinkingLevel turns a level into a budget, with the normalizer's precedence (a
+ * level shadowed by another alias is not the chosen one). What a provider accepts is still
+ * checked at the executor.
+ */
+function hasExplicitReasoningEffort(body: unknown): boolean {
+  const record = toRecord(body);
+  const isChoice = (value: unknown) => typeof value === "string" && value.length > 0;
+  const generationConfig = toRecord(record.generationConfig);
+  const levels = [
+    record.thinkingLevel || record.thinking_level,
+    toRecord(generationConfig.thinkingConfig).thinkingLevel ||
+      toRecord(generationConfig.thinking_config).thinkingLevel,
+  ];
+  return (
+    isChoice(record.reasoning_effort) ||
+    isChoice(toRecord(record.reasoning).effort) ||
+    isChoice(toRecord(record.output_config).effort) ||
+    levels.some(
+      (level) => typeof level === "string" && Object.hasOwn(THINKING_LEVEL_MAP, level.toLowerCase())
+    )
+  );
+}
+
+/**
+ * ADAPTIVE mode without an effort chosen by the client: scale the budget by request complexity.
  */
 function applyAdaptiveBudget(body: unknown, cfg: Partial<ThinkingBudgetConfig>) {
   const bodyRecord = toRecord(body);
@@ -368,7 +395,7 @@ function applyAdaptiveBudget(body: unknown, cfg: Partial<ThinkingBudgetConfig>) 
 
   // The effort table gives high, xhigh and max the same number, and setCustomBudget reads any
   // budget at that ceiling back as xhigh. Adaptive only scales a budget: when the multiplier did
-  // not raise it, the client's effort stays, so a "high" is not turned into an "xhigh" the
+  // not raise it, the configured effort stays, so a "high" is not turned into an "xhigh" the
   // upstream refuses. The value before the model cap is compared: a cap that pulls a really
   // scaled budget back under the ceiling is not "the request was simple". Only efforts below the
   // ceiling are kept: max and xhigh already read back as xhigh, and "max" as reasoning_effort is

@@ -8,6 +8,7 @@ import { capMaxOutputTokens, capThinkingBudget } from "../../../src/lib/modelCap
 import { getModelSpec } from "../../../src/shared/constants/modelSpecs.ts";
 import { inferMediaMimeTypeFromUrl } from "../helpers/mediaMime.ts";
 import { mergeConsecutiveSameRoleContents } from "./openai-to-gemini.ts";
+import { claimToolCallSlot, type ToolCallSlot } from "../helpers/toolResultOrder.ts";
 
 /** A tool_use block's name; one that is not text is refused in plain words. */
 function toolUseName(block): string {
@@ -57,19 +58,21 @@ function claudeStopSequences(body): string[] {
  * A tool_use id is unique only within one assistant turn; long agent sessions reuse an id for
  * another tool later. A conversation-wide id -> name map (last one wins) then names an earlier
  * functionResponse after the later tool, and Gemini refuses every following turn with 400
- * INVALID_ARGUMENT. So each tool_use is queued under its id in order, and each tool_result takes
- * the oldest one not yet answered.
+ * INVALID_ARGUMENT. So each tool_use is kept under its id with the message it is in, and each
+ * tool_result takes the latest unanswered call before it (its own turn, even when an earlier
+ * turn's result was compacted away), else the oldest unanswered one (see claimToolCallSlot).
  */
 function createToolUseQueue() {
-  const pending = new Map<unknown, string[]>();
+  const slotsById = new Map<unknown, ToolCallSlot<string>[]>();
   return {
-    push(id: unknown, name: string) {
-      const queue = pending.get(id);
-      if (queue) queue.push(name);
-      else pending.set(id, [name]);
+    push(id: unknown, name: string, position: number) {
+      const slot = { owner: name, position, answered: false };
+      const slots = slotsById.get(id);
+      if (slots) slots.push(slot);
+      else slotsById.set(id, [slot]);
     },
-    take(id: unknown): string | undefined {
-      return pending.get(id)?.shift();
+    take(id: unknown, position: number): string | undefined {
+      return claimToolCallSlot(slotsById.get(id), position)?.owner;
     },
   };
 }
@@ -169,7 +172,7 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
   // ── Convert messages ───────────────────────────────────────────
   if (body.messages && Array.isArray(body.messages)) {
     const toolUseQueue = createToolUseQueue();
-    for (const msg of body.messages) {
+    for (const [position, msg] of body.messages.entries()) {
       const parts = [];
       // Images a tool returned inside a tool_result. They go in front of the turn's first
       // functionResponse: Gemini 4 refuses a tool-answer turn whose last part is not a
@@ -195,7 +198,7 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
 
             case "tool_use": {
               const name = sanitizeToolName(toolUseName(block));
-              if (block.id) toolUseQueue.push(block.id, name);
+              if (block.id) toolUseQueue.push(block.id, name, position);
               parts.push({
                 functionCall: {
                   ...(stripFunctionCallId ? {} : { id: block.id }),
@@ -242,7 +245,7 @@ export function claudeToGeminiRequest(model, body, stream, credentials = null) {
                 functionResponse: {
                   ...(stripFunctionCallId ? {} : { id: block.tool_use_id }),
                   name:
-                    toolUseQueue.take(block.tool_use_id) ??
+                    toolUseQueue.take(block.tool_use_id, position) ??
                     (toolUseNames[block.tool_use_id] || "unknown"),
                   response: { result: parsedContent },
                 },

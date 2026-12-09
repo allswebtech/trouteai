@@ -1,7 +1,8 @@
 // Claude -> Gemini (open-sse/translator/request/claude-to-gemini.ts) and OpenAI -> Gemini
 // (openai-to-gemini.ts) request details:
 // - Claude stop_sequences (or stop) reach Gemini as generationConfig.stopSequences;
-// - a tool_use id reused in a later turn names each functionResponse after its own tool;
+// - a tool_use id reused in a later turn names each functionResponse after its own tool, also
+//   when the earlier turn's result was compacted away;
 // - an image a tool returned (base64 or an HTTPS URL) is sent as an image part, not as base64 text;
 // - a Claude image with an HTTPS URL source is sent as fileData with a concrete media type;
 // - every call of a parallel tool turn keeps its own thought signature.
@@ -86,6 +87,24 @@ const responses = (req: any) =>
   check(
     "a reused id names each result after its own tool",
     json(names) === json(["Read", "Bash"]),
+    json(names)
+  );
+}
+{
+  // The first turn's result was compacted away: the later result is the later tool's.
+  const req = gemini({
+    messages: [
+      user("go"),
+      { role: "assistant", content: [toolUse("call_0", "Read")] },
+      user("the result was dropped by compaction"),
+      { role: "assistant", content: [toolUse("call_0", "Bash")] },
+      user([toolResult("call_0", "shell out")]),
+    ],
+  });
+  const names = responses(req).map((r: any) => r.name);
+  check(
+    "a reused id whose earlier result was compacted away names the result after its own turn",
+    json(names) === json(["Bash"]),
     json(names)
   );
 }

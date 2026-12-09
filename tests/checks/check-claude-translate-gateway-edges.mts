@@ -1,5 +1,6 @@
 // Gateway edges around translation:
-// - adaptive thinking keeps the client's effort when the multiplier did not raise the budget
+// - adaptive thinking leaves an effort the client chose as sent, and keeps the configured
+//   effort when the multiplier did not raise the budget
 //   (services/thinkingBudget.ts);
 // - Claude stop reasons on an OpenAI-format answer get their OpenAI names (utils/finishReason.ts);
 // - the web search fallback tool has the shape of the body it is put into and survives every
@@ -29,11 +30,12 @@ const check = (name: string, ok: boolean, detail = "") => {
 const json = (v: unknown) => JSON.stringify(v);
 
 // ── adaptive thinking effort ─────────────────────────────────────────────────
+// A Responses-style body that asks for reasoning without choosing an effort: adaptive sets one.
 const adaptive = (effortLevel: string, extra: Record<string, unknown> = {}) =>
   applyThinkingBudget(
     {
       model: "gpt-5.5",
-      reasoning_effort: "medium",
+      reasoning: { summary: "auto" },
       messages: [{ role: "user", content: "hi" }],
       ...extra,
     },
@@ -78,6 +80,74 @@ check("adaptive max is xhigh, never the literal max", adaptive("max").reasoning_
     "adaptive adds no reasoning_effort to a body without one",
     r.reasoning_effort === undefined,
     json(r.reasoning_effort)
+  );
+}
+
+{
+  // An effort the client chose is kept as sent, even on a request adaptive would raise.
+  const busy = {
+    model: "gpt-5.5",
+    messages: Array.from({ length: 12 }, (_, i) => ({
+      role: i % 2 ? "assistant" : "user",
+      content: "x",
+    })),
+    tools: Array.from({ length: 5 }, (_, i) => ({ type: "function", function: { name: `t${i}` } })),
+  };
+  const run = (extra: Record<string, unknown>) =>
+    applyThinkingBudget(
+      { ...busy, ...extra },
+      { mode: ThinkingMode.ADAPTIVE, effortLevel: "high" }
+    ) as any;
+  const chat = run({ reasoning_effort: "low" });
+  check(
+    "adaptive keeps an explicit reasoning_effort",
+    chat.reasoning_effort === "low",
+    chat.reasoning_effort
+  );
+  const responses = run({ reasoning: { effort: "low" } });
+  check(
+    "adaptive keeps an explicit Responses reasoning.effort and adds no reasoning_effort",
+    responses.reasoning?.effort === "low" && responses.reasoning_effort === undefined,
+    json(responses)
+  );
+  const claude = run({
+    model: "claude-sonnet-5",
+    output_config: { effort: "low" },
+    thinking: { type: "adaptive" },
+  });
+  check(
+    "adaptive keeps a Claude output_config.effort and its thinking block",
+    claude.output_config?.effort === "low" && claude.thinking?.type === "adaptive",
+    json({ output_config: claude.output_config, thinking: claude.thinking })
+  );
+  const level = run({ model: "gemini-3-pro", thinkingLevel: "low" });
+  const levelPlain = applyThinkingBudget(
+    { ...busy, model: "gemini-3-pro", thinkingLevel: "low" },
+    { mode: ThinkingMode.PASSTHROUGH }
+  ) as any;
+  check(
+    "adaptive keeps a known thinking level's own budget",
+    json(level.thinking) === json(levelPlain.thinking),
+    json({ adaptive: level.thinking, passthrough: levelPlain.thinking })
+  );
+  const gemini = run({
+    model: "gemini-3-pro",
+    generationConfig: { thinkingConfig: { thinkingLevel: "LOW" } },
+  });
+  check(
+    "adaptive keeps a Gemini thinkingConfig.thinkingLevel",
+    gemini.generationConfig?.thinking_config === undefined,
+    json(gemini.generationConfig)
+  );
+  const unknownLevel = run({ thinkingLevel: "bogus", reasoning: { summary: "auto" } });
+  const emptyEffort = run({ reasoning_effort: "" });
+  const protoLevel = run({ thinkingLevel: "constructor", reasoning: { summary: "auto" } });
+  check(
+    "an unknown level, an empty effort or a prototype name is not an explicit choice",
+    unknownLevel.reasoning_effort !== undefined &&
+      emptyEffort.reasoning_effort !== "" &&
+      protoLevel.reasoning_effort !== undefined,
+    json([unknownLevel.reasoning_effort, emptyEffort.reasoning_effort, protoLevel.reasoning_effort])
   );
 }
 

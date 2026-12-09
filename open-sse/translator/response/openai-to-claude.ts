@@ -30,14 +30,15 @@ import {
 export { extractXmlInvokeBlocks, type XmlToolCall };
 
 /**
- * Whether a name is one of the request's tools, for the JSON-shaped textual tool calls: a call
- * to a tool the request does not have is prose (an example the model wrote), not a call.
+ * Whether a name is one of the request's tools (`state.toolSchemas`), for the JSON-shaped
+ * textual tool calls of extractXmlInvokeBlocks: a call to a tool the request does not have is
+ * prose (an example the model wrote), not a call. Undefined when the request declares no tools,
+ * so only `<invoke>` is read and prose such as `TOOL_CALL Read: {` is never held back.
  */
-/** Whether a name is one of the request's tools (`state.toolSchemas`), for extractXmlInvokeBlocks. */
-export function declaredToolCheck(state): (name: string) => boolean {
+export function declaredToolCheck(state): ((name: string) => boolean) | undefined {
   const declared = declaredToolNames(state.toolSchemas);
-  return (name) =>
-    !!declared && (declared.exact.has(name) || declared.byLower.has(name.toLowerCase()));
+  if (!declared) return undefined;
+  return (name) => declared.exact.has(name) || declared.byLower.has(name.toLowerCase());
 }
 
 /**
@@ -142,7 +143,11 @@ function stopTextBlock(state, results) {
 function releaseHeldText(state, results) {
   const held = state._xmlInvokeBuffer || "";
   state._xmlInvokeBuffer = "";
-  if (!held) return;
+  if (held) appendTextDelta(state, results, held);
+}
+
+// Text into the open text block, or a new one.
+function appendTextDelta(state, results, text: string) {
   if (!state.textBlockStarted || state.textBlockClosed) {
     state.textBlockIndex = state.nextBlockIndex++;
     state.textBlockStarted = true;
@@ -156,7 +161,28 @@ function releaseHeldText(state, results) {
   results.push({
     type: "content_block_delta",
     index: state.textBlockIndex,
-    delta: { type: "text_delta", text: held },
+    delta: { type: "text_delta", text },
+  });
+}
+
+// Reasoning into the open, unsigned thinking block, or a new one.
+function appendThinkingDelta(state, results, thinking: string) {
+  if (state.thinkingBlockStarted && state.thinkingBlockSigned) stopThinkingBlock(state, results);
+  if (!state.thinkingBlockStarted) {
+    stopTextBlock(state, results);
+    state.thinkingBlockIndex = state.nextBlockIndex++;
+    state.thinkingBlockStarted = true;
+    state.thinkingBlockSigned = false;
+    results.push({
+      type: "content_block_start",
+      index: state.thinkingBlockIndex,
+      content_block: { type: "thinking", thinking: "", signature: "" },
+    });
+  }
+  results.push({
+    type: "content_block_delta",
+    index: state.thinkingBlockIndex,
+    delta: { type: "thinking_delta", thinking },
   });
 }
 
@@ -172,8 +198,22 @@ export function flushTruncatedClaudeStream(state) {
   if (!state?.messageStartSent || state.claudeFinishEmitted || state.upstreamError) return null;
   state.claudeFinishEmitted = true;
   const results = [];
+  // What the inline <think> split still holds (a tag cut in half, or reasoning not yet passed on)
+  // would otherwise be lost: it goes out as what it was read as so far.
+  const ctx = state.thinkState;
+  const thinkTail = ctx?.enabled && ctx.active ? flushThinkBuffer(ctx) : null;
+  if (thinkTail?.reasoningDelta) appendThinkingDelta(state, results, thinkTail.reasoningDelta);
   stopThinkingBlock(state, results);
   releaseHeldText(state, results);
+  if (thinkTail?.contentDelta) {
+    const text = takeTextAfterLeadingWhitespace(
+      state,
+      thinkTail.contentDelta,
+      !!state.textBlockStarted && !state.textBlockClosed,
+      false
+    );
+    if (text) appendTextDelta(state, results, text);
+  }
   stopTextBlock(state, results);
   for (const [, toolInfo] of state.toolCalls || []) {
     if (!toolInfo.startEmitted || typeof toolInfo.blockIndex !== "number") continue;

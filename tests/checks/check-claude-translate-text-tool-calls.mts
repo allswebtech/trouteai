@@ -7,8 +7,9 @@
 //   declared (helpers/claudeToolName.ts, handlers/responseTranslator.ts);
 // - a Codex Responses tool call reaches a Claude client as one tool_use with its name (no
 //   second, empty one);
-// - without the request's tool names (the direct Kiro answer path) only <invoke> is read and
-//   the name stays as written;
+// - without the request's tool names (the direct Kiro answer path, or a request with no tools)
+//   only <invoke> is read, nothing that looks like the JSON shapes is held back, and the name
+//   stays as written;
 // - a long held call is read once, not rescanned per chunk.
 // No network. Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-claude-translate-text-tool-calls.mts
@@ -153,6 +154,42 @@ const text = (r: ReturnType<typeof claudeStream>) =>
 {
   const r = claudeStream(['<tool_call>{"name":"Bash","arguments":{}}</tool_call>'], null);
   check("with no tools declared it stays text", toolUses(r).length === 0, json(r.blocks));
+}
+{
+  // Without declared tools the JSON shapes are not read at all, so prose that looks like their
+  // start goes out at once instead of waiting for a closing brace that may never come.
+  const chunk = (content: string) => ({
+    id: "chatcmpl-abcdefgh",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "deepseek-v4",
+    choices: [{ index: 0, delta: { content }, finish_reason: null }],
+  });
+  const streamed = (toolSchemas: unknown) => {
+    const state: Record<string, unknown> = {
+      toolCalls: new Map(),
+      provider: "deepseek",
+      toolSchemas,
+    };
+    const events = openaiToClaudeResponse(chunk("Write it as TOOL_CALL Read: {"), state) || [];
+    const sent = events
+      .filter((e: any) => e.type === "content_block_delta")
+      .map((e: any) => e.delta.text)
+      .join("");
+    return { sent, held: state._xmlInvokeBuffer };
+  };
+  const none = streamed(null);
+  check(
+    "with no tools declared, TOOL_CALL prose is sent at once, not held",
+    none.sent === "Write it as TOOL_CALL Read: {" && !none.held,
+    json(none)
+  );
+  const declared = streamed(schemaMap("Read"));
+  check(
+    "with the tool declared, the same start is held until the call closes",
+    declared.sent === "Write it as " && declared.held === "TOOL_CALL Read: {",
+    json(declared)
+  );
 }
 {
   const r = claudeStream(["<tool_call>not json</tool_call> and more"]);

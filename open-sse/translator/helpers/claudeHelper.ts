@@ -607,7 +607,10 @@ export function prepareClaudeRequest(
     // Pass 1: remove cache_control + filter empty messages
     // In passthrough mode, preserve existing cache_control markers
     for (let i = 0; i < len; i++) {
-      const msg = body.messages[i];
+      // The passes below write `content` on the message: a copy, as the caller's message objects
+      // can be shared with later combo targets (blocks are copied where they are rewritten).
+      const original = body.messages[i];
+      const msg = original && typeof original === "object" ? { ...original } : original;
       if (Array.isArray(msg?.content) && msg.content.some((block) => block == null)) {
         throw invalidRequestError("Invalid request: a message's content holds a null entry.");
       }

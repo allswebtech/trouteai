@@ -25,11 +25,13 @@ export type ToolTurnShape<T> = {
 export type ToolCallSlot<O> = { owner: O; position: number; answered: boolean };
 
 /**
- * The call a result at `position` answers, among the calls that share its id. A call id is only
- * unique within one assistant turn (agent sessions reuse `call_0`-style ids across turns), so the
- * result takes the latest call before it that has no result yet (its own turn, even when an
- * earlier turn's result was compacted away), else the first unanswered call anywhere (a result
- * sent before its call). Marks the call answered; undefined when every call already has one.
+ * The call a result at `position` answers, among the calls that share its id (in the order they
+ * were made). A call id is only unique within one assistant turn (agent sessions reuse
+ * `call_0`-style ids across turns), so the result takes the latest turn before it that still has
+ * a call with no result (its own turn, even when an earlier turn's result was compacted away),
+ * and in that turn the first such call (one turn that repeats an id is answered in call order);
+ * else the first unanswered call anywhere (a result sent before its call). Marks the call
+ * answered; undefined when every call already has one.
  */
 export function claimToolCallSlot<O>(
   slots: ToolCallSlot<O>[] | undefined,
@@ -40,6 +42,9 @@ export function claimToolCallSlot<O>(
   for (let k = slots.length - 1; k >= 0; k--) {
     if (!slots[k].answered && slots[k].position < position) {
       chosen = slots[k];
+      for (let j = k - 1; j >= 0 && slots[j].position === chosen.position; j--) {
+        if (!slots[j].answered) chosen = slots[j];
+      }
       break;
     }
   }

@@ -4,8 +4,8 @@
 //     (not position), and fills Claude-format tool_result ids without editing shared blocks;
 //   - a call id reused in a later turn keeps both results, Claude -> OpenAI and OpenAI -> Claude,
 //     and a result whose earlier twin was compacted away pairs with its own turn;
-//   - ownMessages copies messages and tool calls; prepareClaudeRequest does not edit the
-//     caller's content blocks (cache marks, thinking blocks);
+//   - ownMessages copies messages and tool calls; prepareClaudeRequest and translateRequest do
+//     not edit the caller's messages, content arrays or blocks (cache marks, thinking blocks);
 //   - the canonical top-level `effort` is not sent to OpenAI Chat targets;
 //   - OpenAI -> Claude: a result of no call, or a repeated one, stays as labelled user content.
 // No network: the helpers and translators are called directly.
@@ -17,9 +17,12 @@ import { prepareClaudeRequest } from "../../open-sse/translator/helpers/claudeHe
 import { filterToOpenAIFormat } from "../../open-sse/translator/helpers/openaiHelper.ts";
 import { claudeToOpenAIRequest } from "../../open-sse/translator/request/claude-to-openai.ts";
 import { openaiToClaudeRequest } from "../../open-sse/translator/request/openai-to-claude.ts";
+import { FORMATS } from "../../open-sse/translator/formats.ts";
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug"] as const) console[k] = () => {};
+const { initTranslators, translateRequest } = await import("../../open-sse/translator/index.ts");
+initTranslators();
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -337,29 +340,92 @@ const claudeHistory = (withFirstResult: boolean) => ({
     ownMessages({ input: "x" } as any).input === "x"
   );
 }
-{
+// A Claude body whose translation rewrites messages (cache marks stripped and added, text after
+// a tool call cut, thinking rewritten, string content turned into blocks), and a snapshot of
+// the caller's message objects and content arrays, to show none of them is edited. Each call
+// gets a shallow copy of the body, as each combo target does: the message objects are shared.
+const editedClaudeBody = (): any => {
   const marked = { type: "text", text: "earlier", cache_control: { type: "ephemeral" } };
-  const thinking = { type: "thinking", thinking: "plan", signature: "sig" };
-  const last = { type: "text", text: "answer" };
-  const caller: any = {
+  return {
+    model: "m",
     max_tokens: 100,
     messages: [
       { role: "user", content: [marked] },
       {
         role: "assistant",
-        content: [thinking, last, { type: "tool_use", id: "t1", name: "x", input: {} }],
+        content: [
+          { type: "thinking", thinking: "plan", signature: "sig" },
+          { type: "text", text: "answer" },
+          { type: "tool_use", id: "t1", name: "x", input: {} },
+          { type: "text", text: "after the call" },
+        ],
       },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+      { role: "user", content: "and a string turn" },
+      { role: "assistant", content: "a string reply" },
+      { role: "user", content: "last" },
     ],
   };
-  const before = JSON.stringify([marked, thinking, last]);
-  prepareClaudeRequest(ownMessages(caller), "kimi-coding", false, "kimi-k3");
-  prepareClaudeRequest(ownMessages(caller), "glm", false, "glm-5.2");
-  prepareClaudeRequest(ownMessages(caller), "claude", false, "claude-sonnet-4-5");
+};
+const callerSnapshot = (caller: any) => ({
+  json: JSON.stringify(caller.messages),
+  list: caller.messages,
+  objects: [...caller.messages],
+  contents: caller.messages.map((m: any) => m.content),
+});
+const callerUnchanged = (caller: any, snap: ReturnType<typeof callerSnapshot>) =>
+  caller.messages === snap.list &&
+  caller.messages.every(
+    (m: any, i: number) => m === snap.objects[i] && m.content === snap.contents[i]
+  ) &&
+  JSON.stringify(caller.messages) === snap.json;
+{
+  const caller = editedClaudeBody();
+  const snap = callerSnapshot(caller);
+  prepareClaudeRequest({ ...caller }, "kimi-coding", false, "kimi-k3");
+  const kimiOk = callerUnchanged(caller, snap);
+  prepareClaudeRequest({ ...caller }, "glm", false, "glm-5.2");
+  const glmOk = callerUnchanged(caller, snap);
+  const sent: any = prepareClaudeRequest({ ...caller }, "claude", false, "claude-sonnet-4-5");
   check(
-    "prepareClaudeRequest leaves the caller's blocks unchanged (cache marks, thinking)",
-    JSON.stringify([marked, thinking, last]) === before,
-    JSON.stringify([marked, thinking, last])
+    "prepareClaudeRequest leaves the caller's messages, content arrays and blocks unchanged",
+    kimiOk && glmOk && callerUnchanged(caller, snap),
+    `kimi ${kimiOk}, glm ${glmOk}, ${JSON.stringify(caller.messages).slice(0, 200)}`
+  );
+  const sentAssistant = sent.messages.find((m: any) => m.role === "assistant");
+  check(
+    "prepareClaudeRequest still makes its edits on its own copy",
+    sent.messages !== caller.messages &&
+      !sentAssistant.content.some((b: any) => b.text === "after the call") &&
+      sent.messages.some((m: any) =>
+        (Array.isArray(m.content) ? m.content : []).some((b: any) => b.cache_control)
+      ),
+    JSON.stringify(sent.messages).slice(0, 300)
+  );
+}
+{
+  const caller = editedClaudeBody();
+  const snap = callerSnapshot(caller);
+  for (const [provider, model] of [
+    ["claude", "claude-sonnet-4-5"],
+    ["kimi-coding", "kimi-k3"],
+  ]) {
+    translateRequest(
+      FORMATS.CLAUDE,
+      FORMATS.CLAUDE,
+      model,
+      { ...caller },
+      true,
+      null,
+      provider,
+      null
+    );
+  }
+  translateRequest(FORMATS.CLAUDE, FORMATS.OPENAI, "gpt-x", { ...caller }, true, null, "openai");
+  check(
+    "translateRequest (Claude to Claude and to OpenAI) leaves the caller's messages unchanged",
+    callerUnchanged(caller, snap),
+    JSON.stringify(caller.messages).slice(0, 200)
   );
 }
 
