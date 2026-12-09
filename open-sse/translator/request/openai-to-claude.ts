@@ -459,7 +459,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
 
   // Tool choice
   if (body.tool_choice) {
-    result.tool_choice = convertOpenAIToolChoice(body.tool_choice);
+    result.tool_choice = convertOpenAIToolChoice(body.tool_choice, disableToolPrefix);
   }
   // parallel_tool_calls:false -> disable_parallel_tool_use (not allowed with type "none")
   if (
@@ -767,20 +767,27 @@ function getContentBlocksFromMessage(
 }
 
 // Convert OpenAI tool choice to Claude format
-function convertOpenAIToolChoice(choice) {
+function convertOpenAIToolChoice(choice, disableToolPrefix = false) {
+  // A forced tool_choice must name the same tool the `tools` list declares. Declared tools get
+  // the OAuth prefix (unless disabled), so the forced name needs it too, or Anthropic rejects
+  // the request for naming a tool that is not in the list. Skip a name that already carries it.
+  const forcedName = (name: unknown) =>
+    typeof name === "string" && !disableToolPrefix && !name.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)
+      ? CLAUDE_OAUTH_TOOL_PREFIX + name
+      : name;
   if (!choice) return { type: "auto" };
   if (typeof choice === "object" && choice.type) {
     // OpenAI sends {type: "function", function: {name}} — convert to Claude {type: "tool", name}
     if (choice.type === "function" && choice.function?.name) {
-      return { type: "tool", name: choice.function.name };
+      return { type: "tool", name: forcedName(choice.function.name) };
     }
     // Map OpenAI string types to Claude equivalents
     if (choice.type === "none") return { type: "none" };
     if (choice.type === "auto") return { type: "auto" };
     if (choice.type === "required" || choice.type === "any")
       return { type: CLAUDE_TOOL_CHOICE_REQUIRED };
-    // If type is "tool" already (Claude-native), pass through
-    if (choice.type === "tool" && choice.name) return choice;
+    // If type is "tool" already (Claude-native), keep its other fields but prefix the name
+    if (choice.type === "tool" && choice.name) return { ...choice, name: forcedName(choice.name) };
     // Fallback: unknown object type — default to auto to avoid 400 errors
     return { type: "auto" };
   }
@@ -788,7 +795,7 @@ function convertOpenAIToolChoice(choice) {
   if (choice === "auto") return { type: "auto" };
   if (choice === "required") return { type: CLAUDE_TOOL_CHOICE_REQUIRED };
   if (typeof choice === "object" && choice.function) {
-    return { type: "tool", name: choice.function.name };
+    return { type: "tool", name: forcedName(choice.function.name) };
   }
   return { type: "auto" };
 }
