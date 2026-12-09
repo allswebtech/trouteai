@@ -2,6 +2,7 @@ import { FORMATS } from "./formats.ts";
 import {
   ensureToolCallIds,
   fixMissingToolResponses,
+  repairDisplacedToolResults,
   stripOrphanedToolResults,
 } from "./helpers/toolCallHelper.ts";
 import {
@@ -237,6 +238,8 @@ export function translateRequest(
 
   // Fix missing tool responses (insert empty tool_result if needed; for Kiro a failed result
   // that says the call was interrupted)
+  // Results a client placed after a later message go back into their turn first.
+  repairDisplacedToolResults(result);
   fixMissingToolResponses(
     result,
     targetFormat === FORMATS.KIRO
@@ -470,6 +473,7 @@ export function translateRequest(
 
   // Ensure unique tool_call ids on final payload (translators may have introduced duplicates)
   ensureToolCallIds(result, { use9CharId });
+  repairDisplacedToolResults(result);
   fixMissingToolResponses(result);
   stripOrphanedToolResults(result);
 

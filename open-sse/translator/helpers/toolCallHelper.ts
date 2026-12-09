@@ -240,6 +240,71 @@ export function fixMissingToolResponses(
   return body;
 }
 
+/**
+ * Move tool results that a client placed after a later message back into their assistant
+ * turn's run of results. A client that steers mid-turn (a queued user message, a task
+ * notification) can send [assistant(calls c1, c2), tool(c1), user, tool(c2)], and strict
+ * upstreams reject that ("insufficient tool messages following tool_calls message"). The result
+ * belongs to the turn, so it moves up to the end of the run, above the interrupting message.
+ * The window ends at the next assistant message, so a later turn's pairing is never touched;
+ * results that answer no open call stay where they are. Changes `body.messages` in place.
+ */
+export function repairDisplacedToolResults(body) {
+  if (!body?.messages || !Array.isArray(body.messages)) return body;
+  const messages = body.messages;
+  let openIds: Set<string> | null = null;
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    // A null or non-object entry is refused with a 400 further on; leave it where it is.
+    if (!msg || typeof msg !== "object") continue;
+    const ids = getToolCallIds(msg);
+    if (ids.length > 0) {
+      openIds = new Set(ids.map(String));
+      continue;
+    }
+    if (!openIds || openIds.size === 0) continue;
+    if (msg?.role === "assistant") {
+      openIds = null;
+      continue;
+    }
+    const answered = toolResultIdsOf(msg).filter((id) => openIds.has(id));
+    if (answered.length > 0) {
+      // A member of the run, where it belongs.
+      for (const id of answered) openIds.delete(id);
+      continue;
+    }
+    // A non-result message inside the turn's window: find the later results of this turn.
+    const ahead: number[] = [];
+    const stillOpen = new Set(openIds);
+    for (let j = i + 1; j < messages.length && stillOpen.size > 0; j++) {
+      const later = messages[j];
+      if (!later || typeof later !== "object") continue;
+      if (later.role === "assistant") break;
+      const resolved = toolResultIdsOf(later).filter((id) => stillOpen.has(id));
+      if (resolved.length === 0) continue;
+      ahead.push(j);
+      for (const id of resolved) stillOpen.delete(id);
+    }
+    if (ahead.length === 0) {
+      openIds = null;
+      continue;
+    }
+    const hoisted = ahead.map((idx) => messages[idx]);
+    const skip = new Set(ahead);
+    const rebuilt = [];
+    for (let j = 0; j < messages.length; j++) {
+      if (j === i) rebuilt.push(...hoisted);
+      if (!skip.has(j)) rebuilt.push(messages[j]);
+    }
+    messages.length = 0;
+    messages.push(...rebuilt);
+    // The hoisted results now sit at i..; walk them again so they close their ids.
+    i -= 1;
+  }
+  return body;
+}
+
 /** An orphan Claude tool_result as user content: a line that says what it is, then its content. */
 function orphanResultAsText(block) {
   const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
@@ -317,4 +382,25 @@ export function stripOrphanedToolResults(body, opts: { keepText?: boolean } = {}
   if (!changed) return body;
   body.messages = filteredMessages;
   return body;
+}
+
+/**
+ * A tool-name lookup for names that come back from an upstream. Some providers and models return
+ * a tool call's name in another case ("bash" for the declared "Bash"): an exact match is tried
+ * first, then a case-insensitive one. Returns undefined when nothing matches.
+ */
+export function caseInsensitiveToolNameLookup(
+  name: unknown,
+  map: Map<string, string> | null | undefined
+): string | undefined {
+  if (!(map instanceof Map) || map.size === 0 || typeof name !== "string" || !name) {
+    return undefined;
+  }
+  const exact = map.get(name);
+  if (exact !== undefined) return exact;
+  const lowerName = name.toLowerCase();
+  for (const [key, value] of map) {
+    if (key.toLowerCase() === lowerName) return value;
+  }
+  return undefined;
 }

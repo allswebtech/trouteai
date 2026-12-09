@@ -1,5 +1,6 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
+import { caseInsensitiveToolNameLookup } from "../helpers/toolCallHelper.ts";
 import { isAbortFinishReason } from "../../utils/finishReason.ts";
 import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
 
@@ -88,7 +89,7 @@ export function geminiToClaudeResponse(chunk, state) {
         const fc = part.functionCall;
         const rawToolName = fc.name;
         const restoredToolName = normalizeToolName(
-          state.toolNameMap?.get(rawToolName) || rawToolName
+          caseInsensitiveToolNameLookup(rawToolName, state.toolNameMap) || rawToolName
         );
         const idx = state.contentBlockIndex++;
         const toolId = fc.id || `toolu_${Date.now()}_${idx}`;
@@ -158,7 +159,9 @@ export function geminiToClaudeResponse(chunk, state) {
     // Gemini names the cached part only when some of the prompt was cached: when the field is
     // left out nothing is known, so the Claude-form usage says null rather than 0.
     const cachedTokens =
-      typeof usageMeta.cachedContentTokenCount === "number" ? usageMeta.cachedContentTokenCount : null;
+      typeof usageMeta.cachedContentTokenCount === "number"
+        ? usageMeta.cachedContentTokenCount
+        : null;
 
     // promptTokenCount holds the cached part; the Messages API's input_tokens leaves the cache
     // reads out (as the non-streamed translation does), so they are not counted twice.

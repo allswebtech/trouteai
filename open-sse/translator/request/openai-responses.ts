@@ -547,6 +547,12 @@ export function openaiResponsesToOpenAIRequest(
       continue;
     }
 
+    // agent_message is Responses-only; the input normalization already rewrote or dropped it.
+    // Never fail the turn if a shape slips through.
+    if (itemType === "agent_message" || toString(item.role) === "agent_message") {
+      continue;
+    }
+
     throw unsupportedFeature(
       `Unsupported Responses API feature: input item type '${itemType || "missing"}' cannot be represented in Chat Completions`
     );
