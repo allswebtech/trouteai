@@ -14,6 +14,7 @@ import {
   buildDefaultAllowClaudeMessage,
 } from "./chatCore/claudeClassifierCompat.ts";
 import { applyClientUsageBuffer } from "./chatCore/clientUsageBuffer.ts";
+import { dropBillingLine, shouldDropBillingLine } from "./chatCore/claudeBillingLine.ts";
 import { noteMissingModel } from "../services/missingModel.ts";
 import { buildPostCallGuardrailContext } from "./chatCore/postCallGuardrailContext.ts";
 import { semanticCacheParams, storeSemanticCacheResponse } from "./chatCore/semanticCacheStore.ts";
@@ -2184,6 +2185,12 @@ export async function handleChatCore({
       // regardless of combo strategy or cache_control settings.
       translatedBody = { ...body };
       translatedBody._disableToolPrefix = true;
+
+      // A Claude Code client's own per-turn billing line breaks a non-Anthropic host's
+      // prompt-cache prefix and means nothing to it.
+      if (shouldDropBillingLine(provider, effectiveModel)) {
+        dropBillingLine(translatedBody);
+      }
 
       // Sanitize historical thinking-block signatures for Anthropic-native Claude OAuth.
       // Only Anthropic's first-party API validates these signatures (token-bound); third-party
