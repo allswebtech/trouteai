@@ -2,7 +2,6 @@ import fs from "node:fs";
 
 import { DEFAULT_DATABASE_SETTINGS, type DatabaseSettings } from "@/types/databaseSettings";
 
-import { backupDbFile } from "./backup";
 import { DATA_DIR, SQLITE_FILE, applyDatabaseOptimizationSettings, getDbInstance } from "./core";
 import { invalidateDbCache } from "./readCache";
 import { getDatabaseStats } from "./stats";
@@ -302,7 +301,8 @@ export function updateDatabaseSettings(
   });
   tx();
 
-  backupDbFile("pre-write");
+  // The "pre-write" snapshot is the caller's job, awaited before this call
+  // (backupDbFileAwaited): one taken here would hold the new values.
   invalidateDbCache("settings");
   if (optimizationUpdated) {
     applyDatabaseOptimizationSettings(nextSettings.optimization);

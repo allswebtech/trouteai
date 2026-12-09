@@ -42,6 +42,7 @@ export async function POST(req: NextRequest) {
   }
   const enabled = body?.enabled === true || body?.enabled === "1";
 
+  // updateSettings takes the awaited pre-write snapshot before its write; it covers both writes.
   await updateSettings({ call_log_pipeline_enabled: enabled });
   const databaseSettings = getUserDatabaseSettings();
   updateDatabaseSettings({

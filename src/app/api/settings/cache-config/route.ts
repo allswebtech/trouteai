@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { backupDbFileAwaited } from "@/lib/db/backup";
 import {
   getDatabaseSettings,
   updateDatabaseSettings,
@@ -116,6 +117,8 @@ export async function PUT(request: NextRequest) {
     // updateDatabaseSettings() calls invalidateDbCache("settings") internally,
     // which bumps the model-catalog cache version so in-flight responses pick
     // up the fresh TTL — no separate version bump needed here.
+    // Snapshot the values from before the write, and wait for it.
+    await backupDbFileAwaited("pre-write");
     updateDatabaseSettings({ cache: updates });
 
     // idempotencyWindowMs is not part of the databaseSettings "cache" section —
