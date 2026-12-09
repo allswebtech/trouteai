@@ -65,6 +65,7 @@ import {
   hasUnsupportedReasoningSignal,
 } from "./reasoningFields.ts";
 import { normalizeArrayContentChunk } from "./arrayContentDelta.ts";
+import { stripObfuscationZeroWidth } from "./zeroWidth.ts";
 import { applyThinkTag, flushThink, initThinkState } from "./thinkTagParser.ts";
 import { flushTruncatedClaudeStream } from "../translator/response/openai-to-claude.ts";
 import { kiroAnthropicActivity } from "../translator/response/kiro-to-claude.ts";
@@ -273,10 +274,7 @@ function containsMalformedTextualToolCall(
   allowedToolNames?: Set<string> | null
 ): boolean {
   if (typeof text !== "string") return false;
-  // Strip only genuine zero-width separators (ZWSP U+200B, BOM U+FEFF) before scanning for
-  // a textual tool-call marker. Keep ZWNJ (U+200C) and ZWJ (U+200D): they are real content
-  // in Persian/Kurdish half-spaces, Arabic/Indic shaping and emoji sequences, never markers.
-  const normalized = text.replace(/[\u200B\uFEFF]/g, "");
+  const normalized = stripObfuscationZeroWidth(text);
 
   let searchIdx = 0;
   while (true) {
@@ -876,7 +874,13 @@ export function createSSEStream(options: StreamOptions = {}) {
   let idleTimer: ReturnType<typeof setInterval> | null = null;
   let streamTimedOut = false;
   const claudeEmptyResponseLifecycle = createClaudeEmptyResponseLifecycle();
-  const passthroughEventPrefix = createSSEEventPrefixBuffer();
+  // `event:` framing is part of the stream protocol only for Responses API and Claude Messages
+  // passthrough; a plain Chat Completions client gets no `event:` lines (and no client gets the
+  // upstream's `id:`/`retry:`/`:` comment lines).
+  const passthroughEventPrefix = createSSEEventPrefixBuffer({
+    forwardEvent:
+      clientResponseFormat === FORMATS.OPENAI_RESPONSES || clientResponseFormat === FORMATS.CLAUDE,
+  });
   const multilineSseDataLineNormalizer = createSSEDataLineNormalizer();
 
   const clearIdleTimer = () => {
@@ -1772,6 +1776,12 @@ export function createSSEStream(options: StreamOptions = {}) {
                     parsed?.id != null && typeof parsed.id !== "string";
                   const rawDelta = parsed.choices?.[0]?.delta;
                   const hadReasoningAlias = hasUnsupportedReasoningSignal(rawDelta);
+                  const hadUpstreamReasoningContent =
+                    typeof rawDelta?.reasoning_content === "string" &&
+                    rawDelta.reasoning_content.length > 0;
+                  // Typed content-part arrays are folded into strings by
+                  // sanitizeStreamingChunk, so the raw line must not be forwarded.
+                  const hadArrayContent = Array.isArray(rawDelta?.content);
 
                   parsed = sanitizeStreamingChunk(parsed);
                   if (
@@ -1830,12 +1840,21 @@ export function createSSEStream(options: StreamOptions = {}) {
                   }
 
                   // Track whether we need to re-serialize (separate from injectedUsage
-                  // to avoid blocking subsequent finish_reason / usage mutations)
+                  // to avoid blocking subsequent finish_reason / usage mutations).
+                  // sanitizeStreamingChunk can mirror reasoning_details[].text into
+                  // reasoning_content when the upstream also sent a `reasoning` string, and
+                  // that string makes hasUnsupportedReasoningSignal return false. So also
+                  // re-serialize when sanitize added a reasoning_content the upstream delta
+                  // did not carry, or the raw line would reach the client without it.
                   const needsReserialization =
+                    hadArrayContent ||
                     splitMixedReasoningContent ||
                     thinkParsed ||
                     hadReasoningAlias ||
-                    (delta?.content === "" && delta?.reasoning_content);
+                    (delta?.content === "" && delta?.reasoning_content) ||
+                    (!hadUpstreamReasoningContent &&
+                      typeof delta?.reasoning_content === "string" &&
+                      delta.reasoning_content.length > 0);
 
                   // Track if we saw tool calls & accumulate for call log
                   if (delta?.tool_calls && delta.tool_calls.length > 0) {

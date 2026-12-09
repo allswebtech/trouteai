@@ -1,11 +1,13 @@
-// Textual tool-call detection strips only genuine zero-width separators (ZWSP U+200B,
-// BOM U+FEFF) before scanning, and keeps ZWNJ (U+200C) and ZWJ (U+200D) as real content.
-// So a ZWSP-split marker is still caught, while ZWNJ/ZWJ sitting inside text is treated as
-// content, not as a marker separator — Persian/Kurdish/Arabic/emoji text is not mangled.
+// stripObfuscationZeroWidth removes ZWSP (U+200B) and BOM (U+FEFF) everywhere, and ZWNJ/ZWJ
+// (U+200C/U+200D) only between ASCII word characters, where the request-side obfuscation of
+// agent words puts them. So an echoed obfuscated tool name still matches, while a Persian
+// half-space, Arabic/Indic shaping and emoji ZWJ sequences keep their joiners. Textual
+// tool-call detection in the stream uses the same helper.
 // Fake data only; no network.
 //   sh tests/checks/run.sh check-stream-zero-width.mts
 for (const level of ["log", "info", "debug", "warn", "error"] as const) console[level] = () => {};
 const { __test } = await import("../../open-sse/utils/stream.ts");
+const { stripObfuscationZeroWidth } = await import("../../open-sse/utils/zeroWidth.ts");
 const { containsMalformedTextualToolCall } = __test;
 
 let failed = 0;
@@ -18,7 +20,10 @@ const ZWNJ = "‌";
 const ZWJ = "‍";
 
 // A plain malformed marker (header present, no parseable body) is still detected.
-check("plain malformed marker detected", containsMalformedTextualToolCall("[Tool call: do_thing") === true);
+check(
+  "plain malformed marker detected",
+  containsMalformedTextualToolCall("[Tool call: do_thing") === true
+);
 
 // ZWSP is still stripped, so a ZWSP-split marker is still detected.
 check(
@@ -44,6 +49,58 @@ check(
 
 // Non-string input is safe.
 check("non-string returns false", containsMalformedTextualToolCall(42 as unknown) === false);
+
+// A joiner between two ASCII letters is the obfuscation marker, so a marker split that way is
+// still a marker (the old ZWSP/BOM-only strip missed it).
+check(
+  "ZWJ between ASCII letters inside the marker is stripped, marker detected",
+  containsMalformedTextualToolCall(`[T${ZWJ}ool call: do_thing`) === true
+);
+
+// An echoed obfuscated tool name (the request side put a ZWJ after its first letter) still
+// counts as one of the request's tools, so a valid call is not flagged malformed.
+{
+  const allowed = new Set(["cursor_x"]);
+  const call = `[Tool call: c${ZWJ}ursor_x]\nArguments: {"a":1}`;
+  check(
+    "obfuscated ASCII tool name still matches the allowed tools",
+    containsMalformedTextualToolCall(call, allowed) === false
+  );
+  check(
+    "a tool name that is not allowed is still flagged",
+    containsMalformedTextualToolCall(`[Tool call: other_tool]\nArguments: {"a":1}`, allowed) ===
+      true
+  );
+}
+
+// The helper itself.
+{
+  const strip = stripObfuscationZeroWidth;
+  const family = `👨${ZWJ}👩${ZWJ}👧`;
+  check(
+    "obfuscated word cleaned",
+    strip(`c${ZWJ}ursor and o${ZWJ}pencode`) === "cursor and opencode"
+  );
+  check("ZWSP and BOM removed everywhere", strip(`a${ZWSP}b\uFEFFc ${ZWSP}کتاب`) === "abc کتاب");
+  check("emoji ZWJ sequence kept", strip(family) === family);
+  check("Persian half-space kept", strip(`می${ZWNJ}روم`) === `می${ZWNJ}روم`);
+  check("Devanagari ZWJ kept", strip(`क्${ZWJ}ष`) === `क्${ZWJ}ष`);
+  check("split across deltas: trailing joiner after a word char", strip(`c${ZWJ}`) === "c");
+  check("split across deltas: leading joiner before a word char", strip(`${ZWJ}ursor`) === "ursor");
+  check("a delta that is only a joiner passes through", strip(ZWJ) === ZWJ);
+  check("joiner between letter and space kept", strip(`a${ZWJ} b`) === `a${ZWJ} b`);
+  check("empty and plain text unchanged", strip("") === "" && strip("plain") === "plain");
+  // Linear on long hostile input: no backtracking blow-up.
+  const hostile = `a${ZWJ}`.repeat(50_000) + "b";
+  const t0 = performance.now();
+  const out = strip(hostile);
+  const ms = performance.now() - t0;
+  check(
+    "long joiner-heavy input is linear",
+    out === "a".repeat(50_000) + "b" && ms < 200,
+    `${ms.toFixed(1)} ms`
+  );
+}
 
 process.stdout.write(failed === 0 ? "PASS  all\n" : `FAIL  ${failed} case(s)\n`);
 process.exit(failed === 0 ? 0 : 1);
