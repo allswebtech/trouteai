@@ -108,6 +108,16 @@ function getMemoryCache() {
   return memoryCache;
 }
 
+/** Size, limits and hit counters of the in-memory semantic cache (the one requests use). */
+export function getMemoryCacheStats(): ReturnType<LRUCache["getStats"]> {
+  return getMemoryCache().getStats();
+}
+
+/** Drop the in-memory semantic cache without touching the `semantic_cache` table. */
+export function clearMemoryCache(): void {
+  getMemoryCache().clear();
+}
+
 // ─── Signature Generation ─────────────────
 
 /**
