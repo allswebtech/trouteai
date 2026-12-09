@@ -80,7 +80,8 @@ const shape = (messages: Rec[]) =>
     shape(two.messages)
   );
   {
-    // A very large conversation with a displaced result: no call-stack overflow, same array.
+    // A very large conversation with a displaced result: no call-stack overflow, a new array,
+    // the client's own array untouched.
     const big: Array<Record<string, unknown>> = [];
     for (let k = 0; k < 200_000; k++) big.push({ role: "user", content: `m${k}` });
     big.push({ role: "assistant", content: null, tool_calls: [tc("z")] });
@@ -95,12 +96,14 @@ const shape = (messages: Rec[]) =>
     }
     const tail = hugeBody.messages.slice(-3) as Array<Record<string, unknown>>;
     check(
-      "200k messages with a displaced result: repaired in place, no throw",
+      "200k messages with a displaced result: repaired as a new array, no throw",
       !threw &&
-        hugeBody.messages === big &&
-        big.length === 200_003 &&
+        hugeBody.messages !== big &&
+        hugeBody.messages.length === 200_003 &&
         tail[1].role === "tool" &&
-        tail[2].content === "interrupt",
+        tail[2].content === "interrupt" &&
+        big[200_001].content === "interrupt" &&
+        big[200_002].role === "tool",
       threw
     );
   }

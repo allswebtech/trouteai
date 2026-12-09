@@ -50,8 +50,8 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
         tc.type = "function";
       }
       // Normalize the arguments to a valid JSON string so strict upstreams never 400 on a
-      // missing/null/empty field or a replayed unparseable fragment. A valid JSON string is
-      // kept byte-for-byte; a non-string value is serialized once; anything else becomes "{}".
+      // missing/null/empty field or a replayed unparseable fragment. A valid JSON object string
+      // is kept byte-for-byte; a plain object is serialized once; anything else becomes "{}".
       if (tc.function) {
         tc.function.arguments = coerceToolCallArguments(tc.function.arguments);
       }
@@ -181,11 +181,24 @@ export function fixMissingToolResponses(
   if (!body.messages || !Array.isArray(body.messages)) return body;
 
   const newMessages = [];
+  // A client's user turn that gets missing tool_result blocks is replaced by a copy (by its
+  // index), never changed: the body is a shallow copy, its messages belong to the client, and a
+  // combo's later step (Kiro, with its own rule for unpaired calls) must not see invented results.
+  let replaced: Map<number, unknown> | null = null;
+
+  // Empty OpenAI-shape results wait for the end of their turn's run of real results.
+  let runEnd = -1;
+  let runMissing: string[] = [];
 
   for (let i = 0; i < body.messages.length; i++) {
-    const msg = body.messages[i];
+    const msg = replaced?.get(i) ?? body.messages[i];
 
     newMessages.push(msg);
+    if (i === runEnd) {
+      for (const id of runMissing)
+        newMessages.push({ role: "tool", tool_call_id: id, content: "" });
+      runEnd = -1;
+    }
 
     // Check if this is assistant with tool_calls/tool_use
     const toolCallIds = getToolCallIds(msg);
@@ -200,14 +213,20 @@ export function fixMissingToolResponses(
     // all answers nothing, so every id is filled.
     const answered = new Set<string>();
     let claudeResultMsg = null;
+    let claudeResultIndex = -1;
     if (opts.nextTurnOnly) {
       const nextMsg = body.messages[i + 1];
       if (!nextMsg || hasToolResults(nextMsg, toolCallIds)) continue;
     }
+    let runEndIndex = i;
     for (let j = i + 1; !opts.nextTurnOnly && j < body.messages.length; j++) {
       const ids = toolResultIdsOf(body.messages[j]);
       if (ids.length === 0) break;
-      if (!claudeResultMsg && body.messages[j].role === "user") claudeResultMsg = body.messages[j];
+      runEndIndex = j;
+      if (!claudeResultMsg && body.messages[j].role === "user") {
+        claudeResultMsg = body.messages[j];
+        claudeResultIndex = j;
+      }
       for (const id of ids) answered.add(id);
     }
 
@@ -216,10 +235,13 @@ export function fixMissingToolResponses(
 
     const hasOpenAIToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
     if (hasOpenAIToolCalls) {
-      // Each empty result is its own role:"tool" message, placed among the real ones (all
-      // tool messages after an assistant turn are consecutive, order does not matter).
-      for (const id of missing) {
-        newMessages.push({ role: "tool", tool_call_id: id, content: "" });
+      // Each empty result is its own role:"tool" message, after the real ones: a later pass
+      // that links results to calls by position must not hand a real result to another call.
+      if (runEndIndex === i) {
+        for (const id of missing) newMessages.push({ role: "tool", tool_call_id: id, content: "" });
+      } else {
+        runEnd = runEndIndex;
+        runMissing = missing;
       }
     } else {
       const makeBlock = (id: string) =>
@@ -228,8 +250,18 @@ export function fixMissingToolResponses(
           : { type: "tool_result", tool_use_id: id, content: "" };
       if (claudeResultMsg && Array.isArray(claudeResultMsg.content)) {
         // Add the missing blocks to the user turn that already carries the real results, so the
-        // conversation keeps one user turn after the assistant instead of two in a row.
-        claudeResultMsg.content.push(...missing.map(makeBlock));
+        // conversation keeps one user turn after the assistant instead of two in a row. Claude
+        // wants every tool_result before other content in that turn, so they go first.
+        const results = [];
+        const rest = [];
+        for (const block of claudeResultMsg.content) {
+          (block?.type === "tool_result" ? results : rest).push(block);
+        }
+        if (replaced === null) replaced = new Map();
+        replaced.set(claudeResultIndex, {
+          ...claudeResultMsg,
+          content: [...results, ...missing.map(makeBlock), ...rest],
+        });
       } else {
         newMessages.push({ role: "user", content: missing.map(makeBlock) });
       }
@@ -247,63 +279,77 @@ export function fixMissingToolResponses(
  * upstreams reject that ("insufficient tool messages following tool_calls message"). The result
  * belongs to the turn, so it moves up to the end of the run, above the interrupting message.
  * The window ends at the next assistant message, so a later turn's pairing is never touched;
- * results that answer no open call stay where they are. Changes `body.messages` in place.
+ * results that answer no open call stay where they are.
+ *
+ * One forward pass: each turn's window is scanned ahead at most once (at its first interrupting
+ * message, after which the window is closed), so the cost stays linear in the number of
+ * messages. The client's array is never written to: when something moves, `body.messages` is
+ * replaced by a new array (a combo's next step still sees the client's own order).
  */
 export function repairDisplacedToolResults(body) {
   if (!body?.messages || !Array.isArray(body.messages)) return body;
   const messages = body.messages;
+  // Built only once a result has to move; until then nothing is copied.
+  let out: unknown[] | null = null;
+  // Indexes of results already placed earlier, at the end of their turn's run.
+  let moved: Set<number> | null = null;
   let openIds: Set<string> | null = null;
 
   for (let i = 0; i < messages.length; i++) {
+    if (moved !== null && moved.has(i)) continue;
     const msg = messages[i];
     // A null or non-object entry is refused with a 400 further on; leave it where it is.
-    if (!msg || typeof msg !== "object") continue;
-    const ids = getToolCallIds(msg);
-    if (ids.length > 0) {
-      openIds = new Set(ids.map(String));
-      continue;
+    if (msg && typeof msg === "object") {
+      const ids = getToolCallIds(msg);
+      if (ids.length > 0) {
+        openIds = new Set(ids.map(String));
+      } else if (openIds !== null && openIds.size > 0) {
+        const open = openIds;
+        if (msg.role === "assistant") {
+          openIds = null;
+        } else {
+          const answered = toolResultIdsOf(msg).filter((id) => open.has(id));
+          if (answered.length > 0) {
+            // A member of the run, where it belongs.
+            for (const id of answered) open.delete(id);
+          } else {
+            // A non-result message inside the turn's window: the turn's later results go here,
+            // above it, and the window closes (nothing after it can still join the run).
+            const ahead = laterResultsOfTurn(messages, i + 1, open);
+            openIds = null;
+            if (ahead.length > 0) {
+              if (out === null) out = messages.slice(0, i);
+              if (moved === null) moved = new Set();
+              for (const idx of ahead) {
+                out.push(messages[idx]);
+                moved.add(idx);
+              }
+            }
+          }
+        }
+      }
     }
-    if (!openIds || openIds.size === 0) continue;
-    if (msg?.role === "assistant") {
-      openIds = null;
-      continue;
-    }
-    const answered = toolResultIdsOf(msg).filter((id) => openIds.has(id));
-    if (answered.length > 0) {
-      // A member of the run, where it belongs.
-      for (const id of answered) openIds.delete(id);
-      continue;
-    }
-    // A non-result message inside the turn's window: find the later results of this turn.
-    const ahead: number[] = [];
-    const stillOpen = new Set(openIds);
-    for (let j = i + 1; j < messages.length && stillOpen.size > 0; j++) {
-      const later = messages[j];
-      if (!later || typeof later !== "object") continue;
-      if (later.role === "assistant") break;
-      const resolved = toolResultIdsOf(later).filter((id) => stillOpen.has(id));
-      if (resolved.length === 0) continue;
-      ahead.push(j);
-      for (const id of resolved) stillOpen.delete(id);
-    }
-    if (ahead.length === 0) {
-      openIds = null;
-      continue;
-    }
-    const hoisted = ahead.map((idx) => messages[idx]);
-    const skip = new Set(ahead);
-    const rebuilt = [];
-    for (let j = 0; j < messages.length; j++) {
-      if (j === i) for (const hoistedMsg of hoisted) rebuilt.push(hoistedMsg);
-      if (!skip.has(j)) rebuilt.push(messages[j]);
-    }
-    // Copied back by index, not spread into push(): a huge array would overflow the call stack.
-    for (let j = 0; j < rebuilt.length; j++) messages[j] = rebuilt[j];
-    messages.length = rebuilt.length;
-    // The hoisted results now sit at i..; walk them again so they close their ids.
-    i -= 1;
+    if (out !== null) out.push(msg);
   }
+  if (out !== null) body.messages = out;
   return body;
+}
+
+// The indexes, in order, of the messages from `start` up to the next assistant turn that answer
+// one of the still-open ids (each one at least one id no earlier one answered).
+function laterResultsOfTurn(messages, start: number, open: Set<string>): number[] {
+  const ahead: number[] = [];
+  const stillOpen = new Set(open);
+  for (let j = start; j < messages.length && stillOpen.size > 0; j++) {
+    const later = messages[j];
+    if (!later || typeof later !== "object") continue;
+    if (later.role === "assistant") break;
+    const resolved = toolResultIdsOf(later).filter((id) => stillOpen.has(id));
+    if (resolved.length === 0) continue;
+    ahead.push(j);
+    for (const id of resolved) stillOpen.delete(id);
+  }
+  return ahead;
 }
 
 /** An orphan Claude tool_result as user content: a line that says what it is, then its content. */
@@ -363,17 +409,19 @@ export function stripOrphanedToolResults(body, opts: { keepText?: boolean } = {}
       const cleanedContent = opts.keepText
         ? msg.content.flatMap((block) => (isOrphan(block) ? orphanResultAsText(block) : [block]))
         : msg.content.filter((block) => !isOrphan(block));
+      // A changed message is a copy: the client's message objects are shared by every combo
+      // step, and a Kiro step keeps orphans as text that an earlier step would have removed.
       if (opts.keepText && msg.content.some(isOrphan)) {
         changed = true;
-        msg.content = cleanedContent;
-        filteredMessages.push(msg);
+        filteredMessages.push({ ...msg, content: cleanedContent });
         continue;
       }
 
       if (cleanedContent.length !== msg.content.length) {
         changed = true;
         if (cleanedContent.length === 0) continue;
-        msg.content = cleanedContent;
+        filteredMessages.push({ ...msg, content: cleanedContent });
+        continue;
       }
     }
 

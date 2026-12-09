@@ -6,7 +6,13 @@ import { coerceToolCallArguments } from "../../open-sse/translator/helpers/toolA
 import {
   ensureToolCallIds,
   fixMissingToolResponses,
+  getToolCallIds,
+  repairDisplacedToolResults,
+  stripOrphanedToolResults,
 } from "../../open-sse/translator/helpers/toolCallHelper.ts";
+import { translateRequest } from "../../open-sse/translator/index.ts";
+import { FORMATS } from "../../open-sse/translator/formats.ts";
+import { isDeepStrictEqual } from "node:util";
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug"] as const) console[k] = () => {};
@@ -26,12 +32,14 @@ check(
   coerceToolCallArguments('{"a": 1,  "b":  2}') === '{"a": 1,  "b":  2}'
 );
 check("args: object serialized once", coerceToolCallArguments({ a: 1 }) === '{"a":1}');
-check("args: array serialized once", coerceToolCallArguments([1, 2]) === "[1,2]");
-check("args: number serialized", coerceToolCallArguments(3) === "3");
 check("args: malformed fragment -> {}", coerceToolCallArguments('{"a":') === "{}");
 check("args: freeform text -> {}", coerceToolCallArguments("just text") === "{}");
-// A valid JSON scalar string stays itself; a non-JSON string becomes {}.
-check('args: JSON scalar "true" kept', coerceToolCallArguments("true") === "true");
+// Strict upstreams want an arguments object: anything else (a primitive or an array, as a value
+// or as a JSON string) becomes {}.
+for (const v of [0, 3, true, false, [1, 2], [], "0", "true", "null", '"x"', "[1]"]) {
+  check(`args: non-object ${JSON.stringify(v)} -> {}`, coerceToolCallArguments(v) === "{}");
+}
+check("args: JSON string of an empty object kept", coerceToolCallArguments("{}") === "{}");
 
 // --- ensureToolCallIds wires the normalizer into the request ---
 {
@@ -273,6 +281,331 @@ check('args: JSON scalar "true" kept', coerceToolCallArguments("true") === "true
     k.messages[1]?.content?.[0]?.content === "stopped" &&
       k.messages[1].content[0].is_error === true,
     JSON.stringify(k.messages[1])
+  );
+}
+
+// --- filled OpenAI results come after the real ones (a later positional relink stays right) ---
+{
+  const tc = (id: string) => ({ id, type: "function", function: { name: "f", arguments: "{}" } });
+  const body = {
+    messages: [
+      { role: "assistant", content: null, tool_calls: [tc("c1"), tc("c2"), tc("c3")] },
+      { role: "tool", tool_call_id: "c1", content: "1" },
+      { role: "tool", tool_call_id: "c2", content: "2" },
+      { role: "user", content: "next" },
+    ],
+  };
+  fixMissingToolResponses(body);
+  check(
+    "openai partial: the filled result follows the real ones",
+    body.messages.map((m: any) => m.tool_call_id ?? m.role).join(",") === "assistant,c1,c2,c3,user"
+  );
+  // The final pass runs ensureToolCallIds again (positional) and must keep each result's call.
+  ensureToolCallIds(body, {});
+  check(
+    "openai partial: after the final id pass each result keeps its own call",
+    body.messages[1].content === "1" &&
+      body.messages[1].tool_call_id === "c1" &&
+      body.messages[2].tool_call_id === "c2" &&
+      body.messages[3].tool_call_id === "c3" &&
+      body.messages[3].content === ""
+  );
+}
+
+// --- the client's messages are never changed (combo steps share them) ---
+{
+  const client = {
+    messages: [
+      { role: "user", content: "go" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "t1", name: "f", input: {} },
+          { type: "tool_use", id: "t2", name: "f", input: {} },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "t1", content: "r1" },
+          { type: "text", text: "and then" },
+        ],
+      },
+    ],
+  };
+  const snapshot = structuredClone(client);
+  const out = fixMissingToolResponses({ ...client });
+  check("claude partial: the client's user turn is untouched", isDeepStrictEqual(client, snapshot));
+  const turn = out.messages[2];
+  check(
+    "claude partial: results first, the filled one before the text",
+    turn.content.map((b: any) => b.tool_use_id ?? b.type).join(",") === "t1,t2,text",
+    JSON.stringify(turn.content)
+  );
+  // A later Kiro step (nextTurnOnly) on the same client body sees no invented result.
+  const kiro = fixMissingToolResponses({ ...client }, { nextTurnOnly: true });
+  check(
+    "claude partial: a later Kiro-rule pass still sees only the real result",
+    kiro.messages[2].content.length === 2 && kiro.messages[2] === client.messages[2]
+  );
+  const orphan = {
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "gone", content: "old" },
+          { type: "text", text: "hi" },
+        ],
+      },
+    ],
+  };
+  const orphanSnap = structuredClone(orphan);
+  const stripped = stripOrphanedToolResults({ ...orphan });
+  const asText = stripOrphanedToolResults({ ...orphan }, { keepText: true });
+  check(
+    "orphan strip: the client's turn untouched, a later keep-as-text pass still sees the result",
+    isDeepStrictEqual(orphan, orphanSnap) &&
+      stripped.messages[0].content.length === 1 &&
+      asText.messages[0].content[0].text.includes("old"),
+    JSON.stringify(asText.messages[0].content)
+  );
+}
+
+// --- translateRequest leaves the client's body as it was, both shapes ---
+{
+  const tc = (id: string) => ({ id, type: "function", function: { name: "f", arguments: "{}" } });
+  const openaiBody = {
+    max_tokens: 10,
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: null, tool_calls: [tc("c1"), tc("c2"), tc("c3")] },
+      { role: "tool", tool_call_id: "c1", content: "1" },
+      { role: "user", content: "steer" },
+      { role: "tool", tool_call_id: "c2", content: "2" },
+      { role: "user", content: "more" },
+    ],
+  };
+  const claudeBody = {
+    max_tokens: 10,
+    messages: [
+      { role: "user", content: "go" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "t1", name: "f", input: {} },
+          { type: "tool_use", id: "t2", name: "f", input: {} },
+          { type: "tool_use", id: "t3", name: "f", input: {} },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "t1", content: "r1" },
+          { type: "text", text: "and then" },
+        ],
+      },
+      { role: "user", content: "steer" },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "r2" }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "gone", content: "old" }] },
+    ],
+  };
+  const runs: Array<[string, string, string, Record<string, any>]> = [
+    ["OpenAI -> Claude", FORMATS.OPENAI, FORMATS.CLAUDE, openaiBody],
+    ["OpenAI -> OpenAI", FORMATS.OPENAI, FORMATS.OPENAI, openaiBody],
+    ["Claude -> OpenAI", FORMATS.CLAUDE, FORMATS.OPENAI, claudeBody],
+  ];
+  for (const [name, from, to, body] of runs) {
+    const snap = structuredClone(body);
+    let threw = "";
+    try {
+      translateRequest(
+        from,
+        to,
+        "m",
+        { ...body },
+        false,
+        null,
+        to === FORMATS.CLAUDE ? "claude" : "openai"
+      );
+    } catch (error) {
+      threw = String(error);
+    }
+    check(
+      `${name}: the client's body is deep-equal after translateRequest`,
+      !threw && isDeepStrictEqual(body, snap),
+      threw
+    );
+  }
+  // Claude -> Claude: the Claude request preparation sets its own cache marker on the last
+  // assistant block in place (an older, separate behaviour); the tool-result turns this file's
+  // helpers touch stay as the client sent them.
+  {
+    const snap = structuredClone(claudeBody);
+    translateRequest(FORMATS.CLAUDE, FORMATS.CLAUDE, "m", { ...claudeBody }, false, null, "claude");
+    check(
+      "Claude -> Claude: the client's tool-result turns are untouched",
+      isDeepStrictEqual(claudeBody.messages.slice(2), snap.messages.slice(2))
+    );
+  }
+}
+
+// --- repairDisplacedToolResults: same order as the step-by-step rule, linear cost ---
+{
+  // The step-by-step rule (each displaced result moved up, then the window walked again), kept
+  // here as the reference the one-pass version must match. Works on a copy.
+  const reference = (input: any[]) => {
+    const messages = input.slice();
+    const resultIds = (m: any): string[] =>
+      !m
+        ? []
+        : m.role === "tool" && m.tool_call_id != null
+          ? [String(m.tool_call_id)]
+          : m.role === "user" && Array.isArray(m.content)
+            ? m.content
+                .filter((b: any) => b.type === "tool_result" && typeof b.tool_use_id === "string")
+                .map((b: any) => b.tool_use_id)
+            : [];
+    let open: Set<string> | null = null;
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (!msg || typeof msg !== "object") continue;
+      const ids = getToolCallIds(msg);
+      if (ids.length > 0) {
+        open = new Set(ids.map(String));
+        continue;
+      }
+      if (!open || open.size === 0) continue;
+      if (msg.role === "assistant") {
+        open = null;
+        continue;
+      }
+      const o: Set<string> = open;
+      const answered = resultIds(msg).filter((id) => o.has(id));
+      if (answered.length > 0) {
+        for (const id of answered) o.delete(id);
+        continue;
+      }
+      const ahead: number[] = [];
+      const still = new Set(o);
+      for (let j = i + 1; j < messages.length && still.size > 0; j++) {
+        const later = messages[j];
+        if (!later || typeof later !== "object") continue;
+        if (later.role === "assistant") break;
+        const r = resultIds(later).filter((id) => still.has(id));
+        if (r.length === 0) continue;
+        ahead.push(j);
+        for (const id of r) still.delete(id);
+      }
+      if (ahead.length === 0) {
+        open = null;
+        continue;
+      }
+      const hoisted = ahead.map((k) => messages[k]);
+      const skip = new Set(ahead);
+      const rebuilt: any[] = [];
+      for (let j = 0; j < messages.length; j++) {
+        if (j === i) rebuilt.push(...hoisted);
+        if (!skip.has(j)) rebuilt.push(messages[j]);
+      }
+      messages.splice(0, messages.length, ...rebuilt);
+      i -= 1;
+    }
+    return messages;
+  };
+  // Seeded pseudo-random histories over a few ids, both shapes, with junk entries.
+  let seed = 7;
+  const rand = (n: number) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed % n;
+  };
+  const ids = ["a", "b", "c", "d"];
+  const pick = () => ids[rand(ids.length)];
+  const make = (k: number): any => {
+    switch (rand(9)) {
+      case 0:
+        return { role: "assistant", content: null, tool_calls: [tc2(pick()), tc2(pick())], k };
+      case 1:
+        return {
+          role: "assistant",
+          content: [{ type: "tool_use", id: pick(), name: "f", input: {} }],
+          k,
+        };
+      case 2:
+        return { role: "assistant", content: "text", k };
+      case 3:
+      case 4:
+        return { role: "tool", tool_call_id: pick(), content: "", k };
+      case 5:
+        return {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: pick(), content: "" },
+            ...(rand(2) ? [{ type: "tool_result", tool_use_id: pick(), content: "" }] : []),
+          ],
+          k,
+        };
+      case 6:
+        return rand(4) === 0 ? null : { role: "system", content: "s", k };
+      default:
+        return { role: "user", content: "u", k };
+    }
+  };
+  function tc2(id: string) {
+    return { id, type: "function", function: { name: "f", arguments: "{}" } };
+  }
+  let mismatches = 0;
+  let changedRounds = 0;
+  let firstBad = "";
+  for (let round = 0; round < 3000; round++) {
+    const messages = Array.from({ length: 1 + rand(14) }, (_, k) => make(k));
+    const snap = messages.slice();
+    const expected = reference(messages);
+    const body = { messages };
+    repairDisplacedToolResults(body);
+    const same =
+      body.messages.length === expected.length && body.messages.every((m, x) => m === expected[x]);
+    const untouched = messages.length === snap.length && messages.every((m, x) => m === snap[x]);
+    if (body.messages !== messages) changedRounds++;
+    if (!same || !untouched) {
+      mismatches++;
+      if (!firstBad) firstBad = JSON.stringify(snap.map((m) => m?.k ?? null));
+    }
+  }
+  write(`INFO  random histories where a result moved: ${changedRounds} of 3000`);
+  check(
+    "one-pass repair matches the step-by-step rule on 3000 random histories",
+    mismatches === 0 && changedRounds > 300,
+    firstBad
+  );
+
+  // 15k turns of [assistant(c1, c2), tool(c1), user, tool(c2)]: 60k messages, a displaced
+  // result in every turn (the step-by-step rule took about 10 s here).
+  const turns = 15_000;
+  const messages: any[] = [];
+  for (let t = 0; t < turns; t++) {
+    messages.push(
+      { role: "assistant", content: null, tool_calls: [tc2(`x${t}`), tc2(`y${t}`)] },
+      { role: "tool", tool_call_id: `x${t}`, content: "" },
+      { role: "user", content: "steer" },
+      { role: "tool", tool_call_id: `y${t}`, content: "" }
+    );
+  }
+  const body = { messages };
+  const t0 = performance.now();
+  repairDisplacedToolResults(body);
+  const ms = performance.now() - t0;
+  write(
+    `INFO  ${messages.length} messages, ${turns} displaced results repaired in ${ms.toFixed(1)} ms`
+  );
+  const okOrder = body.messages.every((m: any, x: number) =>
+    x % 4 === 2
+      ? m.role === "tool" && m.tool_call_id.startsWith("y")
+      : x % 4 !== 3 || m.role === "user"
+  );
+  check(
+    "15k displaced results: all moved, in a time bound",
+    okOrder && ms < 300,
+    `${ms.toFixed(1)} ms`
   );
 }
 
