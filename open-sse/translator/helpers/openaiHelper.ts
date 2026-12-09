@@ -29,6 +29,10 @@ export interface FilterToOpenAIFormatOptions {
   preserveReasoningContent?: boolean;
 }
 
+function hasToolCalls(msg: { tool_calls?: unknown }): boolean {
+  return Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+}
+
 export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {}) {
   // When the routed provider honors OpenAI-format cache_control
   // breakpoints (DashScope/alibaba, Xiaomi MiMo, etc.) and preservation was
@@ -58,7 +62,14 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
     // reasoning blobs inflate context on every subsequent agentic turn (O(n^2)).
     // Exception: reasoning-replay providers must keep client-provided
     // reasoning_content (they 400 without it), so preserve it when requested.
-    if (msg.role === "assistant" && msg.tool_calls) {
+    // An empty `tool_calls: []` carries no tool calls: the key is dropped (several providers
+    // answer 400 on an empty array) and the turn goes through the content normalization below.
+    if (msg.role === "assistant" && Array.isArray(msg.tool_calls) && !hasToolCalls(msg)) {
+      const { tool_calls: _emptyToolCalls, ...withoutToolCalls } = msg;
+      msg = withoutToolCalls;
+    }
+
+    if (msg.role === "assistant" && hasToolCalls(msg)) {
       if (!preserveReasoningContent && msg.reasoning_content !== undefined) {
         const { reasoning_content, ...cleanMsg } = msg;
         return cleanMsg;
@@ -165,7 +176,7 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
     // Always keep tool messages
     if (msg.role === "tool") return true;
     // Always keep assistant messages with tool_calls
-    if (msg.role === "assistant" && msg.tool_calls) return true;
+    if (msg.role === "assistant" && hasToolCalls(msg)) return true;
     // Moonshot partial assistant messages are output prefixes, and an empty
     // prefix is valid when `name` supplies the constrained value.
     if (msg.role === "assistant" && msg.partial === true) return true;

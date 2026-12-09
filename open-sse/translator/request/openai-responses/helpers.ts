@@ -1,5 +1,6 @@
 // Pure shared primitives for the OpenAI Responses <-> Chat Completions request
 // translators. Extracted verbatim from openai-responses.ts (no host imports).
+import { supportsClaudeMaxEffort } from "../../../config/providerModels.ts";
 
 export type JsonRecord = Record<string, unknown>;
 export const RESPONSES_STORE_MARKER = "_trouteaiResponsesStore";
@@ -60,9 +61,24 @@ function supportsNativeMaxReasoningEffort(model: unknown): boolean {
   return CODEX_GPT_5_6_MODEL_PATTERN.test(normalizedModel);
 }
 
-export function normalizeResponsesReasoningEffort(value: unknown, model?: unknown): string {
+/**
+ * A Responses `reasoning.effort` for the Chat step. "max" stays "max" for a GPT-5.6 Codex model,
+ * for a Claude-format target whose model takes `max` (supportsClaudeMaxEffort), and for Kiro
+ * (its own effort table, copied from Kiro's live schema, decides per model); elsewhere it is
+ * "xhigh", the highest level other upstreams know.
+ */
+export function normalizeResponsesReasoningEffort(
+  value: unknown,
+  model?: unknown,
+  targetFormat?: unknown
+): string {
   const effort = toString(value).toLowerCase();
   if (effort !== "max") return effort;
+  if (targetFormat === "kiro") return "max";
+  if (targetFormat === "claude") {
+    const modelId = toString(model).trim().toLowerCase();
+    if (supportsClaudeMaxEffort(modelId.slice(modelId.lastIndexOf("/") + 1))) return "max";
+  }
   return supportsNativeMaxReasoningEffort(model) ? "max" : "xhigh";
 }
 

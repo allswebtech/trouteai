@@ -353,7 +353,49 @@ function otherBlockText(block: JsonRecord): string | null {
 
 /** A text part (with the client's cache breakpoint when kept) or an image given by URL. */
 export type ClaudeContentPart =
-  { type: "text"; text: unknown; cache_control?: unknown } | { type: "image"; url: string };
+  | { type: "text"; text: unknown; cache_control?: unknown }
+  | { type: "image"; url: string }
+  | {
+      type: "file";
+      file: { file_data: string; filename?: string };
+      cache_control?: unknown;
+    };
+
+/**
+ * A Claude `document` block for an upstream that takes OpenAI Chat input: a base64 document (a
+ * PDF from Claude Code) becomes the Chat Completions `file` part, which OpenAI reads natively
+ * and the Gemini translator turns into inline data; a text or content document becomes its
+ * text, and a URL document a line with the URL (a `file` part carries base64 data only).
+ */
+function documentAsChatPart(
+  block: JsonRecord,
+  preserveCacheControl: boolean
+): ClaudeContentPart | null {
+  const source = (block.source || {}) as JsonRecord;
+  const title = typeof block.title === "string" && block.title ? block.title : "";
+  let part: ClaudeContentPart | null = null;
+  if (source.type === "base64" && typeof source.data === "string" && source.data) {
+    const mediaType =
+      typeof source.media_type === "string" && source.media_type
+        ? source.media_type
+        : "application/pdf";
+    part = {
+      type: "file",
+      file: {
+        file_data: `data:${mediaType};base64,${source.data}`,
+        ...(title ? { filename: title } : {}),
+      },
+    };
+  } else if (source.type === "text" || source.type === "content") {
+    part = { type: "text", text: documentBlockParts(block).text };
+  } else if (source.type === "url" && typeof source.url === "string" && source.url) {
+    part = { type: "text", text: `[Document${title ? `: ${title}` : ""}] ${source.url}` };
+  }
+  if (part && part.type !== "image" && preserveCacheControl && block.cache_control !== undefined) {
+    part.cache_control = block.cache_control;
+  }
+  return part;
+}
 
 /** One Claude message's content blocks, read. */
 export type ClaudeContentRead = {
@@ -485,6 +527,7 @@ export function readClaudeContent(
       // Kiro has no document input (CodeWhisperer's user message takes text and images only):
       // a text document goes in as text, a PDF as its extracted text (or, with no text, a
       // note that it was attached and cannot be read).
+      // Other upstreams get the document itself (documentAsChatPart).
       case "document":
         if (opts.documentsAsText) {
           const doc = documentBlockParts(block);
@@ -492,6 +535,9 @@ export function readClaudeContent(
           for (const im of doc.images) {
             parts.push({ type: "image", url: `data:${im.mediaType};base64,${im.data}` });
           }
+        } else {
+          const part = documentAsChatPart(block, preserveCacheControl);
+          if (part) parts.push(part);
         }
         break;
 

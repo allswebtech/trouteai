@@ -12,7 +12,8 @@ import {
 } from "../../../src/shared/constants/modelSpecs.ts";
 import { fitThinkingToMaxTokens } from "./openai-to-claude/thinkingBudget.ts";
 import { enforceToolResultAdjacency } from "./openai-to-claude/toolResultAdjacency.ts";
-import { sanitizeToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
+import { resolveToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
+import { unwrapOpenAIToolDefinition } from "./openai-to-claude/unwrapToolDefinition.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 
 const NULL_CONTENT_ENTRY = "Invalid request: a message's content holds a null entry.";
@@ -174,7 +175,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
     _toolNameMap?: Map<string, string>;
   } = {
     model: model,
-    max_tokens: adjustMaxTokens(body),
+    max_tokens: adjustMaxTokens(body, { honorExplicitCap: true }),
     stream: stream,
     messages: [],
   };
@@ -359,6 +360,10 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
       }
     };
 
+    // tool_use ids of the latest assistant turn still waiting for a result; an id-less tool
+    // result takes the oldest of them instead of being dropped.
+    let pendingToolUseIds: string[] = [];
+
     for (const msg of nonSystemMessages) {
       const newRole = msg.role === "user" || msg.role === "tool" ? "user" : "assistant";
       const blocks = getContentBlocksFromMessage(
@@ -366,8 +371,12 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
         toolNameMap,
         disableToolPrefix,
         thinkingEnabledForRequest,
-        isKimiCoding
+        isKimiCoding,
+        pendingToolUseIds
       );
+      if (newRole === "assistant") {
+        pendingToolUseIds = blocks.filter((b) => b.type === "tool_use").map((b) => String(b.id));
+      }
       const hasToolUse = blocks.some((b) => b.type === "tool_use");
       const hasToolResult = blocks.some((b) => b.type === "tool_result");
 
@@ -435,15 +444,9 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
     result.tools = body.tools
       .map((tool) => {
         if (tool == null) throw invalidRequestError("Invalid request: tools holds a null entry.");
-        // Function-shaped tools arrive in two flavors from real clients:
-        //   (a) openai-spec: { type: "function", function: { name, ... } }
-        //   (b) bare/loose:  { function: { name, ... } }   (no parent `type`)
-        // Unwrap `tool.function` whenever it is present, regardless of the
-        // parent `type` field — some OpenAI-shape clients omit the wrapper's
-        // `type: "function"` entirely. Previously that bare shape fell
-        // through to `toolData = tool` (the wrapper itself, with no `.name`),
-        // producing an empty `originalName` and silently dropping the tool.
-        const toolData = tool.function ?? tool;
+        // Unwrap spec, bare `{ function }` and Chat Completions `{ type: "custom", custom }`
+        // tools; reading the name off the wrapper itself silently dropped the tool.
+        const toolData = unwrapOpenAIToolDefinition(tool);
         const originalName = typeof toolData.name === "string" ? toolData.name.trim() : "";
 
         if (!originalName) {
@@ -461,8 +464,11 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
 
         // Normalize input_schema: Anthropic requires `properties` when type is "object".
         // MCP tools (e.g. pencil, computer_use) may omit properties on object-type schemas.
-        const rawSchema: Record<string, unknown> = toolData.parameters ||
-          toolData.input_schema || { type: "object", properties: {}, required: [] };
+        const rawSchema = (toolData.parameters ||
+          toolData.input_schema || { type: "object", properties: {}, required: [] }) as Record<
+          string,
+          unknown
+        >;
         const normalizedSchema =
           rawSchema.type === "object" && !rawSchema.properties
             ? { ...rawSchema, properties: {} }
@@ -470,7 +476,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
 
         return {
           name: toolName,
-          description: toolData.description || "",
+          description: typeof toolData.description === "string" ? toolData.description : "",
           input_schema: normalizedSchema,
         };
       })
@@ -594,12 +600,13 @@ function getContentBlocksFromMessage(
   toolNameMap = new Map(),
   disableToolPrefix = false,
   thinkingEnabledForRequest = false,
-  isKimiCoding = false
+  isKimiCoding = false,
+  pendingToolUseIds: string[] = []
 ) {
   const blocks = [];
 
   if (msg.role === "tool") {
-    const sanitizedToolUseId = sanitizeToolResultId(msg.tool_call_id);
+    const sanitizedToolUseId = resolveToolResultId(msg.tool_call_id, pendingToolUseIds);
     if (!sanitizedToolUseId) return blocks;
     // Strip empty text blocks from nested tool_result content to avoid Anthropic 400
     const toolContent = Array.isArray(msg.content)
@@ -627,8 +634,10 @@ function getContentBlocksFromMessage(
         if (part.type === "text" && part.text) {
           blocks.push({ type: "text", text: part.text });
         } else if (part.type === "tool_result") {
-          // Skip tool_result with no tool_use_id (would be useless and may cause errors)
-          if (!part.tool_use_id) continue;
+          // An id-less tool_result takes the oldest waiting tool_use; it is skipped only when
+          // nothing waits (it would be useless and may cause errors).
+          const toolUseId = resolveToolResultId(part.tool_use_id, pendingToolUseIds);
+          if (!toolUseId) continue;
           // Strip empty text blocks from nested content before passing to Anthropic
           const resultContent = Array.isArray(part.content)
             ? stripEmptyTextBlocks(part.content)
@@ -638,7 +647,7 @@ function getContentBlocksFromMessage(
             part.cache_control !== undefined ? part.cache_control : hoisted.cacheControl;
           blocks.push({
             type: "tool_result",
-            tool_use_id: sanitizeToolId(part.tool_use_id),
+            tool_use_id: toolUseId,
             content: hoisted.content,
             ...(part.is_error && { is_error: part.is_error }),
             ...(cacheControl !== undefined && { cache_control: cacheControl }),
