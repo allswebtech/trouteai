@@ -529,6 +529,109 @@ const toolNames = (r: Rec) => (r.tools ?? []).map((t: Rec) => t.function?.name ?
   check("nested required kept", JSON.stringify(p.properties.nested.required) === '["title"]');
 }
 
+// --- tool-output image cap: the cut point is sticky, earlier turns stay byte-identical ----------
+{
+  // A screenshot loop: one image per turn, each turn re-sends the whole history.
+  const shot = (k: number, size: number) => [
+    { type: "function_call", call_id: `s${k}`, name: "shot", arguments: "{}" },
+    {
+      type: "function_call_output",
+      call_id: `s${k}`,
+      output: [{ type: "input_image", image_url: `data:image/png;base64,${"A".repeat(size)}` }],
+    },
+  ];
+  const session = (turns: number, sizeOf: (k: number) => number) => {
+    const input: Rec[] = [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "go" }] },
+    ];
+    for (let k = 1; k <= turns; k++) input.push(...shot(k, sizeOf(k)));
+    return input;
+  };
+  const measure = (label: string, turns: number, sizeOf: (k: number) => number, max: Rec) => {
+    let prev: string[] | null = null;
+    let prevDropped = 0;
+    let cutMoves = 0;
+    let rewritten = 0;
+    let overBudget = 0;
+    let maxKept = 0;
+    let minKeptAfterCap = Infinity;
+    for (let n = 1; n <= turns; n++) {
+      const chat = toChat({ input: session(n, sizeOf) });
+      const msgs = chat.messages.map((m: Rec) => JSON.stringify(m));
+      const parts = chat.messages
+        .filter((m: Rec) => Array.isArray(m.content))
+        .flatMap((m: Rec) => m.content);
+      const kept = parts.filter((p: Rec) => p.type === "image_url");
+      const dropped = parts.filter(
+        (p: Rec) => p.type === "text" && p.text.includes("omitted to bound")
+      ).length;
+      const keptBytes = kept.reduce((sum: number, p: Rec) => sum + p.image_url.url.length, 0);
+      if (kept.length > max.count || keptBytes > max.bytes) overBudget++;
+      maxKept = Math.max(maxKept, kept.length);
+      if (dropped > 0) minKeptAfterCap = Math.min(minKeptAfterCap, kept.length);
+      if (prev) {
+        if (dropped !== prevDropped) cutMoves++;
+        // Earlier turns are byte-identical whenever the cut did not move.
+        else if (msgs.slice(0, prev.length).join("\n") !== prev.join("\n")) rewritten++;
+      }
+      prev = msgs;
+      prevDropped = dropped;
+    }
+    return { label, cutMoves, rewritten, overBudget, maxKept, minKeptAfterCap };
+  };
+
+  warnings.length = 0;
+  const byCount = measure("count", 60, (k) => 100 + ((k * 37) % 400), {
+    count: 16,
+    bytes: 20 * 1024 * 1024,
+  });
+  check(
+    "count cap: earlier turns unchanged between two cuts",
+    byCount.rewritten === 0,
+    JSON.stringify(byCount)
+  );
+  // 60 images, cap 16, cut every 8: the cut moves at images 17, 25, 33, 41, 49, 57.
+  check(
+    "count cap: the cut moves once every half-cap of images",
+    byCount.cutMoves === 6,
+    JSON.stringify(byCount)
+  );
+  check(
+    "count cap: never more than 16 images, at least 9 once capped",
+    byCount.overBudget === 0 && byCount.maxKept === 16 && byCount.minKeptAfterCap === 9,
+    JSON.stringify(byCount)
+  );
+
+  process.env.TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_BYTES = "4000";
+  const byBytes = measure("bytes", 60, (k) => 100 + ((k * 211) % 600), { count: 16, bytes: 4000 });
+  delete process.env.TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_BYTES;
+  check(
+    "byte cap: earlier turns unchanged between two cuts",
+    byBytes.rewritten === 0,
+    JSON.stringify(byBytes)
+  );
+  // About 24 KB over 60 turns with a 2 KB block: well under one move per turn.
+  check(
+    "byte cap: within budget, the cut moves only every few images",
+    byBytes.overBudget === 0 && byBytes.cutMoves > 0 && byBytes.cutMoves <= 14,
+    JSON.stringify(byBytes)
+  );
+
+  // A huge single newest image is still left out on its own budget.
+  process.env.TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_BYTES = "1000";
+  const huge = toChat({ input: session(3, (k) => (k === 3 ? 5000 : 100)) })
+    .messages.filter((m: Rec) => Array.isArray(m.content))
+    .flatMap((m: Rec) => m.content);
+  delete process.env.TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_BYTES;
+  check(
+    "an image over the whole budget leaves out it and every older one",
+    huge.filter((p: Rec) => p.type === "image_url").length === 0 &&
+      huge.filter((p: Rec) => p.type === "text" && p.text.includes("omitted to bound")).length ===
+        3,
+    JSON.stringify(huge.map((p: Rec) => p.type))
+  );
+}
+
 write(
   failed ? `\nFAIL  ${failed} check(s) failed` : "\nPASS  all Responses tool translation checks"
 );

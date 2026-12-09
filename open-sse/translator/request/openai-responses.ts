@@ -123,10 +123,18 @@ const DEFAULT_TOOL_OUTPUT_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 
 /**
  * Every turn re-sends all earlier tool-output images, so a long session would grow the Chat
- * request until the upstream rejects the body. Keep the newest images that fit both the count
- * and the byte budget (TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_COUNT / _MAX_BYTES) and return the older
- * ones to leave out. Once one image is left out, every older one is too, so the kept images
+ * request until the upstream rejects the body. Keep at most the newest images that fit both the
+ * count and the byte budget (TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_COUNT / _MAX_BYTES) and return the
+ * older ones to leave out. Once one image is left out, every older one is too, so the kept images
  * are always the most recent run.
+ *
+ * The cut point is sticky. Leaving out an image rewrites an earlier turn, which ends the
+ * upstream's cached prompt prefix there. Moving the cut by one image on every new image would do
+ * that on every turn, so the cut only ever lands on fixed marks: the history is split, oldest
+ * first, into blocks of about half the budget (half the count or half the bytes, whichever is
+ * reached first), and the cut goes to the first block edge at or past the minimum needed. A block
+ * edge depends only on the images before it, so new images never move it, and the set left out
+ * changes about once every half-budget of images.
  */
 function selectDroppedToolOutputImages(inputItems: unknown[]): Set<unknown> {
   const images: { part: unknown; bytes: number }[] = [];
@@ -153,19 +161,40 @@ function selectDroppedToolOutputImages(inputItems: unknown[]): Set<unknown> {
     process.env.TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_BYTES,
     DEFAULT_TOOL_OUTPUT_IMAGE_MAX_BYTES
   );
-  let kept = 0;
-  let keptBytes = 0;
-  let totalBytes = 0;
+  // The fewest oldest images to leave out so the newest run fits both budgets.
+  let minDropped = images.length;
+  let runBytes = 0;
   for (let i = images.length - 1; i >= 0; i--) {
-    const { part, bytes } = images[i];
-    totalBytes += bytes;
-    if (dropped.size === 0 && kept < maxCount && keptBytes + bytes <= maxBytes) {
-      kept++;
-      keptBytes += bytes;
-    } else {
-      dropped.add(part);
+    if (images.length - i > maxCount || runBytes + images[i].bytes > maxBytes) break;
+    runBytes += images[i].bytes;
+    minDropped = i;
+  }
+  if (minDropped === 0) return dropped;
+
+  // Round up to the next block edge (see above); past the last edge, everything goes.
+  const blockCount = Math.ceil(maxCount / 2);
+  const blockBytes = Math.max(1, Math.floor(maxBytes / 2));
+  let cut = 0;
+  let blockImages = 0;
+  let blockSize = 0;
+  for (let i = 0; i < images.length && cut < minDropped; i++) {
+    blockImages++;
+    blockSize += images[i].bytes;
+    if (blockImages >= blockCount || blockSize >= blockBytes || i + 1 === images.length) {
+      cut = i + 1;
+      blockImages = 0;
+      blockSize = 0;
     }
   }
+
+  let totalBytes = 0;
+  let keptBytes = 0;
+  for (let i = 0; i < images.length; i++) {
+    totalBytes += images[i].bytes;
+    if (i < cut) dropped.add(images[i].part);
+    else keptBytes += images[i].bytes;
+  }
+  const kept = images.length - cut;
   if (dropped.size > 0) {
     console.warn(
       `TOOL_OUTPUT_IMAGE_CAP kept=${kept} dropped=${dropped.size} bytesBefore=${totalBytes} bytesAfter=${keptBytes}`
