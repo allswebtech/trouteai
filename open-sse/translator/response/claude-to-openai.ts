@@ -130,6 +130,18 @@ export function claudeToOpenAIResponse(chunk, state) {
     }
 
     case "content_block_stop": {
+      // A tool call that streamed no arguments (a tool that takes no parameters) must finish
+      // with "{}", not an empty string: the non-streamed response does, and an empty string is
+      // not valid JSON for OpenAI-compatible clients that parse the accumulated arguments.
+      const stoppedToolCall = state.toolCalls.get(chunk.index);
+      if (stoppedToolCall && stoppedToolCall.function.arguments === "") {
+        stoppedToolCall.function.arguments = "{}";
+        results.push(
+          createChunk(state, {
+            tool_calls: [{ index: stoppedToolCall.index, function: { arguments: "{}" } }],
+          })
+        );
+      }
       if (state.inThinkingBlock && chunk.index === state.currentBlockIndex) {
         // Defer the </think> close marker instead of emitting immediately.
         // If the next block is tool_use there will be no text_delta, so the
