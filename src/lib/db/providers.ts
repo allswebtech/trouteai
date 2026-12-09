@@ -351,6 +351,7 @@ export async function createProviderConnection(data: JsonRecord) {
       // neither side carries a username (legacy rows created before this
       // disambiguation existed).
       const incomingUsername = toStringOrNull(providerSpecificData.username);
+      const incomingProfileArn = toStringOrNull(providerSpecificData.profileArn)?.trim() || null;
       const emailMatches = db
         .prepare(
           "SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth' AND email = ?"
@@ -358,9 +359,19 @@ export async function createProviderConnection(data: JsonRecord) {
         .all(data.provider, data.email) as JsonRecord[];
       existing =
         emailMatches.find((row) => {
-          const existingUsername = toStringOrNull(
-            parseProviderSpecificData(row.provider_specific_data)?.username
-          );
+          const existingData = parseProviderSpecificData(row.provider_specific_data);
+          // A Kiro / AWS profile that differs is another account under the same e-mail. Only
+          // two different profiles decide it: a profile lookup can fail, so one side without
+          // a profile is not proof of a different account.
+          const existingProfileArn = toStringOrNull(existingData?.profileArn)?.trim() || null;
+          if (
+            incomingProfileArn &&
+            existingProfileArn &&
+            incomingProfileArn !== existingProfileArn
+          ) {
+            return false;
+          }
+          const existingUsername = toStringOrNull(existingData?.username);
           if (incomingUsername && existingUsername) {
             return incomingUsername === existingUsername;
           }
