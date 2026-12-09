@@ -89,17 +89,64 @@ function resolveProviderTimeoutMs(executor: unknown): number {
   }
 }
 
+// A high-effort reasoning turn can spend a long time thinking before it emits the first
+// response header, so a normal start timeout would 504 it prematurely. Give those requests
+// at least this floor for time-to-first-byte (it only ever raises, never lowers).
+const REASONING_START_TIMEOUT_MS = 180_000;
+
+const HIGH_REASONING_EFFORTS = new Set(["high", "xhigh", "max"]);
+
+function effortIsHigh(value: unknown): boolean {
+  return typeof value === "string" && HIGH_REASONING_EFFORTS.has(value.toLowerCase());
+}
+
+/**
+ * Does this request ask for high-effort reasoning (and therefore a potentially slow first
+ * byte)? Reads the effort from every carrier TRouteAI uses — top-level `reasoning_effort`,
+ * OpenAI Responses `reasoning.effort`, Anthropic native `output_config.effort` — and treats
+ * Claude extended thinking (`thinking.type === "enabled"`) the same way. Pure; the body is
+ * read once per attempt, no per-request regex.
+ */
+export function requestWantsHighReasoning(body: unknown): boolean {
+  if (!body || typeof body !== "object") return false;
+  const b = body as Record<string, unknown>;
+  if (effortIsHigh(b.reasoning_effort)) return true;
+  const reasoning = b.reasoning;
+  if (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning)) {
+    if (effortIsHigh((reasoning as Record<string, unknown>).effort)) return true;
+  }
+  const outputConfig = b.output_config;
+  if (outputConfig && typeof outputConfig === "object" && !Array.isArray(outputConfig)) {
+    if (effortIsHigh((outputConfig as Record<string, unknown>).effort)) return true;
+  }
+  const thinking = b.thinking;
+  if (thinking && typeof thinking === "object" && !Array.isArray(thinking)) {
+    if ((thinking as Record<string, unknown>).type === "enabled") return true;
+  }
+  return false;
+}
+
 /**
  * Resolves the upstream header-response timeout in precedence order:
  * model-level override (registry `RegistryModel.timeoutMs`) → provider-level
  * override (`executor.getTimeoutMs()`) → global `FETCH_TIMEOUT_MS` default.
  * `provider`/`model` are optional so existing single-argument call sites
- * keep resolving to the provider/global chain unchanged.
+ * keep resolving to the provider/global chain unchanged. When `highReasoning` is
+ * set and the resolved timeout is a finite positive value below the reasoning floor,
+ * the floor wins (raise only — a disabled timeout of 0 and larger values are kept).
  */
-export function getExecutorTimeoutMs(executor: unknown, provider?: string, model?: string): number {
-  const modelOverride = resolveModelTimeoutOverride(provider, model);
-  if (modelOverride !== undefined) return modelOverride;
-  return resolveProviderTimeoutMs(executor);
+export function getExecutorTimeoutMs(
+  executor: unknown,
+  provider?: string,
+  model?: string,
+  highReasoning?: boolean
+): number {
+  const base =
+    resolveModelTimeoutOverride(provider, model) ?? resolveProviderTimeoutMs(executor);
+  if (highReasoning && base > 0 && base < REASONING_START_TIMEOUT_MS) {
+    return REASONING_START_TIMEOUT_MS;
+  }
+  return base;
 }
 
 export function normalizeExecutorResult(
@@ -137,6 +184,7 @@ export async function executeWithUpstreamStartTimeout<T>({
   model,
   signal,
   log,
+  body,
   execute,
 }: {
   executor: unknown;
@@ -144,9 +192,18 @@ export async function executeWithUpstreamStartTimeout<T>({
   model: string;
   signal: AbortSignal;
   log?: { warn?: (tag: string, message: string) => void } | null;
+  // The request body sent upstream, read once to decide whether this is a high-effort
+  // reasoning turn that needs the longer start timeout. Optional: omit to keep the
+  // provider/global timeout chain unchanged.
+  body?: unknown;
   execute: (signal: AbortSignal) => Promise<T>;
 }): Promise<T> {
-  const timeoutMs = getExecutorTimeoutMs(executor, provider, model);
+  const timeoutMs = getExecutorTimeoutMs(
+    executor,
+    provider,
+    model,
+    body === undefined ? undefined : requestWantsHighReasoning(body)
+  );
   if (timeoutMs <= 0) return execute(signal);
   if (signal.aborted) throw createAbortError(signal);
 

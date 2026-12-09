@@ -2907,6 +2907,7 @@ export async function handleChatCore({
                     model: modelToCall,
                     signal: streamController.signal,
                     log,
+                    body: bodyToSend,
                     execute: (signal) =>
                       runWithCapture(providerRequestCapture, () =>
                         executor.execute({
@@ -3140,6 +3141,7 @@ export async function handleChatCore({
                         model: modelToCall,
                         signal: streamController.signal,
                         log,
+                        body,
                         execute: (signal) =>
                           runWithCapture(providerRequestCapture, () =>
                             executor.execute({
