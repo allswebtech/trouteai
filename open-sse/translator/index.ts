@@ -29,6 +29,7 @@ import { applyReasoningRuleDirective } from "@/lib/reasoningRouting/policy";
 import { getResolvedModelCapabilities, supportsReasoning } from "../services/modelCapabilities.ts";
 import { normalizeRoles } from "../services/roleNormalizer.ts";
 import { hoistLeadingSystemMessage } from "./helpers/strictSystemHoist.ts";
+import { acceptsInlineToolAdditions, hoistToolAdditions } from "./helpers/claudeDeferredTools.ts";
 import {
   lookupReasoning,
   recordReplay,
@@ -216,7 +217,13 @@ export function translateRequest(
     copilotClient?: boolean;
   }
 ) {
-  let result = body;
+  // Claude Code's inline tool_addition blocks reach only Anthropic-native targets; everywhere
+  // else their definitions move into tools[] (copy-on-write).
+  const hoistDeferredTools =
+    sourceFormat === FORMATS.CLAUDE &&
+    !(targetFormat === FORMATS.CLAUDE && acceptsInlineToolAdditions(provider));
+  let result =
+    hoistDeferredTools && body && typeof body === "object" ? hoistToolAdditions(body) : body;
   const use9CharId = options?.normalizeToolCallId === true;
   const preserveDeveloperRole = options?.preserveDeveloperRole;
   const connectionCacheOverride = resolveConnectionCacheOverride(
