@@ -374,12 +374,20 @@ export function openAIToBedrockConverse(model, body) {
   return payload;
 }
 
-function convertStopReason(reason) {
+export function convertStopReason(reason) {
   switch (reason) {
     case "tool_use":
       return "tool_calls";
     case "max_tokens":
       return "length";
+    case "model_context_window_exceeded":
+      // The prompt itself overflowed the window: report it as a length cut-off, not a clean stop.
+      return "length";
+    case "content_filtered":
+    case "guardrail_intervened":
+      // Bedrock guardrail/content-filter stops map to the OpenAI content_filter finish reason
+      // instead of a clean stop, so a filtered answer is not mistaken for a complete one.
+      return "content_filter";
     case "stop_sequence":
     case "end_turn":
     default:
