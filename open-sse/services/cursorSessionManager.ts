@@ -42,6 +42,11 @@ export type CursorSession = {
   blobStore: Map<string, Buffer>;
   pendingToolCalls: Map<string, { execMsgId: number; execId: string; toolName: string }>;
   state: "running" | "awaiting_tool_result" | "closed";
+  /**
+   * The prompt tokens of the last segment on this stream. Cursor keeps that prompt on its side
+   * while the stream waits for tool results, so the next segment's usage counts it as cached.
+   */
+  lastPromptTokens?: number;
   lastActivityTs: number;
   idleTimer?: ReturnType<typeof setTimeout>;
 };
