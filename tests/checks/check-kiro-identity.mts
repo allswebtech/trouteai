@@ -261,8 +261,13 @@ check(
   findKiroConnectionByIdentity(conns, { profileArn: shared, clientId: "cb" })?.id === "b"
 );
 check(
-  "unique profile still matches",
-  findKiroConnectionByIdentity(conns, { profileArn: "arn:only-c" })?.id === "c"
+  "unique profile alone matches no connection (a profile is not an account)",
+  findKiroConnectionByIdentity(conns, { profileArn: "arn:only-c" }) === null
+);
+check(
+  "unique profile + an account field still matches",
+  findKiroConnectionByIdentity(conns, { profileArn: "arn:only-c", email: "c@example.test" })?.id ===
+    "c"
 );
 
 // 7. Error classes (Kiro only): the version error and a bad-token 403 do not ban accounts.

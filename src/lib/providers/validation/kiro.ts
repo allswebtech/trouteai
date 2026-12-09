@@ -2,6 +2,7 @@ import {
   getKiroMachineId,
   getKiroUserAgentHeaders,
 } from "@trouteai/open-sse/config/kiroIdentity.ts";
+import { kiroApiKeyRuntimeHost } from "@trouteai/open-sse/services/kiroRegion.ts";
 
 // Kiro runtime probe — falls back to a generateAssistantResponse call when an API key
 // cannot list profiles. Extracted from validation.ts (god-file decomposition) — top-level
@@ -16,10 +17,8 @@ export async function validateKiroApiKeyRuntimeProbe({
   region: string;
   profileArn?: string | null;
 }) {
-  const endpoint =
-    region === "us-east-1"
-      ? "https://codewhisperer.us-east-1.amazonaws.com/generateAssistantResponse"
-      : `https://q.${region}.amazonaws.com/generateAssistantResponse`;
+  // The host the chat requests of an API key go to: q.<region>, us-east-1 included.
+  const endpoint = `${kiroApiKeyRuntimeHost(region)}/generateAssistantResponse`;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
