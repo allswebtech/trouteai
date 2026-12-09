@@ -489,9 +489,17 @@ function convertEnumValuesToStrings(obj: unknown): void {
     if (record.type === "integer" || record.type === "number") {
       delete record.enum;
     } else {
-      record.enum = record.enum.map((v: unknown) => String(v));
-      if (!record.type) {
-        record.type = "string";
+      // Gemini rejects an empty string inside `enum` ("enum[N]: cannot be empty"). Some MCP
+      // servers declare optional choices as ["a", "b", ""]; drop the empty value, and drop the
+      // whole enum when that was its only value, rather than send one Gemini refuses.
+      const values = record.enum.map((v: unknown) => String(v)).filter((v) => v !== "");
+      if (values.length === 0) {
+        delete record.enum;
+      } else {
+        record.enum = values;
+        if (!record.type) {
+          record.type = "string";
+        }
       }
     }
   }
