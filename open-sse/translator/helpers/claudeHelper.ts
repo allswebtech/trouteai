@@ -327,6 +327,90 @@ export function dropUnissuedThinking(body: ClaudeRequestBody): void {
   }
 }
 
+/** Thinking that only Anthropic can read back: redacted, or carrying a signature. */
+function isOpaqueThinking(block: ClaudeContentBlock | null | undefined): boolean {
+  if (!block || typeof block !== "object") return false;
+  return (
+    block.type === "redacted_thinking" ||
+    (block.type === "thinking" && typeof block.signature === "string" && block.signature !== "")
+  );
+}
+
+/**
+ * An Anthropic-compatible server can serve a model of another family (GLM, DeepSeek, ...)
+ * through the Messages API. Signed or redacted thinking from an earlier Claude answer means
+ * nothing to such a model and some of them reject it, so it is dropped there; an assistant turn
+ * left empty is removed. Claude models behind such a server keep it (the id after the last
+ * "/" starts with "claude-", or has ".claude-" as Bedrock-style ids do). Whether manual
+ * thinking can stay on without the block is decided afterwards by dropUnissuedThinking.
+ */
+export function dropIncompatibleClaudeThinking(
+  body: ClaudeRequestBody,
+  provider: string | null,
+  model: string | null
+): void {
+  if (!provider?.startsWith("anthropic-compatible-") || !model) return;
+  const modelId = model.slice(model.lastIndexOf("/") + 1).trim();
+  if (/(?:^|\.)claude-/i.test(modelId)) return;
+  const messages = body.messages;
+  if (!Array.isArray(messages)) return;
+  for (let k = messages.length - 1; k >= 0; k--) {
+    const msg = messages[k];
+    if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    if (!msg.content.some(isOpaqueThinking)) continue;
+    const kept = msg.content.filter((b) => !isOpaqueThinking(b));
+    if (kept.length > 0) msg.content = kept;
+    else messages.splice(k, 1);
+  }
+}
+
+/** Trim the last text block; a tail text block that trims to empty is removed (repeat). */
+function trimFinalTextBlocks(content: ClaudeContentBlock[]): ClaudeContentBlock[] {
+  const blocks = [...content];
+  let tail = blocks[blocks.length - 1];
+  while (tail?.type === "text") {
+    const text = typeof tail.text === "string" ? tail.text.trimEnd() : "";
+    if (text) {
+      if (text !== tail.text) blocks[blocks.length - 1] = { ...tail, text };
+      break;
+    }
+    blocks.pop();
+    tail = blocks[blocks.length - 1];
+  }
+  return blocks;
+}
+
+/**
+ * Anthropic reads an assistant-last turn as a prefill and rejects it with 400 "final assistant
+ * content cannot end with trailing whitespace". Client edits and compression can leave such a
+ * tail. Only the final text is trimmed; a tail text block that trims to empty is removed, and a
+ * turn left empty is dropped (unless it is the only message). A non-text tail (tool_use,
+ * thinking) is left alone. The caller's message objects are not changed.
+ */
+export function normalizeClaudeFinalAssistantWhitespace(
+  messages: ClaudeMessage[]
+): ClaudeMessage[] {
+  const last = Array.isArray(messages) ? messages[messages.length - 1] : undefined;
+  if (!last || last.role !== "assistant") return messages;
+  let content: string | ClaudeContentBlock[];
+  let changed: boolean;
+  if (typeof last.content === "string") {
+    content = last.content.trimEnd();
+    changed = content !== last.content;
+  } else if (Array.isArray(last.content)) {
+    content = trimFinalTextBlocks(last.content);
+    changed =
+      content.length !== last.content.length ||
+      content.some((block, i) => block !== (last.content as ClaudeContentBlock[])[i]);
+  } else {
+    return messages;
+  }
+  if (!changed) return messages;
+  const rest = messages.slice(0, -1);
+  if (content.length === 0) return rest.length > 0 ? rest : messages;
+  return [...rest, { ...last, content } as ClaudeMessage];
+}
+
 export function prepareClaudeRequest(
   body: ClaudeRequestBody,
   provider: string | null = null,
@@ -429,7 +513,9 @@ export function prepareClaudeRequest(
     // Also filter tool_result blocks with missing tool_use_id
     for (const msg of filtered) {
       if (Array.isArray(msg.content)) {
-        if (msg.content.some((b) => b.type === "tool_use" && b.name && typeof b.name !== "string")) {
+        if (
+          msg.content.some((b) => b.type === "tool_use" && b.name && typeof b.name !== "string")
+        ) {
           throw invalidRequestError("Invalid request: the name of a tool_use block is not text.");
         }
         msg.content = msg.content.filter(
@@ -487,6 +573,10 @@ export function prepareClaudeRequest(
     // Each tool_use must have tool_result in the NEXT message (not same message with other content)
     filtered = fixToolUseOrdering(filtered);
 
+    // Before the thinking and cache passes below, so they see the turns that are sent.
+    body.messages = filtered;
+    dropIncompatibleClaudeThinking(body, provider, model);
+    filtered = normalizeClaudeFinalAssistantWhitespace(body.messages);
     body.messages = filtered;
 
     // Check if thinking is enabled AND last message is from user
@@ -689,7 +779,13 @@ export function prepareClaudeRequest(
     }
   }
 
-  if (supportsRedactedThinking) dropUnissuedThinking(body);
+  if (supportsRedactedThinking) {
+    dropUnissuedThinking(body);
+    // A dropped thinking block can leave a text block with trailing whitespace at the end.
+    if (Array.isArray(body.messages)) {
+      body.messages = normalizeClaudeFinalAssistantWhitespace(body.messages);
+    }
+  }
 
   // 3. Tools: remove all cache_control, add only to last non-deferred tool with ttl 1h
   // Tools with defer_loading=true cannot have cache_control (API rejects it)

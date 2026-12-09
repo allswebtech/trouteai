@@ -30,6 +30,8 @@ const FALLBACK_ENABLED_THINKING_BUDGET = 1024;
 // Can be disabled per-request via body._disableToolPrefix = true
 export const CLAUDE_OAUTH_TOOL_PREFIX = "proxy_";
 const CLAUDE_TOOL_CHOICE_REQUIRED = "an" + "y";
+// The tool names the Messages API accepts.
+const CLAUDE_TOOL_NAME = /^[a-zA-Z0-9_-]{1,128}$/;
 const COPILOT_REASONING_SUMMARY_MARKER = "_trouteaiCopilotReasoningSummary";
 
 function wantsCopilotSummarizedThinking(body: Record<string, unknown> | null | undefined): boolean {
@@ -499,6 +501,29 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   ) {
     const tc = (result.tool_choice as Record<string, unknown>) || { type: "auto" };
     if (tc.type !== "none") result.tool_choice = { ...tc, disable_parallel_tool_use: true };
+  }
+
+  // Anthropic answers 400 "must define tools" when the history holds tool_use blocks but the
+  // request declares no tools (an agent that loads its tools late, a summary call). Each called
+  // tool is declared as a stub and calling is switched off. Names Anthropic would reject are
+  // skipped.
+  if (!result.tools?.length) {
+    const stubNames = new Set<string>();
+    for (const message of result.messages) {
+      for (const block of Array.isArray(message.content) ? message.content : []) {
+        if (block.type === "tool_use" && typeof block.name === "string") {
+          if (CLAUDE_TOOL_NAME.test(block.name)) stubNames.add(block.name);
+        }
+      }
+    }
+    if (stubNames.size > 0) {
+      result.tools = [...stubNames].map((name) => ({
+        name,
+        description: "Called earlier in this conversation; not available now.",
+        input_schema: { type: "object", properties: {} },
+      }));
+      result.tool_choice = { type: "none" };
+    }
   }
 
   // response_format: inject JSON structured output instruction into system prompt.
