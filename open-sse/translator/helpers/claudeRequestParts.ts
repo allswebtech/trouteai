@@ -140,14 +140,17 @@ export function normalizeOpenAIReasoningEffort(
  * told otherwise), or undefined. Priority: thinking disabled (with `keepMax`) >
  * output_config.effort (Claude Code) >
  * thinking.budget_tokens (Claude native). Budget buckets match the reverse mapping in
- * thinkingBudget.ts::setCustomBudget. "max" stays "max" only with `keepMax` (Kiro).
+ * thinkingBudget.ts::setCustomBudget. An output_config.effort "max" is passed on as "max" for
+ * every target: the provider-aware sanitizer that every request goes through at dispatch
+ * (sanitizeReasoningEffortForProvider) keeps it where the provider takes it (Ollama Cloud,
+ * DeepSeek through opencode-go, Kimi K3) and makes it xhigh or high elsewhere.
  */
 export function claudeReasoningEffort(body, keepMax: boolean): string | undefined {
   // Thinking switched off wins over any effort: Claude Code sends `thinking: {type:
   // "disabled"}` together with `output_config.effort` (thinking off in a session, and every
   // session-title call), and the Messages API then answers without thinking.
   if (keepMax && body.thinking?.type === "disabled") return "none";
-  const outputEffort = normalizeOpenAIReasoningEffort(body.output_config?.effort, keepMax) || "";
+  const outputEffort = normalizeOpenAIReasoningEffort(body.output_config?.effort, true) || "";
   if (outputEffort) return outputEffort;
   if (body.thinking?.type === "enabled" && typeof body.thinking.budget_tokens === "number") {
     const budget = body.thinking.budget_tokens;

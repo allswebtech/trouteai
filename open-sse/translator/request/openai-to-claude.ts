@@ -11,6 +11,7 @@ import {
   isAdaptiveThinkingOnly,
 } from "../../../src/shared/constants/modelSpecs.ts";
 import { fitThinkingToMaxTokens } from "./openai-to-claude/thinkingBudget.ts";
+import { normalizeToolResultImages } from "./openai-to-claude/imageBlocks.ts";
 import { enforceToolResultAdjacency } from "./openai-to-claude/toolResultAdjacency.ts";
 import { resolveToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
 import { unwrapOpenAIToolDefinition } from "./openai-to-claude/unwrapToolDefinition.ts";
@@ -615,10 +616,11 @@ function getContentBlocksFromMessage(
   if (msg.role === "tool") {
     const sanitizedToolUseId = resolveToolResultId(msg.tool_call_id, pendingToolUseIds);
     if (!sanitizedToolUseId) return blocks;
-    // Strip empty text blocks from nested tool_result content to avoid Anthropic 400
-    const toolContent = Array.isArray(msg.content)
-      ? stripEmptyTextBlocks(msg.content)
-      : msg.content;
+    // Strip empty text blocks from nested tool_result content to avoid Anthropic 400, and turn
+    // OpenAI image_url parts into Claude image blocks (as in a user turn).
+    const toolContent = normalizeToolResultImages(
+      Array.isArray(msg.content) ? stripEmptyTextBlocks(msg.content) : msg.content
+    );
     const hoisted = hoistNestedToolResultCacheControl(toolContent);
     const cacheControl = msg.cache_control !== undefined ? msg.cache_control : hoisted.cacheControl;
     blocks.push({
@@ -648,10 +650,11 @@ function getContentBlocksFromMessage(
           // nothing waits (it would be useless and may cause errors).
           const toolUseId = resolveToolResultId(part.tool_use_id, pendingToolUseIds);
           if (!toolUseId) continue;
-          // Strip empty text blocks from nested content before passing to Anthropic
-          const resultContent = Array.isArray(part.content)
-            ? stripEmptyTextBlocks(part.content)
-            : part.content;
+          // Strip empty text blocks from nested content before passing to Anthropic; OpenAI
+          // image_url parts become Claude image blocks, as in the role:"tool" branch.
+          const resultContent = normalizeToolResultImages(
+            Array.isArray(part.content) ? stripEmptyTextBlocks(part.content) : part.content
+          );
           const hoisted = hoistNestedToolResultCacheControl(resultContent);
           const cacheControl =
             part.cache_control !== undefined ? part.cache_control : hoisted.cacheControl;
@@ -793,7 +796,7 @@ function getContentBlocksFromMessage(
             type: "tool_use",
             id: sanitizeToolId(tc.id),
             name: toolName,
-            input: tryParseJSON(tc.function.arguments),
+            input: parseToolInput(tc.function?.arguments),
           });
         }
       }
@@ -886,9 +889,16 @@ function extractTextContent(content) {
   return "";
 }
 
-// Try parse JSON (passthrough fallback: return the raw input string on parse error).
-function tryParseJSON(str: unknown): unknown {
-  return safeParseJSON(str, str);
+// A tool_use input must be an object: Claude refuses a string, array, number or null
+// ("input: Input should be a valid dictionary"). Arguments that are not a JSON object (empty,
+// unparseable, "null", "[]", a scalar) become {}; an already-parsed object is kept, and an
+// object encoded twice (a JSON string holding the JSON text) is decoded once more.
+function parseToolInput(args: unknown): Record<string, unknown> {
+  let parsed = typeof args === "string" ? safeParseJSON(args, null) : args;
+  if (typeof parsed === "string") parsed = safeParseJSON(parsed, null);
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
 }
 
 function stripCacheControl(value: unknown): unknown {

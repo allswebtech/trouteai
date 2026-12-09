@@ -158,8 +158,18 @@ export function splitMisplacedToolResults(messages: ClaudeMessage[]): ClaudeMess
 // Fix tool_use/tool_result ordering for Claude API
 // 1. Assistant message with tool_use: remove text AFTER tool_use (Claude doesn't allow)
 // 2. Merge consecutive same-role messages
+// 3. Reconcile tool_result blocks against the immediately previous tool_use message
 export function fixToolUseOrdering(messages: ClaudeMessage[]): ClaudeMessage[] {
-  if (messages.length <= 1) return messages;
+  if (messages.length === 0) return messages;
+  if (
+    messages.length === 1 &&
+    !(
+      Array.isArray(messages[0]?.content) &&
+      messages[0].content.some((block) => block?.type === "tool_result")
+    )
+  ) {
+    return messages;
+  }
 
   // Pass 1: Fix assistant messages with tool_use - remove text after tool_use
   for (const msg of messages) {
@@ -223,7 +233,107 @@ export function fixToolUseOrdering(messages: ClaudeMessage[]): ClaudeMessage[] {
     }
   }
 
+  reconcileToolResults(merged);
   return merged;
+}
+
+const TOOL_RESULT_CONTENT_AS_USER = new Set(["text", "image", "document"]);
+
+/**
+ * A tool_result that answers no call of the turn right before it, as user content: a line that
+ * says what it is, then what the tool returned (text, images, documents), so the context is kept
+ * instead of being lost or sent as a reference Claude refuses.
+ */
+function unpairedResultAsUserContent(block: ClaudeContentBlock): ClaudeContentBlock[] {
+  const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+  const head =
+    `[A tool result${id ? ` (${id})` : ""}${block.is_error === true ? ", which failed" : ""}` +
+    "; it does not answer a tool call of the turn before it]";
+  const content = block.content;
+  let out: ClaudeContentBlock[];
+  if (Array.isArray(content) && content.length > 0) {
+    const kept = content.filter(
+      (c) =>
+        c &&
+        typeof c === "object" &&
+        TOOL_RESULT_CONTENT_AS_USER.has(c.type) &&
+        (c.type !== "text" || (typeof c.text === "string" && c.text.trim() !== ""))
+    );
+    out = [{ type: "text", text: head }, ...kept];
+  } else {
+    const text = typeof content === "string" ? content : "";
+    out = [{ type: "text", text: text ? `${head}\n${text}` : head }];
+  }
+  // A cache marker the client put on the result stays at the same place in the prompt.
+  if (block.cache_control !== undefined) {
+    const last = out.length - 1;
+    out[last] = { ...out[last], cache_control: block.cache_control };
+  }
+  return out;
+}
+
+/**
+ * Claude takes a tool_result only for a tool_use of the assistant message right before it, one
+ * result per call, and the results before any other block of the user turn. A compacted or
+ * cross-model history can keep a result whose call is gone or sits in an earlier turn, repeat
+ * one, or leave a call of the last turn unanswered; any of these is a 400 on every later
+ * request. A user turn that is already valid is not touched (its bytes, and the prompt cache,
+ * stay as they are). Otherwise: the paired results keep their order, an unanswered call gets an
+ * empty result, and an unpaired or repeated result becomes user text after them.
+ */
+function reconcileToolResults(messages: ClaudeMessage[]): void {
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue;
+    const previous = messages[i - 1];
+    const callIds: string[] = [];
+    if (previous?.role === "assistant" && Array.isArray(previous.content)) {
+      for (const block of previous.content) {
+        if (block?.type === "tool_use" && typeof block.id === "string" && block.id) {
+          if (!callIds.includes(block.id)) callIds.push(block.id);
+        }
+      }
+    }
+    if (callIds.length === 0 && !msg.content.some((block) => block?.type === "tool_result")) {
+      continue;
+    }
+
+    const valid = new Set(callIds);
+    const answered = new Set<string>();
+    let needsRepair = false;
+    let sawOther = false;
+    for (const block of msg.content) {
+      if (block?.type !== "tool_result") {
+        sawOther = true;
+        continue;
+      }
+      const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+      if (sawOther || !valid.has(id) || answered.has(id)) needsRepair = true;
+      else answered.add(id);
+    }
+    if (!needsRepair && answered.size === callIds.length) continue;
+
+    const paired: ClaudeContentBlock[] = [];
+    const other: ClaudeContentBlock[] = [];
+    const used = new Set<string>();
+    for (const block of msg.content) {
+      if (block?.type !== "tool_result") {
+        other.push(block);
+        continue;
+      }
+      const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+      if (valid.has(id) && !used.has(id)) {
+        used.add(id);
+        paired.push(block);
+      } else {
+        other.push(...unpairedResultAsUserContent(block));
+      }
+    }
+    for (const id of callIds) {
+      if (!used.has(id)) paired.push({ type: "tool_result", tool_use_id: id, content: "" });
+    }
+    msg.content = [...paired, ...other];
+  }
 }
 
 function ensureMessageContentArray(msg: ClaudeMessage): ClaudeContentBlock[] {

@@ -265,9 +265,10 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     }
   }
 
-  // Reasoning effort: map Claude-side thinking controls to OpenAI reasoning_effort.
-  // "max" stays "max" only when the request continues to Kiro (openai -> kiro step), and so
-  // does "thinking off": Kiro's newest models think on their own unless told otherwise.
+  // Reasoning effort: map Claude-side thinking controls to OpenAI reasoning_effort. An effort
+  // "max" goes on as "max" (the dispatch sanitizer fits it to the provider). "Thinking off" and
+  // between-tools thinking are kept only when the request continues to Kiro (openai -> kiro
+  // step): Kiro's newest models think on their own unless told otherwise.
   const keepMaxEffort =
     credentials !== null &&
     typeof credentials === "object" &&

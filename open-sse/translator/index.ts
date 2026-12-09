@@ -99,7 +99,8 @@ function promoteStrayReasoningEffort(body) {
   if (body.reasoning !== undefined) return body;
   if (body.reasoning_effort === undefined) return body;
 
-  const effort = normalizeResponsesReasoningEffort(body.reasoning_effort);
+  // With the model, so "max" stays "max" for a model that takes it (GPT-5.6 on Codex).
+  const effort = normalizeResponsesReasoningEffort(body.reasoning_effort, body.model);
   if (effort) {
     body.reasoning = { effort };
   }
