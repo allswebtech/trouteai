@@ -10,7 +10,7 @@ import {
   getPromptCacheReadTokensOrNull,
 } from "@/lib/usage/tokenAccounting";
 import { FORMATS } from "../translator/formats.ts";
-import { nestedCacheCreationInputTokens } from "./cacheReport.ts";
+import { nestedCacheCreationInputTokens, readCacheFigures } from "./cacheReport.ts";
 
 // ANSI color codes
 export const COLORS = {
@@ -267,7 +267,10 @@ export function filterUsageForFormat(
 
   // Cache figures under the target dialect's own names, so they survive the field filter
   // below (a Claude upstream's cache_read_input_tokens otherwise vanished for OpenAI clients).
-  const cacheRead = convertedUsage.cache_read_input_tokens ?? convertedUsage.cached_tokens;
+  const cacheRead =
+    convertedUsage.cache_read_input_tokens ??
+    convertedUsage.cached_tokens ??
+    convertedUsage.prompt_cache_hit_tokens;
   const cacheWrite = convertedUsage.cache_creation_input_tokens;
   const detailsKey =
     targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.OPENAI_RESPONSE
@@ -324,7 +327,14 @@ export function normalizeUsage(usage) {
     "cache_creation_input_tokens",
     usage?.cache_creation_input_tokens ?? nestedCacheCreationInputTokens(usage)
   );
-  assignNumber("cached_tokens", usage?.cached_tokens);
+  // A nested cache read counts too: without it the cost priced the whole prompt at the input rate.
+  assignNumber(
+    "cached_tokens",
+    usage?.cached_tokens ??
+      usage?.prompt_tokens_details?.cached_tokens ??
+      usage?.input_tokens_details?.cached_tokens ??
+      (usage?.cache_read_input_tokens === undefined ? usage?.prompt_cache_hit_tokens : undefined)
+  );
   assignNumber("reasoning_tokens", usage?.reasoning_tokens);
   // xAI's exact provider-reported cost. Ticks → USD conversion happens in costCalculator.ts, not here.
   const exactCostTicks = usage?.cost_in_usd_ticks;
@@ -445,11 +455,8 @@ export function extractUsage(chunk) {
     return normalizeUsage({
       prompt_tokens: chunk.usage.prompt_tokens ?? chunk.usage.input_tokens ?? 0,
       completion_tokens: chunk.usage.completion_tokens ?? chunk.usage.output_tokens ?? 0,
-      cached_tokens:
-        chunk.usage.prompt_tokens_details?.cached_tokens ??
-        chunk.usage.input_tokens_details?.cached_tokens ??
-        chunk.usage.prompt_cache_hit_tokens ??
-        chunk.usage.cached_tokens,
+      // Nested or flat (DeepSeek prompt_cache_hit_tokens, MiniMax cache_read_input_tokens).
+      cached_tokens: readCacheFigures(chunk.usage).read ?? undefined,
       // Only the nested spelling some gateways use: the top-level field of an OpenAI-shaped
       // chunk (our own Claude-to-OpenAI usage) leaves the write out of prompt_tokens.
       cache_creation_input_tokens: nestedCacheCreationInputTokens(chunk.usage),
