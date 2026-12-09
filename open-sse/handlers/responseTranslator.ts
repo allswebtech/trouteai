@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { FORMATS } from "../translator/formats.ts";
 import {
   applyToolCallShimToBuffer,
@@ -682,7 +683,8 @@ function convertOpenAINonStreamingToClaude(
       const name = toString(fn.name);
       content.push({
         type: "tool_use",
-        id: toString(toolObj.id, `call_${Date.now()}`),
+        // A call without an id gets a random one: a timestamp gives two calls the same id.
+        id: toString(toolObj.id) || `toolu_${randomUUID().replace(/-/g, "")}`,
         name,
         input: parseToolUseInput(name, fn.arguments, findToolCallSchema(name, toolSchemas)),
       });

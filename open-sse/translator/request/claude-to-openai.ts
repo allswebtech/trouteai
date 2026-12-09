@@ -381,7 +381,14 @@ function convertClaudeMessage(
     const toolResults = read.toolResults.map((tr) => ({
       role: "tool",
       tool_call_id: tr.toolUseId,
-      content: tr.content,
+      // The OpenAI tool role has no is_error field (strict upstreams refuse unknown message
+      // fields), so a failure stays visible as a first line. Kiro reads is_error its own way.
+      content:
+        tr.isError && !kiroTarget
+          ? tr.content
+            ? `[tool_error: true]\n${tr.content}`
+            : "[tool_error: true]"
+          : tr.content,
     }));
     const { reasoningContent, reasoningSignature, reasoningRedacted } = read;
 

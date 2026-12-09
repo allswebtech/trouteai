@@ -161,7 +161,9 @@ export function geminiToClaudeResponse(chunk, state) {
     // Gemini names the cached part only when some of the prompt was cached: when the field is
     // left out nothing is known, so the Claude-form usage says null rather than 0.
     const cachedTokens =
-      typeof usageMeta.cachedContentTokenCount === "number" ? usageMeta.cachedContentTokenCount : null;
+      typeof usageMeta.cachedContentTokenCount === "number"
+        ? usageMeta.cachedContentTokenCount
+        : null;
 
     // promptTokenCount holds the cached part; the Messages API's input_tokens leaves the cache
     // reads out (as the non-streamed translation does), so they are not counted twice.
@@ -183,15 +185,16 @@ export function geminiToClaudeResponse(chunk, state) {
 
     let stopReason;
     const reason = candidate.finishReason.toLowerCase();
-    if (state.hasToolUse || reason === "tool_calls") {
+    if (normalizeOpenAICompatibleFinishReason(reason) === "content_filter") {
+      // Content blocked by Gemini (safety, recitation, a blocklist, prohibited content). Text
+      // streamed before it has already reached the client; "refusal" is Claude's own name for
+      // a blocked turn, where end_turn would read as a complete answer. It wins over a tool
+      // call sent before the block: the client must not run a call from a blocked turn.
+      stopReason = "refusal";
+    } else if (state.hasToolUse || reason === "tool_calls") {
       stopReason = "tool_use";
     } else if (reason === "max_tokens" || reason === "length") {
       stopReason = "max_tokens";
-    } else if (normalizeOpenAICompatibleFinishReason(reason) === "content_filter") {
-      // Content blocked by Gemini (safety, recitation, a blocklist, prohibited content). Text
-      // streamed before it has already reached the client; "refusal" is Claude's own name for
-      // a blocked turn, where end_turn would read as a complete answer.
-      stopReason = "refusal";
     } else if (isAbortFinishReason(reason)) {
       // Aborted/malformed tool call (e.g. MALFORMED_FUNCTION_CALL,
       // UNEXPECTED_TOOL_CALL). Surface as tool_use rather than a clean end_turn
