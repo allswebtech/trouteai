@@ -483,6 +483,14 @@ function withCacheMarkOnLastCacheable(
  * user turn and the last assistant turn with the default 5 minutes (the newest user turn changes
  * every time). The arrays and blocks it marks are copies, so the caller's body (which a combo may
  * send again to its next step) is never changed. Returns whether it added anything.
+ *
+ * Providers: the Claude subscription (`claude`), Claude-shaped gateways (`anthropic-compatible-*`)
+ * and the Anthropic API key (`anthropic`), which takes the same markers and the 1-hour TTL beta.
+ * On an API key the saving is real money: the marked prefix costs 2x once, then 0.1x of the input
+ * price per later turn (0.05x on the newest models) instead of 1x, so a client that sends the
+ * same prefix three times within the hour already pays less. Only a strictly one-shot request
+ * whose prefix is long enough to cache pays once more for it. A connection's cache settings
+ * (supportsPromptCaching false, cacheControlPassthrough "strip") turn this off.
  */
 export function ensurePassthroughCacheBreakpoints(
   bodyInput: Record<string, unknown>,

@@ -77,6 +77,22 @@ const markers = (b: Rec) => {
     markers(copy)
   );
   check("caller's body untouched", JSON.stringify(original) === snapshot);
+  // The Anthropic API key takes the same breakpoints (a decision: per-token billing makes the
+  // saving real money from the third request within the hour), with every 1-hour entry before the
+  // 5-minute ones as Anthropic requires, and at most 4; its connection settings can turn it off.
+  const apiKey: Rec = { ...body() };
+  check(
+    "anthropic API key: the same breakpoints, 1h entries before 5m ones, at most 4",
+    ensurePassthroughCacheBreakpoints(apiKey, "anthropic") &&
+      markers(apiKey) === "tool0:1h sys0:1h m0.0:5m m1.0:5m",
+    markers(apiKey)
+  );
+  check(
+    "anthropic API key: a connection with prompt caching off is left as sent",
+    ensurePassthroughCacheBreakpoints({ ...body() }, "anthropic", {
+      supportsPromptCaching: false,
+    }) === false
+  );
   check("thinking block never marked", !copy.messages[1].content[1].cache_control);
   const own: Rec = {
     ...body(),
