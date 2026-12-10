@@ -187,9 +187,9 @@ check("the executor keeps a client key", outExplicit.prompt_cache_key === "clien
 
 // The session headers and prompt_cache_key carry one id for a conversation, as the official
 // client sends them, even when the transform changes what a derived key is built from (a tool
-// request with no system prompt gets the Codex instructions; a hoisted system prompt moves back
+// request with no system prompt gets the neutral instructions; a hoisted system prompt moves back
 // into input; Chat messages become input_text parts).
-const { CODEX_CHAT_DEFAULT_INSTRUCTIONS, CODEX_DEFAULT_INSTRUCTIONS } =
+const { CODEX_CHAT_DEFAULT_INSTRUCTIONS } =
   await import("../../open-sse/config/codexInstructions.ts");
 const tool = { type: "function", name: "read_file", parameters: { type: "object" } };
 const throughExecute = async (body: Record<string, unknown>) => {
@@ -310,8 +310,9 @@ for (const [name, body] of [
     creds as never
   )) as Record<string, unknown>;
   check(
-    "translated, no system prompt, tools: Codex instructions stay, nothing is added to input",
-    outNone.instructions === CODEX_DEFAULT_INSTRUCTIONS && (outNone.input as unknown[]).length === 1
+    "translated, no system prompt, tools: the neutral instructions, nothing is added to input",
+    outNone.instructions === CODEX_CHAT_DEFAULT_INSTRUCTIONS &&
+      (outNone.input as unknown[]).length === 1
   );
   const outBlank = (await executor.transformRequest(
     "gpt-5.3-codex",

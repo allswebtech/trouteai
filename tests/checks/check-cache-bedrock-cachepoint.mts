@@ -65,14 +65,23 @@ check(
   toolBlocks.filter((b) => b.toolResult).length === 2,
   JSON.stringify(toolBlocks.map((b) => Object.keys(b)[0]))
 );
+const lastToolResult = toolBlocks.findLastIndex((b) => b.toolResult);
 check(
   "the tool marker sits after its tool result",
-  Object.keys(toolBlocks.at(-1) ?? {})[0] === "cachePoint"
+  lastToolResult >= 0 && !!toolBlocks[lastToolResult + 1]?.cachePoint,
+  JSON.stringify(toolBlocks)
+);
+// Converse turns must alternate, so the user text after the tool results joins their turn.
+check(
+  "the tool results and the next user text form one user turn",
+  out.messages.at(-1)?.content === toolTurn?.content && out.messages.at(-1)?.role === "user",
+  JSON.stringify(out.messages.map((m) => m.role))
 );
 const last = out.messages.at(-1)?.content as Block[];
+const nextText = last.findIndex((b) => b.text === "next");
 check(
   "a message-level marker on string content gives a cache point",
-  last?.[0]?.text === "next" && !!last?.[1]?.cachePoint,
+  nextText > lastToolResult && !!last[nextText + 1]?.cachePoint,
   JSON.stringify(last)
 );
 check("four points in this request", all(out) === 4, String(all(out)));
