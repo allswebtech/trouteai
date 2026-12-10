@@ -651,5 +651,31 @@ const check = (name: string, ok: boolean, detail = "") => {
   );
 }
 
+// The plain-turn write follows the translator's own replay rule (one rule, read from there), so
+// widening the translator can never leave plain-turn writes missing.
+{
+  const { isReasoningOnlyReplayTarget } = await import("../../open-sse/translator/index.ts");
+  const pairs: Array<[string, string]> = [
+    ["deepseek", "deepseek-v4-pro"],
+    ["openrouter", "deepseek/deepseek-r2"],
+    ["xiaomi-mimo", "mimo-v3"],
+    ["moonshot", "kimi-k3-thinking"],
+    ["kimi-coding", "kimi-k3"],
+    ["kiro", "claude-opus-5.5"],
+    ["claude", "claude-sonnet-5"],
+    ["gemini", "gemini-3-pro-preview"],
+  ];
+  const disagree = pairs.filter(
+    ([provider, model]) =>
+      canReadBackPlainTurnReasoning(provider, model) !==
+      (isReasoningOnlyReplayTarget(provider, model) && !provider.startsWith("kimi-coding"))
+  );
+  check(
+    "plain-turn writes use the translator's replay rule (Kimi Coding excluded)",
+    typeof isReasoningOnlyReplayTarget === "function" && disagree.length === 0,
+    JSON.stringify(disagree)
+  );
+}
+
 process.stdout.write(failed === 0 ? "PASS  all\n" : `FAIL  ${failed} case(s)\n`);
 process.exit(failed === 0 ? 0 : 1);

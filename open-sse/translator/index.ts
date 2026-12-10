@@ -149,7 +149,11 @@ function hasNonEmptyReasoningContent(message: Record<string, unknown>): boolean 
   return typeof message.reasoning_content === "string" && message.reasoning_content.length > 0;
 }
 
-function isReasoningOnlyReplayTarget(provider: unknown, model: unknown): boolean {
+/**
+ * Targets that want reasoning back on plain assistant turns too (not only on tool-call turns).
+ * chatCore's plain-turn reasoning write uses the same rule (canReadBackPlainTurnReasoning).
+ */
+export function isReasoningOnlyReplayTarget(provider: unknown, model: unknown): boolean {
   const normalizedProvider = String(provider ?? "")
     .trim()
     .toLowerCase();

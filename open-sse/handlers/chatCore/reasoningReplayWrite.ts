@@ -1,11 +1,11 @@
-import { requiresAuthenticReasoningContent } from "../../utils/reasoningContentInjector.ts";
+import { isReasoningOnlyReplayTarget } from "../../translator/index.ts";
 
 /**
  * Whether the reasoning of an assistant turn WITHOUT a tool call can ever be read back.
  *
  * The replay pass in the translator fills such a turn only for targets that want reasoning back
  * on plain turns too (DeepSeek, Xiaomi MiMo, and the Moonshot models that take only their own
- * reasoning; the same rule as the translator's isReasoningOnlyReplayTarget), and never for Kimi
+ * reasoning; the translator's own isReasoningOnlyReplayTarget, read from there), and never for Kimi
  * Coding. For every other provider (Kiro, Claude, Gemini, ...) a plain-turn entry is never read,
  * so writing it would only cost a memory entry and a synchronous database write per answer, and
  * keep the user's reasoning text stored for nothing. Tool-call entries are not gated here: the
@@ -18,16 +18,7 @@ export function canReadBackPlainTurnReasoning(provider: unknown, model: unknown)
   if (normalizedProvider === "kimi-coding" || normalizedProvider === "kimi-coding-apikey") {
     return false;
   }
-  const normalizedModel = String(model ?? "")
-    .trim()
-    .toLowerCase();
-  return (
-    normalizedProvider === "deepseek" ||
-    /(^|\/)deepseek/.test(normalizedModel) ||
-    normalizedProvider === "xiaomi-mimo" ||
-    /(^|\/)mimo/.test(normalizedModel) ||
-    requiresAuthenticReasoningContent(normalizedProvider, normalizedModel)
-  );
+  return isReasoningOnlyReplayTarget(normalizedProvider, model);
 }
 
 /**
