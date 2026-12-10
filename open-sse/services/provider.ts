@@ -471,10 +471,16 @@ export function hasThinkingConfig(body) {
 }
 
 // Normalize thinking config based on last message role
-// - If lastMessage is not user → remove Claude/Gemini-style thinking config
+// - Only an assistant/model prefill (last turn) removes Claude/Gemini-style thinking config
+// - Tool-result turns (OpenAI role "tool", Gemini role "function") keep thinking, so an agent
+//   loop does not drop to non-thinking mode after its first tool call
+// - An explicit Claude opt-out is request-level intent and stays
 // - Keep OpenAI Chat Completions reasoning_effort as a request-level option.
 export function normalizeThinkingConfig(body) {
-  if (!isLastMessageFromUser(body)) {
+  const messages = body.messages || body.contents;
+  const lastRole = Array.isArray(messages) ? messages[messages.length - 1]?.role : undefined;
+  const isPrefill = lastRole === "assistant" || lastRole === "model";
+  if (isPrefill && body.thinking?.type !== "disabled") {
     delete body.thinking;
   }
   return body;

@@ -595,12 +595,13 @@ function purifyHistory(messages: Record<string, unknown>[], targetTokens: number
   result = fixToolPairs(result);
   result = stripTrailingAssistantOrphanToolUse(result);
 
-  // Add summary of dropped messages
+  // Add summary of dropped messages. The text is the same whatever was dropped: a count here
+  // would change this message on almost every request of a growing conversation and break the
+  // provider's prompt-cache prefix from this point on.
   if (keep < nonSystem.length) {
-    const dropped = nonSystem.length - keep;
     result.splice(system.length, 0, {
       role: "system",
-      content: `[Context compressed: ${dropped} earlier messages removed to fit context window]`,
+      content: "[Context compressed: earlier messages removed to fit context window]",
     });
   }
 
