@@ -20,6 +20,10 @@ export const KNOWN_OFFENDING_FIELDS: readonly string[] = [
   // rejects the top-level field with a 400. Retrying once without it falls back to
   // the model's default effort, which is strictly better than failing the request.
   "reasoning_effort",
+  // Claude Code's telemetry object. paramSupport.ts already drops it for model ids that name
+  // claude; this catches Claude-shaped gateways whose model id does not, and that answer 400
+  // "diagnostics: Extra inputs are not permitted". It carries nothing the answer needs.
+  "diagnostics",
 ];
 
 /** Return the first known-offending field literally named in a 400 body, or null. */
