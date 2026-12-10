@@ -88,6 +88,29 @@ function kiroTestRuntimeHost(): string {
   }
 }
 
+/**
+ * The region of a long-lived API key: one of the Q profile regions, else us-east-1. Only these
+ * two values reach a host name, so a changed stored region cannot send the key elsewhere.
+ */
+export function resolveKiroApiKeyRegion(region: unknown): string {
+  const normalized = normalizeRegion(region);
+  return (KIRO_PROFILE_REGIONS as readonly string[]).includes(normalized)
+    ? normalized
+    : "us-east-1";
+}
+
+/**
+ * Runtime host for long-lived Kiro API keys: always the regional Amazon Q host
+ * `q.{region}.amazonaws.com`, us-east-1 included. The CodeWhisperer host of us-east-1 (which
+ * kiroRuntimeHost picks for sign-in tokens) accepts the key but answers 400
+ * REQUEST_BODY_INVALID for its chat requests; the Kiro IDE gateway refuses API keys outright.
+ */
+export function kiroApiKeyRuntimeHost(region: unknown): string {
+  const testHost = kiroTestRuntimeHost();
+  if (testHost) return testHost;
+  return `https://q.${resolveKiroApiKeyRegion(region)}.amazonaws.com`;
+}
+
 /** Extract the region from a CodeWhisperer profile ARN (`arn:aws:codewhisperer:{region}:...`). */
 export function regionFromKiroProfileArn(profileArn?: string | null): string | undefined {
   if (typeof profileArn !== "string") return undefined;

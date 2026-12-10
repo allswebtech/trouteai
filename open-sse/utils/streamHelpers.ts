@@ -212,9 +212,23 @@ export function createSSEDataLineNormalizer(): SSEDataLineNormalizer {
   };
 }
 
-export function createSSEEventPrefixBuffer(): SSEEventPrefixBuffer {
+const SSE_EVENT_RE = /^event:\s*(.+)$/i;
+const SSE_ID_RETRY_RE = /^(?::|id:|retry:)/i;
+const SSE_EVENT_ONLY_RE = /^event:/i;
+
+export function createSSEEventPrefixBuffer(options?: {
+  forwardEvent?: boolean;
+}): SSEEventPrefixBuffer {
   let lines: string[] = [];
   let emitted = false;
+  // The last `event:` name of the pending event, kept even when the line itself is not
+  // forwarded: the stream still uses it to type a data payload that has no `type` field.
+  let pendingEventType = "";
+  // The `event:` line is only part of the SSE framing for protocols that define it (OpenAI
+  // Responses API, Claude Messages API). A plain OpenAI Chat Completions client has no
+  // `event:` field at all, so it is not forwarded there. Without an explicit choice it is
+  // forwarded, as before.
+  const forwardEvent = options?.forwardEvent !== false;
   const hasUnemitted = () => lines.length > 0 && !emitted;
   const prefix = (output: string) => {
     if (!hasUnemitted()) return output;
@@ -225,13 +239,10 @@ export function createSSEEventPrefixBuffer(): SSEEventPrefixBuffer {
     clear() {
       lines = [];
       emitted = false;
+      pendingEventType = "";
     },
     eventType() {
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const match = lines[i].trim().match(/^event:\s*(.+)$/i);
-        if (match) return match[1].trim();
-      }
-      return "";
+      return pendingEventType;
     },
     flush() {
       return hasUnemitted() ? prefix("\n") : "";
@@ -240,6 +251,15 @@ export function createSSEEventPrefixBuffer(): SSEEventPrefixBuffer {
       return line.startsWith("data:") ? prefix(output) : output;
     },
     remember(line) {
+      const trimmed = line.trim();
+      // `id:`/`retry:` and `:` comment lines belong to none of the Chat Completions,
+      // Responses or Messages stream protocols: never buffer (and so never re-send) them.
+      if (SSE_ID_RETRY_RE.test(trimmed)) return;
+      if (SSE_EVENT_ONLY_RE.test(trimmed)) {
+        const match = trimmed.match(SSE_EVENT_RE);
+        if (match) pendingEventType = match[1].trim();
+        if (!forwardEvent) return;
+      }
       lines.push(line);
       emitted = false;
     },
@@ -255,12 +275,10 @@ function hasOpenAICompatibleStreamValue(parsed: Record<string, unknown>): boolea
     const delta = isRecord(choice.delta) ? choice.delta : null;
     if (!delta) return false;
     if (typeof delta.content === "string" && delta.content.length > 0) return true;
-    if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
-      return true;
-    }
-    if (typeof delta.reasoning_text === "string" && delta.reasoning_text.length > 0) {
-      return true;
-    }
+    // Any reasoning carrier counts as real output, including a bare `delta.reasoning`
+    // string. A combo target that streams reasoning-only deltas before (or without) a
+    // visible content token must not be judged an empty completion.
+    if (hasAnyReasoningSignal(delta)) return true;
     return Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
   });
 }

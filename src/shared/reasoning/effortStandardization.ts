@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { kiroEffortForModel } from "@trouteai/open-sse/translator/request/openai-to-kiro/adaptiveThinking.ts";
 
 /**
  * Standardization layer for the canonical `effort` + `thinking` request params.
@@ -29,7 +30,15 @@ export function extendCodexGpt56EffortValues(
   const normalizedModel = model
     ?.trim()
     .toLowerCase()
-    .replace(/^(?:codex|cx)\//, "");
+    .replace(/^(?:codex|cx|kiro|kr)\//, "");
+  // Kiro: Max for every model whose effort list in Kiro's live schema has it (the same table the
+  // request uses), so effort_tiers and the editor metadata list the level the catalog offers.
+  if (normalizedModel && (normalizedProvider === "kiro" || normalizedProvider === "kr")) {
+    if (kiroEffortForModel(normalizedModel, "max") === "max" && !values.includes("max")) {
+      values.push("max");
+    }
+    return values;
+  }
   if (!normalizedModel || (normalizedProvider !== "codex" && normalizedProvider !== "cx")) {
     return values;
   }

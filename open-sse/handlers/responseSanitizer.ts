@@ -8,6 +8,12 @@ import {
   collapseExcessiveNewlines,
   extractThinkingFromContent,
 } from "./responseSanitizer/reasoning.ts";
+import { normalizeResponsesContextUsage } from "../utils/normalizeResponsesContextUsage.ts";
+import { stripObfuscationZeroWidth } from "../utils/zeroWidth.ts";
+import {
+  normalizeArrayContentChunk,
+  normalizeArrayContentMessage,
+} from "../utils/arrayContentDelta.ts";
 export {
   extractThinkingFromContent,
   shouldParseTextualReasoningTags,
@@ -70,7 +76,7 @@ function deleteOpenAICompatibleReasoningFields(record: JsonRecord): void {
 }
 
 function stripZeroWidthText(value: string): string {
-  return value.replace(/[\u200B-\u200D\uFEFF]/g, "");
+  return stripObfuscationZeroWidth(value);
 }
 
 function stripZeroWidthToolArgumentJson(value: unknown): string {
@@ -476,8 +482,16 @@ function applyTextualToolCallSanitization(sanitized: JsonRecord, msgRecord: Json
 }
 
 function sanitizeMessage(msg: unknown, options: ParseOptions = {}): unknown {
-  const msgRecord = toRecord(msg);
-  if (!msgRecord) return msg;
+  const original = toRecord(msg);
+  if (!original) return msg;
+  // Typed text/thinking part arrays (some reasoning models) become the string `content` and
+  // `reasoning_content` the Chat contract requires, on a copy so the provider body stays as it
+  // came. The string then gets the same cleanup as any other answer text below.
+  let msgRecord = original;
+  if (Array.isArray(original.content)) {
+    msgRecord = { ...original };
+    normalizeArrayContentMessage(msgRecord);
+  }
 
   const sanitized: JsonRecord = {};
 
@@ -500,6 +514,24 @@ function sanitizeMessage(msg: unknown, options: ParseOptions = {}): unknown {
   }
 
   return sanitized;
+}
+
+/**
+ * A cache read some providers report only in a flat field (DeepSeek `prompt_cache_hit_tokens`,
+ * MiniMax `cache_read_input_tokens`), written as `prompt_tokens_details.cached_tokens` so an
+ * OpenAI client sees it. Only when the details have no figure, and only a count that fits in
+ * the prompt count (a larger one means that field does not count the prompt the same way).
+ */
+function applyFlatCacheReadToDetails(usageRecord: JsonRecord, sanitized: JsonRecord): void {
+  const details = toRecord(sanitized.prompt_tokens_details);
+  if (details && details.cached_tokens !== undefined) return;
+  const prompt = toNumber(sanitized.prompt_tokens);
+  for (const value of [usageRecord.prompt_cache_hit_tokens, usageRecord.cache_read_input_tokens]) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
+    if (prompt === undefined || value > prompt) continue;
+    sanitized.prompt_tokens_details = { ...(details || {}), cached_tokens: value };
+    return;
+  }
 }
 
 /**
@@ -526,6 +558,7 @@ function sanitizeUsage(usage: unknown): unknown {
       sanitized[key] = usageRecord[key];
     }
   }
+  applyFlatCacheReadToDetails(usageRecord, sanitized);
 
   // Ensure required fields
   const promptTokens = toNumber(sanitized.prompt_tokens) ?? 0;
@@ -565,7 +598,10 @@ function sanitizeResponsesUsage(usage: unknown): unknown {
   }
 
   const inputDetails = toRecord(normalized.input_tokens_details) || {};
-  const cachedTokens = normalized.cached_tokens ?? normalized.cache_read_input_tokens;
+  const cachedTokens =
+    normalized.cached_tokens ??
+    normalized.cache_read_input_tokens ??
+    normalized.prompt_cache_hit_tokens;
   if (cachedTokens !== undefined && inputDetails.cached_tokens === undefined) {
     inputDetails.cached_tokens = cachedTokens;
   }
@@ -1036,7 +1072,12 @@ function convertOpenAIResponseToResponses(openaiResponse: JsonRecord): JsonRecor
   }
 
   if (openaiResponse.usage !== undefined) {
-    sanitized.usage = sanitizeResponsesUsage(openaiResponse.usage);
+    const responsesUsage = sanitizeResponsesUsage(openaiResponse.usage);
+    // Cache writes the Chat usage left out of its prompt count belong to the context size here.
+    sanitized.usage =
+      responsesUsage && typeof responsesUsage === "object" && !Array.isArray(responsesUsage)
+        ? normalizeResponsesContextUsage(responsesUsage as JsonRecord, openaiResponse.usage)
+        : responsesUsage;
   }
 
   return sanitized;
@@ -1071,6 +1112,10 @@ export function sanitizeStreamingChunk(parsed: unknown): unknown {
     }
     return parsedRecord;
   }
+
+  // Fold typed content-part arrays (reasoning models' thinking chunks) and numeric content into
+  // the string `content` / `reasoning_content` the chat-chunk contract requires.
+  normalizeArrayContentChunk(parsedRecord);
 
   // Build sanitized chunk
   const sanitized: JsonRecord = {};

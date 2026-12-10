@@ -4,7 +4,9 @@
  */
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
+import { readCacheFigures } from "../../utils/cacheReport.ts";
 import { appendToolCallArgumentDelta } from "../../utils/toolCallArguments.ts";
+import { appendedArgumentText } from "../helpers/toolArgumentTail.ts";
 import { fallbackToolCallId } from "../helpers/toolCallHelper.ts";
 import { shouldParseTextualReasoningTags } from "../../handlers/responseSanitizer.ts";
 import {
@@ -17,8 +19,11 @@ import {
   normalizeOutputIndex,
   normalizeUpstreamFailure,
   getVisibleResponsesReasoningSummaryText,
+  resolveResponsesDoneEventType,
+  toolArgsNeedNormalization,
 } from "./openai-responses/pureHelpers.ts";
 import { createEventEmitter } from "./openai-responses/eventEmitter.ts";
+import { plaintextCollaborationFields } from "./openai-responses/collaborationPlaintextMarker.ts";
 import { buildResponsesToolCallItem } from "./responsesToolItem.ts";
 import { resolveRequestToolIdentity } from "./openai-responses/requestToolIdentity.ts";
 import {
@@ -26,6 +31,9 @@ import {
   computeFinishReason,
   withAssistantRoleOnFirstDelta,
 } from "./openai-responses/synthesizeCompletedToolCalls.ts";
+import { normalizeResponsesContextUsage } from "../../utils/normalizeResponsesContextUsage.ts";
+import { resolveResponsesCacheUsageDetails } from "../../utils/resolveResponsesCacheUsageDetails.ts";
+import { flushHeldToolCall } from "./openai-responses/heldToolCall.ts";
 
 // normalizeUpstreamFailure is re-exported for external importers (tests).
 export { normalizeUpstreamFailure } from "./openai-responses/pureHelpers.ts";
@@ -103,16 +111,18 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
       output_tokens,
       total_tokens: u.total_tokens ?? input_tokens + output_tokens,
     };
-    const cachedTokens =
-      u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens;
-    if (cachedTokens) {
-      state.usage.input_tokens_details = { cached_tokens: cachedTokens };
+    // Cache reads and writes both, so a write does not log as 0 on this hop.
+    const cacheDetails = resolveResponsesCacheUsageDetails(u);
+    if (cacheDetails) {
+      state.usage.input_tokens_details = cacheDetails;
     }
     const reasoningTokens =
       u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens;
     if (reasoningTokens) {
       state.usage.output_tokens_details = { reasoning_tokens: reasoningTokens };
     }
+    // Cache writes the Chat usage left out of its prompt count belong to the context size here.
+    state.usage = normalizeResponsesContextUsage(state.usage, u);
   }
 
   if (!chunk.choices?.length) {
@@ -244,9 +254,9 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
 
         if (state.inThinking && content) {
           emitReasoningDelta(state, emit, content);
-          // Pre-existing behaviour: a still-open
-          // textual <think> block ends this chunk's handling early.
-          return events;
+          // Keep handling this chunk: reasoning text can arrive in the same delta as a tool
+          // call or the finish_reason, which would be lost by returning here.
+          content = "";
         }
       }
 
@@ -266,6 +276,8 @@ export function openaiToOpenAIResponsesResponse(chunk, state) {
     }
     const msgIdx = state.reasoningId ? state.reasoningIndex + 1 : idx;
     closeMessage(state, emit, msgIdx);
+    const relocatedIdx = state.msgRelocatedIndex?.[msgIdx];
+    if (relocatedIdx !== undefined) closeMessage(state, emit, relocatedIdx);
     for (const tc of delta.tool_calls) {
       emitToolCall(state, emit, tc);
     }
@@ -384,7 +396,34 @@ function closeReasoning(state, emit) {
   }
 }
 
+// Some upstreams send plain text deltas AFTER a tool call has closed the message item. Writing
+// them onto the finished output_index breaks the Responses item lifecycle: Codex stops with
+// "OutputTextDelta without active item" and the tail text is lost from response.completed. So
+// text after the close goes to a FRESH message item at the next free output_index, clear of
+// message, reasoning and tool-call indexes; every finished item stays as it was.
+function nextFreeMessageIndex(state, requestedIdx) {
+  let candidate = normalizeOutputIndex(requestedIdx);
+  const allocatedToolIndexes = state.funcAllocatedOutputIndexes || {};
+  const claimed = (i) =>
+    state.msgItemAdded[i] ||
+    allocatedToolIndexes[i] !== undefined ||
+    (state.reasoningId && i === normalizeOutputIndex(state.reasoningIndex));
+  while (claimed(candidate)) candidate += 1;
+  return candidate;
+}
+
 function emitTextContent(state, emit, idx, content) {
+  if (state.msgItemDone[idx]) {
+    // Later text of the same run keeps going to the item it was moved to.
+    if (
+      state.msgRelocatedIndex?.[idx] === undefined ||
+      state.msgItemDone[state.msgRelocatedIndex[idx]]
+    ) {
+      if (!state.msgRelocatedIndex) state.msgRelocatedIndex = {};
+      state.msgRelocatedIndex[idx] = nextFreeMessageIndex(state, idx);
+    }
+    idx = state.msgRelocatedIndex[idx];
+  }
   if (!state.msgItemAdded[idx]) {
     state.msgItemAdded[idx] = true;
     const msgId = `msg_${state.responseId}_${idx}`;
@@ -467,6 +506,9 @@ function emitToolCall(state, emit, tc) {
   const outputIndex = state.reasoningId
     ? normalizeOutputIndex(state.reasoningIndex) + 1 + normalizeOutputIndex(tcIdx)
     : normalizeOutputIndex(tcIdx);
+  // Every tool-call output_index is recorded so text moved after a close never takes one.
+  if (!state.funcAllocatedOutputIndexes) state.funcAllocatedOutputIndexes = {};
+  state.funcAllocatedOutputIndexes[outputIndex] = true;
   const newCallId = tc.id;
   const funcName = tc.function?.name;
 
@@ -539,8 +581,9 @@ function emitToolCall(state, emit, tc) {
     const existingRaw = state.funcArgsRaw[tcIdx] || "";
     const nextRaw = appendToolCallArgumentDelta(existingRaw, tc.function.arguments);
     state.funcArgsRaw[tcIdx] = nextRaw;
+    // Taken from the short fragment: a slice of the grown buffer keeps all of it alive.
     const emittedDelta = escapeJsonStringValues(
-      nextRaw.slice(existingRaw.length),
+      appendedArgumentText(tc.function.arguments, existingRaw.length, nextRaw),
       state.funcArgsEscape[tcIdx]
     );
     state.funcArgsBuf[tcIdx] = (state.funcArgsBuf[tcIdx] || "") + emittedDelta;
@@ -647,6 +690,7 @@ function closeToolCall(state, emit, idx, recordAsCompleted = true) {
         funcItem.namespace = fnIdentity.namespace;
         funcItem.name = fnIdentity.name;
       }
+      Object.assign(funcItem, plaintextCollaborationFields(funcItem.namespace, funcItem.name));
 
       emit("response.output_item.done", {
         type: "response.output_item.done",
@@ -739,8 +783,16 @@ function flushEvents(state) {
 // the terminal `response.output_item.done` snapshot for that item is NOT re-emitted
 // (which would duplicate the reasoning channel). Keyed by item_id when present, with a
 // global fallback for streams whose deltas carry no item_id.
-function markResponsesReasoningDeltaEmitted(state, itemId) {
+function markResponsesReasoningDeltaEmitted(state, itemId, outputIndex?) {
   state.reasoningDeltaEmitted = true;
+  // Some upstreams (GitHub Copilot) rotate the encrypted reasoning item id between events, so
+  // the id alone cannot pair a delta with its output_item.done: output_index is kept too.
+  if (typeof outputIndex === "number") {
+    if (!(state.reasoningOutputIndexesWithDelta instanceof Set)) {
+      state.reasoningOutputIndexesWithDelta = new Set();
+    }
+    state.reasoningOutputIndexesWithDelta.add(outputIndex);
+  }
   const id = itemId != null ? String(itemId) : "";
   if (!id) return;
   if (!(state.reasoningItemsWithDelta instanceof Set)) {
@@ -782,11 +834,15 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
 
 function openaiResponsesToOpenAIResponseStream(chunk, state) {
   if (!chunk) {
+    // The stream ended while a held tool call was still open: send it, then the finish chunk,
+    // so the call is not lost.
+    const held = flushHeldToolCall(state);
     // Flush: send final chunk with finish_reason
     if (!state.finishReasonSent && state.started) {
       state.finishReasonSent = true;
       const finishReason = computeFinishReason(state);
-      return {
+      if (held.length > 0) state.finishReason = finishReason;
+      const finalChunk = {
         id: state.chatId || `chatcmpl-${Date.now()}`,
         object: "chat.completion.chunk",
         created: state.created || Math.floor(Date.now() / 1000),
@@ -799,13 +855,17 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
           },
         ],
       };
+      return held.length > 0 ? [...held, finalChunk] : finalChunk;
     }
-    return null;
+    return held.length > 0 ? held : null;
   }
 
   // Handle different event types from Responses API
-  const eventType = chunk.type || chunk.event;
+  const rawEventType = chunk.type || chunk.event;
   const data = chunk.data || chunk;
+  // A response.done that trails a terminal event already handled must not fire it again.
+  if (rawEventType === "response.done" && state.finishReasonSent) return null;
+  const eventType = resolveResponsesDoneEventType(rawEventType, data);
 
   if (!state.model) {
     const upstreamModel =
@@ -866,6 +926,11 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     if (state.currentToolCallId) state.toolCallIdsSeen.add(state.currentToolCallId);
 
     const toolName = normalizeToolName(item.name);
+    state.currentToolCallName = toolName;
+    state.currentToolCallNeedsNormalization = toolArgsNeedNormalization(
+      toolName,
+      state.toolSchemas?.get(toolName)
+    );
     if (!toolName) {
       // Some Responses providers briefly emit placeholder/empty tool names.
       // Defer emission until output_item.done in case the final name is populated there.
@@ -909,7 +974,8 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     if (!argsDelta) return null;
 
     state.currentToolCallArgsBuffer = (state.currentToolCallArgsBuffer || "") + argsDelta;
-    if (state.currentToolCallDeferred) return null;
+    // Held calls send their arguments once, cleaned, at output_item.done.
+    if (state.currentToolCallDeferred || state.currentToolCallNeedsNormalization) return null;
 
     return {
       id: state.chatId,
@@ -943,6 +1009,8 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     const callId = item.call_id || state.currentToolCallId || fallbackToolCallId();
     const toolName = normalizeToolName(item.name);
     const toolSchema = state.toolSchemas?.get(toolName);
+    // Already sent when the answer ended before this event.
+    if (item.call_id && item.call_id === state.flushedHeldToolCallId) return null;
 
     // Track this call_id so response.completed doesn't synthesize a duplicate
     if (!state.toolCallIdsSeen) state.toolCallIdsSeen = new Set();
@@ -958,8 +1026,16 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
       }
 
       state.toolCallIndex++;
+      state.currentToolCallNeedsNormalization = false;
+      state.currentToolCallName = "";
 
-      const argsToEmit = stripEmptyOptionalToolArgs(item.arguments, toolName, toolSchema);
+      const terminalArguments =
+        typeof item.arguments === "string"
+          ? item.arguments.length > 0
+            ? item.arguments
+            : buffered
+          : (item.arguments ?? buffered);
+      const argsToEmit = stripEmptyOptionalToolArgs(terminalArguments, toolName, toolSchema);
 
       const argsStr =
         argsToEmit != null
@@ -998,10 +1074,23 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     state.toolCallIndex++;
     state.currentToolCallArgsBuffer = ""; // reset for next tool call
     state.currentToolCallId = null;
+    const heldForNormalization = state.currentToolCallNeedsNormalization === true;
+    state.currentToolCallNeedsNormalization = false;
+    state.currentToolCallName = "";
 
-    // Only emit if arguments exist in the done event AND they weren't already streamed via deltas
-    if (item.arguments != null && !buffered) {
-      const argsToEmit = stripEmptyOptionalToolArgs(item.arguments, toolName, toolSchema);
+    // Emit when the done event carries arguments that were not streamed as deltas, or when the
+    // deltas were held back for cleaning.
+    if (
+      (heldForNormalization || !buffered) &&
+      (item.arguments != null || (heldForNormalization && buffered))
+    ) {
+      const terminalArguments =
+        typeof item.arguments === "string"
+          ? item.arguments.length > 0
+            ? item.arguments
+            : buffered
+          : (item.arguments ?? buffered);
+      const argsToEmit = stripEmptyOptionalToolArgs(terminalArguments, toolName, toolSchema);
 
       const argsStr = typeof argsToEmit === "string" ? argsToEmit : JSON.stringify(argsToEmit);
       if (argsStr) {
@@ -1041,11 +1130,9 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     if (responseUsage && typeof responseUsage === "object") {
       const inputTokens = responseUsage.input_tokens || responseUsage.prompt_tokens || 0;
       const outputTokens = responseUsage.output_tokens || responseUsage.completion_tokens || 0;
-      const cacheReadTokens =
-        responseUsage.cache_read_input_tokens ||
-        responseUsage.input_tokens_details?.cached_tokens ||
-        responseUsage.prompt_tokens_details?.cached_tokens ||
-        0;
+      // What the upstream said about its cache, nested or top level; an explicit 0 is a fact
+      // and is passed on, a missing figure stays missing (null).
+      const cacheFigures = readCacheFigures(responseUsage);
       const cacheCreationTokens = responseUsage.cache_creation_input_tokens || 0;
       const reasoningTokens =
         responseUsage.output_tokens_details?.reasoning_tokens ||
@@ -1065,14 +1152,14 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
         total_tokens: promptTokens + outputTokens,
       };
 
-      // Add prompt_tokens_details if cache tokens exist
-      if (cacheReadTokens > 0 || cacheCreationTokens > 0) {
+      // Add prompt_tokens_details when the upstream reported cache figures (even a 0)
+      if (cacheFigures.read !== null || cacheFigures.creation !== null) {
         state.usage.prompt_tokens_details = {};
-        if (cacheReadTokens > 0) {
-          state.usage.prompt_tokens_details.cached_tokens = cacheReadTokens;
+        if (cacheFigures.read !== null) {
+          state.usage.prompt_tokens_details.cached_tokens = cacheFigures.read;
         }
-        if (cacheCreationTokens > 0) {
-          state.usage.prompt_tokens_details.cache_creation_tokens = cacheCreationTokens;
+        if (cacheFigures.creation !== null) {
+          state.usage.prompt_tokens_details.cache_creation_tokens = cacheFigures.creation;
         }
       }
 
@@ -1084,6 +1171,8 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
       }
     }
 
+    // A held call whose output_item.done never came is sent first, once.
+    const held = flushHeldToolCall(state, data.response?.output);
     // #fix: synthesize tool call chunks from response.completed output[] for
     // providers that batch everything into response.completed without prior
     // incremental output_item.* events — including the dedup guard against
@@ -1093,7 +1182,7 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     const synthesized = incomplete
       ? null
       : synthesizeCompletedToolCalls(state, data.response?.output);
-    if (synthesized) return synthesized;
+    if (synthesized) return held.length > 0 ? [...held, ...synthesized] : synthesized;
 
     if (!state.finishReasonSent) {
       state.finishReasonSent = true;
@@ -1123,9 +1212,9 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
         finalChunk.usage = state.usage;
       }
 
-      return finalChunk;
+      return held.length > 0 ? [...held, finalChunk] : finalChunk;
     }
-    return null;
+    return held.length > 0 ? held : null;
   }
 
   if (eventType === "response.failed" || eventType === "error") {
@@ -1141,7 +1230,7 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
   ) {
     const reasoningDelta = data.delta || "";
     if (!reasoningDelta) return null;
-    markResponsesReasoningDeltaEmitted(state, data.item_id);
+    markResponsesReasoningDeltaEmitted(state, data.item_id, data.output_index);
     return {
       id: state.chatId,
       object: "chat.completion.chunk",
@@ -1166,7 +1255,7 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
   if (eventType === "response.reasoning_summary_text.delta") {
     const reasoningDelta = data.delta || "";
     if (!reasoningDelta) return null;
-    markResponsesReasoningDeltaEmitted(state, data.item_id);
+    markResponsesReasoningDeltaEmitted(state, data.item_id, data.output_index);
     return buildResponsesReasoningDeltaChunk(state, reasoningDelta);
   }
 
@@ -1188,7 +1277,12 @@ function openaiResponsesToOpenAIResponseStream(chunk, state) {
     const emittedWithoutItemId =
       state.reasoningDeltaEmitted &&
       !(state.reasoningItemsWithDelta instanceof Set && state.reasoningItemsWithDelta.size > 0);
-    if (emittedForItem || emittedWithoutItemId) return null;
+    // The same reasoning item under a rotated id: matched by output_index.
+    const emittedForOutputIndex =
+      typeof data.output_index === "number" &&
+      state.reasoningOutputIndexesWithDelta instanceof Set &&
+      state.reasoningOutputIndexesWithDelta.has(data.output_index);
+    if (emittedForItem || emittedWithoutItemId || emittedForOutputIndex) return null;
 
     // Reconciliation: computed WITHOUT mutating `item`, so an
     // encrypted-only reasoning item (and its `encrypted_content`) is never

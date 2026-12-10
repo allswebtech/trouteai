@@ -6,10 +6,11 @@ import { appendRequestLog } from "@/lib/usageDb";
 import {
   getLoggedInputTokens,
   getLoggedOutputTokens,
-  getPromptCacheCreationTokens,
-  getPromptCacheReadTokens,
+  getPromptCacheCreationTokensOrNull,
+  getPromptCacheReadTokensOrNull,
 } from "@/lib/usage/tokenAccounting";
 import { FORMATS } from "../translator/formats.ts";
+import { nestedCacheCreationInputTokens, readCacheFigures } from "./cacheReport.ts";
 
 // ANSI color codes
 export const COLORS = {
@@ -163,6 +164,32 @@ export function addBufferToUsage(usage) {
   return result;
 }
 
+/**
+ * Keep `cache_creation_in_prompt` when a usage rebuilt from the same counts replaces `from` (the
+ * finish chunk's usage is rebuilt from the buffered stream usage, which has no such flag). Only
+ * when both say the same prompt total: a different total is a different count, and the flag may
+ * not hold for it. A Chat client chained to another gateway reads the flag to tell whether the
+ * cache write is inside prompt_tokens.
+ */
+export function carryCacheCreationMarker<T>(from: unknown, to: T): T {
+  if (!from || typeof from !== "object" || !to || typeof to !== "object") return to;
+  const source = from as Record<string, unknown>;
+  const target = to as Record<string, unknown>;
+  const promptTotal = (usage: Record<string, unknown>) => usage.prompt_tokens ?? usage.input_tokens;
+  if (promptTotal(source) === undefined || promptTotal(source) !== promptTotal(target)) return to;
+  for (const key of ["prompt_tokens_details", "input_tokens_details"]) {
+    const sourceDetails = source[key] as Record<string, unknown> | undefined;
+    const flag = sourceDetails?.cache_creation_in_prompt;
+    if (typeof flag !== "boolean") continue;
+    const targetDetails = target[key];
+    target[key] = {
+      ...(targetDetails && typeof targetDetails === "object" ? targetDetails : {}),
+      cache_creation_in_prompt: flag,
+    };
+  }
+  return to;
+}
+
 export function filterUsageForFormat(
   usage,
   targetFormat,
@@ -266,7 +293,10 @@ export function filterUsageForFormat(
 
   // Cache figures under the target dialect's own names, so they survive the field filter
   // below (a Claude upstream's cache_read_input_tokens otherwise vanished for OpenAI clients).
-  const cacheRead = convertedUsage.cache_read_input_tokens ?? convertedUsage.cached_tokens;
+  const cacheRead =
+    convertedUsage.cache_read_input_tokens ??
+    convertedUsage.cached_tokens ??
+    convertedUsage.prompt_cache_hit_tokens;
   const cacheWrite = convertedUsage.cache_creation_input_tokens;
   const detailsKey =
     targetFormat === FORMATS.OPENAI_RESPONSES || targetFormat === FORMATS.OPENAI_RESPONSE
@@ -319,8 +349,18 @@ export function normalizeUsage(usage) {
   assignNumber("input_tokens", usage?.input_tokens);
   assignNumber("output_tokens", usage?.output_tokens);
   assignNumber("cache_read_input_tokens", usage?.cache_read_input_tokens);
-  assignNumber("cache_creation_input_tokens", usage?.cache_creation_input_tokens);
-  assignNumber("cached_tokens", usage?.cached_tokens);
+  assignNumber(
+    "cache_creation_input_tokens",
+    usage?.cache_creation_input_tokens ?? nestedCacheCreationInputTokens(usage)
+  );
+  // A nested cache read counts too: without it the cost priced the whole prompt at the input rate.
+  assignNumber(
+    "cached_tokens",
+    usage?.cached_tokens ??
+      usage?.prompt_tokens_details?.cached_tokens ??
+      usage?.input_tokens_details?.cached_tokens ??
+      (usage?.cache_read_input_tokens === undefined ? usage?.prompt_cache_hit_tokens : undefined)
+  );
   assignNumber("reasoning_tokens", usage?.reasoning_tokens);
   // xAI's exact provider-reported cost. Ticks → USD conversion happens in costCalculator.ts, not here.
   const exactCostTicks = usage?.cost_in_usd_ticks;
@@ -423,7 +463,8 @@ export function extractUsage(chunk) {
         usage.input_tokens_details?.cached_tokens ??
         usage.prompt_tokens_details?.cached_tokens ??
         usage.cache_read_input_tokens,
-      cache_creation_input_tokens: usage.cache_creation_input_tokens,
+      cache_creation_input_tokens:
+        usage.cache_creation_input_tokens ?? nestedCacheCreationInputTokens(usage),
       reasoning_tokens:
         usage.output_tokens_details?.reasoning_tokens ??
         usage.completion_tokens_details?.reasoning_tokens ??
@@ -440,11 +481,11 @@ export function extractUsage(chunk) {
     return normalizeUsage({
       prompt_tokens: chunk.usage.prompt_tokens ?? chunk.usage.input_tokens ?? 0,
       completion_tokens: chunk.usage.completion_tokens ?? chunk.usage.output_tokens ?? 0,
-      cached_tokens:
-        chunk.usage.prompt_tokens_details?.cached_tokens ??
-        chunk.usage.input_tokens_details?.cached_tokens ??
-        chunk.usage.prompt_cache_hit_tokens ??
-        chunk.usage.cached_tokens,
+      // Nested or flat (DeepSeek prompt_cache_hit_tokens, MiniMax cache_read_input_tokens).
+      cached_tokens: readCacheFigures(chunk.usage).read ?? undefined,
+      // Only the nested spelling some gateways use: the top-level field of an OpenAI-shaped
+      // chunk (our own Claude-to-OpenAI usage) leaves the write out of prompt_tokens.
+      cache_creation_input_tokens: nestedCacheCreationInputTokens(chunk.usage),
       reasoning_tokens:
         chunk.usage.completion_tokens_details?.reasoning_tokens ??
         chunk.usage.output_tokens_details?.reasoning_tokens ??
@@ -471,13 +512,19 @@ export function extractUsage(chunk) {
 
   // Ollama NDJSON format (raw from provider, before translation)
   // Ollama sends: { "model": "...", "done": true, "prompt_eval_count": N, "eval_count": M }
+  // and, on newer servers, "prompt_eval_cached_count": C (prompt tokens read from its cache, a
+  // part of N).
   if (chunk.done === true && typeof chunk.prompt_eval_count === "number") {
     const promptEvalCount = chunk.prompt_eval_count || 0;
     const evalCount = chunk.eval_count || 0;
+    const cachedCount = chunk.prompt_eval_cached_count;
     return normalizeUsage({
       prompt_tokens: promptEvalCount,
       completion_tokens: evalCount,
       total_tokens: promptEvalCount + evalCount,
+      ...(typeof cachedCount === "number" && Number.isFinite(cachedCount) && cachedCount >= 0
+        ? { cached_tokens: Math.min(cachedCount, promptEvalCount) }
+        : {}),
     });
   }
 
@@ -621,24 +668,28 @@ export function logUsage(
     ? normalizedConnectionId.slice(0, 8) + "..."
     : "unknown";
 
-  let msg = `[${getTimeString()}] 📊 ${COLORS.green}[USAGE] ${p} | in=${inTokens} | out=${outTokens} | account=${accountPrefix}${COLORS.reset}`;
+  // The whole line stays green: the estimated marker switches back to green, and the colour is
+  // reset once at the end.
+  let msg = `[${getTimeString()}] 📊 ${COLORS.green}[USAGE] ${p} | in=${inTokens} | out=${outTokens} | account=${accountPrefix}`;
 
   // Add estimated flag if present
   if (usage.estimated) {
-    msg += ` ${COLORS.yellow}(estimated)${COLORS.reset}`;
+    msg += ` ${COLORS.yellow}(estimated)${COLORS.green}`;
   }
 
-  // Add cache info if present (unified from different formats)
-  const cacheRead = getPromptCacheReadTokens(usage);
-  if (cacheRead) msg += ` | cache_read=${cacheRead}`;
-
-  const cacheCreation = getPromptCacheCreationTokens(usage);
-  if (cacheCreation) msg += ` | cache_create=${cacheCreation}`;
+  // Cache figures (unified from different formats): a reported 0 is printed as 0, a figure the
+  // upstream did not report as "unknown".
+  const reportedCacheRead = getPromptCacheReadTokensOrNull(usage);
+  msg += ` | cache_read=${reportedCacheRead ?? "unknown"}`;
+  const reportedCacheCreation = getPromptCacheCreationTokensOrNull(usage);
+  msg += ` | cache_create=${reportedCacheCreation ?? "unknown"}`;
+  const cacheRead = reportedCacheRead ?? 0;
+  const cacheCreation = reportedCacheCreation ?? 0;
 
   const reasoning = usage.reasoning_tokens;
   if (reasoning) msg += ` | reasoning=${reasoning}`;
 
-  console.log(msg);
+  console.log(msg + COLORS.reset);
 
   // Streaming requests persist usage once in chatCore's completion callback.
   // Keep this helper side-effect free apart from console visibility.

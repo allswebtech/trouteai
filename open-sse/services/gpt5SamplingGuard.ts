@@ -153,3 +153,29 @@ export function stripGpt5ReasoningWhenTools<T extends Record<string, unknown>>(
   );
   return next as T;
 }
+
+/**
+ * OpenAI's own Chat Completions API documents only `reasoning_effort` and answers 400
+ * "Unknown parameter: 'reasoning'" for the `reasoning` object other clients send. Keep the effort
+ * on the supported field (`reasoning_effort` first, then `reasoning.effort`, the order the effort
+ * readers use) and drop the object. Compatible providers that accept the object, and Responses
+ * targets, are left alone. Returns a new body only when something changes.
+ */
+export function foldReasoningForOpenAIChat<T extends Record<string, unknown>>(
+  body: T,
+  provider: string | null | undefined,
+  targetFormat: string | null | undefined
+): T {
+  if (provider !== "openai" || targetFormat !== FORMATS.OPENAI) return body;
+  if (!asRecord(body) || !Object.hasOwn(body, "reasoning")) return body;
+  const next: JsonRecord = { ...body };
+  const reasoning = next.reasoning;
+  const effort =
+    next.reasoning_effort ??
+    (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning)
+      ? (reasoning as JsonRecord).effort
+      : undefined);
+  if (typeof effort === "string" && effort.length > 0) next.reasoning_effort = effort;
+  delete next.reasoning;
+  return next as T;
+}

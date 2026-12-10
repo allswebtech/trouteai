@@ -214,9 +214,13 @@ export async function POST(request: Request) {
       testStatus: "active",
       isActive: true,
     };
+    // The client id names an account only for IAM Identity Center imports. A Builder ID or
+    // social import gets its client from this machine's cached AWS SSO registration (shared by
+    // every account signed in here) or from a new registration, so matching on it would let a
+    // second account overwrite the first.
     const connection: any = await upsertImportedKiroConnection(targetProvider, record, {
       profileArn: resolvedProfileArn,
-      clientId: providerSpecificData.clientId,
+      ...(isIdc ? { clientId: providerSpecificData.clientId } : {}),
       email,
     });
 

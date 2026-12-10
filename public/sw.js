@@ -1,4 +1,5 @@
-const CACHE_NAME = "trouteai-pwa-v3";
+// A new name drops what older versions cached (activate deletes every other cache).
+const CACHE_NAME = "trouteai-pwa-v4";
 const APP_SHELL = [
   "/",
   "/offline",
@@ -6,7 +7,30 @@ const APP_SHELL = [
   "/icon-512.png",
   "/apple-touch-icon.png",
 ];
-const EXCLUDED_PATH_PREFIXES = ["/api/", "/a2a", "/dashboard/endpoint"];
+// Never handled by the service worker: the API and its client aliases (they carry keys and live
+// answers), and the sign-in pages (an OAuth callback URL carries a one-time code). Lower case;
+// matched against the lower-cased path, as the server matches routes without regard to case.
+const EXCLUDED_PATH_PREFIXES = [
+  "/api/",
+  "/a2a",
+  "/dashboard/endpoint",
+  "/v1",
+  "/v1beta",
+  "/models",
+  "/chat",
+  "/responses",
+  "/codex",
+  "/anthropic",
+  "/openai",
+  "/metrics",
+  "/debug",
+  "/healthz",
+  "/callback",
+  "/login",
+  "/auth",
+  "/connect",
+  "/forgot-password",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -55,9 +79,8 @@ self.addEventListener("fetch", (event) => {
 
   const requestUrl = new URL(event.request.url);
   const isSameOrigin = requestUrl.origin === self.location.origin;
-  const isExcludedPath = EXCLUDED_PATH_PREFIXES.some((prefix) =>
-    requestUrl.pathname.startsWith(prefix)
-  );
+  const lowerPath = requestUrl.pathname.toLowerCase();
+  const isExcludedPath = EXCLUDED_PATH_PREFIXES.some((prefix) => lowerPath.startsWith(prefix));
   const isNextAsset = requestUrl.pathname.startsWith("/_next/");
   const destination = event.request.destination;
   const isStaticAsset = ["style", "script", "image", "font"].includes(destination);

@@ -429,17 +429,18 @@ type ProviderConnectionLike = {
 };
 
 /**
- * Scans a list of existing provider connections and returns the first one
- * whose stored `providerSpecificData.profileArn` matches the given ARN.
- * Returns null when profileArn is undefined/null or no match is found.
+ * The existing connection for a login with this profile ARN, or null. A profile ARN alone never
+ * matches: different Builder ID accounts (Google / GitHub sign-in) can share one profile, so the
+ * caller passes the login's e-mail or client id as well (see findKiroConnectionByIdentity).
  *
  * Exported for unit tests.
  */
 export function findKiroConnectionByProfileArn(
   connections: ProviderConnectionLike[],
-  profileArn: string | undefined
+  profileArn: string | undefined,
+  accountIdentity?: { email?: string | null; clientId?: string | null }
 ): ProviderConnectionLike | null {
-  return findKiroConnectionByIdentity(connections, { profileArn });
+  return findKiroConnectionByIdentity(connections, { profileArn, ...accountIdentity });
 }
 
 // ── Save to TRouteAI DB ──────────────────────────────────────────────────────

@@ -15,7 +15,7 @@ import {
   getCachedProviderNodes,
   getComboByName,
   getCombos,
-  getDatabaseSettings,
+  getUserDatabaseSettings,
 } from "@/lib/localDb";
 import { resolveProxyForConnection } from "@/lib/db/settings";
 import { runWithProxyContext } from "@trouteai/open-sse/utils/proxyFetch.ts";
@@ -88,7 +88,8 @@ export async function createEmbeddingResponse(
 
         let settings = {};
         try {
-          settings = getDatabaseSettings();
+          // User settings only: no database statistics or integrity scan on a request.
+          settings = getUserDatabaseSettings();
         } catch {}
 
         // Inject the combo's configured dimensions into the request body so that

@@ -9,7 +9,9 @@ import {
   logUsage,
   addBufferToUsage,
   filterUsageForFormat,
+  carryCacheCreationMarker,
 } from "./usageTracking.ts";
+import { noteChunkFinishReason, streamBodyFinishReason } from "./streamBodyFinishReason.ts";
 import {
   parseSSELine,
   parseSSEDataPayload,
@@ -43,6 +45,7 @@ import { buildErrorBody } from "./error.ts";
 import { contextOverflowStreamFrame, inbandStreamErrorFrame } from "./contextOverflowError.ts";
 import { parseTextualToolCallCandidate, isValidToolCallHeaderPrefix } from "./textualToolCall.ts";
 import { recordToolLatency } from "../services/toolLatencyTracker.ts";
+import { scopeGeminiThoughtSignatureNamespace } from "../services/geminiThoughtSignatureStore.ts";
 import { extractToolSchemaMap } from "../translator/response/openai-responses/toolSchemas.ts";
 import {
   generateSessionId,
@@ -64,8 +67,11 @@ import {
   getUnsupportedReasoningValue,
   hasUnsupportedReasoningSignal,
 } from "./reasoningFields.ts";
+import { normalizeArrayContentChunk } from "./arrayContentDelta.ts";
+import { stripObfuscationZeroWidth } from "./zeroWidth.ts";
 import { applyThinkTag, flushThink, initThinkState } from "./thinkTagParser.ts";
 import { flushTruncatedClaudeStream } from "../translator/response/openai-to-claude.ts";
+import { flagTruncatedGeminiStream } from "../translator/response/gemini-to-openai.ts";
 import { kiroAnthropicActivity } from "../translator/response/kiro-to-claude.ts";
 
 /**
@@ -182,6 +188,8 @@ type TranslateState = ReturnType<typeof initState> & {
   signatureNamespace?: string | null;
   usage?: unknown;
   finishReason?: unknown;
+  /** Gemini/Antigravity: whether the upstream sent its own [DONE] (undefined = not tracked). */
+  doneMarkerSeen?: boolean;
   copilotCompatibleReasoning?: boolean;
   /** Suppress the `</think>` close marker for clients that render it verbatim. */
   suppressThinkClose?: boolean;
@@ -272,7 +280,7 @@ function containsMalformedTextualToolCall(
   allowedToolNames?: Set<string> | null
 ): boolean {
   if (typeof text !== "string") return false;
-  const normalized = text.replace(/[\u200B-\u200D\uFEFF]/g, "");
+  const normalized = stripObfuscationZeroWidth(text);
 
   let searchIdx = 0;
   while (true) {
@@ -295,6 +303,9 @@ function containsMalformedTextualToolCall(
   }
   return false;
 }
+
+// Test-only: exercise the zero-width-aware textual tool-call detection in isolation.
+export const __test = { containsMalformedTextualToolCall };
 
 function extractAllowedToolNames(body: unknown): Set<string> | null {
   const record = asRecord(body);
@@ -725,7 +736,9 @@ export function createSSEStream(options: StreamOptions = {}) {
     requestToolIdentityMap = null,
     routingFacts = null,
   } = options;
-  const signatureNamespace = connectionId;
+  // Gemini thought signatures are stored per connection and model family; the next request's
+  // lookup (translateRequest) scopes its namespace the same way.
+  const signatureNamespace = scopeGeminiThoughtSignatureNamespace(connectionId, model);
   // When the first answer event went to the client (thinking counts): the usage record's time to
   // the first token is measured to it (onComplete's firstOutputAt), not to the end.
   let firstOutputAt = 0;
@@ -767,6 +780,10 @@ export function createSSEStream(options: StreamOptions = {}) {
   let passthroughHasToolCalls = false;
   /** Passthrough: whether a chunk with non-null finish_reason was seen */
   let passthroughSawFinishReason = false;
+  /** Passthrough: the upstream's own finish reason (an abnormal one is kept), for responseBody */
+  let passthroughFinishReason: string | null = null;
+  /** Translate mode: the finish reason the upstream's own Chat chunks carried, for responseBody */
+  let translateRawFinishReason: string | null = null;
   /** Passthrough: accumulate tool_calls deltas for call log responseBody */
   const passthroughToolCalls = new Map<string, ToolCall>();
   let passthroughToolCallSeq = 0;
@@ -774,6 +791,9 @@ export function createSSEStream(options: StreamOptions = {}) {
   let skipPassthroughEvent = false;
   const thinkState = initThinkState(mode === STREAM_MODE.PASSTHROUGH, provider, model);
 
+  const tracksGeminiDoneMarker =
+    (targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.ANTIGRAVITY) &&
+    sourceFormat !== FORMATS.CLAUDE;
   // State for translate mode (accumulatedContent for call log response body)
   const state: TranslateState | null =
     mode === STREAM_MODE.TRANSLATE
@@ -792,6 +812,10 @@ export function createSSEStream(options: StreamOptions = {}) {
           // message_start.usage.input_tokens for Claude clients (the real count comes at the end).
           estimatedInputTokens:
             sourceFormat === FORMATS.CLAUDE ? estimateRequestInputTokens(body, model, provider) : 0,
+          // A Gemini/Antigravity answer for a non-Claude client: track the upstream's own [DONE],
+          // so the end of the stream can tell a finished turn from a cut one (gemini-to-openai.ts).
+          // A Claude client's cut answer is handled by flushTruncatedClaudeStream instead.
+          ...(tracksGeminiDoneMarker ? { doneMarkerSeen: false } : {}),
         }
       : null;
 
@@ -869,7 +893,13 @@ export function createSSEStream(options: StreamOptions = {}) {
   let idleTimer: ReturnType<typeof setInterval> | null = null;
   let streamTimedOut = false;
   const claudeEmptyResponseLifecycle = createClaudeEmptyResponseLifecycle();
-  const passthroughEventPrefix = createSSEEventPrefixBuffer();
+  // `event:` framing is part of the stream protocol only for Responses API and Claude Messages
+  // passthrough; a plain Chat Completions client gets no `event:` lines (and no client gets the
+  // upstream's `id:`/`retry:`/`:` comment lines).
+  const passthroughEventPrefix = createSSEEventPrefixBuffer({
+    forwardEvent:
+      clientResponseFormat === FORMATS.OPENAI_RESPONSES || clientResponseFormat === FORMATS.CLAUDE,
+  });
   const multilineSseDataLineNormalizer = createSSEDataLineNormalizer();
 
   const clearIdleTimer = () => {
@@ -1000,7 +1030,12 @@ export function createSSEStream(options: StreamOptions = {}) {
       `[STREAM] Empty Claude stream at flush - emitting error (${provider || "provider"}:${model || "unknown"})`
     );
     const errorBody = buildErrorBody(502, msg);
-    const errorEvent: Record<string, unknown> = { type: "error", error: errorBody.error };
+    // This frame is always emitted in Claude (Anthropic Messages) format, so its error must
+    // carry an Anthropic error type. buildErrorBody yields the OpenAI-style "server_error";
+    // a 502 empty-stream failure maps to Anthropic's "api_error" so Claude clients classify
+    // it correctly (and retry) instead of seeing an unknown type.
+    const claudeError = { ...asRecord(errorBody.error), type: "api_error" };
+    const errorEvent: Record<string, unknown> = { type: "error", error: claudeError };
     const errOutput = formatSSE(errorEvent, FORMATS.CLAUDE);
     reqLogger?.appendConvertedChunk?.(errOutput);
     clientPayloadCollector.push(errorEvent);
@@ -1046,7 +1081,10 @@ export function createSSEStream(options: StreamOptions = {}) {
       state.usage = estimated;
     } else if (state?.finishReason && isFinishChunk && state.usage) {
       const buffered = addBufferToUsage(state.usage);
-      itemSanitized.usage = filterUsageForFormat(buffered, sourceFormat);
+      itemSanitized.usage = carryCacheCreationMarker(
+        itemSanitized.usage,
+        filterUsageForFormat(buffered, sourceFormat)
+      );
     }
 
     if (
@@ -1760,6 +1798,17 @@ export function createSSEStream(options: StreamOptions = {}) {
                     parsed?.id != null && typeof parsed.id !== "string";
                   const rawDelta = parsed.choices?.[0]?.delta;
                   const hadReasoningAlias = hasUnsupportedReasoningSignal(rawDelta);
+                  const hadUpstreamReasoningContent =
+                    typeof rawDelta?.reasoning_content === "string" &&
+                    rawDelta.reasoning_content.length > 0;
+                  // Typed content-part arrays and numeric content (in any choice) are folded
+                  // into strings by sanitizeStreamingChunk, so the raw line must not be forwarded.
+                  const hadArrayContent =
+                    Array.isArray(parsed.choices) &&
+                    parsed.choices.some((choice) => {
+                      const content = choice?.delta?.content;
+                      return Array.isArray(content) || typeof content === "number";
+                    });
 
                   parsed = sanitizeStreamingChunk(parsed);
                   if (
@@ -1818,12 +1867,21 @@ export function createSSEStream(options: StreamOptions = {}) {
                   }
 
                   // Track whether we need to re-serialize (separate from injectedUsage
-                  // to avoid blocking subsequent finish_reason / usage mutations)
+                  // to avoid blocking subsequent finish_reason / usage mutations).
+                  // sanitizeStreamingChunk can mirror reasoning_details[].text into
+                  // reasoning_content when the upstream also sent a `reasoning` string, and
+                  // that string makes hasUnsupportedReasoningSignal return false. So also
+                  // re-serialize when sanitize added a reasoning_content the upstream delta
+                  // did not carry, or the raw line would reach the client without it.
                   const needsReserialization =
+                    hadArrayContent ||
                     splitMixedReasoningContent ||
                     thinkParsed ||
                     hadReasoningAlias ||
-                    (delta?.content === "" && delta?.reasoning_content);
+                    (delta?.content === "" && delta?.reasoning_content) ||
+                    (!hadUpstreamReasoningContent &&
+                      typeof delta?.reasoning_content === "string" &&
+                      delta.reasoning_content.length > 0);
 
                   // Track if we saw tool calls & accumulate for call log
                   if (delta?.tool_calls && delta.tool_calls.length > 0) {
@@ -1911,6 +1969,11 @@ export function createSSEStream(options: StreamOptions = {}) {
                   }
 
                   const isFinishChunk = parsed.choices?.[0]?.finish_reason;
+                  // The raw reason, before the tool_calls rewrite below.
+                  passthroughFinishReason = noteChunkFinishReason(
+                    passthroughFinishReason,
+                    parsed.choices
+                  );
 
                   if (isFinishChunk) {
                     passthroughSawFinishReason = true;
@@ -1948,7 +2011,10 @@ export function createSSEStream(options: StreamOptions = {}) {
                     injectedUsage = true;
                   } else if (isFinishChunk && usage) {
                     const buffered = addBufferToUsage(usage);
-                    parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
+                    parsed.usage = carryCacheCreationMarker(
+                      parsed.usage,
+                      filterUsageForFormat(buffered, FORMATS.OPENAI)
+                    );
                     output = `data: ${JSON.stringify(parsed)}\n\n`;
                     injectedUsage = true;
                   } else if (textualToolCallConverted) {
@@ -2025,6 +2091,11 @@ export function createSSEStream(options: StreamOptions = {}) {
           const parsed = parseSSELine(trimmed);
           if (!parsed) continue;
 
+          // OpenAI-format upstreams may stream delta.content as typed part arrays (thinking
+          // chunks); the translators and strict Responses clients expect a string. Fold it back
+          // into the OpenAI shape before the content tracking and translation below.
+          if (targetFormat === FORMATS.OPENAI) normalizeArrayContentChunk(parsed);
+
           // Drop replayed Responses-API events (identical/lower sequence_number
           // re-sent on an upstream reconnect) so their deltas are not glued twice into
           // the translated client stream.
@@ -2040,8 +2111,14 @@ export function createSSEStream(options: StreamOptions = {}) {
           providerPayloadCollector.push(parsed);
 
           if (parsed && parsed.done) {
+            // The upstream's own end line: a Gemini turn without a finishReason is finished.
+            if (tracksGeminiDoneMarker) state.doneMarkerSeen = true;
             continue;
           }
+          translateRawFinishReason = noteChunkFinishReason(
+            translateRawFinishReason,
+            parsed.choices
+          );
 
           // Kiro answers a Claude client in Anthropic events (kiro-to-claude.ts): its tool calls
           // count for the tool-latency figures as the OpenAI chunks of the other path did.
@@ -2369,6 +2446,10 @@ export function createSSEStream(options: StreamOptions = {}) {
                     ) {
                       passthroughSawFinishReason = true;
                     }
+                    passthroughFinishReason = noteChunkFinishReason(
+                      passthroughFinishReason,
+                      flushedParsed.choices
+                    );
                     if (flushChanged) {
                       output = `data: ${JSON.stringify(flushedParsed)}\n\n`;
                     }
@@ -2543,7 +2624,12 @@ export function createSSEStream(options: StreamOptions = {}) {
                   choices: [
                     {
                       message,
-                      finish_reason: passthroughHasToolCalls ? "tool_calls" : "stop",
+                      // The upstream's own reason when the turn was cut or blocked ("length",
+                      // "content_filter"), so the cache store can see it; else as before.
+                      finish_reason: streamBodyFinishReason(
+                        passthroughFinishReason,
+                        passthroughHasToolCalls
+                      ),
                     },
                   ],
                   usage: {
@@ -2581,8 +2667,16 @@ export function createSSEStream(options: StreamOptions = {}) {
           // Translate mode: process remaining buffer
           if (buffer.trim()) {
             const parsed = parseSSELine(buffer.trim());
+            if (parsed?.done && tracksGeminiDoneMarker) state.doneMarkerSeen = true;
             if (parsed && !parsed.done) {
+              // Same as the live loop: a typed content-part array in an unterminated last
+              // frame is folded back into the OpenAI string shape before translation.
+              if (targetFormat === FORMATS.OPENAI) normalizeArrayContentChunk(parsed);
               providerPayloadCollector.push(parsed);
+              translateRawFinishReason = noteChunkFinishReason(
+                translateRawFinishReason,
+                parsed.choices
+              );
               // Extract usage from remaining buffer — if the usage-bearing event
               // (e.g. response.completed) is the last SSE line, it ends up here
               // in the flush handler where extractUsage was not called.
@@ -2632,6 +2726,12 @@ export function createSSEStream(options: StreamOptions = {}) {
             for (const item of flushTruncatedClaudeStream(state) || []) {
               emitTranslatedClientItem(controller, item);
             }
+          }
+          // A Gemini/Antigravity answer that stopped without a finishReason and without the
+          // upstream's [DONE] was cut: mark it here, so the failure path below ends it with an
+          // error and records the call as failed (the final null flush comes after that check).
+          if (tracksGeminiDoneMarker && state.doneMarkerSeen === false) {
+            flagTruncatedGeminiStream(state);
           }
 
           if (state?.upstreamError) {
@@ -2841,7 +2941,13 @@ export function createSSEStream(options: StreamOptions = {}) {
                 choices: [
                   {
                     message,
-                    finish_reason: hasToolCalls ? "tool_calls" : "stop",
+                    // Same rule as the passthrough body: the translators keep the upstream's
+                    // terminal reason on state.finishReason.
+                    finish_reason: streamBodyFinishReason(
+                      state?.finishReason,
+                      hasToolCalls,
+                      translateRawFinishReason
+                    ),
                   },
                 ],
                 usage: {

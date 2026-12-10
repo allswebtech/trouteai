@@ -50,6 +50,11 @@ export interface RegistryModel {
   supportsReasoning?: boolean;
   supportsVision?: boolean;
   supportsXHighEffort?: boolean;
+  /**
+   * The reasoning efforts this model takes, from the provider's own model schema. A suffixed
+   * combo id (`<model>-high`) folds onto these tiers; a model without the list takes none.
+   */
+  supportedThinkingEfforts?: readonly string[];
   maxOutputTokens?: number;
   targetFormat?: string;
   strip?: readonly string[];

@@ -376,6 +376,15 @@ async function handleChatRequest(
     log.warn("CHAT", "Rejecting request with empty messages array");
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "messages: at least one message is required");
   }
+  // An entry that is not an object (null, a string, an array) is refused here, before code
+  // that reads `role` / `content` off it fails with a 500.
+  if (
+    Array.isArray(msgBody.messages) &&
+    msgBody.messages.some((m) => m === null || typeof m !== "object" || Array.isArray(m))
+  ) {
+    log.warn("CHAT", "Rejecting request with non-object message entries");
+    return errorResponse(HTTP_STATUS.BAD_REQUEST, "messages: Expected array of objects");
+  }
   if (!("messages" in msgBody) && !("input" in msgBody) && sourceFormat !== "antigravity") {
     log.warn("CHAT", "Rejecting request with missing messages");
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "messages: Expected array, received undefined");
@@ -1105,7 +1114,9 @@ async function handleChatRequest(
         .then((j: any) => j?.error?.code ?? null)
         .catch(() => null);
       if (code === "ALL_ACCOUNTS_INACTIVE") {
-        const retryAt = new Date(Math.max(comboEarliestRetryAfterMs, Date.now() + 1000)).toISOString();
+        const retryAt = new Date(
+          Math.max(comboEarliestRetryAfterMs, Date.now() + 1000)
+        ).toISOString();
         const skipStatus = comboFinalStatus(comboSkipStatuses, HTTP_STATUS.RATE_LIMITED);
         response =
           skipStatus === HTTP_STATUS.RATE_LIMITED
@@ -2163,7 +2174,10 @@ async function handleSingleModelChatInner(
         requestRetryLastUpstream =
           isClaudeUpstreamProvider(provider) && result.response instanceof Response
             ? { status: 404, response: result.response }
-            : { status: 404, response: missingModelResponse(model, missingModelMessage(provider, model)) };
+            : {
+                status: 404,
+                response: missingModelResponse(model, missingModelMessage(provider, model)),
+              };
         continue;
       }
 

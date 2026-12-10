@@ -2,25 +2,57 @@ import { register } from "../registry.ts";
 import { claudeCacheFields } from "../../utils/cacheReport.ts";
 import { FORMATS } from "../formats.ts";
 import { CLAUDE_OAUTH_TOOL_PREFIX } from "../request/openai-to-claude.ts";
-import { hasToolCallShim, applyToolCallShimToBuffer } from "../helpers/toolCallShim.ts";
+import {
+  applyToolCallShimToBuffer,
+  findToolCallSchema,
+  hasToolCallShim,
+} from "../helpers/toolCallShim.ts";
 import { appendToolCallArgumentDelta } from "../../utils/toolCallArguments.ts";
+import {
+  containsOrMayEndWithThinkOpenTag,
+  flushThinkBuffer,
+  initThinkState,
+  processStreamingThinkDelta,
+} from "../../utils/thinkTagParser.ts";
+import { appendedArgumentText } from "../helpers/toolArgumentTail.ts";
+import { cacheCreationInPrompt } from "../helpers/usageCacheWrite.ts";
 import { randomUUID } from "node:crypto";
 import { convertFinishReason, toClaudeMessageId } from "../../utils/finishReason.ts";
 import {
   isInternalReasoningPlaceholder,
   stripInternalReasoningPlaceholder,
 } from "../../utils/reasoningPlaceholder.ts";
-import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
+import { extractXmlInvokeBlocks, type XmlToolCall } from "../helpers/xmlToolCalls.ts";
+import {
+  declaredToolNames,
+  restoreClaudeToolName,
+  type DeclaredToolNames,
+} from "../helpers/claudeToolName.ts";
 
-/** The client's name of a tool an `<invoke>` block names (Claude Code's tool remap undone). */
-export function normalizeToolName(name: string): string {
-  return REVERSE_MAP[name] ?? name;
+export { extractXmlInvokeBlocks, type XmlToolCall };
+
+/**
+ * Whether a name is one of the request's tools (`state.toolSchemas`), for the JSON-shaped
+ * textual tool calls of extractXmlInvokeBlocks: a call to a tool the request does not have is
+ * prose (an example the model wrote), not a call. Undefined when the request declares no tools,
+ * so only `<invoke>` is read and prose such as `TOOL_CALL Read: {` is never held back.
+ */
+export function declaredToolCheck(state): ((name: string) => boolean) | undefined {
+  const declared = declaredToolNames(state.toolSchemas);
+  if (!declared) return undefined;
+  return (name) => declared.exact.has(name) || declared.byLower.has(name.toLowerCase());
 }
 
-export interface XmlToolCall {
-  id: string;
-  name: string;
-  args: Record<string, string>;
+/**
+ * The client's name of a tool a textual tool call names: the spelling the request declared when
+ * `declared` is given (null: the request declared none, so the Claude Code spelling of a known
+ * tool, see restoreClaudeToolName). A caller that does not pass `declared` gets the name as it
+ * came: it cannot tell "read" declared by OpenCode from "Read" declared by Claude Code. It no
+ * longer turns "Read" into "read": that broke every such call for Claude Code.
+ */
+export function normalizeToolName(name: string, declared?: DeclaredToolNames | null): string {
+  if (declared === undefined) return name;
+  return restoreClaudeToolName(name, declared);
 }
 
 /**
@@ -28,14 +60,36 @@ export interface XmlToolCall {
  * cache figures in whatever shape the upstream reported them (null when it reported none).
  */
 export function claudeUsageFromOpenAI(usage: Record<string, unknown>): Record<string, unknown> {
-  const promptTokens = typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : 0;
-  const outputTokens = typeof usage.completion_tokens === "number" ? usage.completion_tokens : 0;
+  // Several OpenAI-compatible upstreams report the Responses names (input_tokens /
+  // output_tokens) instead of prompt_tokens / completion_tokens.
+  const hasPromptTokens = typeof usage.prompt_tokens === "number";
+  const promptTokens = hasPromptTokens
+    ? (usage.prompt_tokens as number)
+    : typeof usage.input_tokens === "number"
+      ? usage.input_tokens
+      : 0;
+  const outputTokens =
+    typeof usage.completion_tokens === "number"
+      ? usage.completion_tokens
+      : typeof usage.output_tokens === "number"
+        ? usage.output_tokens
+        : 0;
   const cacheFields = claudeCacheFields(usage);
   const cacheReadTokens = cacheFields.cache_read_input_tokens ?? 0;
   const cacheCreateTokens = cacheFields.cache_creation_input_tokens ?? 0;
-  // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens
-  // Because OpenAI's prompt_tokens includes all prompt-side tokens
-  const inputTokens = Math.max(0, promptTokens - cacheReadTokens - cacheCreateTokens);
+  // input_tokens = prompt_tokens - cached_tokens - cache_creation_tokens, because OpenAI's
+  // prompt_tokens (and the Responses input_tokens) count every prompt-side token. An
+  // Anthropic-named usage (input_tokens with cache_read_input_tokens / cache_creation_input_tokens
+  // beside it) already leaves the cache out of input_tokens, so nothing is taken off twice. A
+  // usage that says the write is outside prompt_tokens (one made from a Claude answer) keeps it in.
+  const anthropicNamed =
+    !hasPromptTokens &&
+    (typeof usage.cache_read_input_tokens === "number" ||
+      typeof usage.cache_creation_input_tokens === "number");
+  const writeInPrompt = cacheCreationInPrompt(usage);
+  const inputTokens = anthropicNamed
+    ? promptTokens
+    : Math.max(0, promptTokens - cacheReadTokens - (writeInPrompt ? cacheCreateTokens : 0));
   return {
     input_tokens: inputTokens,
     output_tokens: outputTokens,
@@ -67,72 +121,6 @@ export function takeTextAfterLeadingWhitespace(
   return text;
 }
 
-/**
- * Extract complete XML <invoke> blocks from text content.
- * Some models (e.g. nvidia/abacusai/dracarys) emit tool calls as
- * XML blocks instead of JSON tool_calls. This function detects
- * <invoke name="ToolName"><parameter name="arg">value</parameter></invoke>
- * blocks, converts them to tool calls, and returns the cleaned text.
- * Incomplete XML is buffered in state for the next chunk.
- */
-export function extractXmlInvokeBlocks(
-  text: string,
-  state
-): { cleaned: string; toolCalls: XmlToolCall[] } {
-  const toolCalls: XmlToolCall[] = [];
-
-  // Prepend any incomplete content from previous chunk
-  const combined = (state._xmlInvokeBuffer || "") + text;
-  state._xmlInvokeBuffer = "";
-
-  let remaining = combined;
-  let cleaned = "";
-
-  while (true) {
-    const startMatch = remaining.match(/<invoke\s+name="([^"]*)"\s*>/);
-    if (!startMatch) {
-      cleaned += remaining;
-      break;
-    }
-
-    // Text before the <invoke> block
-    cleaned += remaining.slice(0, startMatch.index);
-
-    const blockStart = startMatch.index;
-    const restAfterStart = remaining.slice(blockStart);
-    const endMatch = restAfterStart.match(/<\/invoke>/);
-
-    if (!endMatch) {
-      // Incomplete block — buffer for next chunk
-      state._xmlInvokeBuffer = restAfterStart;
-      break;
-    }
-
-    // Complete block found
-    const innerXml = restAfterStart.slice(startMatch[0].length, endMatch.index);
-    const fullBlock = restAfterStart.slice(0, endMatch.index + endMatch[0].length);
-
-    // Parse <parameter name="..." ...>value</parameter>
-    const args: Record<string, string> = {};
-    const paramRegex = /<parameter\s+name="([^"]*)"[^>]*>([\s\S]*?)<\/parameter>/g;
-    let pm;
-    while ((pm = paramRegex.exec(innerXml)) !== null) {
-      args[pm[1]] = pm[2].trim();
-    }
-
-    toolCalls.push({
-      id: `toolu_xml_${randomUUID().replace(/-/g, "")}`,
-      name: startMatch[1],
-      args,
-    });
-
-    // Continue scanning after the block
-    remaining = remaining.slice(blockStart + fullBlock.length);
-  }
-
-  return { cleaned, toolCalls };
-}
-
 // Helper: stop thinking block if started
 function stopThinkingBlock(state, results) {
   if (!state.thinkingBlockStarted) return;
@@ -159,7 +147,11 @@ function stopTextBlock(state, results) {
 function releaseHeldText(state, results) {
   const held = state._xmlInvokeBuffer || "";
   state._xmlInvokeBuffer = "";
-  if (!held) return;
+  if (held) appendTextDelta(state, results, held);
+}
+
+// Text into the open text block, or a new one.
+function appendTextDelta(state, results, text: string) {
   if (!state.textBlockStarted || state.textBlockClosed) {
     state.textBlockIndex = state.nextBlockIndex++;
     state.textBlockStarted = true;
@@ -173,7 +165,28 @@ function releaseHeldText(state, results) {
   results.push({
     type: "content_block_delta",
     index: state.textBlockIndex,
-    delta: { type: "text_delta", text: held },
+    delta: { type: "text_delta", text },
+  });
+}
+
+// Reasoning into the open, unsigned thinking block, or a new one.
+function appendThinkingDelta(state, results, thinking: string) {
+  if (state.thinkingBlockStarted && state.thinkingBlockSigned) stopThinkingBlock(state, results);
+  if (!state.thinkingBlockStarted) {
+    stopTextBlock(state, results);
+    state.thinkingBlockIndex = state.nextBlockIndex++;
+    state.thinkingBlockStarted = true;
+    state.thinkingBlockSigned = false;
+    results.push({
+      type: "content_block_start",
+      index: state.thinkingBlockIndex,
+      content_block: { type: "thinking", thinking: "", signature: "" },
+    });
+  }
+  results.push({
+    type: "content_block_delta",
+    index: state.thinkingBlockIndex,
+    delta: { type: "thinking_delta", thinking },
   });
 }
 
@@ -189,8 +202,22 @@ export function flushTruncatedClaudeStream(state) {
   if (!state?.messageStartSent || state.claudeFinishEmitted || state.upstreamError) return null;
   state.claudeFinishEmitted = true;
   const results = [];
+  // What the inline <think> split still holds (a tag cut in half, or reasoning not yet passed on)
+  // would otherwise be lost: it goes out as what it was read as so far.
+  const ctx = state.thinkState;
+  const thinkTail = ctx?.enabled && ctx.active ? flushThinkBuffer(ctx) : null;
+  if (thinkTail?.reasoningDelta) appendThinkingDelta(state, results, thinkTail.reasoningDelta);
   stopThinkingBlock(state, results);
   releaseHeldText(state, results);
+  if (thinkTail?.contentDelta) {
+    const text = takeTextAfterLeadingWhitespace(
+      state,
+      thinkTail.contentDelta,
+      !!state.textBlockStarted && !state.textBlockClosed,
+      false
+    );
+    if (text) appendTextDelta(state, results, text);
+  }
   stopTextBlock(state, results);
   for (const [, toolInfo] of state.toolCalls || []) {
     if (!toolInfo.startEmitted || typeof toolInfo.blockIndex !== "number") continue;
@@ -204,6 +231,92 @@ export function flushTruncatedClaudeStream(state) {
     inband: true,
   };
   return results;
+}
+
+// ── Tool-call keying ──────────────────────────────────────────────────────
+// OpenAI streams key tool-call fragments by `index`, make `id` optional, and some providers
+// reuse an index for a second call. A NEW call on an occupied key gets a fresh key of its own
+// and the upstream key is remapped to it, so the later fragments of that call follow it.
+function isDistinctToolCall(existing, tc, incomingName: string): boolean {
+  // A call registered without an id takes the first real id instead.
+  if (tc.id) return Boolean(existing.upstreamId) && tc.id !== existing.upstreamId;
+  return Boolean(
+    incomingName && existing.name && incomingName !== existing.name && existing.argBuffer
+  );
+}
+
+function resolveToolCallKey(state, key: number | string, tc, incomingName: string) {
+  if (!(state._toolKeyRemap instanceof Map)) state._toolKeyRemap = new Map();
+  const mapped = state._toolKeyRemap.get(key) ?? key;
+  const existing = state.toolCalls.get(mapped);
+  if (!existing || !isDistinctToolCall(existing, tc, incomingName)) return mapped;
+  state._toolKeySeq = (typeof state._toolKeySeq === "number" ? state._toolKeySeq : 0) + 1;
+  const fresh = `reused:${state._toolKeySeq}`;
+  state._toolKeyRemap.set(key, fresh);
+  return fresh;
+}
+
+function createToolCallEntry(state, tc, incomingName: string) {
+  return {
+    // A call without an id still needs a tool_use id; a real id that arrives before the block
+    // opens replaces it.
+    id: tc.id || `toolu_${randomUUID().replace(/-/g, "")}`,
+    upstreamId: tc.id || "",
+    syntheticId: !tc.id,
+    name: incomingName,
+    blockIndex: undefined,
+    // Shimmed tools buffer their raw args and emit a single corrected
+    // input_json_delta at content_block_stop time (see finish handler).
+    shimmed: incomingName
+      ? hasToolCallShim(incomingName, findToolCallSchema(incomingName, state.toolSchemas))
+      : false,
+    argBuffer: "",
+    startEmitted: false,
+    // Arguments came before any id or name: they wait until the call is known.
+    awaitingIdentity: !tc.id && !incomingName,
+  };
+}
+
+function adoptToolCallIdentity(state, toolInfo, tc, incomingName: string): void {
+  if (tc.id && !toolInfo.startEmitted && (toolInfo.syntheticId || !toolInfo.id)) {
+    toolInfo.id = tc.id;
+    toolInfo.upstreamId = tc.id;
+    toolInfo.syntheticId = false;
+  }
+  if (incomingName && !toolInfo.startEmitted && !toolInfo.name) {
+    toolInfo.name = incomingName;
+    toolInfo.shimmed = hasToolCallShim(
+      incomingName,
+      findToolCallSchema(incomingName, state.toolSchemas)
+    );
+  }
+  if (tc.id || incomingName) toolInfo.awaitingIdentity = false;
+}
+
+function ensureToolBlockIndex(state, toolInfo, results): void {
+  if (typeof toolInfo.blockIndex === "number") return;
+  stopThinkingBlock(state, results);
+  stopTextBlock(state, results);
+  toolInfo.blockIndex = state.nextBlockIndex++;
+}
+
+// content_block_start, then the arguments that came before the block opened (shimmed tools send
+// their corrected arguments at stop time instead).
+function emitToolUseStart(state, toolInfo, results): void {
+  ensureToolBlockIndex(state, toolInfo, results);
+  toolInfo.startEmitted = true;
+  results.push({
+    type: "content_block_start",
+    index: toolInfo.blockIndex,
+    content_block: { type: "tool_use", id: toolInfo.id, name: toolInfo.name || "", input: {} },
+  });
+  if (toolInfo.argBuffer && !toolInfo.shimmed) {
+    results.push({
+      type: "content_block_delta",
+      index: toolInfo.blockIndex,
+      delta: { type: "input_json_delta", partial_json: toolInfo.argBuffer },
+    });
+  }
 }
 
 // Convert OpenAI stream chunk to Claude format
@@ -220,6 +333,50 @@ export function structuredToolCallsOnly(provider: unknown, model: unknown): bool
     (provider === "kiro" || provider === "amazon-q") &&
     /(^|\/)claude-/i.test(typeof model === "string" ? model : "")
   );
+}
+
+// Split reasoning that an OpenAI-compatible upstream inlines in `content` as <think>...</think>
+// (DeepSeek-R1 mirrors, QwQ, MiniMax on OpenAI-format tiers) so a Claude client gets a thinking
+// block instead of raw markup in the text. Only on routes shouldParseTextualReasoningTags allows
+// (via initThinkState): parsing every provider's text would cut replies that mention a literal
+// <think>. A tag split across chunks is held until it can be decided, and what is still held is
+// flushed with the finish chunk. Null when the route is not allowed or no tag was seen yet.
+function splitInlineThinkContent(
+  content: unknown,
+  state,
+  model: unknown,
+  finishing: boolean
+): { content: string; reasoning: string } | null {
+  if (!state.thinkState) {
+    if (typeof content !== "string" || !content) return null;
+    state.thinkState = initThinkState(
+      true,
+      state.provider,
+      typeof model === "string" ? model : undefined
+    );
+  }
+  const ctx = state.thinkState;
+  if (!ctx.enabled) return null;
+
+  let nextContent = "";
+  let reasoning = "";
+  if (typeof content === "string" && content) {
+    if (ctx.active || containsOrMayEndWithThinkOpenTag(content)) {
+      ctx.active = true;
+      const { reasoningDelta, contentDelta } = processStreamingThinkDelta(content, ctx);
+      reasoning += reasoningDelta || "";
+      nextContent += contentDelta || "";
+    } else {
+      nextContent = content;
+    }
+  }
+  if (finishing && ctx.active) {
+    const { reasoningDelta, contentDelta } = flushThinkBuffer(ctx);
+    reasoning += reasoningDelta || "";
+    nextContent += contentDelta || "";
+  }
+  if (!ctx.active) return null;
+  return { content: nextContent, reasoning };
 }
 
 export function openaiToClaudeResponse(chunk, state) {
@@ -295,6 +452,16 @@ export function openaiToClaudeResponse(chunk, state) {
     });
   }
 
+  // Inline <think>...</think> in content (allowed textual-reasoning routes only), first, so its
+  // reasoning goes through the thinking branch below and only the answer reaches the text path.
+  const inlineThink = splitInlineThinkContent(
+    delta?.content,
+    state,
+    chunk?.model || state.model,
+    Boolean(choice.finish_reason)
+  );
+  const content = inlineThink ? inlineThink.content : delta?.content;
+
   // Handle reasoning_content (thinking) - GLM, DeepSeek, etc.
   // Also supports 'reasoning' field alias and reasoning_details[] (StepFun/OpenRouter)
   let reasoningContent = delta?.reasoning_content || delta?.reasoning;
@@ -307,6 +474,10 @@ export function openaiToClaudeResponse(chunk, state) {
       }
     }
     if (parts.length > 0) reasoningContent = parts.join("");
+  }
+  if (inlineThink?.reasoning) {
+    reasoningContent =
+      (typeof reasoningContent === "string" ? reasoningContent : "") + inlineThink.reasoning;
   }
   if (
     typeof reasoningContent === "string" &&
@@ -326,7 +497,7 @@ export function openaiToClaudeResponse(chunk, state) {
       results.push({
         type: "content_block_start",
         index: state.thinkingBlockIndex,
-        content_block: { type: "thinking", thinking: "" },
+        content_block: { type: "thinking", thinking: "", signature: "" },
       });
     }
 
@@ -349,7 +520,7 @@ export function openaiToClaudeResponse(chunk, state) {
       results.push({
         type: "content_block_start",
         index: state.thinkingBlockIndex,
-        content_block: { type: "thinking", thinking: "" },
+        content_block: { type: "thinking", thinking: "", signature: "" },
       });
     }
     state.thinkingBlockSigned = true;
@@ -387,10 +558,10 @@ export function openaiToClaudeResponse(chunk, state) {
   // the model echoed it through ordinary content. Only the content
   // block emission is skipped when nothing meaningful remains; the chunk
   // may still carry tool_calls / finish_reason below, which must still run.
-  if (delta?.content) {
+  if (content) {
     const strippedContent = takeTextAfterLeadingWhitespace(
       state,
-      stripInternalReasoningPlaceholder(delta.content),
+      stripInternalReasoningPlaceholder(content),
       !!state.textBlockStarted,
       !!state._xmlInvokeBuffer
     );
@@ -403,7 +574,7 @@ export function openaiToClaudeResponse(chunk, state) {
         chunk.model || state.model
       )
         ? { cleaned: strippedContent, toolCalls: [] as XmlToolCall[] }
-        : extractXmlInvokeBlocks(strippedContent, state);
+        : extractXmlInvokeBlocks(strippedContent, state, declaredToolCheck(state));
 
       // Accumulate extracted tool calls for emission at finish
       if (xmlToolCalls.length > 0) {
@@ -464,7 +635,8 @@ export function openaiToClaudeResponse(chunk, state) {
       } else if (
         tc.id &&
         state._lastNoIndexKey !== undefined &&
-        state.toolCalls.get(state._lastNoIndexKey)?.id !== tc.id
+        state.toolCalls.get(state._lastNoIndexKey)?.upstreamId &&
+        state.toolCalls.get(state._lastNoIndexKey).upstreamId !== tc.id
       ) {
         idx = `id:${tc.id}`;
       } else if (state._lastNoIndexKey !== undefined) {
@@ -474,58 +646,38 @@ export function openaiToClaudeResponse(chunk, state) {
       }
       if (!Number.isInteger(tc.index)) state._lastNoIndexKey = idx;
 
-      // Strip the Claude OAuth prefix from an incoming tool name (if any).
+      // Strip the Claude OAuth prefix from an incoming tool name (if any), and give it the
+      // spelling the request declared ("bash" back as "Bash").
       const incomingName = (() => {
         let n = tc.function?.name || "";
         if (n.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)) n = n.slice(CLAUDE_OAUTH_TOOL_PREFIX.length);
-        return n;
+        return restoreClaudeToolName(n, declaredToolNames(state.toolSchemas));
       })();
+      idx = resolveToolCallKey(state, idx, tc, incomingName);
 
-      // A tool call is identified by its id. Some OpenAI-compatible upstreams
-      // (GLM 5.2) stream the id and function.name in SEPARATE SSE chunks. The
-      // Claude protocol cannot patch a content_block_start after it is emitted,
-      // so we register the tool call on the id chunk but DEFER content_block_start
-      // until the name arrives.
-      if (tc.id && !state.toolCalls.has(idx)) {
-        stopThinkingBlock(state, results);
-        stopTextBlock(state, results);
-
-        state.toolCalls.set(idx, {
-          id: tc.id,
-          name: incomingName,
-          blockIndex: state.nextBlockIndex++,
-          // Shimmed tools buffer their raw args and emit a single corrected
-          // input_json_delta at content_block_stop time (see finish handler).
-          shimmed: incomingName ? hasToolCallShim(incomingName) : false,
-          argBuffer: "",
-          startEmitted: false,
-        });
+      // Register on the first fragment that carries an id, a name or arguments (the id is
+      // optional in the OpenAI schema). Some upstreams (GLM 5.2) stream the id and the name in
+      // separate chunks; Claude cannot patch a content_block_start once sent, so the start
+      // waits for the name.
+      if (!state.toolCalls.has(idx) && (tc.id || incomingName || tc.function?.arguments)) {
+        state.toolCalls.set(idx, createToolCallEntry(state, tc, incomingName));
       }
 
       const toolInfo = state.toolCalls.get(idx);
       if (toolInfo) {
         // Capture a late-arriving id or name (streamed after the initial chunk).
-        if (tc.id && !toolInfo.id) toolInfo.id = tc.id;
-        if (incomingName && !toolInfo.startEmitted && !toolInfo.name) {
-          toolInfo.name = incomingName;
-          toolInfo.shimmed = hasToolCallShim(incomingName);
-        }
+        adoptToolCallIdentity(state, toolInfo, tc, incomingName);
+        if (!toolInfo.awaitingIdentity) ensureToolBlockIndex(state, toolInfo, results);
 
         // Emit content_block_start once we have a name. If arguments arrive before
         // any name was ever seen, start the block anyway with the (empty) name so
         // the input_json_delta stays well-formed.
-        if (!toolInfo.startEmitted && (toolInfo.name || tc.function?.arguments != null)) {
-          toolInfo.startEmitted = true;
-          results.push({
-            type: "content_block_start",
-            index: toolInfo.blockIndex,
-            content_block: {
-              type: "tool_use",
-              id: toolInfo.id,
-              name: toolInfo.name || "",
-              input: {},
-            },
-          });
+        if (
+          !toolInfo.startEmitted &&
+          !toolInfo.awaitingIdentity &&
+          (toolInfo.name || tc.function?.arguments != null || toolInfo.argBuffer)
+        ) {
+          emitToolUseStart(state, toolInfo, results);
         }
       }
 
@@ -535,11 +687,12 @@ export function openaiToClaudeResponse(chunk, state) {
           // corrected JSON at stop time.
           const existingArgs = toolInfo.argBuffer || "";
           const nextArgs = appendToolCallArgumentDelta(existingArgs, tc.function.arguments);
-          let deltaStr = nextArgs.slice(existingArgs.length);
+          // Taken from the short fragment: a slice of the grown buffer keeps all of it alive.
+          let deltaStr = appendedArgumentText(tc.function.arguments, existingArgs.length, nextArgs);
           toolInfo.argBuffer = nextArgs;
 
-          if (toolInfo.shimmed || !deltaStr) {
-            // Suppress passthrough for shimmed tools; emit one corrective delta at finish.
+          if (!toolInfo.startEmitted || toolInfo.shimmed || !deltaStr) {
+            // Held until the block opens, or (shimmed) one corrective delta at finish.
             continue;
           }
 
@@ -582,24 +735,16 @@ export function openaiToClaudeResponse(chunk, state) {
       // A tool call whose name/args never arrived (only an id chunk was seen)
       // still has a reserved block index but no content_block_start. Emit it now
       // so the terminal content_block_stop is not orphaned (edge case).
-      if (!toolInfo.startEmitted) {
-        toolInfo.startEmitted = true;
-        results.push({
-          type: "content_block_start",
-          index: toolInfo.blockIndex,
-          content_block: {
-            type: "tool_use",
-            id: toolInfo.id,
-            name: toolInfo.name || "",
-            input: {},
-          },
-        });
-      }
+      if (!toolInfo.startEmitted) emitToolUseStart(state, toolInfo, results);
 
       // For shimmed tools, emit one corrective input_json_delta with the
       // fully patched JSON before closing the block.
       if (toolInfo.shimmed) {
-        const patched = applyToolCallShimToBuffer(toolInfo.name, toolInfo.argBuffer || "");
+        const patched = applyToolCallShimToBuffer(
+          toolInfo.name,
+          toolInfo.argBuffer || "",
+          findToolCallSchema(toolInfo.name, state.toolSchemas)
+        );
         results.push({
           type: "content_block_delta",
           index: toolInfo.blockIndex,
@@ -624,7 +769,7 @@ export function openaiToClaudeResponse(chunk, state) {
         content_block: {
           type: "tool_use",
           id: tc.id,
-          name: normalizeToolName(tc.name),
+          name: normalizeToolName(tc.name, declaredToolNames(state.toolSchemas)),
           input: tc.args,
         },
       });

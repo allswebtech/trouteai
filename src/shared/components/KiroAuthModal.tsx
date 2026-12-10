@@ -5,6 +5,7 @@ import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import Modal from "./Modal";
 import Button from "./Button";
 import Input from "./Input";
+import Select from "./Select";
 
 type KiroAuthModalProps = {
   isOpen: boolean;
@@ -30,7 +31,8 @@ export default function KiroAuthModal({
   const [idcRegion, setIdcRegion] = useState("us-east-1");
   const [refreshToken, setRefreshToken] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const [apiKeyRegion, setApiKeyRegion] = useState("us-east-1");
+  // "auto": the import tries the Q regions and keeps the key with the one that accepts it.
+  const [apiKeyRegion, setApiKeyRegion] = useState("auto");
   const [error, setError] = useState(null);
   const [importing, setImporting] = useState(false);
   const [importingApiKey, setImportingApiKey] = useState(false);
@@ -43,7 +45,7 @@ export default function KiroAuthModal({
     setIdcRegion("us-east-1");
     setRefreshToken("");
     setApiKey("");
-    setApiKeyRegion("us-east-1");
+    setApiKeyRegion("auto");
     setError(null);
   }, [isOpen]);
 
@@ -142,7 +144,7 @@ export default function KiroAuthModal({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             apiKey: apiKey.trim(),
-            region: apiKeyRegion.trim() || "us-east-1",
+            region: apiKeyRegion || "auto",
           }),
         }
       );
@@ -418,15 +420,23 @@ export default function KiroAuthModal({
             </div>
 
             <div>
-              <label className="block text-sm font-medium mb-2">AWS Region</label>
-              <Input
+              <label htmlFor="kiro-api-key-region" className="block text-sm font-medium mb-2">
+                AWS Region
+              </label>
+              <Select
+                id="kiro-api-key-region"
                 value={apiKeyRegion}
                 onChange={(e) => setApiKeyRegion(e.target.value)}
-                placeholder="us-east-1"
-                className="font-mono text-sm"
+                placeholder=""
+                options={[
+                  { value: "auto", label: "Find it for me (recommended)" },
+                  { value: "us-east-1", label: "US East (N. Virginia), us-east-1" },
+                  { value: "eu-central-1", label: "Europe (Frankfurt), eu-central-1" },
+                ]}
               />
               <p className="text-xs text-text-muted mt-1">
-                AWS region for the key (default: us-east-1)
+                Kiro API keys work in one of these two regions. &quot;Find it for me&quot; tries
+                both and keeps the one that accepts your key.
               </p>
             </div>
 

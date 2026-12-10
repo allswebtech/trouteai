@@ -6339,7 +6339,8 @@
           "placeholder": "/api/my-route/",
           "empty": "None set. This is the same as off."
         },
-        "cli_tools_runtime_note": "Spawn-capable prefix. Compile-time deny; cannot be made bypassable. Shown read-only."
+        "cli_tools_runtime_note": "Spawn-capable prefix. Compile-time deny; cannot be made bypassable. Shown read-only.",
+        "refused_saved_note": "Reaches a local-only path that can never be bypassed, so it is ignored. It is removed when you save."
       },
       "password": {
         "prompt": {
@@ -8673,6 +8674,9 @@
       },
       "ALLOW_MULTI_CONNECTIONS_PER_COMPAT_NODE": {
         "description": "Allow more than one connection for each compatible provider."
+      },
+      "REASONING_REPLAY_ENABLED": {
+        "description": "Keep the model's reasoning from earlier turns and send it back on later turns. Turn this off to stop storing and resending it."
       },
       "RESPONSES_PASSTHROUGH_DROP_COMMENTARY": {
         "description": "Leave out the provider's inner running notes from streamed Responses answers before they reach your tool. Turn this off to receive them unchanged."

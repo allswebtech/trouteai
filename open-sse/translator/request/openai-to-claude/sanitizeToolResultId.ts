@@ -11,3 +11,19 @@ export function sanitizeToolResultId(rawId: unknown): string | null {
   // and throw. Coerce instead so a numeric id (some clients send one) sanitizes normally.
   return sanitizeToolId(typeof rawId === "string" ? rawId : String(rawId));
 }
+
+/**
+ * The tool_use_id of a tool result, against the latest assistant turn's tool_use ids that have
+ * no result yet (sanitized, in order; changed in place). A present id is sanitized as above and
+ * marked answered; a missing one takes the oldest unanswered call, so the real output is kept
+ * instead of dropped. Null only when nothing is waiting (the orphan is then skipped).
+ */
+export function resolveToolResultId(rawId: unknown, pendingToolUseIds: string[]): string | null {
+  const sanitized = sanitizeToolResultId(rawId);
+  if (sanitized) {
+    const index = pendingToolUseIds.indexOf(sanitized);
+    if (index !== -1) pendingToolUseIds.splice(index, 1);
+    return sanitized;
+  }
+  return pendingToolUseIds.shift() ?? null;
+}

@@ -1,6 +1,8 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
+import { chatStrictFrom } from "../helpers/toolStrict.ts";
+import { meetsOpenAIStrictSchema } from "../helpers/openaiStrictSchema.ts";
 import {
   anthropicClientToolSchema,
   claudeReasoningEffort,
@@ -86,6 +88,17 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     typeof credentials === "object" &&
     !Array.isArray(credentials) &&
     (credentials as JsonRecord)._targetFormat === FORMATS.KIRO;
+  // OpenRouter takes `cache_control` on tool objects and on a lone text part, and the Bedrock
+  // executor reads a lone part's marker as a cache point: for them a marked single text part
+  // keeps its array form (Claude Code marks the last user turn so). The other providers keep
+  // the string form.
+  const routedProvider =
+    credentials !== null && typeof credentials === "object" && !Array.isArray(credentials)
+      ? (credentials as JsonRecord)._provider
+      : null;
+  const openRouterMarkers = preserveCacheControl && routedProvider === "openrouter";
+  const keepMarkedParts =
+    preserveCacheControl && (routedProvider === "openrouter" || routedProvider === "bedrock");
 
   const result: {
     model: string;
@@ -98,9 +111,11 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     stream: stream,
   };
 
-  // Max tokens
+  // Max tokens. On to Kiro the tool floor stays, as on the direct Claude -> Kiro path: Kiro's own
+  // max-token fields and thinking length then match it, and the executor still cuts the answer
+  // at the client's max_tokens.
   if (body.max_tokens) {
-    result.max_tokens = adjustMaxTokens(body);
+    result.max_tokens = adjustMaxTokens(body, { honorExplicitCap: !keepThinkingSignature });
   }
 
   // Temperature
@@ -155,9 +170,23 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
         msg,
         preserveCacheControl,
         keepThinkingSignature,
-        keepThinkingSignature
+        keepThinkingSignature,
+        keepMarkedParts
       );
       if (converted) {
+        // Hook context (Claude Code's SessionStart / PreToolUse) comes as role "system" in the
+        // middle of the messages: valid for Anthropic, but OpenAI-compatible upstreams refuse a
+        // system turn after the first message ("System message must be at the beginning"). So
+        // one after the first message becomes "user", content unchanged. Kiro handles its own
+        // system turns (and its prompt cache depends on their shape), so it keeps them.
+        if (
+          !keepThinkingSignature &&
+          !Array.isArray(converted) &&
+          converted.role === "system" &&
+          result.messages.length > 0
+        ) {
+          converted.role = "user";
+        }
         // Handle array of messages (multiple tool results)
         if (Array.isArray(converted)) {
           result.messages.push(...converted);
@@ -176,11 +205,14 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
   // Fix missing tool responses - OpenAI requires every tool_call to have a response.
   // Runs after regrouping so real results are already adjacent and only a truly
   // unanswered tool_call receives a "[No response received]" placeholder.
-  // For Kiro the placeholder says the call was interrupted (the direct path also marks it failed).
+  // For Kiro the placeholder says the call was interrupted, as a failed result (the error line
+  // becomes Kiro's status "error", as on the direct path).
   fillMissingToolResults(result.messages, OPENAI_TOOL_TURNS, (id) => ({
     role: "tool",
     tool_call_id: id,
-    content: keepThinkingSignature ? INTERRUPTED_TOOL_RESULT : "[No response received]",
+    content: keepThinkingSignature
+      ? `[tool_error: true]\n${INTERRUPTED_TOOL_RESULT}`
+      : "[No response received]",
   }));
 
   const useNativeResponsesWebSearch = shouldUseNativeResponsesWebSearch(credentials);
@@ -198,16 +230,28 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
         const name = typeof record.name === "string" ? record.name.trim() : "";
         if (!name) return null; // skip tools with empty/invalid name
 
+        // Kiro gets Anthropic's own client tools with their parameters.
+        const parameters =
+          (keepThinkingSignature ? anthropicClientToolSchema(record) : null) ??
+          normalizeToolSchema(record.input_schema);
         return {
           type: "function",
           function: {
             name,
             description: typeof record.description === "string" ? record.description : "", // fix: never null
-            // Kiro gets Anthropic's own client tools with their parameters.
-            parameters:
-              (keepThinkingSignature ? anthropicClientToolSchema(record) : null) ??
-              normalizeToolSchema(record.input_schema),
+            parameters,
+            // Only a boolean strict carries over; omitted stays omitted (non-strict on Chat).
+            // strict true goes along only where OpenAI's strict mode takes the schema
+            // (Anthropic's allows optional properties; OpenAI's would 400 every turn).
+            ...(record.strict === true
+              ? meetsOpenAIStrictSchema(parameters)
+                ? { strict: true }
+                : {}
+              : chatStrictFrom(record)),
           },
+          ...(openRouterMarkers && record.cache_control !== undefined
+            ? { cache_control: record.cache_control }
+            : {}),
         };
       })
       .filter((tool): tool is JsonRecord => Boolean(tool));
@@ -247,9 +291,10 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     }
   }
 
-  // Reasoning effort: map Claude-side thinking controls to OpenAI reasoning_effort.
-  // "max" stays "max" only when the request continues to Kiro (openai -> kiro step), and so
-  // does "thinking off": Kiro's newest models think on their own unless told otherwise.
+  // Reasoning effort: map Claude-side thinking controls to OpenAI reasoning_effort. An effort
+  // "max" goes on as "max" (the dispatch sanitizer fits it to the provider). "Thinking off" and
+  // between-tools thinking are kept only when the request continues to Kiro (openai -> kiro
+  // step): Kiro's newest models think on their own unless told otherwise.
   const keepMaxEffort =
     credentials !== null &&
     typeof credentials === "object" &&
@@ -265,6 +310,11 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     if (budget !== undefined) result._kiroThinkingBudget = budget;
   }
 
+  // Keep a client-sent tier across the step: usage records read it from the client's body, so
+  // dropping it here made the reported tier and the tier actually served differ.
+  const serviceTier = resolveOpenAIServiceTier(body.service_tier, credentials);
+  if (serviceTier) result.service_tier = serviceTier;
+
   return result;
 }
 
@@ -278,12 +328,64 @@ const OPENAI_TOOL_TURNS = {
   resultId: (msg: JsonRecord) => msg.tool_call_id,
 };
 
+// OpenAI service_tier values. Anthropic's "standard_only" maps to "default"; "fast" is the alias
+// the Codex path already takes for "priority".
+const OPENAI_SERVICE_TIERS = new Set(["auto", "default", "flex", "priority", "scale"]);
+const CLAUDE_TO_OPENAI_SERVICE_TIER = new Map([
+  ["standard_only", "default"],
+  ["fast", "priority"],
+]);
+// Only targets known to take a top-level service_tier get it; strict OpenAI-compatible gateways
+// refuse unknown fields with a 400.
+const SERVICE_TIER_PROVIDERS = new Set(["openai", "codex"]);
+
+/** The client's service_tier to keep across the Claude -> OpenAI step, or undefined to drop it. */
+function resolveOpenAIServiceTier(tier: unknown, credentials: unknown): string | undefined {
+  if (typeof tier !== "string" || tier.length > 64) return undefined;
+  const provider =
+    credentials !== null && typeof credentials === "object" && !Array.isArray(credentials)
+      ? (credentials as JsonRecord)._provider
+      : undefined;
+  if (typeof provider !== "string" || !SERVICE_TIER_PROVIDERS.has(provider)) return undefined;
+  const normalized = tier.trim().toLowerCase();
+  const mapped = CLAUDE_TO_OPENAI_SERVICE_TIER.get(normalized) ?? normalized;
+  return OPENAI_SERVICE_TIERS.has(mapped) ? mapped : undefined;
+}
+
+// A block type for the notice below: only the type is echoed, cut down to [a-z0-9_-] and 64
+// characters, never the block's data, so a crafted `type` cannot put instructions in the prompt.
+function sanitizeBlockType(type: string): string {
+  return type
+    .slice(0, 256)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "")
+    .slice(0, 64);
+}
+
+/** One line per left-out block type, for a turn that holds nothing else. */
+function omittedBlocksNotice(types: string[]): string {
+  const safe = new Set(types.map((type) => sanitizeBlockType(type) || "unsupported"));
+  return [...safe].map((type) => `[${type} block omitted: not supported on this route]`).join("\n");
+}
+
+/**
+ * One plain text part becomes a string. With `keepMarked`, a part that carries a cache_control
+ * marker stays an array, or the breakpoint would be lost.
+ */
+function textOrParts(parts: JsonRecord[], keepMarked: boolean): string | JsonRecord[] {
+  const single = parts.length === 1 && parts[0].type === "text";
+  return single && !(keepMarked && parts[0].cache_control !== undefined)
+    ? (parts[0].text as string)
+    : parts;
+}
+
 // Convert single Claude message - returns single message or array of messages
 function convertClaudeMessage(
   msg,
   preserveCacheControl = false,
   keepThinkingSignature = false,
-  kiroTarget = false
+  kiroTarget = false,
+  keepMarkedParts = false
 ) {
   // Preserve system role for mid-conversation system turns.
   // Previously any role that wasn't "user" or "tool" was mapped to "assistant",
@@ -318,15 +420,21 @@ function convertClaudeMessage(
     const toolResults = read.toolResults.map((tr) => ({
       role: "tool",
       tool_call_id: tr.toolUseId,
-      content: tr.content,
+      // The OpenAI tool role has no is_error field (strict upstreams refuse unknown message
+      // fields), so a failure stays visible as a first line. The Kiro step turns that line back
+      // into status "error" (splitToolErrorMarker).
+      content: tr.isError
+        ? tr.content
+          ? `[tool_error: true]\n${tr.content}`
+          : "[tool_error: true]"
+        : tr.content,
     }));
     const { reasoningContent, reasoningSignature, reasoningRedacted } = read;
 
     // If has tool results, return array of tool messages
     if (toolResults.length > 0) {
       if (parts.length > 0) {
-        const textContent = parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts;
-        return [...toolResults, { role: "user", content: textContent }];
+        return [...toolResults, { role: "user", content: textOrParts(parts, keepMarkedParts) }];
       }
       return toolResults;
     }
@@ -335,7 +443,7 @@ function convertClaudeMessage(
     if (toolCalls.length > 0) {
       const result: JsonRecord = { role: "assistant" };
       if (parts.length > 0) {
-        result.content = parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts;
+        result.content = textOrParts(parts, keepMarkedParts);
       }
       result.tool_calls = toolCalls;
       if (reasoningContent !== null) {
@@ -350,7 +458,7 @@ function convertClaudeMessage(
     if (parts.length > 0) {
       const result: JsonRecord = {
         role,
-        content: parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts,
+        content: textOrParts(parts, keepMarkedParts),
       };
       if (reasoningContent !== null && role === "assistant") {
         result.reasoning_content = reasoningContent;
@@ -377,6 +485,12 @@ function convertClaudeMessage(
         ...(reasoningSignature ? { reasoning_signature: reasoningSignature } : {}),
         ...(reasoningRedacted ? { reasoning_redacted: reasoningRedacted } : {}),
       };
+    }
+
+    // Only blocks without an OpenAI form (container_upload, newer types): the turn stays with a
+    // notice instead of vanishing, which could also leave the upstream `messages: []`.
+    if (read.omittedTypes.length > 0) {
+      return { role, content: omittedBlocksNotice(read.omittedTypes) };
     }
   }
 

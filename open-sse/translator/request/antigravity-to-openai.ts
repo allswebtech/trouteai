@@ -4,6 +4,22 @@ import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import { fixToolPairs } from "../../services/contextManager.ts";
 import { normalizeEffort } from "@/shared/reasoning/effortStandardization";
+import { geminiFunctionParameters } from "../helpers/geminiFunctionParameters.ts";
+import {
+  createGeminiToolCallIdPairing,
+  type GeminiToolCallIdPairing,
+} from "../helpers/geminiToolCallIds.ts";
+
+// The value to send for an Antigravity `functionResponse`. The tool's own return lives under
+// `response.result`; read it by key presence, not truthiness, so a falsy primitive result
+// (0, false, "") survives instead of being swapped for the wrapper object. Falls back to the
+// whole `response` when there is no `result` key, or {} when the response is absent.
+function functionResponseResult(response: unknown): unknown {
+  if (response && typeof response === "object" && "result" in response) {
+    return (response as Record<string, unknown>).result;
+  }
+  return response ?? {};
+}
 
 type JsonRecord = Record<string, unknown>;
 
@@ -38,7 +54,7 @@ export function antigravityToOpenAIRequest(model, body, stream) {
     const config = req.generationConfig;
     if (config.maxOutputTokens) {
       const tempBody = { max_tokens: config.maxOutputTokens, tools: req.tools };
-      result.max_tokens = adjustMaxTokens(tempBody);
+      result.max_tokens = adjustMaxTokens(tempBody, { honorExplicitCap: true });
     }
     if (config.temperature !== undefined) {
       result.temperature = config.temperature;
@@ -81,11 +97,13 @@ export function antigravityToOpenAIRequest(model, body, stream) {
 
   // Convert contents to messages
   if (req.contents && Array.isArray(req.contents)) {
+    const toolCallIds = createGeminiToolCallIdPairing("call_antigravity_", req.contents);
     for (const content of req.contents) {
       if (content == null) {
         throw invalidRequestError("Invalid request: contents holds a null entry.");
       }
-      const converted = convertContent(content);
+      toolCallIds.beginContent(content);
+      const converted = convertContent(content, toolCallIds);
       if (converted) {
         if (Array.isArray(converted)) {
           result.messages.push(...converted);
@@ -111,7 +129,7 @@ export function antigravityToOpenAIRequest(model, body, stream) {
             function: {
               name: func.name,
               description: func.description || "",
-              parameters: cleanSchemaPreservingRequired(func.parameters) || {
+              parameters: cleanSchemaPreservingRequired(geminiFunctionParameters(func)) || {
                 type: "object",
                 properties: {},
               },
@@ -200,6 +218,8 @@ const DRAFT_META_KEYS = new Set([
   "title",
 ]);
 
+// Stripped from schema nodes only, never from the keys of a `properties` map: those keys are
+// parameter names, so a tool parameter named `title`, `const` or `x-...` must survive.
 function stripDraftMeta(obj: unknown): void {
   if (!obj || typeof obj !== "object") return;
   if (Array.isArray(obj)) {
@@ -207,14 +227,27 @@ function stripDraftMeta(obj: unknown): void {
     return;
   }
   const record = obj as JsonRecord;
+  removeDraftMetaKeys(record);
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "properties") stripPropertiesMap(value);
+    else stripDraftMeta(value);
+  }
+}
+
+function removeDraftMetaKeys(record: JsonRecord): void {
   for (const key of Object.keys(record)) {
-    if (DRAFT_META_KEYS.has(key) || key.startsWith("x-")) {
-      delete record[key];
-    }
+    if (DRAFT_META_KEYS.has(key) || key.startsWith("x-")) delete record[key];
   }
-  for (const value of Object.values(record)) {
-    if (value && typeof value === "object") stripDraftMeta(value);
+}
+
+// Clean each child schema of a `properties` map without touching its keys. A non-map value
+// is cleaned as a node.
+function stripPropertiesMap(value: unknown): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    stripDraftMeta(value);
+    return;
   }
+  for (const child of Object.values(value as JsonRecord)) stripDraftMeta(child);
 }
 
 // Preserve `required` even when referenced fields were stripped from constraint blocks.
@@ -251,7 +284,7 @@ function preserveRequired(obj: unknown): void {
 
 // Convert Antigravity content to OpenAI message
 // Handles: text, thought, thoughtSignature, functionCall, functionResponse, inlineData
-function convertContent(content) {
+function convertContent(content, toolCallIds: GeminiToolCallIdPairing) {
   const role =
     content.role === "model" ? "assistant" : content.role === "user" ? "user" : content.role;
 
@@ -299,7 +332,7 @@ function convertContent(content) {
     // Function call
     if (part.functionCall) {
       toolCalls.push({
-        id: part.functionCall.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        id: toolCallIds.callId(part.functionCall),
         type: "function",
         function: {
           name: part.functionCall.name,
@@ -312,10 +345,8 @@ function convertContent(content) {
     if (part.functionResponse) {
       toolResults.push({
         role: "tool",
-        tool_call_id: part.functionResponse.id || part.functionResponse.name,
-        content: JSON.stringify(
-          part.functionResponse.response?.result || part.functionResponse.response || {}
-        ),
+        tool_call_id: toolCallIds.responseId(part.functionResponse),
+        content: JSON.stringify(functionResponseResult(part.functionResponse.response)),
       });
     }
   }

@@ -11,12 +11,18 @@ import {
   migrateLegacyEncryptedString,
 } from "./encryption";
 import { createLazyRowProxy } from "./providers/lazyConnectionView";
-import { invalidateDbCache, getCachedRawProviderConnections } from "./readCache";
+import {
+  invalidateDbCache,
+  invalidateConnectionUpdate,
+  isTerminalConnectionStatusValue,
+  getCachedRawProviderConnections,
+} from "./readCache";
 import {
   removeConnectionHealth,
   removeConnectionIndex,
 } from "@trouteai/open-sse/services/apiKeyRotator.ts";
 import { invalidateReasoningRoutingRuleCache } from "./reasoningRoutingRules";
+import { deleteProviderLimitsCache } from "./providerLimits";
 import { normalizeProviderSpecificData } from "@/lib/providers/requestDefaults";
 import { bumpProxyConfigGeneration } from "./settings";
 import { webSessionCredentialKey, parseProviderSpecificData } from "./webSessionDedup";
@@ -180,7 +186,8 @@ export async function getRawProviderConnections(
   if (conditions.length > 0) {
     sql += " WHERE " + conditions.join(" AND ");
   }
-  sql += " ORDER BY priority ASC, updated_at DESC";
+  // id last: rows written in the same millisecond keep one order from read to read.
+  sql += " ORDER BY priority ASC, updated_at DESC, id ASC";
   if (limit !== undefined) {
     sql += " LIMIT @limit OFFSET @offset";
     params.limit = limit;
@@ -345,6 +352,7 @@ export async function createProviderConnection(data: JsonRecord) {
       // neither side carries a username (legacy rows created before this
       // disambiguation existed).
       const incomingUsername = toStringOrNull(providerSpecificData.username);
+      const incomingProfileArn = toStringOrNull(providerSpecificData.profileArn)?.trim() || null;
       const emailMatches = db
         .prepare(
           "SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth' AND email = ?"
@@ -352,9 +360,19 @@ export async function createProviderConnection(data: JsonRecord) {
         .all(data.provider, data.email) as JsonRecord[];
       existing =
         emailMatches.find((row) => {
-          const existingUsername = toStringOrNull(
-            parseProviderSpecificData(row.provider_specific_data)?.username
-          );
+          const existingData = parseProviderSpecificData(row.provider_specific_data);
+          // A Kiro / AWS profile that differs is another account under the same e-mail. Only
+          // two different profiles decide it: a profile lookup can fail, so one side without
+          // a profile is not proof of a different account.
+          const existingProfileArn = toStringOrNull(existingData?.profileArn)?.trim() || null;
+          if (
+            incomingProfileArn &&
+            existingProfileArn &&
+            incomingProfileArn !== existingProfileArn
+          ) {
+            return false;
+          }
+          const existingUsername = toStringOrNull(existingData?.username);
           if (incomingUsername && existingUsername) {
             return incomingUsername === existingUsername;
           }
@@ -438,7 +456,12 @@ export async function createProviderConnection(data: JsonRecord) {
     // A given priority renumbers the provider's accounts, as updateProviderConnection does.
     const existingProvider = toStringOrNull(existing.provider);
     if (data.priority !== undefined && existingProvider) {
-      _reorderConnections(db, existingProvider);
+      _reorderConnections(
+        db,
+        existingProvider,
+        existingId,
+        movedDown(toRecord(existing).priority, data.priority)
+      );
     }
     invalidateDbCache("connections"); // Bust connections read cache, as the insert path does
     return withNullableRateLimitOverrides(
@@ -548,7 +571,7 @@ export async function createProviderConnection(data: JsonRecord) {
   _insertConnectionRow(db, encryptConnectionFields({ ...connection }));
   const providerId = toStringOrNull(data.provider);
   if (providerId) {
-    _reorderConnections(db, providerId);
+    _reorderConnections(db, providerId, toStringOrNull(connection.id));
   }
   backupDbFile("pre-write");
   invalidateDbCache("connections"); // Bust connections read cache
@@ -766,7 +789,8 @@ export async function updateProviderConnection(id: string, data: JsonRecord) {
     _updateConnectionRow(db, id, encryptConnectionFields({ ...merged }));
   })();
   backupDbFile("pre-write");
-  invalidateDbCache("connections"); // Bust connections read cache
+  // Cooldown and error bookkeeping keeps the cached /v1/models answer; edits drop it.
+  invalidateConnectionUpdate(id, data, { testStatus: existingRecord.test_status });
   bumpProxyConfigGeneration();
 
   if (data.priority !== undefined) {
@@ -775,7 +799,7 @@ export async function updateProviderConnection(id: string, data: JsonRecord) {
       typeof existingRecord.provider === "string"
         ? existingRecord.provider
         : String(existingRecord.provider || "");
-    _reorderConnections(db, providerId);
+    _reorderConnections(db, providerId, id, movedDown(existingRecord.priority, data.priority));
   }
 
   return withNullableRateLimitOverrides(
@@ -838,7 +862,11 @@ export async function clearConnectionErrorIfUnchanged(
   const applied = (result.changes ?? 0) > 0;
   if (applied) {
     backupDbFile("pre-write");
-    invalidateDbCache("connections");
+    // Error and cooldown fields only; the model list changes only when a terminal account
+    // (left out of the client list) becomes usable again.
+    invalidateDbCache("connections", id, {
+      skipModelCatalog: !isTerminalConnectionStatusValue(expected.testStatus),
+    });
     bumpProxyConfigGeneration();
   }
   return applied;
@@ -878,6 +906,9 @@ export async function touchConnectionLastUsed(
  * since the caller already verified the connection is eligible for reset.
  * Resets all backoff/error columns so the connection re-enters the selection pool.
  * Does invalidateDbCache + bumpProxyConfigGeneration since backoff affects priority.
+ * An account in a terminal state (banned, expired, credits exhausted) is left alone, so a
+ * status that changed after the caller's read is never set back to active; the write then
+ * touches only routing fields and keeps the cached /v1/models answer.
  */
 export async function resetConnectionBackoff(id: string): Promise<void> {
   if (!id) return;
@@ -893,12 +924,13 @@ export async function resetConnectionBackoff(id: string): Promise<void> {
       last_error_source = NULL,
       error_code = NULL,
       updated_at = @updatedAt
-    WHERE id = @id`
+    WHERE id = @id
+      AND LOWER(TRIM(IFNULL(test_status, ''))) NOT IN ('banned', 'expired', 'credits_exhausted')`
   ).run({
     updatedAt: now,
     id,
   });
-  invalidateDbCache("connections");
+  invalidateDbCache("connections", id, { skipModelCatalog: true });
   bumpProxyConfigGeneration();
 }
 
@@ -909,6 +941,8 @@ export async function deleteProviderConnection(id: string) {
 
   db.prepare("DELETE FROM quota_snapshots WHERE connection_id = ?").run(id);
   db.prepare("DELETE FROM provider_connections WHERE id = ?").run(id);
+  // The quota view must not keep serving the deleted connection's cached limits.
+  deleteProviderLimitsCache(id);
   removeConnectionHealth(id);
   removeConnectionIndex(id);
   bumpProxyConfigGeneration();
@@ -947,6 +981,7 @@ export async function deleteProviderConnections(ids: string[]): Promise<number> 
   })();
 
   for (const id of ids) {
+    deleteProviderLimitsCache(id);
     removeConnectionHealth(id);
     removeConnectionIndex(id);
   }
@@ -976,6 +1011,7 @@ export async function deleteProviderConnectionsByProvider(providerId: string) {
 
   const result = db.prepare("DELETE FROM provider_connections WHERE provider = ?").run(providerId);
   for (const connectionId of connectionIds) {
+    deleteProviderLimitsCache(connectionId);
     removeConnectionHealth(connectionId);
     removeConnectionIndex(connectionId);
   }
@@ -990,16 +1026,36 @@ export async function reorderProviderConnections(providerId: string) {
   _reorderConnections(db, providerId);
 }
 
-function _reorderConnections(db: DbLike, providerId: string) {
+/** True when an account's new priority is a later place than its old one. */
+function movedDown(oldPriority: unknown, newPriority: unknown): boolean {
+  const before = Number(oldPriority);
+  const after = Number(newPriority);
+  return Number.isFinite(before) && Number.isFinite(after) && after > before;
+}
+
+/**
+ * Renumber a provider's accounts 1..n by priority. On equal priority the account just written
+ * (`writtenId`) takes the place it asked for: it goes before the account already there, or after
+ * it when it moved to a later place (moving the second of four to place 4 makes it the last, not
+ * the third). Then the newest; then the id, so two rows written in the same millisecond never
+ * swap places from run to run. A row already at its place is not written again.
+ */
+function _reorderConnections(
+  db: DbLike,
+  providerId: string,
+  writtenId: string | null = null,
+  writtenMovedDown = false
+) {
   const rows = db
     .prepare(
-      "SELECT id, priority, updated_at FROM provider_connections WHERE provider = ? ORDER BY priority ASC, updated_at DESC"
+      "SELECT id, priority, updated_at FROM provider_connections WHERE provider = ? ORDER BY priority ASC, CASE WHEN id = ? THEN ? ELSE 1 END, updated_at DESC, id ASC"
     )
-    .all(providerId);
+    .all(providerId, writtenId, writtenMovedDown ? 2 : 0);
 
   const update = db.prepare("UPDATE provider_connections SET priority = ? WHERE id = ?");
   rows.forEach((row, index) => {
     const current = toRecord(row);
+    if (current.priority === index + 1) return;
     update.run(index + 1, current.id);
   });
 }

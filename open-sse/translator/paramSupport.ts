@@ -30,6 +30,10 @@ type StripRule = {
 const MAX_OUTPUT_TOKEN_KEYS = ["max_tokens", "max_completion_tokens", "max_output_tokens"] as const;
 
 const STRIP_RULES: StripRule[] = [
+  // Every Claude model: newer Claude Code clients send a top-level `diagnostics` telemetry
+  // object behind a beta the gateway does not pass on, and Anthropic answers 400
+  // "diagnostics: Extra inputs are not permitted".
+  { match: /claude/i, drop: ["diagnostics"] },
   // claude-opus-4 series: temperature is deprecated (Anthropic returns 400).
   { match: /claude-opus-4/i, drop: ["temperature"] },
   // GitHub Copilot gpt-5.4: temperature unsupported.

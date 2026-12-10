@@ -73,6 +73,21 @@ export function normalizeKiroToolSchema(schema: unknown): Record<string, unknown
   return result;
 }
 
+/**
+ * The first line of an OpenAI tool message that says the tool run failed (a Claude `tool_result`
+ * with `is_error` written in the OpenAI format, whose tool role has no error flag).
+ */
+export const TOOL_ERROR_MARKER = "[tool_error: true]";
+const TOOL_ERROR_MARKER_LINE = /^\[tool_error: true\](?:\r?\n|$)/;
+
+/** Split the marker off a tool message, so Kiro gets `status: "error"` and the tool's own text. */
+export function splitToolErrorMarker(content: unknown): { isError: boolean; content: unknown } {
+  if (typeof content !== "string" || !TOOL_ERROR_MARKER_LINE.test(content)) {
+    return { isError: false, content };
+  }
+  return { isError: true, content: content.replace(TOOL_ERROR_MARKER_LINE, "") };
+}
+
 export function serializeToolResultContent(content: unknown): string {
   if (typeof content === "string") {
     return content || "(no output)";

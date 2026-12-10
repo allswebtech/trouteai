@@ -38,7 +38,9 @@ check("kr/claude-sonnet-4-5 still maps to kiro claude-sonnet-4.5", kr.provider =
 const oa = await getModelInfoCore("openai/gpt-4o", {});
 check("openai/gpt-4o unchanged", oa.provider === "openai" && oa.model === "gpt-4o", JSON.stringify(oa));
 const cross = await getModelInfoCore("anthropic/claude-opus-4.5", {});
-check("cross-proxy alias still applied", cross.model === "claude-opus-4-5-20251101", JSON.stringify(cross));
+check("cross-proxy alias still applied, the explicit provider kept", cross.provider === "anthropic" && cross.model === "claude-opus-4-5", JSON.stringify(cross));
+const legacy = await getModelInfoCore("claude-opus-4.5", {});
+check("the bare legacy name still maps to the dated snapshot", legacy.model === "claude-opus-4-5-20251101", JSON.stringify(legacy));
 check("agy alias still antigravity", resolveProviderAlias("agy") === "antigravity");
 check("opencode slug still opencode-zen", resolveProviderAlias("opencode") === "opencode-zen");
 

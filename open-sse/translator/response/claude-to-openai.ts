@@ -8,6 +8,8 @@ type OpenAIUsage = {
   prompt_tokens_details?: {
     cached_tokens?: number;
     cache_creation_tokens?: number;
+    // false: cache_creation_tokens is not part of prompt_tokens (a Claude upstream's figures).
+    cache_creation_in_prompt?: boolean;
   };
 };
 
@@ -130,6 +132,18 @@ export function claudeToOpenAIResponse(chunk, state) {
     }
 
     case "content_block_stop": {
+      // A tool call that streamed no arguments (a tool that takes no parameters) must finish
+      // with "{}", not an empty string: the non-streamed response does, and an empty string is
+      // not valid JSON for OpenAI-compatible clients that parse the accumulated arguments.
+      const stoppedToolCall = state.toolCalls.get(chunk.index);
+      if (stoppedToolCall && stoppedToolCall.function.arguments === "") {
+        stoppedToolCall.function.arguments = "{}";
+        results.push(
+          createChunk(state, {
+            tool_calls: [{ index: stoppedToolCall.index, function: { arguments: "{}" } }],
+          })
+        );
+      }
       if (state.inThinkingBlock && chunk.index === state.currentBlockIndex) {
         // Defer the </think> close marker instead of emitting immediately.
         // If the next block is tool_use there will be no text_delta, so the
@@ -277,6 +291,7 @@ export function claudeToOpenAIResponse(chunk, state) {
             }
             if (cacheCreationTokens > 0) {
               finalChunk.usage.prompt_tokens_details.cache_creation_tokens = cacheCreationTokens;
+              finalChunk.usage.prompt_tokens_details.cache_creation_in_prompt = false;
             }
           }
         }
@@ -325,7 +340,7 @@ export function claudeToOpenAIResponse(chunk, state) {
 }
 
 // Convert Claude stop_reason to OpenAI finish_reason
-function convertStopReason(reason) {
+export function convertStopReason(reason) {
   switch (reason) {
     case "end_turn":
       return "stop";
@@ -337,6 +352,9 @@ function convertStopReason(reason) {
       return "stop";
     case "refusal":
       return "content_filter";
+    // The answer stopped because the context window is full: cut, not finished.
+    case "model_context_window_exceeded":
+      return "length";
     default:
       return "stop";
   }

@@ -10,6 +10,10 @@ import {
   type ProviderCredentials,
 } from "./base.ts";
 import {
+  raiseStartTimeoutForReasoning,
+  requestWantsHighReasoning,
+} from "./base/reasoningStartTimeout.ts";
+import {
   buildGlmBaseHeaders,
   buildGlmChatUrl,
   buildGlmCodingHeaders,
@@ -19,6 +23,7 @@ import {
   getGlmTransport,
 } from "../config/glmProvider.ts";
 import { applyProviderRequestDefaults } from "../services/providerRequestDefaults.ts";
+import { EFFORT_BUDGETS, THINKING_LEVEL_MAP } from "../services/thinkingBudget.ts";
 import { stripUnsupportedParams } from "../translator/paramSupport.ts";
 import { getRotatingApiKey } from "../services/apiKeyRotator.ts";
 import { CLAUDE_CLI_STAINLESS_PACKAGE_VERSION } from "../config/anthropicHeaders.ts";
@@ -88,16 +93,54 @@ function isGlmThinkingModel(model: string): boolean {
  */
 const GLM_THINKING_DEFAULT_MAX_TOKENS = 131072;
 
-function applyGlmRequestDefaults(body: unknown, defaults?: JsonRecord | null): unknown {
+// The Anthropic thinking contract, which Z.ai's /api/anthropic endpoint enforces:
+// budget_tokens >= 1024 and max_tokens > budget_tokens.
+const GLM_ANTHROPIC_MIN_THINKING_BUDGET = 1024;
+const GLM_ANTHROPIC_MIN_RESPONSE_ROOM = 1024;
+
+/**
+ * Z.ai's Anthropic endpoint refuses `thinking: { type: "enabled" }` without `budget_tokens`
+ * (HTTP 400 "missing field budget_tokens"). A client budget is kept; a missing one comes from
+ * the effort tier (high 24576, max 131072) or the medium effort budget otherwise, clamped so
+ * max_tokens keeps room for the answer. When max_tokens cannot fit the minimum budget, thinking
+ * is dropped rather than sent invalid.
+ */
+function ensureGlmAnthropicThinkingBudget(record: JsonRecord, effort: "high" | "max" | null): void {
+  const thinking = asRecord(record.thinking);
+  if (thinking?.type !== "enabled") return;
+  const clientBudget = Number(thinking.budget_tokens);
+  if (Number.isFinite(clientBudget) && clientBudget > 0) return;
+
+  let budget = effort ? THINKING_LEVEL_MAP[effort] : EFFORT_BUDGETS.medium;
+  const maxTokens = Number(record.max_tokens);
+  if (Number.isFinite(maxTokens) && maxTokens > 0) {
+    budget = Math.min(budget, Math.floor(maxTokens) - GLM_ANTHROPIC_MIN_RESPONSE_ROOM);
+  }
+  if (budget < GLM_ANTHROPIC_MIN_THINKING_BUDGET) {
+    delete record.thinking;
+    return;
+  }
+  record.thinking = { ...thinking, budget_tokens: budget };
+}
+
+function applyGlmRequestDefaults(
+  body: unknown,
+  defaults?: JsonRecord | null,
+  clientThinkingType?: unknown
+): unknown {
   const record = asRecord(body);
   if (!record || !defaults) return body;
 
   const next = { ...(applyProviderRequestDefaults(record, defaults) as JsonRecord) };
   const thinkingType = typeof defaults.thinkingType === "string" ? defaults.thinkingType : null;
 
-  if (thinkingType && next.thinking === undefined) {
-    next.thinking = { type: thinkingType };
-  } else if (thinkingType && asRecord(next.thinking)?.type === "enabled") {
+  // The connection's thinking type applies only when the client chose none of its own; the
+  // other thinking fields are kept.
+  if (
+    thinkingType &&
+    clientThinkingType === undefined &&
+    (next.thinking === undefined || asRecord(next.thinking))
+  ) {
     next.thinking = { ...asRecord(next.thinking), type: thinkingType };
   }
 
@@ -268,7 +311,12 @@ export class GlmExecutor extends DefaultExecutor {
     credentials: ProviderCredentials
   ) {
     const cleanedBody = super.transformRequest(model, body, stream, credentials);
-    return applyGlmRequestDefaults(cleanedBody, this.config.requestDefaults as JsonRecord | null);
+    const clientThinkingType = asRecord(asRecord(body)?.thinking)?.type;
+    return applyGlmRequestDefaults(
+      cleanedBody,
+      this.config.requestDefaults as JsonRecord | null,
+      clientThinkingType
+    );
   }
 
   transformForTransport(
@@ -355,7 +403,33 @@ export class GlmExecutor extends DefaultExecutor {
       }
     }
 
+    const anthropicBody = asRecord(translated);
+    if (anthropicBody) ensureGlmAnthropicThinkingBudget(anthropicBody, effortTier?.effort ?? null);
+
     return translated;
+  }
+
+  /**
+   * Is this GLM request a high-effort reasoning turn, so its first byte may come late? Judged
+   * from the model and the client body, without translating it. The client body alone misses two
+   * cases: the effort-tier models always think at high or max effort even when the body names
+   * no effort, and a connection's default thinking type applies when the client chose none.
+   */
+  wantsHighReasoningStart(model: string, body: unknown): boolean {
+    if (parseGlm52Effort(model)) return true;
+    if (requestWantsHighReasoning(body)) return true;
+    const record = asRecord(body);
+    const defaultType = (this.config.requestDefaults as JsonRecord | null | undefined)
+      ?.thinkingType;
+    if (!record || typeof defaultType !== "string") return false;
+    // The same rule as applyGlmRequestDefaults: only a missing or object thinking, without a type.
+    const clientThinking = asRecord(record.thinking);
+    if (record.thinking !== undefined && !clientThinking) return false;
+    if (clientThinking?.type !== undefined) return false;
+    return requestWantsHighReasoning({
+      ...record,
+      thinking: { ...clientThinking, type: defaultType },
+    });
   }
 
   private async executeTransport(
@@ -382,7 +456,13 @@ export class GlmExecutor extends DefaultExecutor {
       transport
     );
 
-    const fetchStartTimeoutMs = this.getTimeoutMs();
+    // A high-effort reasoning request gets the same raised start floor as other providers. The
+    // body actually sent is read too: translation can add a thinking block the client did not send.
+    const fetchStartTimeoutMs = raiseStartTimeoutForReasoning(
+      this.getTimeoutMs(),
+      this.wantsHighReasoningStart(input.model, input.body) ||
+        requestWantsHighReasoning(transformedBody)
+    );
     const timeoutController = fetchStartTimeoutMs > 0 ? new AbortController() : null;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     if (timeoutController) {

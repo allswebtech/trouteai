@@ -26,21 +26,31 @@
  * effort-capable Claude model advertises Low/Medium/High, and xHigh is added only
  * for models that support it (e.g. Fable 5, Opus 4.8, Sonnet 5 — not Opus 4.6/4.5
  * or Haiku). "none" is intentionally omitted: it is the base model id, already in
- * the catalog. Max/ultra are codex-only presets and are not synthesized here.
+ * the catalog. Kiro's Claude models also expose their provider-native Max tier (every model
+ * whose Kiro effort list has "max"). Ultra remains a Codex-only preset and is not synthesized here.
  */
 import { getModelSpec } from "@/shared/constants/modelSpecs";
 import { supportsXHighEffort } from "../config/providerModels.ts";
+import { kiroEffortForModel } from "../translator/request/openai-to-kiro/adaptiveThinking.ts";
 
 /** Base reasoning-effort levels advertised for every effort-capable Claude model. */
 export const CLAUDE_EFFORT_VARIANT_LEVELS = ["low", "medium", "high"] as const;
 /** Extra level advertised only for models that support extra-high effort. */
 export const CLAUDE_XHIGH_EFFORT_LEVEL = "xhigh";
+/** Kiro's provider-native top level, advertised only where Kiro's effort list has it. */
+export const CLAUDE_MAX_EFFORT_LEVEL = "max";
 
 export type ClaudeEffortVariantLevel =
-  (typeof CLAUDE_EFFORT_VARIANT_LEVELS)[number] | typeof CLAUDE_XHIGH_EFFORT_LEVEL;
+  | (typeof CLAUDE_EFFORT_VARIANT_LEVELS)[number]
+  | typeof CLAUDE_XHIGH_EFFORT_LEVEL
+  | typeof CLAUDE_MAX_EFFORT_LEVEL;
 
 // Ids that already carry a reasoning-effort suffix — never double-suffix them.
 const CLAUDE_EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low)$/i;
+// The Kiro "-max" variant is an effort id too (dispatch strips it like the others): kept apart
+// from the shared pattern above, so a second catalog pass never synthesizes levels on top of it.
+const CLAUDE_MAX_VARIANT_RE = /-max$/i;
+const KIRO_PROVIDER_IDS: ReadonlySet<string> = new Set(["kiro", "kr"]);
 const CLAUDE_NAME_RE = /claude/i;
 const NO_THINKING_PREFIX = "no-think/";
 
@@ -82,6 +92,7 @@ export function shouldExposeClaudeEffortVariants(
   if (model.owned_by === "combo") return false;
   if (id.startsWith(NO_THINKING_PREFIX)) return false;
   if (CLAUDE_EFFORT_SUFFIX_RE.test(id)) return false;
+  if (CLAUDE_MAX_VARIANT_RE.test(id)) return false;
 
   const name = bareModelName(id);
   const spec = getModelSpec(name);
@@ -110,14 +121,37 @@ function normalizeProviderPrefix(
 
 /**
  * Effort levels to advertise for `<providerId>/<modelId>`. Low/Medium/High always;
- * xHigh only when the model supports it (single source of truth `supportsXHighEffort`).
+ * xHigh only when the model supports it (single source of truth `supportsXHighEffort`);
+ * Max only on Kiro, for the models whose Kiro effort list has it (`kiroEffortForModel`).
  */
 export function claudeEffortLevelsFor(providerId: string, modelId: string): string[] {
   const levels: string[] = [...CLAUDE_EFFORT_VARIANT_LEVELS];
   if (supportsXHighEffort(providerId, modelId)) {
     levels.push(CLAUDE_XHIGH_EFFORT_LEVEL);
   }
+  if (
+    KIRO_PROVIDER_IDS.has(providerId) &&
+    kiroEffortForModel(modelId.toLowerCase(), CLAUDE_MAX_EFFORT_LEVEL) === CLAUDE_MAX_EFFORT_LEVEL
+  ) {
+    levels.push(CLAUDE_MAX_EFFORT_LEVEL);
+  }
   return levels;
+}
+
+function createEffortVariant<T extends CatalogModelEntry>(
+  model: T,
+  qualifiedId: string,
+  bareName: string,
+  level: string
+): T {
+  // root stays UNPREFIXED (base root, or the bare model name, plus the suffix):
+  // the provider-scoped models route uses `root` verbatim as the unprefixed id.
+  const baseRoot = typeof model.root === "string" && model.root ? model.root : bareName;
+  const variant: T = { ...model, id: `${qualifiedId}-${level}`, root: `${baseRoot}-${level}` };
+  if (typeof model.name === "string" && model.name) {
+    variant.name = `${model.name} (${formatClaudeEffortLabel(level)})`;
+  }
+  return variant;
 }
 
 /**
@@ -155,15 +189,7 @@ export function appendClaudeEffortVariants<T extends CatalogModelEntry>(
     const providerId = slash >= 0 ? qualifiedId.slice(0, slash) : "";
     const bareName = bareModelName(qualifiedId);
     for (const level of claudeEffortLevelsFor(providerId, bareName)) {
-      const variantId = `${qualifiedId}-${level}`;
-      // root stays UNPREFIXED (base root, or the bare model name, plus the suffix):
-      // the provider-scoped models route uses `root` verbatim as the unprefixed id.
-      const baseRoot = typeof model.root === "string" && model.root ? model.root : bareName;
-      const variant: T = { ...model, id: variantId, root: `${baseRoot}-${level}` };
-      if (typeof model.name === "string" && model.name) {
-        variant.name = `${model.name} (${formatClaudeEffortLabel(level)})`;
-      }
-      variants.push(variant);
+      variants.push(createEffortVariant(model, qualifiedId, bareName, level));
     }
   }
   return variants.length > 0 ? [...models, ...variants] : models;

@@ -14,6 +14,7 @@
 
 import { splitClaudeEffortSuffix } from "../../config/providerModels.ts";
 import { isClaudeCodeCompatibleProvider } from "../../services/claudeCodeCompatible.ts";
+import { resolveCanonicalProviderModel } from "../../services/model.ts";
 import { FORMATS } from "../../translator/formats.ts";
 
 // Providers whose Claude models accept the `-<effort>` id suffix: the suffix is stripped here
@@ -55,9 +56,14 @@ export function applyClaudeEffortVariant(opts: {
   let log: string | null = null;
 
   if (acceptsClaudeEffortSuffix(provider) && typeof effectiveModel === "string") {
-    const { baseModel, effort } = splitClaudeEffortSuffix(effectiveModel);
+    const { baseModel: strippedModel, effort } = splitClaudeEffortSuffix(effectiveModel);
     // Kiro also serves non-Claude models: only strip the suffix from Claude ids there.
-    if (effort && (provider !== "kiro" || /claude/i.test(baseModel))) {
+    if (effort && (provider !== "kiro" || /claude/i.test(strippedModel))) {
+      // The suffixed id was alias-resolved before it was split, so the provider's alias (the
+      // dotted `claude-haiku-4.5` that Anthropic only takes as `claude-haiku-4-5`, or Kiro's
+      // dashed ids) has to be applied to the base id too.
+      const resolved = resolveCanonicalProviderModel(provider, strippedModel).model;
+      const baseModel = typeof resolved === "string" && resolved ? resolved : strippedModel;
       effectiveModel = baseModel;
       if (body && typeof body === "object" && !Array.isArray(body)) {
         const claudeBody = body as Record<string, unknown>;

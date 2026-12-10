@@ -14,6 +14,7 @@ import {
   buildDefaultAllowClaudeMessage,
 } from "./chatCore/claudeClassifierCompat.ts";
 import { applyClientUsageBuffer } from "./chatCore/clientUsageBuffer.ts";
+import { dropBillingLine, shouldDropBillingLine } from "./chatCore/claudeBillingLine.ts";
 import { noteMissingModel } from "../services/missingModel.ts";
 import { buildPostCallGuardrailContext } from "./chatCore/postCallGuardrailContext.ts";
 import { semanticCacheParams, storeSemanticCacheResponse } from "./chatCore/semanticCacheStore.ts";
@@ -52,6 +53,8 @@ import {
   shouldUseNativeCodexPassthrough,
   redactPassthroughThinkingSignatures,
   isClaudeCodeSemanticPassthroughRequest,
+  isClaudeCodeClientRequest,
+  stripUnpairedClaudeClientFields,
 } from "./chatCore/passthroughHelpers.ts";
 import { recoverAnthropicThinkingSignature } from "./chatCore/thinkingSignatureRecovery.ts";
 import {
@@ -78,13 +81,32 @@ import { checkHeapPressureGuard } from "../utils/heapPressure.ts";
 import { normalizeHeaders } from "../utils/headers.ts";
 import { resolveChatCoreRequestFormat } from "./chatCore/requestFormat.ts";
 import { resolveChatCoreTargetFormat } from "./chatCore/targetFormat.ts";
-import { defaultClaudeToolType } from "./chatCore/claudeToolDefaults.ts";
+import { normalizeClaudeToolsForDispatch } from "./chatCore/claudeToolDefaults.ts";
 import { injectSystemPrompt, injectCustomSystemPrompt } from "../services/systemPrompt.ts";
 import { translateRequest, needsTranslation } from "../translator/index.ts";
 import { FORMATS } from "../translator/formats.ts";
+import {
+  isClaudeRequestNotAllowed403,
+  shouldDisableClaudeToolPrefix,
+} from "./chatCore/claudeRequestGates.ts";
 import { collectCustomToolNamesForSourceFormat } from "../translator/request/openai-responses/additionalTools.ts";
 import { sanitizeKiroTools } from "../utils/kiroSanitizer.ts";
-import { splitMisplacedToolResults } from "../translator/helpers/claudeHelper.ts";
+import {
+  ensurePassthroughCacheBreakpoints,
+  splitMisplacedToolResults,
+} from "../translator/helpers/claudeHelper.ts";
+import { hoistDeferredToolsForTarget } from "../translator/helpers/claudeDeferredTools.ts";
+import { restoreCustomToolCallItems } from "../translator/helpers/responsesCustomToolItems.ts";
+import { extractToolSchemaMap } from "../translator/response/openai-responses/toolSchemas.ts";
+import { plaintextCollaborationFields } from "../translator/response/openai-responses/collaborationPlaintextMarker.ts";
+import { resolveRequestToolIdentity } from "../translator/response/openai-responses/requestToolIdentity.ts";
+import { dropForeignServerToolUseBlocks } from "./chatCore/anthropicPassthroughHistory.ts";
+import { normalizeOpenAICompatibleTools } from "./chatCore/openAICompatibleTools.ts";
+import { stripOutputConfigFormatForCompat } from "./chatCore/outputConfigFormatStrip.ts";
+import {
+  extractRequestToolMetadata,
+  resolveResponseToolNameMap,
+} from "./chatCore/requestToolIdentity.ts";
 import {
   createSSETransformStreamWithLogger,
   createPassthroughStreamWithLogger,
@@ -293,7 +315,11 @@ import {
   resolveReportedServiceTier as resolveReportedServiceTierFor,
   type EffectiveServiceTier,
 } from "./chatCore/serviceTier.ts";
-import { cacheReasoningFromAssistantMessage } from "../services/reasoningCache.ts";
+import {
+  buildReasoningCacheScope,
+  cacheReasoningFromAssistantMessage,
+} from "../services/reasoningCache.ts";
+import { plainTurnReasoningHistory } from "./chatCore/reasoningReplayWrite.ts";
 import { sanitizeOpenAITool } from "../services/toolSchemaSanitizer.ts";
 import { isCompactResponsesEndpoint } from "../executors/codex.ts";
 import { buildCodexQuotaPersistence } from "./chatCore/codexQuota.ts";
@@ -324,7 +350,7 @@ import {
   isCacheableForRead,
   isCacheableForWrite,
 } from "@/lib/semanticCache";
-import { saveIdempotency } from "@/lib/idempotencyLayer";
+import { saveIdempotencyWithConfiguredWindow } from "@/lib/idempotencyLayer";
 import {
   isModelUnavailableError,
   getNextFamilyFallback,
@@ -367,7 +393,10 @@ import {
   isClaudeCodeCompatibleProvider,
   resolveClaudeCodeCompatibleSessionId,
 } from "../services/claudeCodeCompatible.ts";
-import { setGeminiThoughtSignatureMode } from "../services/geminiThoughtSignatureStore.ts";
+import {
+  scopeGeminiThoughtSignatureNamespace,
+  setGeminiThoughtSignatureMode,
+} from "../services/geminiThoughtSignatureStore.ts";
 import { fetchLiveProviderLimits } from "@/lib/usage/providerLimits";
 import { isClaudeExtraUsageBlockEnabled } from "@/lib/providers/claudeExtraUsage";
 import {
@@ -677,6 +706,8 @@ export async function handleChatCore({
     effectiveServiceTier,
     startTime,
     log,
+    // Two API keys that send the same Idempotency-Key must never share a replay.
+    apiKeyId: (apiKeyInfo?.id as string | undefined) ?? null,
   });
   if (idempotencyHit) {
     return idempotencyHit;
@@ -945,6 +976,24 @@ export async function handleChatCore({
           "x-trouteai-session-id"
         )) || null;
   const pipelineSessionId = explicitSessionIdHeader || skillRequestId;
+  // Owner of this request's reasoning-replay entries: the API key, plus the session when the
+  // client names one. Clients reuse tool-call ids such as `call_0`, so a write and a read must use
+  // the same scope, and another key or session never gets this request's reasoning.
+  const reasoningCacheScope = buildReasoningCacheScope(apiKeyInfo?.id, explicitSessionIdHeader);
+  // The OpenAI-shaped transcript the replay pass saw, reported by translateRequest. A Responses
+  // body carries `input`, not `messages`, so the write side needs this history to produce the key
+  // the next request's read side computes for an assistant turn without a tool call.
+  let reasoningReplayHistory: unknown[] | null = null;
+  // Spread into the translateRequest options rather than written there, so a translator that
+  // does not read these options yet simply ignores them. The Claude Code bridge's normalization
+  // pass takes only the scope: its transcript is not what the target receives.
+  const reasoningScopeOption = { reasoningCacheScope };
+  const reasoningReplayOptions = {
+    ...reasoningScopeOption,
+    onReasoningReplayHistory: (messages: unknown[]) => {
+      reasoningReplayHistory = Array.isArray(messages) ? messages : null;
+    },
+  };
   // persistAttemptLogs extracted to chatCore/attemptLogging.ts; bind the per-request context
   // once so the 16 call sites keep passing only the per-attempt args (byte-identical).
   const persistAttemptLogs = (args: PersistAttemptLogsArgs) =>
@@ -1109,6 +1158,10 @@ export async function handleChatCore({
     apiKeyId: apiKeyInfo?.id ?? undefined,
     echoModel,
     requestedModel: typeof clientModel === "string" ? clientModel : null,
+    // Resolved once from the client's request; the body may be rewritten after this point.
+    clientResponseFormat,
+    // A hit closes exactly this request's pending entry.
+    pendingScope,
   });
   if (cacheHit) {
     return cacheHit;
@@ -2078,6 +2131,8 @@ export async function handleChatCore({
     comboStrategy,
     targetProvider: provider,
     targetFormat,
+    // OpenRouter's anthropic/* models honour cache_control; the model id tells them apart.
+    targetModel: effectiveModel,
     settings: { alwaysPreserveClientCache: cacheControlMode },
     connectionCacheOverride,
   });
@@ -2140,6 +2195,7 @@ export async function handleChatCore({
             preserveDeveloperRole,
             preserveCacheControl,
             copilotClient: copilotCompatibleReasoning,
+            ...reasoningScopeOption,
           }
         );
       }
@@ -2178,7 +2234,17 @@ export async function handleChatCore({
       // Claude Code sends well-formed Messages API payloads — trust them
       // regardless of combo strategy or cache_control settings.
       translatedBody = { ...body };
+      // Claude-format providers other than Anthropic's own (MiniMax, GLM, Kimi coding) refuse
+      // Claude Code's inline tool_addition blocks; this path skips translateRequest, which moves
+      // them into tools[] everywhere else (copy-on-write, unchanged for Anthropic-native targets).
+      translatedBody = hoistDeferredToolsForTarget(translatedBody, provider);
       translatedBody._disableToolPrefix = true;
+
+      // A Claude Code client's own per-turn billing line breaks a non-Anthropic host's
+      // prompt-cache prefix and means nothing to it.
+      if (shouldDropBillingLine(provider, effectiveModel)) {
+        dropBillingLine(translatedBody);
+      }
 
       // Sanitize historical thinking-block signatures for Anthropic-native Claude OAuth.
       // Only Anthropic's first-party API validates these signatures (token-bound); third-party
@@ -2194,6 +2260,18 @@ export async function handleChatCore({
         if (translatedBody.temperature !== undefined && translatedBody.top_p !== undefined) {
           delete translatedBody.top_p;
         }
+      }
+
+      // Drop top-level fields Anthropic accepts only with their paired beta
+      // (e.g. the auto-mode `safeguards` field without dangerous-tool-use), on
+      // the first-party Anthropic passthrough that forwards the body verbatim.
+      if (provider === "claude" || provider === "anthropic") {
+        stripUnpairedClaudeClientFields(translatedBody, clientRawRequest?.headers ?? null);
+        // Anthropic checks every `server_tool_use.id` against `srvtoolu_...`. Blocks another
+        // provider wrote in a mixed combo (z.ai `call_...`) would make every later turn a 400.
+        translatedBody.messages = dropForeignServerToolUseBlocks(
+          translatedBody.messages
+        ) as typeof translatedBody.messages;
       }
 
       // Always extract role:"system" → top-level system.
@@ -2214,6 +2292,14 @@ export async function handleChatCore({
         }
       } else {
         normalizeClaudeUpstreamMessages(translatedBody, { preserveToolResultBlocks: true });
+        // A client that sends no cache marker at all (Cursor and other Anthropic-format clients)
+        // would pay the whole prefix again every turn: add the standard breakpoints, only when
+        // the body has none and only for Anthropic-native providers (the helper decides, and
+        // copies what it marks). Claude Code manages its own markers: a request of it without
+        // any (a one-shot helper call, or prompt caching turned off) is left as sent.
+        if (!isClaudeCodeClientRequest(clientRawRequest?.headers ?? null, userAgent)) {
+          ensurePassthroughCacheBreakpoints(translatedBody, provider, connectionCacheOverride);
+        }
       }
 
       log?.debug?.("FORMAT", `claude passthrough (preserveCache=${preserveCacheControl})`);
@@ -2222,39 +2308,36 @@ export async function handleChatCore({
       // Anthropic returns a 400 on the legacy field; some clients (e.g. ForgeCode)
       // still emit it. Preserves an existing output_config.format if present.
       if (translatedBody.output_format !== undefined) {
+        // A copy: output_config may be the caller's object, which a combo sends to its next step.
         const oc =
           translatedBody.output_config && typeof translatedBody.output_config === "object"
-            ? (translatedBody.output_config as Record<string, unknown>)
+            ? { ...(translatedBody.output_config as Record<string, unknown>) }
             : {};
         if (oc.format === undefined) oc.format = translatedBody.output_format;
         translatedBody.output_config = oc;
         delete translatedBody.output_format;
       }
 
-      // Strip output_config.format for non-Anthropic Claude-compatible providers.
-      // Third-party Claude endpoints (MiniMax, DeepSeek via aggregators) reject this field
-      // with 400 errors since they don't support Anthropic's structured output / json_schema.
-      if (
-        provider !== "claude" &&
-        translatedBody.output_config &&
-        typeof translatedBody.output_config === "object"
-      ) {
-        const oc = translatedBody.output_config as Record<string, unknown>;
-        delete oc.format;
-        if (Object.keys(oc).length === 0) {
-          delete translatedBody.output_config;
-        }
-      }
+      // Third-party Claude endpoints (MiniMax, DeepSeek via aggregators) refuse
+      // output_config.format with a 400; the subscription and the API-key provider keep it.
+      stripOutputConfigFormatForCompat(translatedBody, provider);
     } else {
       translatedBody = { ...body };
 
-      // Always disable tool name prefix in Claude passthrough.
+      // Disable the tool-name prefix only for genuine first-party Anthropic.
       // The proxy_ prefix was designed for OpenAI→Claude translation to avoid
-      // conflicts with Claude OAuth tools, but in the passthrough path the tools
-      // are already in Claude format. Applying the prefix turns "Bash" into
-      // "proxy_Bash", which Claude rejects ("No such tool available: proxy_Bash").
-      if (targetFormat === FORMATS.CLAUDE) {
+      // conflicts with Claude's reserved tool namespace; a real Claude Code
+      // client talking to provider "claude" reaches this fallback and must keep
+      // its native tool names (turning "Bash" into "proxy_Bash" makes Anthropic
+      // reject it). But every OTHER provider that merely targets Claude's wire
+      // format is not sending native Claude tools: a third-party client's own
+      // ordinary function tool (e.g. a "web_fetch" declared by the client) would
+      // pass through unprefixed and collide with Claude's reserved names, so for
+      // those providers the prefix must stay on.
+      if (shouldDisableClaudeToolPrefix(targetFormat, provider)) {
         translatedBody._disableToolPrefix = true;
+      }
+      if (targetFormat === FORMATS.CLAUDE) {
         normalizeClaudeUpstreamMessages(translatedBody);
       }
 
@@ -2263,27 +2346,15 @@ export async function handleChatCore({
       //   - tools with a name → converted to function format in-place before translation
       //   - tools without a name AND without .function → dropped (unconvertible)
       // This must happen before translateRequest, which validates and throws on unknown types.
+      // A Responses request keeps its custom, namespace and hosted tools: the Responses
+      // translator converts each of them by its own rule.
       if (provider?.startsWith("openai-compatible-") && Array.isArray(translatedBody.tools)) {
-        const before = (translatedBody.tools as unknown[]).length;
-        translatedBody.tools = (translatedBody.tools as Record<string, unknown>[])
-          .filter((t) => !t.type || t.type === "function" || !!t.function || !!t.name)
-          .map((t) => {
-            if (!t.type || t.type === "function" || t.function) return t;
-            // Named non-function tool: normalise to function format so the translator
-            // does not throw on the unknown type.
-            return {
-              type: "function",
-              function: {
-                name: t.name,
-                ...(t.description === undefined ? {} : { description: t.description }),
-                ...(t.parameters !== undefined || t.input_schema !== undefined
-                  ? { parameters: t.parameters ?? t.input_schema ?? {} }
-                  : {}),
-                ...(t.strict === undefined ? {} : { strict: t.strict }),
-              },
-            };
-          });
-        const dropped = before - (translatedBody.tools as unknown[]).length;
+        const normalized = normalizeOpenAICompatibleTools(
+          translatedBody.tools as Record<string, unknown>[],
+          sourceFormat
+        );
+        translatedBody.tools = normalized.tools;
+        const { dropped } = normalized;
         if (dropped > 0) {
           log?.debug?.(
             "TOOLS",
@@ -2317,6 +2388,7 @@ export async function handleChatCore({
           preserveCacheControl,
           signatureNamespace: connectionId,
           copilotClient: copilotCompatibleReasoning,
+          ...reasoningReplayOptions,
           ...(preCompressionBody ? { preCompressionBody } : {}),
         }
       );
@@ -2386,9 +2458,9 @@ export async function handleChatCore({
   // the latter is a Kiro/Claude passthrough alias channel with string values,
   // while namespace identities carry `{namespace, name}` for the response
   // seam. Extract first because Kiro merge may reuse `_toolNameMap` below.
-  const requestToolIdentityMap =
-    translatedBody._toolNameMap instanceof Map ? translatedBody._toolNameMap : null;
-  delete translatedBody._toolNameMap;
+  // Both channels are read before they are removed: the aliases (string values) restore the
+  // tool names a provider had to sanitize, the identities serve the Responses answer.
+  const { requestToolIdentityMap, toolNameAliasMap } = extractRequestToolMetadata(translatedBody);
 
   // Kiro: sanitize tool schemas before dispatch. Kiro returns 400 "Improperly
   // formed request" for unsupported JSON-Schema keywords (anyOf/$ref/if-then,
@@ -2415,24 +2487,27 @@ export async function handleChatCore({
   }
 
   // Claude: strict Anthropic-compatible gateways (e.g. MiniMax) reject tool
-  // definitions that omit the required `type` discriminator with HTTP 400. Default
-  // a missing `type` to "custom" before dispatch, mirroring Anthropic's own
-  // inference, so legacy Claude-format tool payloads survive strict gateways.
+  // definitions that omit the required `type` discriminator with HTTP 400, so default
+  // a missing `type` to "custom" before dispatch. The inverse gateways (DeepSeek's
+  // Anthropic endpoint, agentrouter) reject an explicit `type: "custom"`, so strip it
+  // for those. The helper picks the right direction from the resolved provider.
   if (targetFormat === FORMATS.CLAUDE && Array.isArray(translatedBody.tools)) {
-    translatedBody.tools = defaultClaudeToolType(
-      translatedBody.tools
+    translatedBody.tools = normalizeClaudeToolsForDispatch(
+      translatedBody.tools,
+      provider
     ) as typeof translatedBody.tools;
   }
 
   // Extract toolNameMap for response translation (Claude OAuth)
-  const translatedToolNameMap = translatedBody._toolNameMap;
+  const translatedToolNameMap = translatedBody._toolNameMap ?? toolNameAliasMap;
   const nativeClaudeToolNameMap = isClaudePassthrough
     ? buildClaudePassthroughToolNameMap(body)
     : null;
-  const toolNameMap =
-    translatedToolNameMap instanceof Map && translatedToolNameMap.size > 0
-      ? translatedToolNameMap
-      : nativeClaudeToolNameMap;
+  const toolNameMap = resolveResponseToolNameMap(
+    translatedToolNameMap,
+    nativeClaudeToolNameMap,
+    requestToolIdentityMap
+  );
   delete translatedBody._toolNameMap;
   delete translatedBody._disableToolPrefix;
 
@@ -2904,6 +2979,7 @@ export async function handleChatCore({
                     model: modelToCall,
                     signal: streamController.signal,
                     log,
+                    body: bodyToSend,
                     execute: (signal) =>
                       runWithCapture(providerRequestCapture, () =>
                         executor.execute({
@@ -3137,6 +3213,7 @@ export async function handleChatCore({
                         model: modelToCall,
                         signal: streamController.signal,
                         log,
+                        body,
                         execute: (signal) =>
                           runWithCapture(providerRequestCapture, () =>
                             executor.execute({
@@ -3490,11 +3567,11 @@ export async function handleChatCore({
         ? HTTP_STATUS.RATE_LIMITED
         : isProxyUnreachableFailure
           ? HTTP_STATUS.BAD_GATEWAY
-            : error.name === "TimeoutError" || error.name === "BodyTimeoutError"
-              ? HTTP_STATUS.GATEWAY_TIMEOUT
-              : error.status && typeof error.status === "number"
-                ? error.status
-                : HTTP_STATUS.BAD_GATEWAY;
+          : error.name === "TimeoutError" || error.name === "BodyTimeoutError"
+            ? HTTP_STATUS.GATEWAY_TIMEOUT
+            : error.status && typeof error.status === "number"
+              ? error.status
+              : HTTP_STATUS.BAD_GATEWAY;
     const failureMessage = isRequestAborted
       ? "Request aborted"
       : formatProviderError(error, provider, model, failureStatus);
@@ -3601,12 +3678,21 @@ export async function handleChatCore({
     (!credentials?.accessToken || credentials.accessToken === credentials.apiKey) &&
     provider !== "gigachat";
 
+  // A Claude OAuth 403 "Request not allowed" is a per-request refusal, not a token problem, so a
+  // refresh + resend would only fail again. Only a Claude 403 is read, never the normal path.
+  const isRequestNotAllowed403 = await isClaudeRequestNotAllowed403(
+    providerResponse,
+    provider,
+    credentials
+  );
+
   // Handle 401/403 - try token refresh using executor
   if (
     (providerResponse.status === HTTP_STATUS.UNAUTHORIZED ||
       providerResponse.status === HTTP_STATUS.FORBIDDEN) &&
     !hadStreamOptions && // Skip refresh if failure may be from stream_options removal, not auth
-    !isKeyOnlyAccount
+    !isKeyOnlyAccount &&
+    !isRequestNotAllowed403
   ) {
     // Fix A: wrap refreshCredentials in runWithOnPersist so the persist callback
     // executes INSIDE the per-connection mutex held by getAccessToken. This makes
@@ -3930,7 +4016,9 @@ export async function handleChatCore({
           } else if (isMonthlyQuotaRefusal(provider, statusCode, message)) {
             // A used-up monthly quota comes back when the month turns: the account marking
             // after this answer holds it back until then (never "credits exhausted").
-            console.warn(`[provider] Node ${errorConnectionId} monthly quota used up (${statusCode})`);
+            console.warn(
+              `[provider] Node ${errorConnectionId} monthly quota used up (${statusCode})`
+            );
           } else {
             await updateProviderConnection(errorConnectionId, {
               testStatus: "credits_exhausted",
@@ -4541,12 +4629,18 @@ export async function handleChatCore({
 
     // Translate response to client's expected format (usually OpenAI)
     // Pass toolNameMap so Claude OAuth proxy_ prefix is stripped in tool_use blocks
-    let translatedResponse = needsTranslation(responsePayloadFormat, clientResponseFormat)
+    const responseWasTranslated = needsTranslation(responsePayloadFormat, clientResponseFormat);
+    let translatedResponse = responseWasTranslated
       ? translateNonStreamingResponse(
           responseBody,
           responsePayloadFormat,
           clientResponseFormat,
-          responseToolNameMap
+          responseToolNameMap,
+          // The request's tool schemas, read from the same body as the streamed path: JSON
+          // arguments sent as a string are decoded, null "omit" values and the synthetic Gemini
+          // `reason` are dropped, and tool names get the spelling the request declared.
+          extractToolSchemaMap(finalBody || body),
+          scopeGeminiThoughtSignatureNamespace(connectionId, model)
         )
       : responseBody;
 
@@ -4578,8 +4672,10 @@ export async function handleChatCore({
       const firstChoice = translatedResponse?.choices?.[0];
       const msg = firstChoice?.message;
       cacheReasoningFromAssistantMessage(msg, provider, model, {
-        requestId: skillRequestId,
-        messageIndex: 0,
+        scope: reasoningCacheScope,
+        historyMessages: plainTurnReasoningHistory(msg, provider, model, () =>
+          reasoningWriteHistory(translatedBody, reasoningReplayHistory)
+        ),
       });
     } catch {
       // Cache capture is non-critical — never block the response
@@ -4590,17 +4686,30 @@ export async function handleChatCore({
     // Source format determines output shape. If we are outputting OpenAI shape or pseudo-OpenAI shape, sanitize.
     if (clientResponseFormat === FORMATS.OPENAI_RESPONSES) {
       translatedResponse = sanitizeResponsesApiResponse(translatedResponse);
-      // Responses-API non-stream path: restore `{namespace, name}` on every
-      // `function_call` item that was flattened from a namespace sub-tool on
-      // the request side (round-trip closure).
       const responseOutput = translatedResponse?.output;
-      if (requestToolIdentityMap && Array.isArray(responseOutput)) {
+      // A custom tool (Codex's apply_patch, a forced custom tool_choice) went to a Chat upstream
+      // as a function: turn its call back into a `custom_tool_call`, as the streamed path does.
+      // Before the identity step, because customToolNames holds wire names.
+      if (responseWasTranslated) restoreCustomToolCallItems(responseOutput, customToolNames);
+      // Responses-API non-stream path: restore `{namespace, name}` on every
+      // `function_call` / `custom_tool_call` item that was flattened from a namespace
+      // sub-tool on the request side (round-trip closure).
+      if (Array.isArray(responseOutput)) {
         for (const item of responseOutput) {
-          if (item?.type !== "function_call") continue;
-          const identity = requestToolIdentityMap.get(item.name);
+          if (item?.type !== "function_call" && item?.type !== "custom_tool_call") continue;
+          const identity = resolveRequestToolIdentity(requestToolIdentityMap, item.name);
           if (identity) {
             item.namespace = identity.namespace;
             item.name = identity.name;
+          }
+          // Codex reads a collaboration call's arguments as plaintext only with this marker.
+          // A native Responses upstream's own value is never replaced.
+          if (
+            responseWasTranslated &&
+            item.type === "function_call" &&
+            item.encrypted_function_args === undefined
+          ) {
+            Object.assign(item, plaintextCollaborationFields(item.namespace, item.name));
           }
         }
       }
@@ -4777,13 +4886,15 @@ export async function handleChatCore({
       model,
       apiKeyId: apiKeyInfo?.id ?? undefined,
       usage,
+      // A later hit reports what this answer really cost as the saved amount.
+      originalCostUsd: estimatedCost,
       log,
     });
 
     // ── Phase 9.2: Save for idempotency ──
     // Reuse the key resolved by checkIdempotencyCache() above (single derivation per
-    // request). (#3821-review LEDGER-6)
-    saveIdempotency(idempotencyKey, translatedResponse, 200);
+    // request). The replay window is the one set in Settings.
+    await saveIdempotencyWithConfiguredWindow(idempotencyKey, translatedResponse, 200);
     reqLogger.logConvertedResponse(translatedResponse);
     persistAttemptLogs({
       status: 200,
@@ -5045,8 +5156,10 @@ export async function handleChatCore({
         const choices = body.choices as { message?: Record<string, unknown> }[] | undefined;
         const msg = choices?.[0]?.message;
         cacheReasoningFromAssistantMessage(msg, provider, model, {
-          requestId: skillRequestId,
-          messageIndex: 0,
+          scope: reasoningCacheScope,
+          historyMessages: plainTurnReasoningHistory(msg, provider, model, () =>
+            reasoningWriteHistory(translatedBody, reasoningReplayHistory)
+          ),
         });
       } catch {
         // Cache capture is non-critical — never block the stream
@@ -5160,6 +5273,9 @@ export async function handleChatCore({
       model,
       apiKeyId: apiKeyInfo?.id ?? undefined,
       streamUsage,
+      // A caller's PII transform rewrote the client's copy, so the assembled body is unmasked.
+      // Otherwise the store decides with the same flag the streaming pipeline reads.
+      maskingActive: typeof createPiiTransform === "function" ? true : undefined,
       log,
     });
   };
@@ -5308,4 +5424,18 @@ function catalogMaxOutputTokens(provider: string, modelId: string): number | und
   return typeof found?.maxOutputTokens === "number" && found.maxOutputTokens > 0
     ? found.maxOutputTokens
     : undefined;
+}
+
+/**
+ * The transcript a reasoning-replay write is keyed on: the OpenAI-shaped messages sent upstream,
+ * or for a Responses target (whose body has `input`) the pivot transcript translateRequest
+ * reported. Either way the next request's replay pass reads the same messages back.
+ */
+function reasoningWriteHistory(
+  translatedBody: unknown,
+  replayHistory: unknown[] | null
+): unknown[] {
+  const messages = (translatedBody as { messages?: unknown } | null | undefined)?.messages;
+  if (Array.isArray(messages)) return messages;
+  return Array.isArray(replayHistory) ? replayHistory : [];
 }

@@ -231,8 +231,10 @@ export const MODEL_SPECS: Record<string, ModelSpec> = {
   },
 
   // ── Claude Opus 4.5 ─────────────────────────────────────────────
+  // Anthropic's model table: 64K output, the same as the dated id below (the Anthropic API-key
+  // provider sends this dashed alias).
   "claude-opus-4-5": {
-    maxOutputTokens: 32768,
+    maxOutputTokens: 64000,
     contextWindow: 200000,
     defaultThinkingBudget: 10000,
     thinkingBudgetCap: 32000,

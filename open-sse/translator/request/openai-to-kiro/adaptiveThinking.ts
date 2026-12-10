@@ -72,9 +72,15 @@ export function resolveKiroModelAlias(model: unknown): {
   /** Reasoning effort taken from a Claude `-low|-medium|-high|-xhigh|-max` id suffix. */
   effort: string;
 } {
-  let upstream = String(model || "");
-  if (upstream.endsWith("-agentic")) throw new KiroModelError(upstream, KIRO_UNSUPPORTED_AGENTIC_MESSAGE);
-  if (upstream === "auto-kiro") throw new KiroModelError(upstream, KIRO_REMOVED_AUTO_ALIAS_MESSAGE);
+  // Kiro's model ids are lowercase (its live catalog and ours); a client may send MiniMax-M2.5 or
+  // Claude-Sonnet-4-5, which Kiro would refuse as an unknown model.
+  let upstream = String(model || "").toLowerCase();
+  if (upstream.endsWith("-agentic")) {
+    throw new KiroModelError(String(model), KIRO_UNSUPPORTED_AGENTIC_MESSAGE);
+  }
+  if (upstream === "auto-kiro") {
+    throw new KiroModelError(String(model), KIRO_REMOVED_AUTO_ALIAS_MESSAGE);
+  }
 
   // Catalog effort variants (e.g. claude-opus-5.5-high) are not real Kiro ids: strip the
   // suffix so Kiro gets the base model, and hand the level to the effort logic.

@@ -19,7 +19,11 @@
 //      additionalModelRequestFields.max_tokens) stay equal.
 //   R3 a tool_result with `is_error: true` reaches Kiro with status "error" on the direct path and
 //      "success" on the old one (only those results); so does the result of a call the client sent
-//      no result for (INTERRUPTED_TOOL_RESULT), which both paths word the same.
+//      no result for (INTERRUPTED_TOOL_RESULT), which both paths word the same. Such a result that
+//      goes as text (no tool use of the turn before it) has a "[tool_error: true]" line after its
+//      header on the direct path only (and the conversation id may differ with that text).
+//      (Kept for older trees: the old path's OpenAI step now marks a failed or filled-in result,
+//      and its Kiro step turns the marker into status "error", so both paths send the same.)
 //   R4 adaptive thinking whose output_config.effort is missing (or empty, or not a string), on a
 //      model id that names no effort: the direct path asks for "high", so it is compared with the
 //      old path given the same body plus output_config.effort "high" (what Claude Code sends).
@@ -51,9 +55,8 @@ const { resolveKiroModelAlias } =
 const { KIRO_UNSUPPORTED_CONTEXT_1M_MESSAGE } =
   await import("../../open-sse/translator/request/openai-to-kiro/kiroPayload.ts");
 const { kiroToolName, sanitizeKiroTools } = await import("../../open-sse/utils/kiroSanitizer.ts");
-const { INTERRUPTED_TOOL_RESULT } = await import(
-  "../../open-sse/translator/helpers/toolResultOrder.ts"
-);
+const { INTERRUPTED_TOOL_RESULT } =
+  await import("../../open-sse/translator/helpers/toolResultOrder.ts");
 const { KiroExecutor, kiroHelperPromptKey } = await import("../../open-sse/executors/kiro.ts");
 
 type Json = Record<string, any>;
@@ -242,6 +245,20 @@ function errorResultIds(body: Json | undefined): Set<string> {
   return new Set([...first].filter(([, isError]) => isError).map(([id]) => id));
 }
 
+/** Every tool id that has at least one tool_result with is_error true. */
+function anyErrorResultIds(body: Json | undefined): Set<string> {
+  const ids = new Set<string>();
+  for (const msg of Array.isArray(body?.messages) ? body.messages : []) {
+    if (!Array.isArray(msg?.content)) continue;
+    for (const block of msg.content) {
+      if (block?.type === "tool_result" && block.is_error && block.tool_use_id != null) {
+        ids.add(String(block.tool_use_id));
+      }
+    }
+  }
+  return ids;
+}
+
 /** The model id names an effort (-low ... -max): then R4 never applies. */
 function suffixEffort(model: string): string {
   try {
@@ -423,7 +440,8 @@ function comparePayloads(pair: Pair): Comparison {
   const interrupted = (entry: Json) => entry?.content?.[0]?.text === INTERRUPTED_TOOL_RESULT;
   for (const [, list] of toolResultLists(d)) {
     const wrong = list.find((entry) => interrupted(entry) && entry.status !== "error");
-    if (wrong) return fail(`the interrupted call ${wrong.toolUseId} reaches Kiro as ${show(wrong.status)}`);
+    if (wrong)
+      return fail(`the interrupted call ${wrong.toolUseId} reaches Kiro as ${show(wrong.status)}`);
   }
   const keptContent = new Map<string, string>();
   for (const [, list] of toolResultLists(d)) {
@@ -437,6 +455,9 @@ function comparePayloads(pair: Pair): Comparison {
       }
     }
   }
+  // A reused id: each result is paired with the call of its own turn, so a later turn's failed
+  // result with that id may be the one that says "error" (the old path says "success").
+  const anyErrorIds = anyErrorResultIds(seen);
   const refLists = new Map(toolResultLists(r));
   for (const [at, list] of toolResultLists(d)) {
     const other = refLists.get(at);
@@ -458,13 +479,37 @@ function comparePayloads(pair: Pair): Comparison {
         entry?.status === "error" &&
         other[j]?.status === "success" &&
         entry.toolUseId === other[j].toolUseId &&
-        errorIds.has(id) &&
-        keptContent.get(id) === JSON.stringify(entry.content)
+        (anyErrorIds.has(id) ||
+          (errorIds.has(id) && keptContent.get(id) === JSON.stringify(entry.content)))
       ) {
         entry.status = "success";
         rules.add("R3");
       }
     });
+  }
+
+  // R3 for a result that goes as text (it answers no tool use of the turn before it): on the
+  // direct path a failed one says so on the line after its "[Tool Result ...]" header, on the old
+  // path it is a success and has no such line. Only a user turn whose text is the old one with
+  // those lines added. The conversation id is a hash of the first question's text, which may be
+  // such a turn: when the payloads are equal apart from it, the id may differ too.
+  const MARKER_LINE = /(\[Tool Result(?: \([^)\n]*\))?\]\n)\[tool_error: true\]\n/g;
+  const userTurns = (p: Json): Json[] => [...history(p).map((h) => h?.userInputMessage), current(p)];
+  const refTurns = userTurns(r);
+  let markerLines = false;
+  userTurns(d).forEach((turn, i) => {
+    const other = refTurns[i];
+    if (typeof turn?.content !== "string" || typeof other?.content !== "string") return;
+    if (turn.content === other.content) return;
+    const unmarked = turn.content.replace(MARKER_LINE, "$1");
+    if (unmarked === turn.content || unmarked !== other.content) return;
+    turn.content = unmarked;
+    markerLines = true;
+    rules.add("R3");
+  });
+  if (markerLines && d.conversationState && r.conversationState) {
+    const withoutId = (p: Json) => JSON.stringify({ ...p, conversationState: { ...p.conversationState, conversationId: "" } });
+    if (withoutId(d) === withoutId(r)) d.conversationState.conversationId = r.conversationState.conversationId;
   }
 
   // R5, and no history name over Kiro's limit on the direct path.
@@ -887,9 +932,10 @@ const S5 = "claude-sonnet-5";
   const statuses = p
     ? (current(p).userInputMessageContext?.toolResults || []).map((r: Json) => r.status).join(",")
     : "";
+  // Both paths send the failed result as "error" now, so no rule has to excuse a difference.
   check(
-    "tool_result with is_error: status error on Kiro, the other result success (R3)",
-    statuses === "error,success" && res.used.includes("R3"),
+    "tool_result with is_error: status error on Kiro, the other result success, on both paths",
+    statuses === "error,success" && res.ok && !res.used.includes("R3"),
     `${statuses}; ${res.detail}`
   );
 }
@@ -1441,7 +1487,9 @@ const S5 = "claude-sonnet-5";
     "unknown fields: the search result and the upload reach the model as text",
     !!res.direct.payload &&
       JSON.stringify(res.direct.payload).includes("[Search result: t (https://example.org)]") &&
-      JSON.stringify(res.direct.payload).includes("[A file was uploaded to the code execution container: file_022]"),
+      JSON.stringify(res.direct.payload).includes(
+        "[A file was uploaded to the code execution container: file_022]"
+      ),
     res.error
   );
   // A text block's `text` must be a string; these hold blocks or a number (the Anthropic API
@@ -1671,7 +1719,12 @@ const S5 = "claude-sonnet-5";
   // A model id Kiro cannot serve as asked: 404 not_found_error, as Anthropic's API answers an
   // unknown model, with "model", "not found" and the id in the message (chatCore answers it so
   // and marks no account).
-  for (const id of ["claude-sonnet-4.5[1m]", "claude-sonnet-4.5-thinking", "auto-kiro", "claude-sonnet-5-agentic"]) {
+  for (const id of [
+    "claude-sonnet-4.5[1m]",
+    "claude-sonnet-4.5-thinking",
+    "auto-kiro",
+    "claude-sonnet-5-agentic",
+  ]) {
     for (const direct of [true, false]) {
       let error: { statusCode?: unknown; errorType?: unknown; message?: unknown } = {};
       try {

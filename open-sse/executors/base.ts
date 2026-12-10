@@ -1,6 +1,13 @@
 import { HTTP_STATUS, FETCH_TIMEOUT_MS } from "../config/constants.ts";
+import {
+  raiseStartTimeoutForReasoning,
+  requestWantsHighReasoning,
+} from "./base/reasoningStartTimeout.ts";
 import { getRegistryEntry } from "../config/providerRegistry.ts";
-import { dropUnissuedThinking } from "../translator/helpers/claudeHelper.ts";
+import {
+  dropUnissuedThinking,
+  normalizeClaudeFinalAssistantWhitespace,
+} from "../translator/helpers/claudeHelper.ts";
 import {
   resolveAlternateFormat,
   type AlternateFormat,
@@ -45,7 +52,11 @@ import {
   resolveKeyForRequest,
 } from "../services/apiKeyRotator.ts";
 import type { KeyHealth } from "../services/apiKeyRotator.ts";
-import { getOpenAICompatibleType, isClaudeCodeCompatible } from "../services/provider.ts";
+import {
+  getOpenAICompatibleType,
+  getTargetFormat,
+  isClaudeCodeCompatible,
+} from "../services/provider.ts";
 import {
   runWithOnPersist,
   getRefreshLeadMs,
@@ -102,9 +113,13 @@ import {
   selectBetaFlags,
   stainlessArch,
   stainlessOS,
+  stripClaudeSystemPrefixBlocks,
   stripProxyToolPrefix,
 } from "./claudeIdentity.ts";
+// Kept importable from "./base.ts" for existing importers; it lives with the identity code.
+export { stripClaudeSystemPrefixBlocks } from "./claudeIdentity.ts";
 import { withForcedResponsesUpstream } from "./forceResponsesUpstream.ts";
+import { resolveProviderUserAgentOverride } from "./providerUserAgentOverride.ts";
 import {
   mergeUpstreamExtraHeaders,
   setUserAgentHeader,
@@ -124,6 +139,7 @@ export {
   stripStainlessHeadersForOpenAICompat,
 } from "./base/headers.ts";
 import { sanitizeReasoningEffortForProvider } from "./base/reasoningEffort.ts";
+import { stripRedactThinkingBetaForVisibleThinking } from "./base/redactThinkingBeta.ts";
 // Reasoning-effort sanitation extracted to a pure leaf; re-exported for external
 // importers (mimoThinking service + tests) that import it from "./base.ts".
 export { sanitizeReasoningEffortForProvider } from "./base/reasoningEffort.ts";
@@ -321,22 +337,38 @@ function clampNestedThinkingBudget(body: unknown, max: number): boolean {
 }
 
 /**
- * Strip the TRouteAI provider prefix from versioned built-in tool model
- * fields (e.g. `cc/claude-opus-4-8` → `claude-opus-4-8`). Versioned built-in
- * tool types carry an 8-digit date suffix (`advisor_20260301`, `bash_20250124`);
- * the real Claude CLI sends a bare model id there, never a prefixed one, so a
- * leaked TRouteAI prefix makes Anthropic reject the request. Mutates in place.
+ * Strip the TRouteAI provider prefix from tool model fields (e.g.
+ * `cc/claude-opus-4-8` → `claude-opus-4-8`). The real Claude CLI sends a bare
+ * model id there, never a prefixed one, so a leaked TRouteAI prefix makes
+ * Anthropic reject the request. Mutates in place.
+ *
+ * Two rules, for any tool carrying a string `model`:
+ * 1. Versioned built-in tool types (`type` ends in an 8-digit date, e.g.
+ *    `advisor_20260301`, `bash_20250124`): drop the last path segment, which
+ *    keeps the legacy behaviour for every provider prefix.
+ * 2. Any other tool whose model starts with one of our own Claude provider
+ *    prefixes (`cc/`, `claude/`): strip exactly that prefix. This covers the
+ *    non-versioned server tools (Task/subagent, web_search) that carry the same
+ *    prefixed model, while a foreign nesting such as `openrouter/anthropic/...`
+ *    is left untouched.
  */
+const CLAUDE_TOOL_MODEL_PREFIXES = ["cc/", "claude/"] as const;
+
 export function stripVersionedToolModelPrefix(tools: unknown): void {
   if (!Array.isArray(tools)) return;
   for (const t of tools as Array<Record<string, unknown>>) {
+    if (!t || typeof t !== "object") continue;
+    if (typeof t.model !== "string") continue;
+    const model = t.model;
     if (
       typeof t.type === "string" &&
       /^[a-z][a-z0-9_]*_\d{8}$/.test(t.type) &&
-      typeof t.model === "string" &&
-      t.model.includes("/")
+      model.includes("/")
     ) {
-      t.model = t.model.split("/").pop();
+      t.model = model.split("/").pop();
+    } else {
+      const prefix = CLAUDE_TOOL_MODEL_PREFIXES.find((candidate) => model.startsWith(candidate));
+      if (prefix) t.model = model.slice(prefix.length);
     }
   }
 }
@@ -435,6 +467,13 @@ export class BaseExecutor {
 
   getCountTokensTimeoutMs() {
     return this.getTimeoutMs();
+  }
+
+  // The timer for the upstream's first response header. A high-effort reasoning request gets
+  // the same raised floor as the outer upstream-start timer in chatCore; otherwise this shorter
+  // timer would still abort it first.
+  getFetchStartTimeoutMs(body: unknown) {
+    return raiseStartTimeoutForReasoning(this.getTimeoutMs(), requestWantsHighReasoning(body));
   }
 
   buildUrl(
@@ -539,7 +578,7 @@ export class BaseExecutor {
     const providerId = this.config?.id || this.provider;
     if (providerId) {
       const envKey = `${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_USER_AGENT`;
-      const envUA = process.env[envKey]?.trim();
+      const envUA = resolveProviderUserAgentOverride(providerId, process.env[envKey]);
       if (envUA) {
         setUserAgentHeader(headers, envUA);
       }
@@ -927,7 +966,7 @@ export class BaseExecutor {
 
       try {
         // Timeout only covers response start; stream stalls are handled downstream.
-        const fetchStartTimeoutMs = this.getTimeoutMs();
+        const fetchStartTimeoutMs = this.getFetchStartTimeoutMs(body);
         const fetchWithStartTimeout = async (requestUrl: string, requestOptions: RequestInit) => {
           const timeoutController = fetchStartTimeoutMs > 0 ? new AbortController() : null;
           let timeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -1194,20 +1233,8 @@ export class BaseExecutor {
               : [];
 
           // Strip any pre-existing billing/sentinel before re-prepending — keeps
-          // retries idempotent and avoids stacking that breaks prompt-cache prefix
-          // matching.
-          for (let i = sysBlocks.length - 1; i >= 0; i--) {
-            const t = sysBlocks[i]?.text;
-            if (typeof t === "string" && t.startsWith("x-anthropic-billing-header:")) {
-              sysBlocks.splice(i, 1);
-            }
-          }
-          for (let i = sysBlocks.length - 1; i >= 0; i--) {
-            const t = sysBlocks[i]?.text;
-            if (typeof t === "string" && t.startsWith(SENTINEL)) {
-              sysBlocks.splice(i, 1);
-            }
-          }
+          // retries idempotent and avoids stacking that breaks prompt-cache prefix matching.
+          stripClaudeSystemPrefixBlocks(sysBlocks, SENTINEL);
           sysBlocks.unshift({ type: "text", text: billingLine }, { type: "text", text: SENTINEL });
           tb.system = sysBlocks;
 
@@ -1330,6 +1357,17 @@ export class BaseExecutor {
             // Some providers (e.g. Mistral) require the last message to be user
             // or tool and reject trailing assistant text messages with 400.
             tb.messages = stripTrailingAssistantForProvider(stripped, this.provider);
+            // The Messages API reads an assistant-last turn as a prefill and refuses one that
+            // ends in whitespace (400). Compression can leave such a tail after translation, and
+            // Claude-format relays (anthropic-compatible-*) take the same rule.
+            if (
+              isClaude ||
+              getTargetFormat(this.provider, requestCredentials?.providerSpecificData) === "claude"
+            ) {
+              tb.messages = normalizeClaudeFinalAssistantWhitespace(
+                tb.messages as Parameters<typeof normalizeClaudeFinalAssistantWhitespace>[0]
+              ) as Record<string, unknown>[];
+            }
           }
         }
 
@@ -1370,6 +1408,12 @@ export class BaseExecutor {
             typeof tb?.model === "string" ? tb.model : model,
             betaKey ? headers[betaKey] : null
           );
+          // A client that asks for readable summarized thinking must not have it blanked by a
+          // redact-thinking beta we add on our own. Dropped here for API-key requests; an OAuth
+          // request keeps it, since the beta is part of the Claude Code wire fingerprint.
+          stripRedactThinkingBetaForVisibleThinking(headers, tb, clientHeaders ?? null, {
+            claudeOAuth: hasClaudeOAuthToken,
+          });
           if (Array.isArray(tb?.messages)) {
             tb.messages = normalizeTrailingAssistantTurn(
               tb.messages as Array<Record<string, unknown>>,
@@ -1422,6 +1466,19 @@ export class BaseExecutor {
         if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
           bodyString = await signRequestBody(bodyString);
         }
+
+        // A reactive 400 retry below rebuilds the body from the live `transformedBody`. Re-apply
+        // the CLI fingerprint field order (the field order is itself a fingerprint) so the retried
+        // send keeps the first send's order instead of dropping to client/JSON order, then re-sign.
+        const serializeRetryBody = async (): Promise<string> => {
+          let retry = shouldFingerprint
+            ? applyFingerprint(this.provider, headers, transformedBody).bodyString
+            : JSON.stringify(transformedBody);
+          if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
+            retry = await signRequestBody(retry);
+          }
+          return retry;
+        };
 
         mergeUpstreamExtraHeaders(finalHeaders, upstreamExtraHeaders);
         if (this.provider === "cline" || this.provider === "clinepass") {
@@ -1506,10 +1563,7 @@ export class BaseExecutor {
           if (/context[_-]management|context editing/i.test(errText)) {
             contextEditingDisabled = true;
             delete (transformedBody as Record<string, unknown>).context_management;
-            let retryBody = JSON.stringify(transformedBody);
-            if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
-              retryBody = await signRequestBody(retryBody);
-            }
+            const retryBody = await serializeRetryBody();
             log?.debug?.(
               "CONTEXT_EDITING",
               `Upstream 400 rejected context_management on ${urlWithoutQuery(url)} — retrying without it`
@@ -1545,10 +1599,7 @@ export class BaseExecutor {
             recordLearnedThinkingCap(this.provider, model, currentBudget ?? upstreamMax + 1);
             thinkingBudgetClampedMax = upstreamMax;
             if (clampNestedThinkingBudget(transformedBody, upstreamMax)) {
-              let retryBody = JSON.stringify(transformedBody);
-              if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
-                retryBody = await signRequestBody(retryBody);
-              }
+              const retryBody = await serializeRetryBody();
               log?.info?.(
                 "THINKING_BUDGET",
                 `Upstream 400 rejected thinking_budget on ${urlWithoutQuery(url)} — clamped to ${upstreamMax} and retrying (learned for ${this.provider}/${model})`
@@ -1576,10 +1627,7 @@ export class BaseExecutor {
           ) {
             strippedFields.add(offending);
             delete (transformedBody as Record<string, unknown>)[offending];
-            let retryBody = JSON.stringify(transformedBody);
-            if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
-              retryBody = await signRequestBody(retryBody);
-            }
+            const retryBody = await serializeRetryBody();
             log?.debug?.(
               "FIELD_400",
               `Upstream 400 rejected ${offending} on ${urlWithoutQuery(url)} — retrying without it`
@@ -1601,10 +1649,7 @@ export class BaseExecutor {
                   strippedFields.add(autoLearned);
                   addParamToBlocklist(this.provider, autoLearned, model);
                   delete (transformedBody as Record<string, unknown>)[autoLearned];
-                  let retryBody = JSON.stringify(transformedBody);
-                  if (isClaudeCodeCompatible(this.provider) || this.provider === "claude") {
-                    retryBody = await signRequestBody(retryBody);
-                  }
+                  const retryBody = await serializeRetryBody();
                   log?.info?.(
                     "AUTO_LEARN",
                     `Auto-learned "${autoLearned}" for provider ${this.provider} (model: ${model}) from 400 on ${urlWithoutQuery(url)} — retrying`
@@ -1671,7 +1716,7 @@ export class BaseExecutor {
         if (err.name === "TimeoutError") {
           log?.warn?.(
             "TIMEOUT",
-            `Fetch timeout after ${this.getTimeoutMs()}ms on ${urlWithoutQuery(url)}`
+            `Fetch timeout after ${this.getFetchStartTimeoutMs(body)}ms on ${urlWithoutQuery(url)}`
           );
         }
         lastError = err;

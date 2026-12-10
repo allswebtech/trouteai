@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { KiroService } from "@/lib/oauth/services/kiro";
+import { KIRO_API_KEY_AUTO_REGION, KiroService } from "@/lib/oauth/services/kiro";
 import {
   createProviderConnection,
   getProviderConnections,
@@ -22,7 +22,9 @@ async function requireKiroApiKeyImportAuth(request: Request) {
  * POST /api/oauth/kiro/api-key
  *
  * Imports a long-lived Kiro / AWS CodeWhisperer API key. API-key auth has no
- * refresh token; profile discovery is best-effort because AWS rejects
+ * refresh token. The key is checked on the Amazon Q model list (the host its chat
+ * requests use) and kept with the region found there (`auto` tries us-east-1, then
+ * eu-central-1); profile discovery is best-effort because AWS rejects
  * ListAvailableProfiles for some API keys while still accepting generation calls.
  */
 export async function POST(request: Request) {
@@ -54,7 +56,7 @@ export async function POST(request: Request) {
 
     const { apiKey, region } = validation.data;
     const kiroService = new KiroService();
-    const credential = await kiroService.validateApiKey(apiKey, region || "us-east-1");
+    const credential = await kiroService.validateApiKey(apiKey, region || KIRO_API_KEY_AUTO_REGION);
     const email = kiroService.extractEmailFromJWT(credential.accessToken);
     const name = buildKiroApiKeyConnectionName(targetProvider, credential.region, apiKey);
 

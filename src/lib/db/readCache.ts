@@ -17,8 +17,11 @@ type CacheEntry<T> = {
   expiresAt: number;
 };
 
-class TTLCache<T> {
+export class TTLCache<T> {
   private cache = new Map<string, CacheEntry<T>>();
+  // Loads in flight, one per key: concurrent misses wait for the same read instead of each
+  // running it (a pricing table loaded once per caller after a sync could exhaust memory).
+  private pending = new Map<string, Promise<T>>();
   private readonly ttlMs: number;
   private readonly maxSize: number;
 
@@ -49,11 +52,43 @@ class TTLCache<T> {
     this.cache.set(key, { value, expiresAt: Date.now() + this.ttlMs });
   }
 
+  /**
+   * The cached value, or the result of `loader()`. Concurrent misses for one key share one
+   * call. A load that an invalidate() overtook still answers its own callers but is not
+   * stored, so a read that started before a write never brings the old value back.
+   */
+  load(key: string, loader: () => Promise<T>): Promise<T> {
+    const cached = this.get(key);
+    if (cached !== undefined) return Promise.resolve(cached);
+    const inFlight = this.pending.get(key);
+    if (inFlight) return inFlight;
+
+    const promise: Promise<T> = Promise.resolve()
+      .then(loader)
+      .then(
+        (value) => {
+          if (this.pending.get(key) === promise) {
+            this.pending.delete(key);
+            this.set(key, value);
+          }
+          return value;
+        },
+        (error: unknown) => {
+          if (this.pending.get(key) === promise) this.pending.delete(key);
+          throw error;
+        }
+      );
+    this.pending.set(key, promise);
+    return promise;
+  }
+
   invalidate(key?: string): void {
     if (key) {
       this.cache.delete(key);
+      this.pending.delete(key);
     } else {
       this.cache.clear();
+      this.pending.clear();
     }
   }
 }
@@ -72,13 +107,10 @@ const connectionsCache = new TTLCache<unknown[]>(CONNECTIONS_TTL_MS, 500);
  * Invalidated on every updateSettings() call.
  */
 export async function getCachedSettings(): Promise<Record<string, unknown>> {
-  const cached = settingsCache.get("settings");
-  if (cached) return cached;
-
-  const { getSettings } = await import("@/lib/db/settings");
-  const value = await getSettings();
-  settingsCache.set("settings", value);
-  return value;
+  return settingsCache.load("settings", async () => {
+    const { getSettings } = await import("@/lib/db/settings");
+    return getSettings();
+  });
 }
 
 /**
@@ -86,13 +118,10 @@ export async function getCachedSettings(): Promise<Record<string, unknown>> {
  * Longer TTL since pricing rarely changes mid-session.
  */
 export async function getCachedPricing(): Promise<Record<string, unknown>> {
-  const cached = pricingCache.get("pricing");
-  if (cached) return cached as Record<string, unknown>;
-
-  const { getPricing } = await import("@/lib/db/settings");
-  const value = await getPricing();
-  pricingCache.set("pricing", value);
-  return value;
+  return pricingCache.load("pricing", async () => {
+    const { getPricing } = await import("@/lib/db/settings");
+    return getPricing();
+  });
 }
 /**
  * Cached wrapper for getProviderConnections.
@@ -104,13 +133,10 @@ export async function getCachedProviderConnections(
 ): Promise<unknown[]> {
   const cacheKey = filter && Object.keys(filter).length > 0 ? JSON.stringify(filter) : "all";
 
-  const cached = connectionsCache.get(cacheKey);
-  if (cached) return cached;
-
-  const { getProviderConnections } = await import("@/lib/db/providers");
-  const value = await getProviderConnections(filter);
-  connectionsCache.set(cacheKey, value);
-  return value;
+  return connectionsCache.load(cacheKey, async () => {
+    const { getProviderConnections } = await import("@/lib/db/providers");
+    return getProviderConnections(filter);
+  });
 }
 
 const rawConnectionsCache = new TTLCache<unknown[]>(CONNECTIONS_TTL_MS, 500);
@@ -126,12 +152,10 @@ export async function getCachedRawProviderConnections(
   filter?: Record<string, unknown>
 ): Promise<unknown[]> {
   const key = JSON.stringify(filter ?? {});
-  const cached = rawConnectionsCache.get(key);
-  if (cached !== undefined) return cached;
-  const { getRawProviderConnections } = await import("./providers");
-  const rows = await getRawProviderConnections(filter);
-  rawConnectionsCache.set(key, rows);
-  return rows;
+  return rawConnectionsCache.load(key, async () => {
+    const { getRawProviderConnections } = await import("./providers");
+    return getRawProviderConnections(filter);
+  });
 }
 
 const connectionByIdCache = new TTLCache<Record<string, unknown> | null>(
@@ -149,13 +173,10 @@ export async function getCachedProviderConnectionById(
   id: string
 ): Promise<Record<string, unknown> | null> {
   if (!id) return null;
-  const cached = connectionByIdCache.get(id);
-  if (cached !== undefined) return cached;
-
-  const { getProviderConnectionById } = await import("@/lib/db/providers");
-  const value = await getProviderConnectionById(id);
-  connectionByIdCache.set(id, value);
-  return value;
+  return connectionByIdCache.load(id, async () => {
+    const { getProviderConnectionById } = await import("@/lib/db/providers");
+    return getProviderConnectionById(id);
+  });
 }
 
 /**
@@ -167,13 +188,10 @@ export async function getCachedProviderNodes(
   filter?: Record<string, unknown>
 ): Promise<(Record<string, unknown> | null)[]> {
   const cacheKey = filter ? JSON.stringify(filter) : "all";
-  const cached = nodesCache.get(cacheKey);
-  if (cached) return cached;
-
-  const { getProviderNodes } = await import("@/lib/db/providers");
-  const value = await getProviderNodes(filter);
-  nodesCache.set(cacheKey, value);
-  return value;
+  return nodesCache.load(cacheKey, async () => {
+    const { getProviderNodes } = await import("@/lib/db/providers");
+    return getProviderNodes(filter);
+  });
 }
 
 // ──────────────── LKGP Cache Wrappers ────────────────
@@ -190,13 +208,10 @@ export async function getCachedLKGP(
   modelId: string
 ): Promise<LKGPRecordCache | null> {
   const cacheKey = `lkgp:${comboName}:${modelId}`;
-  const cached = lkgpCache.get(cacheKey);
-  if (cached !== undefined) return cached;
-
-  const { getLKGP } = await import("@/lib/db/settings");
-  const value = await getLKGP(comboName, modelId);
-  lkgpCache.set(cacheKey, value);
-  return value;
+  return lkgpCache.load(cacheKey, async () => {
+    const { getLKGP } = await import("@/lib/db/settings");
+    return getLKGP(comboName, modelId);
+  });
 }
 
 export async function setCachedLKGP(
@@ -254,6 +269,81 @@ export function getModelCatalogCacheVersion(): number {
   return modelCatalogCacheVersion;
 }
 
+/** Invalidate only the unified model catalog response cache. */
+export function invalidateModelCatalogCache(): void {
+  modelCatalogCacheVersion++;
+}
+
+/**
+ * Connection fields written by the request path's error and cooldown handling. The catalog
+ * builder reads `isActive`, `providerSpecificData.excludedModels` and, for the client list,
+ * whether `testStatus` is terminal (src/app/api/v1/models/catalogRoutable.ts); none of the
+ * other fields. These writes come with every 429, cooldown and recovery, and each one used to
+ * drop the cached /v1/models answer, so busy gateways rebuilt the catalog on nearly every call.
+ */
+const CONNECTION_RUNTIME_STATE_FIELDS = new Set([
+  "testStatus",
+  "lastError",
+  "lastErrorAt",
+  "lastErrorType",
+  "lastErrorSource",
+  "errorCode",
+  "rateLimitedUntil",
+  "backoffLevel",
+]);
+
+/** Statuses an account is never picked in; the client model list leaves their names out. */
+const TERMINAL_CONNECTION_STATUSES = new Set(["banned", "expired", "credits_exhausted"]);
+
+/** True when the catalog treats an account with this status as unusable. */
+export function isTerminalConnectionStatusValue(status: unknown): boolean {
+  return (
+    typeof status === "string" && TERMINAL_CONNECTION_STATUSES.has(status.trim().toLowerCase())
+  );
+}
+
+/**
+ * True when an update touches only runtime-state fields and so cannot change the catalog.
+ * A `testStatus` write counts only when it stays on the same side of "terminal" as
+ * `previous.testStatus`; without `previous` it does not count. Anything else (an empty
+ * update, isActive, providerSpecificData, priority, ...) returns false.
+ */
+export function isConnectionRuntimeStateUpdate(
+  data: Record<string, unknown>,
+  previous?: { testStatus?: unknown }
+): boolean {
+  const keys = Object.keys(data);
+  if (keys.length === 0 || !keys.every((key) => CONNECTION_RUNTIME_STATE_FIELDS.has(key))) {
+    return false;
+  }
+  if (!Object.prototype.hasOwnProperty.call(data, "testStatus")) return true;
+  if (!previous) return false;
+  return (
+    isTerminalConnectionStatusValue(data.testStatus) ===
+    isTerminalConnectionStatusValue(previous.testStatus)
+  );
+}
+
+export type UpdateOpts = { skipModelCatalog?: boolean };
+
+/**
+ * Cache invalidation for `updateProviderConnection()`: a runtime-state-only update keeps the
+ * connection read caches fresh without dropping the /v1/models answer; anything else drops it
+ * too, so a configuration edit shows in the model list at once.
+ */
+export function invalidateConnectionUpdate(
+  id: string,
+  data: Record<string, unknown>,
+  previous?: { testStatus?: unknown },
+  opts?: UpdateOpts
+): void {
+  if (opts?.skipModelCatalog || isConnectionRuntimeStateUpdate(data, previous)) {
+    invalidateDbCache("connections", id, { skipModelCatalog: true });
+  } else {
+    invalidateDbCache("connections");
+  }
+}
+
 /**
  * Invalidate caches (call after writes to any of: settings, pricing,
  * connections, combos, nodes).
@@ -262,6 +352,12 @@ export function getModelCatalogCacheVersion(): number {
  * connection's by-ID cache entry is invalidated (the filter-keyed raw
  * cache must still be fully cleared since overlapping filter results
  * cannot be selectively invalidated).
+ *
+ * `skipModelCatalog`: the caller wrote only fields the /v1/models builder never reads
+ * (backoff, cooldown, error fields, or a status change that keeps the account usable). The
+ * read caches are still cleared, the cached catalog answer is kept. Structural writes
+ * (create, edit, delete, a status that makes an account unusable or usable again) leave it
+ * out so the list shows them at once.
  */
 let pricingVersion = 0;
 /** Changes every time the pricing is changed or reset; lets a reader keep a derived copy. */
@@ -271,7 +367,8 @@ export function getPricingVersion(): number {
 
 export function invalidateDbCache(
   scope?: "settings" | "pricing" | "connections" | "combos" | "nodes",
-  id?: string
+  id?: string,
+  opts?: UpdateOpts
 ): void {
   if (!scope || scope === "settings") settingsCache.invalidate();
   if (!scope || scope === "pricing") {
@@ -289,8 +386,9 @@ export function invalidateDbCache(
   }
   if (!scope || scope === "nodes") nodesCache.invalidate();
   if (!scope || scope === "combos") combosCacheVersion++;
+  if (opts?.skipModelCatalog) return;
   // Settings/connections/combos all feed the unified model catalog builder
   // (blockedProviders + hidePaidModels, provider connections + excludedModels,
   // combo definitions, respectively) — pricing does too, via isFreeModel().
-  modelCatalogCacheVersion++;
+  invalidateModelCatalogCache();
 }

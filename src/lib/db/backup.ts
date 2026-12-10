@@ -354,6 +354,27 @@ export async function unlinkFileWithRetry(
 // ──────────────── Backup ────────────────
 
 export function backupDbFile(reason = "auto") {
+  return startDbBackup(reason)?.info ?? null;
+}
+
+/**
+ * The same backup as backupDbFile, but the promise resolves once the copy is complete (null when
+ * a gate skipped it or the copy failed; it never rejects). A write that wants its "pre-write"
+ * snapshot to hold the values from before the write awaits this before writing: SQLite's online
+ * backup copies pages in steps, and a write through the same connection while it runs lands in
+ * the copy too.
+ */
+export async function backupDbFileAwaited(
+  reason = "auto"
+): Promise<{ filename: string; size: number } | null> {
+  const started = startDbBackup(reason);
+  if (!started) return null;
+  return (await started.done) ? started.info : null;
+}
+
+function startDbBackup(
+  reason: string
+): { info: { filename: string; size: number }; done: Promise<boolean> } | null {
   try {
     if (isBuildPhase || isCloud) return null;
     if (!SQLITE_FILE || !fs.existsSync(SQLITE_FILE)) return null;
@@ -401,17 +422,20 @@ export function backupDbFile(reason = "auto") {
 
     // Use native SQLite backup API for consistency
     const db = getDbInstance();
-    db.backup(backupFile)
+    const done = db
+      .backup(backupFile)
       .then(() => {
         console.log(`[DB] Backup created: ${backupFile} (${stat.size} bytes)`);
         cleanupDbBackups();
+        return true;
       })
       .catch((err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
         console.error("[DB] Backup failed:", message);
+        return false;
       });
 
-    return { filename: path.basename(backupFile), size: stat.size };
+    return { info: { filename: path.basename(backupFile), size: stat.size }, done };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     console.error("[DB] Backup failed:", message);

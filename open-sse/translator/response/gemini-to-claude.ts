@@ -1,11 +1,12 @@
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
-import { isAbortFinishReason } from "../../utils/finishReason.ts";
-import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
-
-function normalizeToolName(name: string): string {
-  return REVERSE_MAP[name] ?? name;
-}
+import { caseInsensitiveToolNameLookup } from "../helpers/toolCallHelper.ts";
+import { stripGeminiPlaceholderArgs } from "../helpers/geminiPlaceholderArgs.ts";
+import {
+  isAbortFinishReason,
+  normalizeOpenAICompatibleFinishReason,
+} from "../../utils/finishReason.ts";
+import { declaredToolNames, restoreClaudeToolName } from "../helpers/claudeToolName.ts";
 
 /**
  * Direct Gemini → Claude response translator.
@@ -67,7 +68,7 @@ export function geminiToClaudeResponse(chunk, state) {
         results.push({
           type: "content_block_start",
           index: idx,
-          content_block: { type: "thinking", thinking: "" },
+          content_block: { type: "thinking", thinking: "", signature: "" },
         });
         results.push({
           type: "content_block_delta",
@@ -87,8 +88,12 @@ export function geminiToClaudeResponse(chunk, state) {
         }
         const fc = part.functionCall;
         const rawToolName = fc.name;
-        const restoredToolName = normalizeToolName(
-          state.toolNameMap?.get(rawToolName) || rawToolName
+        // The spelling the request declared ("Read" for Claude Code, "read" for OpenCode), not
+        // a fixed lowercase form: Claude Code refuses a name it did not declare.
+        const restoredToolName = restoreClaudeToolName(
+          caseInsensitiveToolNameLookup(rawToolName, state.toolNameMap) || rawToolName,
+          declaredToolNames(state.toolSchemas),
+          state.toolNameMap
         );
         const idx = state.contentBlockIndex++;
         const toolId = fc.id || `toolu_${Date.now()}_${idx}`;
@@ -104,7 +109,14 @@ export function geminiToClaudeResponse(chunk, state) {
           },
         });
 
-        const argsStr = JSON.stringify(fc.args || {});
+        const argsStr = JSON.stringify(
+          stripGeminiPlaceholderArgs(
+            restoredToolName,
+            fc.args || {},
+            state.toolSchemas,
+            rawToolName
+          )
+        );
         results.push({
           type: "content_block_delta",
           index: idx,
@@ -158,7 +170,9 @@ export function geminiToClaudeResponse(chunk, state) {
     // Gemini names the cached part only when some of the prompt was cached: when the field is
     // left out nothing is known, so the Claude-form usage says null rather than 0.
     const cachedTokens =
-      typeof usageMeta.cachedContentTokenCount === "number" ? usageMeta.cachedContentTokenCount : null;
+      typeof usageMeta.cachedContentTokenCount === "number"
+        ? usageMeta.cachedContentTokenCount
+        : null;
 
     // promptTokenCount holds the cached part; the Messages API's input_tokens leaves the cache
     // reads out (as the non-streamed translation does), so they are not counted twice.
@@ -180,15 +194,16 @@ export function geminiToClaudeResponse(chunk, state) {
 
     let stopReason;
     const reason = candidate.finishReason.toLowerCase();
-    if (state.hasToolUse || reason === "tool_calls") {
+    if (normalizeOpenAICompatibleFinishReason(reason) === "content_filter") {
+      // Content blocked by Gemini (safety, recitation, a blocklist, prohibited content). Text
+      // streamed before it has already reached the client; "refusal" is Claude's own name for
+      // a blocked turn, where end_turn would read as a complete answer. It wins over a tool
+      // call sent before the block: the client must not run a call from a blocked turn.
+      stopReason = "refusal";
+    } else if (state.hasToolUse || reason === "tool_calls") {
       stopReason = "tool_use";
     } else if (reason === "max_tokens" || reason === "length") {
       stopReason = "max_tokens";
-    } else if (reason === "safety" || reason === "recitation" || reason === "blocklist") {
-      // Content blocked by Gemini safety. Any text streamed before this finish
-      // reason has already been emitted to the client — this is unavoidable in
-      // SSE streaming. Map to end_turn (Claude has no "content blocked" reason).
-      stopReason = "end_turn";
     } else if (isAbortFinishReason(reason)) {
       // Aborted/malformed tool call (e.g. MALFORMED_FUNCTION_CALL,
       // UNEXPECTED_TOOL_CALL). Surface as tool_use rather than a clean end_turn

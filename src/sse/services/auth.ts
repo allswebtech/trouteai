@@ -243,7 +243,11 @@ export function extractSessionAffinityKey(
   const headerKey = normalizeSessionKey(
     readHeaderValue(headers, "x-codex-session-id") ??
       readHeaderValue(headers, "x-session-id") ??
-      readHeaderValue(headers, "x-trouteai-session"),
+      readHeaderValue(headers, "x-trouteai-session") ??
+      // Claude Code's own session id. Every session of a project starts with the same
+      // CLAUDE.md / system-reminder text, so the first-message hash below would give two
+      // sessions running side by side one key.
+      readHeaderValue(headers, "x-claude-code-session-id"),
     "header"
   );
   if (headerKey) return headerKey;

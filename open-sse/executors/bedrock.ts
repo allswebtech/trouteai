@@ -45,30 +45,129 @@ function decodeBase64(value) {
   return Uint8Array.from(Buffer.from(value, "base64"));
 }
 
+// Converse prompt caching works only at explicit `cachePoint` blocks, and only on the model
+// families that support it: Claude 3.5 Haiku, 3.7 Sonnet, the 4.x family and later, and Nova
+// Micro / Lite / Pro / Premier. Older models (Claude 3 Haiku / Sonnet / Opus, 3.5 Sonnet, v2,
+// Instant) answer a cache point with a ValidationException, so they get none.
+const BEDROCK_CACHE_POINT_MODEL =
+  /anthropic\.claude-(?:3-5-haiku|3-7-sonnet|(?:sonnet|opus|haiku)-(?:[4-9]|\d{2,}))|amazon\.nova-(?:2-)?(?:micro|lite|pro|premier)/i;
+// A one-hour cache point is taken only by Claude 4.5 and later; elsewhere the marker caches with
+// the default five minutes instead of failing the request.
+const BEDROCK_CACHE_POINT_1H_MODEL =
+  /anthropic\.claude-(?:sonnet|opus|haiku)-(?:4-[5-9]|[5-9]|\d{2,})/i;
+// Converse takes at most 4 cache points per request.
+const BEDROCK_MAX_CACHE_POINTS = 4;
+
+/** What the model takes: no cache points (false), or cache points with or without a 1h ttl. */
+export function bedrockCachePointSupport(model): false | { ttl1h: boolean } {
+  const id = String(model);
+  if (!BEDROCK_CACHE_POINT_MODEL.test(id)) return false;
+  return { ttl1h: BEDROCK_CACHE_POINT_1H_MODEL.test(id) };
+}
+
+/** A client `cache_control` marker as a Converse cache point, or null for no marker. */
+function cachePointFor(cacheControl, support) {
+  if (!support || !cacheControl || typeof cacheControl !== "object") return null;
+  const ttl = cacheControl.ttl;
+  const kept = ttl === "5m" || (ttl === "1h" && support.ttl1h) ? ttl : null;
+  return { cachePoint: { type: "default", ...(kept ? { ttl: kept } : {}) } };
+}
+
+function isCachePointBlock(block) {
+  return Boolean(block?.cachePoint);
+}
+
+function firstPartCacheControl(content) {
+  if (!Array.isArray(content)) return undefined;
+  return content.map((part) => asRecord(part).cache_control).find(Boolean);
+}
+
 function normalizeRole(role) {
   if (role === "assistant") return "assistant";
   return "user";
 }
 
+// Bedrock takes tool ids that match ^[a-zA-Z0-9_-]+$ (at most 64 characters). An id outside that
+// gets a stable form (cleaned text plus a short hash of the original, so the same id maps the
+// same way on every request and the prompt cache holds); a request-wide allocator also keeps it
+// from landing on another valid id of the same request.
+const BEDROCK_TOOL_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+const BEDROCK_TOOL_ID_MAX = 64;
+
+function fnv1a32Hex(value) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
 function normalizeToolUseId(value) {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (BEDROCK_TOOL_ID_PATTERN.test(trimmed) && trimmed.length <= BEDROCK_TOOL_ID_MAX) {
+    return trimmed;
+  }
+  const cleaned = trimmed.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+  return `${cleaned}_${fnv1a32Hex(trimmed)}`;
+}
+
+/** One id mapping for a whole request: every call and its result get the same id. */
+function createToolUseIdNormalizer(messages) {
+  const usedIds = new Set();
+  const note = (id) => {
+    if (typeof id !== "string") return;
+    const trimmed = id.trim();
+    if (BEDROCK_TOOL_ID_PATTERN.test(trimmed) && trimmed.length <= BEDROCK_TOOL_ID_MAX) {
+      usedIds.add(trimmed);
+    }
+  };
+  for (const message of messages) {
+    if (!message || typeof message !== "object") continue;
+    if (message.role === "tool") note(message.tool_call_id);
+    for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) note(call?.id);
+    for (const block of Array.isArray(message.content) ? message.content : []) {
+      if (block?.type === "tool_use") note(block.id);
+      if (block?.type === "tool_result") note(block.tool_use_id);
+    }
+  }
+  const mappedIds = new Map();
+  return (value) => {
+    const base = normalizeToolUseId(value);
+    if (!base) return null;
+    const original = value.trim();
+    if (base === original) return base;
+    const known = mappedIds.get(original);
+    if (known) return known;
+    let candidate = base;
+    for (let counter = 1; usedIds.has(candidate); counter++) {
+      const suffix = `_${counter}`;
+      candidate = `${base.slice(0, BEDROCK_TOOL_ID_MAX - suffix.length)}${suffix}`;
+    }
+    usedIds.add(candidate);
+    mappedIds.set(original, candidate);
+    return candidate;
+  };
 }
 
 function textBlocksFromContent(content, options = {}) {
   if (typeof content === "string") return content.trim() ? [{ text: content }] : [];
   if (!Array.isArray(content)) return [];
 
+  const normalizeId = options.normalizeId || normalizeToolUseId;
   const blocks = [];
-  for (const part of content) {
+  const pushPart = (part) => {
     if (typeof part === "string") {
       if (part.trim()) blocks.push({ text: part });
-      continue;
+      return;
     }
     const p = asRecord(part);
     const type = typeof p.type === "string" ? p.type : "";
     if ((type === "text" || type === "input_text") && typeof p.text === "string") {
       if (p.text.trim()) blocks.push({ text: p.text });
-      continue;
+      return;
     }
     if (type === "image_url" || type === "input_image") {
       const url = typeof p.image_url === "string" ? p.image_url : p.image_url?.url || p.image_url;
@@ -78,36 +177,51 @@ function textBlocksFromContent(content, options = {}) {
           image: { format: image.format, source: { bytes: decodeBase64(image.data) } },
         });
       }
-      continue;
+      return;
     }
     if (type === "tool_use" && typeof p.id === "string" && typeof p.name === "string") {
-      const rawId = normalizeToolUseId(p.id);
-      if (rawId && options.skipToolUseIds?.has(rawId)) continue;
-      if (rawId && !options.answeredToolUseIds?.has(rawId)) continue;
+      // A call without an id has no result to pair with: it is left out, like its result.
+      const toolUseId = normalizeId(p.id);
+      if (!toolUseId) return;
+      if (options.skipToolUseIds?.has(toolUseId)) return;
+      if (!options.answeredToolUseIds?.has(toolUseId)) return;
       blocks.push({
         toolUse: {
-          toolUseId: rawId || `toolu_${randomUUID()}`,
+          toolUseId,
           name: p.name,
           input: asRecord(p.input),
         },
       });
-      continue;
+      return;
     }
     if (type === "tool_result" && typeof p.tool_use_id === "string") {
+      const toolUseId = normalizeId(p.tool_use_id);
+      if (!toolUseId) return;
       blocks.push({
         toolResult: {
-          toolUseId: p.tool_use_id,
+          toolUseId,
           content: [{ text: toText(p.content) }],
           status: p.is_error ? "error" : "success",
         },
       });
     }
+  };
+
+  for (const part of content) {
+    const before = blocks.length;
+    pushPart(part);
+    // A cache_control marker becomes a cache point right after the block it marks; a part that
+    // produced no block has nothing to mark.
+    const cachePoint = options.cachePoints
+      ? cachePointFor(asRecord(part).cache_control, options.cachePoints)
+      : null;
+    if (cachePoint && blocks.length > before) blocks.push(cachePoint);
   }
 
   return blocks;
 }
 
-function systemBlocksFromOpenAI(messages) {
+function systemBlocksFromOpenAI(messages, cachePoints = false) {
   const blocks = [];
   for (const message of messages) {
     const role = message?.role;
@@ -116,7 +230,14 @@ function systemBlocksFromOpenAI(messages) {
       .map((block) => (typeof block.text === "string" ? block.text : ""))
       .filter(Boolean)
       .join("\n");
-    if (text.trim()) blocks.push({ text });
+    if (!text.trim()) continue;
+    blocks.push({ text });
+    // The parts of one system message are joined into one block, so a marker on any of them
+    // caches through the end of that message.
+    const cachePoint = cachePoints
+      ? cachePointFor(message.cache_control || firstPartCacheControl(message.content), cachePoints)
+      : null;
+    if (cachePoint) blocks.push(cachePoint);
   }
   return blocks;
 }
@@ -141,19 +262,19 @@ function toolResultContentFromMessage(message) {
   return [{ text: toText(content) || " " }];
 }
 
-function collectAnsweredToolUseIds(messages) {
+function collectAnsweredToolUseIds(messages, normalizeId = normalizeToolUseId) {
   const answered = new Set();
   for (const message of messages) {
     if (!message || typeof message !== "object") continue;
     if (message.role === "tool") {
-      const id = normalizeToolUseId(message.tool_call_id);
+      const id = normalizeId(message.tool_call_id);
       if (id) answered.add(id);
     }
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content) {
       const p = asRecord(part);
       if (p.type !== "tool_result") continue;
-      const id = normalizeToolUseId(p.tool_use_id);
+      const id = normalizeId(p.tool_use_id);
       if (id) answered.add(id);
     }
   }
@@ -168,21 +289,42 @@ function getToolResultIdFromBlock(block) {
   return normalizeToolUseId(block?.toolResult?.toolUseId);
 }
 
-function isToolResultOnlyMessage(message) {
+function isEmptyTurnFiller(block) {
+  return block?.text === " " && Object.keys(block).length === 1;
+}
+
+function messageHasToolResult(message) {
   return (
-    message?.role === "user" &&
-    Array.isArray(message.content) &&
-    message.content.length > 0 &&
-    message.content.every((block) => Boolean(getToolResultIdFromBlock(block)))
+    Array.isArray(message?.content) &&
+    message.content.some((block) => Boolean(getToolResultIdFromBlock(block)))
   );
 }
 
-function mergeConsecutiveToolResultMessages(messages) {
+/**
+ * Converse wants user and assistant turns to alternate. Turns of the same role become one (a
+ * tool result and the user's next text share a user turn, the results first), and a filler
+ * block is dropped once there is real content. A plain user turn never takes in a later
+ * tool-result turn: that would make a result that does not follow its call look as if it did.
+ */
+function mergeConsecutiveMessagesByRole(messages) {
   const merged = [];
   for (const message of messages) {
     const previous = merged[merged.length - 1];
-    if (isToolResultOnlyMessage(previous) && isToolResultOnlyMessage(message)) {
-      previous.content.push(...message.content);
+    const sameRole =
+      previous?.role === message?.role &&
+      Array.isArray(previous.content) &&
+      Array.isArray(message.content);
+    const plainUserBeforeToolResult =
+      sameRole &&
+      previous.role === "user" &&
+      messageHasToolResult(message) &&
+      !messageHasToolResult(previous);
+    if (sameRole && !plainUserBeforeToolResult) {
+      const content = [...previous.content, ...message.content];
+      const hasContent = content.some((block) => !isEmptyTurnFiller(block));
+      previous.content = hasContent
+        ? content.filter((block) => !isEmptyTurnFiller(block))
+        : content.slice(0, 1);
       continue;
     }
     merged.push(message);
@@ -196,8 +338,39 @@ function ensureNonEmptyContent(message) {
   }
 }
 
+/**
+ * A cache point marks the block before it. Once unpaired tool blocks are dropped, a cache point
+ * can stand first or next to another one; such a stray point is removed.
+ */
+function dropStrayCachePoints(messages) {
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue;
+    message.content = message.content.filter(
+      (block, i, all) => !isCachePointBlock(block) || (i > 0 && !isCachePointBlock(all[i - 1]))
+    );
+    ensureNonEmptyContent(message);
+  }
+  return messages;
+}
+
+/** Keep the LAST cache points: a later one covers a longer prefix. */
+function enforceCachePointLimit(system, messages) {
+  const lists = [system, ...messages.map((message) => message.content)];
+  let total = lists.reduce((sum, list) => sum + list.filter(isCachePointBlock).length, 0);
+  for (const list of lists) {
+    for (let i = 0; i < list.length && total > BEDROCK_MAX_CACHE_POINTS;) {
+      if (isCachePointBlock(list[i])) {
+        list.splice(i, 1);
+        total--;
+      } else {
+        i++;
+      }
+    }
+  }
+}
+
 function sanitizeBedrockToolPairs(messages) {
-  const normalized = mergeConsecutiveToolResultMessages(messages);
+  const normalized = mergeConsecutiveMessagesByRole(messages);
   const validResultCounts = new Map();
 
   for (let i = 0; i < normalized.length; i++) {
@@ -241,41 +414,48 @@ function sanitizeBedrockToolPairs(messages) {
   return normalized;
 }
 
-function messagesFromOpenAI(messages) {
+function messagesFromOpenAI(messages, cachePoints = false) {
   const converted = [];
   const pendingToolUseIds = new Set();
-  const answeredToolUseIds = collectAnsweredToolUseIds(messages);
+  const normalizeId = createToolUseIdNormalizer(messages);
+  const answeredToolUseIds = collectAnsweredToolUseIds(messages, normalizeId);
 
   for (const message of messages) {
     if (!message || typeof message !== "object") continue;
     if (message.role === "system" || message.role === "developer") continue;
 
     if (message.role === "tool") {
-      const toolUseId = normalizeToolUseId(message.tool_call_id) || `toolu_${randomUUID()}`;
+      const toolUseId = normalizeId(message.tool_call_id) || `toolu_${randomUUID()}`;
       pendingToolUseIds.delete(toolUseId);
       answeredToolUseIds.add(toolUseId);
-      converted.push({
-        role: "user",
-        content: [
-          {
-            toolResult: {
-              toolUseId,
-              content: toolResultContentFromMessage(message),
-              status: "success",
-            },
+      const content = [
+        {
+          toolResult: {
+            toolUseId,
+            content: toolResultContentFromMessage(message),
+            status: "success",
           },
-        ],
-      });
+        },
+      ];
+      // Converse has no cache point inside a tool result; it goes right after it.
+      const cachePoint = cachePoints
+        ? cachePointFor(
+            message.cache_control || firstPartCacheControl(message.content),
+            cachePoints
+          )
+        : null;
+      if (cachePoint) content.push(cachePoint);
+      converted.push({ role: "user", content });
       continue;
     }
 
     const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-    const toolCallIds = new Set(
-      toolCalls.map((call) => normalizeToolUseId(call?.id)).filter(Boolean)
-    );
+    const toolCallIds = new Set(toolCalls.map((call) => normalizeId(call?.id)).filter(Boolean));
     const content = textBlocksFromContent(message.content, {
       skipToolUseIds: toolCallIds,
       answeredToolUseIds,
+      cachePoints,
+      normalizeId,
     });
     for (const call of toolCalls) {
       const fn = asRecord(call.function);
@@ -286,7 +466,7 @@ function messagesFromOpenAI(messages) {
       } catch {
         input = { arguments: rawArgs };
       }
-      const toolUseId = normalizeToolUseId(call.id) || `toolu_${randomUUID()}`;
+      const toolUseId = normalizeId(call.id) || `toolu_${randomUUID()}`;
       if (pendingToolUseIds.has(toolUseId)) continue;
       if (!answeredToolUseIds.has(toolUseId)) continue;
       pendingToolUseIds.add(toolUseId);
@@ -302,6 +482,13 @@ function messagesFromOpenAI(messages) {
     if (content.length === 0) {
       content.push({ text: " " });
     }
+    // A marker on the message itself (string content) caches through the end of the message.
+    const messageCachePoint = cachePoints
+      ? cachePointFor(message.cache_control, cachePoints)
+      : null;
+    if (messageCachePoint && !isCachePointBlock(content[content.length - 1])) {
+      content.push(messageCachePoint);
+    }
 
     converted.push({ role: normalizeRole(message.role), content });
   }
@@ -310,7 +497,9 @@ function messagesFromOpenAI(messages) {
     converted.push({ role: "user", content: [{ text: " " }] });
   }
 
-  return sanitizeBedrockToolPairs(converted);
+  // Unpaired tool blocks are gone now, so a second merge cannot glue a result to the wrong call;
+  // it joins the user turns that dropping them left side by side.
+  return dropStrayCachePoints(mergeConsecutiveMessagesByRole(sanitizeBedrockToolPairs(converted)));
 }
 
 function toolConfigFromOpenAI(tools, toolChoice) {
@@ -355,12 +544,14 @@ export function openAIToBedrockConverse(model, body) {
   else if (typeof request.stop === "string" && request.stop)
     inferenceConfig.stopSequences = [request.stop];
 
+  const cachePoints = bedrockCachePointSupport(model);
   const payload = {
     modelId: model,
-    messages: messagesFromOpenAI(messages),
+    messages: messagesFromOpenAI(messages, cachePoints),
   };
 
-  const system = systemBlocksFromOpenAI(messages);
+  const system = systemBlocksFromOpenAI(messages, cachePoints);
+  if (cachePoints) enforceCachePointLimit(system, payload.messages);
   if (system.length > 0) payload.system = system;
   if (Object.keys(inferenceConfig).length > 0) payload.inferenceConfig = inferenceConfig;
 
@@ -374,12 +565,20 @@ export function openAIToBedrockConverse(model, body) {
   return payload;
 }
 
-function convertStopReason(reason) {
+export function convertStopReason(reason) {
   switch (reason) {
     case "tool_use":
       return "tool_calls";
     case "max_tokens":
       return "length";
+    case "model_context_window_exceeded":
+      // The prompt itself overflowed the window: report it as a length cut-off, not a clean stop.
+      return "length";
+    case "content_filtered":
+    case "guardrail_intervened":
+      // Bedrock guardrail/content-filter stops map to the OpenAI content_filter finish reason
+      // instead of a clean stop, so a filtered answer is not mistaken for a complete one.
+      return "content_filter";
     case "stop_sequence":
     case "end_turn":
     default:
@@ -390,11 +589,25 @@ function convertStopReason(reason) {
 function usageFromBedrock(usage) {
   const input = Number(usage?.inputTokens || 0);
   const output = Number(usage?.outputTokens || 0);
-  return {
-    prompt_tokens: input,
+  // Converse reports prompt caching as cacheReadInputTokens / cacheWriteInputTokens and then
+  // counts only the uncached part in inputTokens. prompt_tokens is the whole prompt, as OpenAI
+  // counts it; the details name the cached and the written part (the write in the spelling the
+  // usage extractors read as "inside the prompt total").
+  const cacheRead = Number(usage?.cacheReadInputTokens) || 0;
+  const cacheWrite = Number(usage?.cacheWriteInputTokens) || 0;
+  const prompt = input + cacheRead + cacheWrite;
+  const result: Record<string, unknown> = {
+    prompt_tokens: prompt,
     completion_tokens: output,
-    total_tokens: Number(usage?.totalTokens || input + output),
+    total_tokens: Number(usage?.totalTokens || prompt + output),
   };
+  if (cacheRead > 0 || cacheWrite > 0) {
+    result.prompt_tokens_details = {
+      cached_tokens: cacheRead,
+      ...(cacheWrite > 0 ? { cache_creation_input_tokens: cacheWrite } : {}),
+    };
+  }
+  return result;
 }
 
 function contentBlocksToOpenAIMessage(blocks) {

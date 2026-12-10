@@ -1,3 +1,6 @@
+import { claimToolCallSlot, type ToolCallSlot } from "../../helpers/toolResultOrder.ts";
+import { unpairedResultAsUserContent } from "../../helpers/claudeHelper.ts";
+
 type ClaudeContentBlock = Record<string, unknown>;
 type ClaudeMessage = {
   role: string;
@@ -7,35 +10,51 @@ type ClaudeMessage = {
 // Anthropic requires each user tool_result turn to immediately follow the
 // assistant turn containing the matching tool_use. OpenAI-compatible clients can
 // send intervening user text before a later role:"tool" message, so repair the
-// ordering here and drop true orphan results.
+// ordering here. A result that answers no call (its call was compacted away, or it repeats
+// one) stays where it was as labelled user content, its text, images and documents as they
+// are, so the model keeps what the tool returned (never a serialized block with base64 data).
 export function enforceToolResultAdjacency(messages: ClaudeMessage[]): ClaudeMessage[] {
-  const assistantByToolUseId = indexAssistantToolUses(messages);
+  const slotsByToolUseId = indexAssistantToolUses(messages);
   const resultsByAssistant = new Map<ClaudeMessage, ClaudeContentBlock[]>();
   const strippedMessages: ClaudeMessage[] = [];
 
-  for (const msg of messages) {
-    stripAndCollectToolResults(msg, assistantByToolUseId, resultsByAssistant, strippedMessages);
-  }
+  messages.forEach((msg, position) => {
+    stripAndCollectToolResults(
+      msg,
+      position,
+      slotsByToolUseId,
+      resultsByAssistant,
+      strippedMessages
+    );
+  });
 
   return insertAdjacentToolResults(strippedMessages, resultsByAssistant);
 }
 
-function indexAssistantToolUses(messages: ClaudeMessage[]): Map<string, ClaudeMessage> {
-  const assistantByToolUseId = new Map<string, ClaudeMessage>();
-  for (const msg of messages) {
-    if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+// A tool_use id is only unique within one assistant turn (agent sessions reuse ids across
+// turns), so every occurrence is kept and each tool_result claims its own turn's call.
+function indexAssistantToolUses(
+  messages: ClaudeMessage[]
+): Map<string, ToolCallSlot<ClaudeMessage>[]> {
+  const slotsByToolUseId = new Map<string, ToolCallSlot<ClaudeMessage>[]>();
+  messages.forEach((msg, position) => {
+    if (msg.role !== "assistant" || !Array.isArray(msg.content)) return;
     for (const block of msg.content) {
-      if (block.type === "tool_use" && block.id && !assistantByToolUseId.has(String(block.id))) {
-        assistantByToolUseId.set(String(block.id), msg);
-      }
+      if (block.type !== "tool_use" || !block.id) continue;
+      const id = String(block.id);
+      const slot = { owner: msg, position, answered: false };
+      const slots = slotsByToolUseId.get(id);
+      if (slots) slots.push(slot);
+      else slotsByToolUseId.set(id, [slot]);
     }
-  }
-  return assistantByToolUseId;
+  });
+  return slotsByToolUseId;
 }
 
 function stripAndCollectToolResults(
   msg: ClaudeMessage,
-  assistantByToolUseId: Map<string, ClaudeMessage>,
+  position: number,
+  slotsByToolUseId: Map<string, ToolCallSlot<ClaudeMessage>[]>,
   resultsByAssistant: Map<ClaudeMessage, ClaudeContentBlock[]>,
   strippedMessages: ClaudeMessage[]
 ): void {
@@ -48,8 +67,8 @@ function stripAndCollectToolResults(
   for (const block of msg.content) {
     if (block.type !== "tool_result") {
       remainingBlocks.push(block);
-    } else {
-      collectMatchedToolResult(block, assistantByToolUseId, resultsByAssistant);
+    } else if (!collectMatchedToolResult(block, position, slotsByToolUseId, resultsByAssistant)) {
+      remainingBlocks.push(...unpairedResultAsUserContent(block));
     }
   }
 
@@ -60,18 +79,20 @@ function stripAndCollectToolResults(
 
 function collectMatchedToolResult(
   block: ClaudeContentBlock,
-  assistantByToolUseId: Map<string, ClaudeMessage>,
+  position: number,
+  slotsByToolUseId: Map<string, ToolCallSlot<ClaudeMessage>[]>,
   resultsByAssistant: Map<ClaudeMessage, ClaudeContentBlock[]>
-): void {
+): boolean {
   const toolUseId = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
-  const assistant = toolUseId ? assistantByToolUseId.get(toolUseId) : undefined;
-  if (!assistant) return;
+  const slot = toolUseId ? claimToolCallSlot(slotsByToolUseId.get(toolUseId), position) : undefined;
+  if (!slot) return false;
 
-  const grouped = resultsByAssistant.get(assistant) ?? [];
-  if (grouped.some((toolResult) => toolResult.tool_use_id === toolUseId)) return;
+  const grouped = resultsByAssistant.get(slot.owner) ?? [];
+  if (grouped.some((toolResult) => toolResult.tool_use_id === toolUseId)) return false;
 
   grouped.push(block);
-  resultsByAssistant.set(assistant, grouped);
+  resultsByAssistant.set(slot.owner, grouped);
+  return true;
 }
 
 function insertAdjacentToolResults(

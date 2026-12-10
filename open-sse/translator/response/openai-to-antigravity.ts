@@ -27,12 +27,7 @@ export function openaiToAntigravityResponse(chunk, state) {
   if (!chunk) return null;
 
   const choice = chunk.choices?.[0];
-  if (!choice) {
-    if (chunk.usage) {
-      state._usage = chunk.usage;
-    }
-    return null;
-  }
+  if (!choice) return chunk.usage ? usageOnlyChunkResponse(chunk.usage, state) : null;
 
   const delta = choice.delta || {};
   const finishReason = choice.finish_reason;
@@ -106,6 +101,7 @@ export function openaiToAntigravityResponse(chunk, state) {
 
   // Finish reason mapping
   if (finishReason) {
+    state._finishSent = true;
     const reasonMap = {
       stop: "STOP",
       length: "MAX_TOKENS",
@@ -130,20 +126,47 @@ export function openaiToAntigravityResponse(chunk, state) {
   // Usage metadata
   const usage = chunk.usage || state._usage;
   if (usage) {
-    response.usageMetadata = {
-      promptTokenCount: usage.prompt_tokens || 0,
-      candidatesTokenCount: usage.completion_tokens || 0,
-      totalTokenCount: usage.total_tokens || 0,
-    };
-    if (usage.completion_tokens_details?.reasoning_tokens) {
-      response.usageMetadata.thoughtsTokenCount = usage.completion_tokens_details.reasoning_tokens;
-    }
-    if (usage.prompt_tokens_details?.cached_tokens) {
-      response.usageMetadata.cachedContentTokenCount = usage.prompt_tokens_details.cached_tokens;
-    }
+    response.usageMetadata = buildUsageMetadata(usage);
+    state._usageSent = true;
   }
 
   return { response };
+}
+
+function buildUsageMetadata(usage): AntigravityUsageMetadata {
+  const metadata: AntigravityUsageMetadata = {
+    promptTokenCount: usage.prompt_tokens || 0,
+    candidatesTokenCount: usage.completion_tokens || 0,
+    totalTokenCount: usage.total_tokens || 0,
+  };
+  if (usage.completion_tokens_details?.reasoning_tokens) {
+    metadata.thoughtsTokenCount = usage.completion_tokens_details.reasoning_tokens;
+  }
+  if (usage.prompt_tokens_details?.cached_tokens) {
+    metadata.cachedContentTokenCount = usage.prompt_tokens_details.cached_tokens;
+  }
+  return metadata;
+}
+
+// Upstreams called with `stream_options.include_usage` send usage in a separate last chunk
+// with `choices: []`, after the finish chunk. The finish chunk is already out by then, so the
+// usage goes out as its own chunk (an empty text part, no finishReason), once. Usage seen before
+// the finish chunk is kept for that chunk instead.
+function usageOnlyChunkResponse(usage, state) {
+  if (!state._finishSent) {
+    state._usage = usage;
+    return null;
+  }
+  if (state._usageSent) return null;
+  state._usageSent = true;
+  return {
+    response: {
+      candidates: [{ content: { role: "model", parts: [{ text: "" }] } }],
+      modelVersion: state._modelVersion,
+      responseId: state._responseId,
+      usageMetadata: buildUsageMetadata(usage),
+    },
+  };
 }
 
 // Register

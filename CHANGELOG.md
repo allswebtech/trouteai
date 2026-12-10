@@ -3,6 +3,324 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.1.13 (2026-12-10): Kiro chats no longer fill up with "(empty)" texts
+
+Updating from 1.1.12 keeps your accounts, keys and combos. Two database changes run on the first
+start, both only adding: a `cache_metrics` table for the semantic cache's hit, miss and
+tokens-saved counters (fresh and updated installs now have the same tables), and an
+`original_cost_usd` column in `semantic_cache` (entries stored before the update keep it empty).
+
+### Kiro
+
+- **Kiro chats no longer fill up with "(empty)" texts.** For an earlier assistant turn that holds
+  only tool calls, the gateway sends Kiro the text "(empty)". The models copied it into their own
+  answers before a tool call, the client sent those copies back as real text, and they piled up
+  turn after turn. Now an assistant text that is exactly "(empty)" is left out of the history sent
+  to Kiro (OpenAI and Claude clients), so the earlier turns Kiro has cached stay the same, and an
+  answer text that is only "(empty)" no longer reaches the client, streamed or not. An answer that
+  holds nothing else keeps it, so a wanted empty reply does not turn into an error. Other text,
+  long runs of spaces included, still streams at once. `TROUTEAI_KIRO_TOOL_TURN_TEXT` sets the text
+  sent for such a turn: unset keeps "(empty)", `none` sends an empty content, and any other text of
+  up to 40 characters is sent as it is.
+- **Kiro API keys work in us-east-1 and find their region.** Chat and the key test go to the
+  regional Amazon Q host, us-east-1 included (the old host took the key but answered 400 to every
+  chat). The import form offers "Find it for me" (the new default), us-east-1 or eu-central-1:
+  "Find it for me" or an empty region tries both and keeps the one that accepts the key, and any
+  other region is refused with a clear message. A key that does not work in the chosen region is
+  refused at import instead of being saved. One key now shows Kiro the same machine id on every
+  call (import, test, chat, model list, quota).
+- **A second Kiro account no longer replaces the first.** Google and GitHub sign-ins, and members
+  of one organization, share a Kiro profile, so adding another such account, or one with the same
+  e-mail and another AWS profile, used to update the first connection. It is now added as its own
+  connection. Importing the same IAM Identity Center account again still updates it.
+- **Kiro refuses fewer requests because of the tool history.** A tool result that answers no call
+  of the turn right before it (a late or repeated result, one without an id) goes into the message
+  as text instead of making Kiro refuse the whole request. Failed tool runs reach Kiro as failed on
+  every path, and each result stays with its own call when ids repeat or come out of order.
+- **Kiro models:** model ids in any letter case work (`MiniMax-M2.5`, `Claude-Sonnet-4-5`), effort
+  and thinking suffixes too. Kiro Claude models offer a Max effort in the model list and the model
+  editor, Sonnet 5 on Kiro lists its reasoning efforts, and a no-think variant can no longer be
+  turned back to thinking by a client's thinking block.
+- **Kiro answers:** an answer served fully from Kiro's cache keeps its usage figures (before, it
+  showed no cache use and an input of 0). A tool call that a non-Claude Kiro model writes as JSON
+  text becomes a real tool call when the tool is declared, named as the request spelled it. Codex
+  namespace tools come back under the name the client declared.
+
+### Claude Code and the Claude format
+
+- **Thinking stays on in agent loops.** Thinking is now removed only before an assistant prefill.
+  A request that ends on a tool result keeps the thinking the client or the effort chose, so an
+  agent loop no longer drops to another thinking level after its first tool call, and on Kiro every
+  turn of the loop sends the same thinking line, which keeps Kiro's cache. An explicit "thinking
+  off" stays off.
+- **Readable thinking for Anthropic API keys.** A request that asks for readable thinking
+  (`thinking.display: "summarized"`) no longer gets the redacted-thinking beta added by the
+  gateway. `TROUTEAI_REDACT_THINKING=false` never adds it. Claude subscription sign-ins keep it, as
+  it is part of Claude Code's own request;
+  `TROUTEAI_CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED=true` lets a subscription request that asks
+  for readable thinking go without it, and with `TROUTEAI_REDACT_THINKING=false` as well it applies
+  to every subscription request that did not ask for redaction itself.
+- **Claude subscription:** Claude Code's fast mode works (no more 400). A 403 "Request not allowed"
+  or another request refusal no longer starts a token refresh. An account that hit its monthly
+  spend limit is parked for the long cooldown instead of being tried again. Claude Code sessions
+  running side by side each keep their own account (session affinity reads
+  `X-Claude-Code-Session-Id`). Retries keep the client's system instructions and the field order of
+  the first send, and a stale `claude-cli` User-Agent override older than the built-in one is
+  ignored so the newest models are not refused. Claude Fable, Mythos, Sonnet 5.5 and Haiku 5.5
+  agent requests send the beta that allows system turns inside the conversation.
+- **Anthropic API keys:** the gateway no longer adds the Claude Code identity on its own (a Claude
+  Code client still sends its own). Dotted model names such as `claude-haiku-4.5`, as the model list
+  shows them, reach Anthropic in the dashed form it accepts, also with an effort suffix, and
+  `anthropic/claude-opus-4.5` stays on the Anthropic connection with its 64K output limit.
+  Structured output (`output_config.format`) reaches Anthropic. The caller's temperature is kept on
+  Opus and Sonnet 4.x, and with thinking on it is set to 1 only when the request sends a sampling
+  value. Claude Sonnet 5 is costed at its list price, $2 / $10 per million tokens.
+- **Fewer 400s from Claude-format providers.** A forced tool choice leaves extended thinking out
+  (Claude cannot do both); thinking without a budget gets the model's default; an empty system turn
+  adds no empty text; a prefill that ends in whitespace is trimmed; tool calls replayed without a
+  tool list get stub declarations; tool input is always an object; every tool result carries
+  `is_error`; a tool schema with `anyOf` / `oneOf` / `allOf` at its root is flattened; a tool with
+  an empty type is sent as a custom tool, and the hosts that refuse an explicit custom type get it
+  without one; Claude-format targets are no longer cut to 128 tools, and trimming a long tool list
+  keeps the forced tool and every tool already called, in their order. A forced tool choice gets the
+  same name prefix as the declared tools, and Claude Code keeps its own tool names on Anthropic's
+  own API. Claude
+  Code's `diagnostics` field no longer fails a request; a Claude-shaped gateway whose model name has
+  no "claude" is asked once more without it. A `safeguards` field without its beta is dropped on the
+  direct path, and a provider prefix left in a tool's model field is removed. History blocks that
+  another provider wrote with its own server-tool ids are left out before a request goes to
+  Anthropic, and the gateway's web search and web fetch ids use only characters Anthropic accepts,
+  so a mixed combo no longer fails on every later turn. A non-Claude model on an
+  Anthropic-compatible server no longer gets signed Claude thinking from earlier turns. Line-wrapped
+  base64 images and PDFs are accepted, strict tools and `allowed_tools` are carried over, and an
+  effort-variant model id finds the provider's alias of its base model.
+- **The thinking budget fits the provider's output limit without eating the answer.** A large
+  `max_tokens` with a low effort keeps its room for the answer, and when no thinking fits, the
+  request keeps the caller's own `max_tokens` (held to the model's limit).
+- **Claude clients get clean answers from other models.** Tool arguments that a model sends as JSON
+  inside a string arrive decoded; `<think>` text from DeepSeek-R1, QwQ and similar models arrives
+  as a thinking block, also when the tags are split across chunks; every translated thinking block
+  has a signature field; two tool calls that share an index stay apart, and calls without an id or
+  with arguments before the name are kept; tool calls written as text in `<tool_call>` or
+  `TOOL_CALL` form run as tools; tool names come back in the spelling the request declared. A Gemini
+  safety stop ends as `refusal`. An answer that holds only thinking, or stops for tool use with no
+  content, is no longer called empty; a clean empty stream (`end_turn`) stays a normal answer; a
+  stream with no content at all ends with one Anthropic-style `api_error` the client retries.
+- **Claude Code features through other models.** Tools that Claude Code adds during a session
+  (deferred MCP tools) reach every target that is not Anthropic's own API, Kiro, MiniMax and GLM
+  included. Hook context in the middle of a conversation goes to OpenAI-compatible providers as a
+  user turn and stays in order on providers that want the system text first. A reasoning effort
+  changed mid-conversation is followed, adaptive thinking keeps the effort the client chose (high
+  no longer becomes xhigh), and Max effort is passed on where the model takes it. PDF and document
+  blocks reach OpenAI-format providers, a failed tool result reaches OpenAI-format models marked as
+  failed, a small `max_tokens` on a tool request is no longer raised to 32,000, and a Claude request
+  to a Responses model keeps its `max_tokens` limit. The web fetch and web search fallback tools are
+  built in the client's own format, so they reach the model on every route. Claude Code's
+  per-turn billing line is left out on non-Anthropic hosts, so their prompt cache stays valid.
+- **The auto-mode classifier setting "always" answers only the classifier's own requests.** Before,
+  it answered every Claude-format request on the route with "allow", which swallowed normal chat.
+- **A turn with signed thinking is never rewritten by the gateway's text changes,** so the next
+  request no longer fails with "Invalid signature in thinking block".
+
+### OpenAI, Responses and Codex
+
+- **Codex keeps its prompt cache per conversation.** A request that names no session gets a cache
+  key per conversation instead of one per workspace, two Claude Code sessions routed to Codex get
+  their own cache (read from Claude Code's session header), a system prompt sent through Chat
+  Completions goes back into the cached prefix as a developer message, and the session headers and
+  `prompt_cache_key` carry the same conversation id.
+- **Codex gets requests as the client sent them.** The reasoning object keeps only effort, summary
+  and context, so fields from other APIs (`enabled`, `max_tokens`, `exclude`) no longer cause a 400
+  on every combo step; `enabled: false` turns reasoning off unless an effort was chosen. A native
+  Codex client gets no placeholder instructions and no reasoning summary it did not ask for;
+  translated clients (OpenCode, SDKs) get neutral instructions. `service_tier` and an explicit
+  `parallel_tool_calls` reach the backend.
+- **Responses tools on Chat providers.** Tools of the default namespace keep their bare names
+  (Codex `exec`, `wait`), namespace tools come back with their namespace and name through Claude,
+  Gemini and Kiro, a forced or allowed tool that names a namespace child works, and forced custom
+  tools work. Images that a tool returns reach vision models: the newest 16 within 20 MB are sent
+  each turn (`TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_COUNT`, `TROUTEAI_TOOL_OUTPUT_IMAGE_MAX_BYTES`), and
+  older ones are left out in steps of half the limit, so earlier turns stay the same and the
+  provider's prompt cache keeps working in long screenshot sessions. Tool schemas a client cut short
+  are cleaned before strict providers see them, a tool call without a result no longer fails with
+  "No tool output found", a neutral `tool_choice` without tools is dropped, and Codex sub-agent
+  messages and collaboration calls (`spawn_agent`, `send_message`, `followup_task`) work. A
+  Responses request sent to a Chat, Claude, Gemini or Kiro target keeps its token limit.
+- **Developer instructions reach every model.** Instructions sent with the developer role through
+  `/v1/responses` reach Gemini, Antigravity, Kiro and other targets as system instructions (they
+  were dropped). OpenAI and Azure keep the developer role, and the per-model "preserve developer
+  role" setting takes effect.
+- **Responses answers tell the truth.** An answer cut by the output limit or the content filter
+  ends as `length` or `content_filter`, a failed or cancelled `response.done` is an error (so a
+  combo moves on), and no answer ends twice. Text after a tool call goes to a new message item, so
+  Codex no longer stops with "OutputTextDelta without active item". A tool call in the same chunk as
+  inline reasoning is kept, a GitHub Copilot reasoning summary is no longer sent twice, and a tool
+  call whose arguments are cleaned keeps them when the stream ends early and is sent once. Gemini
+  and Antigravity streams without a finish reason end as completed again.
+- **Fewer failed OpenAI-format requests.** Tool call arguments that are missing, empty or broken are
+  sent as `{}`; a multi-call turn with only some results gets the rest filled in; results sent after
+  a later message move back next to their call; each result keeps the call id it names whatever the
+  order; a content block sent as a bare object keeps its text; client metadata on a content part no
+  longer causes a 400. OpenAI's own Chat API gets `reasoning_effort` instead of the reasoning object
+  it refuses, a camelCase `reasoningEffort` is accepted, a strict provider that rejects
+  `reasoning_effort` is asked once more without it, and a reasoning field is no longer sent twice.
+  Auto-learn also learns from a provider that says a parameter is deprecated (for example
+  `temperature`) and leaves it out. A `max_tokens` the client set for a reasoning model is kept
+  instead of raised. Strict Chat providers no longer get `conversation_id`. A null entry in tools,
+  messages or input no longer breaks session matching. A `messages` entry that is not an object
+  gets a 400 instead of a 500.
+- **Answers arrive whole and as sent.** A streamed tool call for a tool without parameters ends
+  with `{}`; a cached or forced reply with several tool calls streams every call; emoji sequences
+  and the Persian and Arabic half-spaces are kept; typed or numeric content arrives as text;
+  streamed thinking from OpenAI-compatible models is kept, also next to a reasoning summary; a real
+  reasoning text beside a placeholder is kept. A request without tools no longer holds back prose
+  that looks like a JSON tool call. A whole JSON answer sent as an event stream to a
+  non-streaming request is read instead of failing; an event stream that holds only an error fails
+  so a combo falls back; a cut stream ends as cut, not as a clean stop. A provider's own stream
+  `id`, `retry` and comment lines are no longer passed on. Claude stop reasons get their OpenAI
+  names, and a full context window ends as `length`.
+- **Claude requests to OpenAI-format models keep their meaning.** A turn that holds only block types
+  OpenAI cannot take keeps a short notice instead of vanishing, and a strict Claude tool goes to
+  OpenAI as strict only when OpenAI's strict mode takes its schema, so optional parameters stay
+  optional.
+- **Slow thinkers are no longer cut off.** High-effort reasoning, adaptive thinking and
+  thought-signature streams get the longer wait for the first byte (also on the request's own
+  timer, so a short `FETCH_TIMEOUT_MS` no longer wins), a signature counts as progress, and a
+  stream with only reasoning or a legitimate cut by the output limit is a real answer, not an
+  empty-response error.
+
+### Gemini and Antigravity
+
+- **Tool results reach the model.** A tool result sent without an id (the usual case) answers the
+  oldest open call of the same function instead of arriving empty; calls without an id get stable
+  ids, so the same history sends the same bytes and the prompt cache keeps working; a reused call id
+  no longer hands an earlier turn the later result; results of 0, false or an empty string are kept;
+  text results go as the tool's own text; results come last in a merged user turn; `$` keys inside
+  results no longer look like broken schema references. Ids the gateway makes never repeat one the
+  client set, also on the native Gemini route.
+- **Tool schemas keep their meaning.** An enum keeps all its values with the right type (before only
+  the first survived, as text), empty-string enum values are removed, parameters named like schema
+  keywords keep their schema, odd shapes (a bare type name, a list instead of properties, tuple
+  items) become proper schemas instead of failing on every account, `parametersJsonSchema` tools
+  are kept, and the gateway no longer adds a `reason` argument to tools without parameters.
+- **Requests and answers:** stop sequences are passed on, a null stop is no longer sent, images that
+  a tool returns and HTTPS image URLs go as image parts, Claude clients' turns become one content
+  per role, emoji and joiners in tool arguments are kept, and tool names come back as declared, also
+  where Gemini had to rename them. Every call of a parallel tool turn keeps its own thought
+  signature, signatures are stored per connection and model family (a Claude model on the same
+  connection never gets a Gemini signature), non-streamed answers' signatures are found by the next
+  request, and signatures in use stay in memory during long tool loops. A stream cut before its
+  finish ends with an error, the usage chunk sent after the finish reaches Antigravity clients, and
+  Claude Code's billing line is left out of Gemini system instructions.
+- **Antigravity accounts whose usage view shows no remaining share for a model are no longer marked
+  used up,** so new accounts are not skipped. A reported 0 % still blocks.
+
+### Caching and usage figures
+
+- **Cache figures are right for more providers.** A real cache read is no longer hidden by a 0 in
+  another field, cache writes inside usage details count as writes, and the cache figures of
+  Ollama, Bedrock, Command Code (no longer counted twice), Antigravity, Gemini, DeepSeek
+  (`prompt_cache_hit_tokens`) and MiniMax (`cache_read_input_tokens`) show up and are priced at the
+  cached rate. OpenAI and Responses clients see cached tokens and cache writes, streamed or not;
+  Claude clients no longer lose cache writes from `input_tokens`. A Cursor turn that resumes after
+  tool results reports the earlier prompt as cached. The `[USAGE]` log line stays green when a
+  provider reports zeros.
+- **Prompt caching works in more places.** Bedrock Claude and Nova requests carry cache points for
+  the client's cache markers (at most 4, latest kept; only on models that take them, one-hour only
+  on Claude 4.5 and later). Mistral, OpenRouter `anthropic/*` models, Command Code (one session id
+  per conversation) and Cursor (one conversation id per client conversation) keep their cache across
+  turns. Anthropic-format clients that send no cache markers get breakpoints on Anthropic (Claude
+  Code is left as sent), the last tool-result turn of a translated tool loop is cached, markers stay
+  on a moved system turn and on text that replaces a marked file, and an empty marker no longer
+  pushes a real one out. `TROUTEAI_CLAUDE_CACHE_TAIL_TTL_1H=true` gives the conversation tail the
+  one-hour cache that system and tools already use, so a pause over five minutes does not rewrite
+  the cache; a one-hour write costs twice the input price instead of 1.25 times, so leave it off
+  for fast loops. When old messages are dropped to fit the window, the notice no longer counts them,
+  so the cache keeps matching.
+- **The semantic cache stores only whole, reusable answers.** Cut answers, refusals and filter
+  blocks, "no longer supported" notices, answers with tool calls, streamed answers the summary may
+  have cut and answers masked for personal details are no longer stored. Its key includes tool
+  calls, tool results and options that change the answer (parallel tool calls, logprobs,
+  verbosity, effort, output and generation settings, audio, web search). A hit comes in the
+  client's own format (Claude and Responses clients no longer get Chat Completions events), reports
+  the original request's cost as the saving, and closes its own row in the live request list.
+- **Reasoning replay** has a feature flag (Settings, Feature flags, on by default); turned off,
+  reasoning is no longer stored and sent back. Replayed reasoning stays with the API key and
+  session that produced it, covers DeepSeek v4.1 and later, keeps the expiry of entries read from
+  the database, is kept for answers without a tool call only on providers that replay it, and never
+  stores the internal "summary unavailable" text. Long DeepSeek and Xiaomi conversations do less
+  work per request (400 messages: 2.1 ms to 0.7 ms at 2 KB a message, 7.3 ms to 2.0 ms at 20 KB).
+- **Idempotent replays** are kept per API key, use the replay window from Settings, Cache (one hour
+  at most), and keep at most 10,000 keys and 32 MiB in memory; an answer over 4 MiB is not kept.
+- **Memory stays bounded.** The `/v1/models` answer cache keeps at most 64 answers and 16 MiB and is
+  no longer dropped by cooldowns and error clears; long streamed tool calls use far less memory;
+  parallel misses of the settings, pricing and connection caches share one database read. When no
+  vision-capable account can describe an image, that result is remembered for 30 seconds
+  (`TROUTEAI_VISION_BRIDGE_NEGATIVE_CACHE_MS`, 0 turns it off) instead of checking every model for
+  each image; adding or changing an account ends it at once.
+
+### Combos and accounts
+
+- **Every combo step gets the request the client sent.** Translating a request no longer changes
+  the client's messages, content blocks or cache marks, so the next target of a combo no longer sees
+  the previous target's edits.
+- **A conversation with many misplaced tool results is repaired in one quick pass** instead of
+  stalling the server, and a very large conversation with one such result no longer fails.
+- **A failed read of the combo list or the proxy settings is no longer kept for 10 seconds,** so a
+  provider set to use a proxy is not sent direct after one failed read.
+- **A backoff reset never sets a banned, expired or used-up account back to active.**
+- **Accounts keep one stable order:** moving an account to a later place puts it exactly there, and
+  two writes in the same millisecond no longer mix up the order.
+
+### Security and privacy
+
+- **Kiro "import from this computer" works only from the computer itself.** The local-only bypass
+  list can no longer open it: the access page refuses a bypass prefix that reaches such a path, and
+  a list saved earlier with one no longer locks the page (the row can be removed and is left out of
+  every save).
+- **With Redis, a revoked, disabled or deleted API key is always refused,** because the key is
+  checked against the database even while Redis still holds an old entry; one unneeded Redis write
+  per check is gone. `DISABLE_SQLITE_AUTO_BACKUP` no longer turns off the shared Redis rate limits
+  and auth cache.
+- **The `/v1/models` answer cache keys its entries by a keyed digest of the API key,** so the raw
+  key is not held there.
+- **The dashboard's service worker no longer handles or caches the client API addresses** (`/v1`,
+  `/models`, `/chat`, `/responses` and the rest) or the sign-in pages, in any letter case.
+- **Personal-details masking in streams:** routing data, encrypted reasoning, signatures, token log
+  probabilities and Responses settings pass unchanged and never land in the answer text; when a
+  stream fails midway the whole masked answer goes out before the error, which keeps its own masked
+  message and code (`context_length_exceeded` stays, for agents that compact); tool arguments named
+  `p`, `format` or `provider` are masked again; each Claude block keeps its own masking.
+- **Saving settings, database or cache settings and proxy settings takes the safety backup before
+  the write,** so the backup holds the old values.
+
+### Dashboard
+
+- **The Health page's cache figures show the semantic cache that answers requests** (entries, hits,
+  misses, hit rate) instead of an unused cache that always read 0. Clearing them empties the memory
+  cache and keeps the stored answers.
+- **The "always preserve client cache" setting takes effect when saved** from the cache settings,
+  and deleted connections no longer show cached quota.
+- **List pages answer 400 for a page, limit or offset that is not a whole number,** and a models.dev
+  sync request with a wrong field answers 400 with the reason instead of an empty 500. Model lists
+  and embedding combos no longer scan database statistics.
+
+### Other providers
+
+- **Bedrock:** user and assistant turns always alternate (a tool result and the next user message
+  form one turn), tool ids outside Bedrock's pattern get a stable valid form and stay with their own
+  results, and guardrail stops end as `content_filter` and a full context window as `length`.
+- **GLM:** the client's own thinking choice is kept, the Anthropic transport always sends a valid
+  thinking budget (or leaves thinking out when `max_tokens` cannot fit it), and `glm-5.2-high`,
+  `glm-5.2-max` and connections with thinking on by default get the longer first-byte wait.
+- **Zed:** tool calls of Claude models come back under the client's own tool names.
+- **Cursor:** a request with `tool_calls` that is not a list no longer crashes the translator.
+- **Qoder:** the usage view gets a fresh job token when the cached one is refused.
+- **MiMo V2.5 and V2.6 on OpenCode Go** get an effort they take (high or low), **Cloudflare Workers
+  AI** models that refuse "none" get low, and **custom OpenAI-compatible providers** take Responses
+  requests with hosted tools and custom tools again; a custom provider whose endpoint is a relative
+  path (`/v1/messages`) has its format detected.
+
 ## 1.1.12 (2026-12-09): a Kiro conversation over the window needs fewer refused tries
 
 Updating from 1.1.11 keeps your accounts, keys and combos.

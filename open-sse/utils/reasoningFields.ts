@@ -65,7 +65,13 @@ export function copyOpenAICompatibleReasoningFields(source: JsonRecord, target: 
   if (source.reasoning !== undefined) target.reasoning = source.reasoning;
   if (source.reasoning_text !== undefined) target.reasoning_text = source.reasoning_text;
   if (Array.isArray(source.reasoning_details)) target.reasoning_details = source.reasoning_details;
-  if (!getReadableReasoningValue(target)) {
+  // Mirror the unsupported reasoning aliases (reasoning_text / thinking / thought /
+  // reasoning_details[].text) into the client-readable reasoning_content. Only an
+  // existing reasoning_content blocks this, NOT the `reasoning` string: some thinking
+  // models return BOTH `reasoning` and `reasoning_details[].text`, and gating on
+  // `reasoning` let it short-circuit the promotion, so clients that read only
+  // reasoning_content lost the thinking trace.
+  if (!nonEmptyString(target.reasoning_content)) {
     const mirrored = getUnsupportedReasoningValue(source);
     if (mirrored) target.reasoning_content = mirrored;
   }

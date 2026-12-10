@@ -255,9 +255,8 @@ function isConfiguredEnvApiKey(key: string): boolean {
 
 function isRedisAuthCacheEnabled(): boolean {
   return (
-    process.env.TROUTEAI_DISABLE_REDIS_AUTH_CACHE !== "1" &&
-    process.env.NODE_ENV !== "test" &&
-    process.env.DISABLE_SQLITE_AUTO_BACKUP !== "true"
+    // DISABLE_SQLITE_AUTO_BACKUP only turns off database backups; it is not a test switch.
+    process.env.TROUTEAI_DISABLE_REDIS_AUTH_CACHE !== "1" && process.env.NODE_ENV !== "test"
   );
 }
 
@@ -1187,34 +1186,12 @@ export async function validateApiKey(key: string | null | undefined) {
     return cached.valid;
   }
 
-  if (isRedisAuthCacheEnabled()) {
-    // Try Redis cache for multi-instance consistency
-    try {
-      const { getRedisClient, isRedisConfigured } = await import("@/shared/utils/rateLimiter");
-      if (isRedisConfigured()) {
-        const redis = await getRedisClient();
-        const redisKey = `auth:api_key:${hashedKey}`;
-        const redisData = await redis.get(redisKey);
-        if (redisData) {
-          const data = JSON.parse(redisData);
-          const isBanned = !!data.isBanned;
-          const isActive = !!data.isActive;
-          const revokedAt = data.revokedAt;
-          const expiresAt = data.expiresAt;
-
-          if (isBanned || !isActive) return false;
-          if (typeof revokedAt === "string" && revokedAt.trim() !== "") return false;
-          if (typeof expiresAt === "string" && expiresAt.trim() !== "") {
-            const expiresMs = Date.parse(expiresAt);
-            if (Number.isFinite(expiresMs) && expiresMs <= now) return false;
-          }
-          return true;
-        }
-      }
-    } catch {
-      // Redis lookup failures fall through to SQLite.
-    }
-  }
+  // A Redis entry never authorizes a key on its own: removing it on revoke or regenerate is best
+  // effort, and a late write can bring an evicted entry back, so it could keep a retired key valid
+  // for its whole TTL. SQLite holds the truth about a key; the read below is one indexed lookup.
+  // Nothing reads that entry any more, so a successful check no longer writes it (one Redis round
+  // trip less per cache miss). Revoke and regenerate still delete it, for an older release that
+  // shares the same Redis during a deploy and still reads it.
 
   const db = getDbInstance() as ApiKeysDbLike;
   const stmt = getPreparedStatements(db);
@@ -1239,31 +1216,6 @@ export async function validateApiKey(key: string | null | undefined) {
 
   evictIfNeeded(_keyValidationCache);
   _keyValidationCache.set(cacheKey, { valid: true, timestamp: now });
-
-  if (isRedisAuthCacheEnabled()) {
-    // Update Redis cache for fast validation
-    try {
-      const { getRedisClient, isRedisConfigured } = await import("@/shared/utils/rateLimiter");
-      if (isRedisConfigured()) {
-        const redis = await getRedisClient();
-        const redisKey = `auth:api_key:${hashedKey}`;
-        await redis.set(
-          redisKey,
-          JSON.stringify({
-            id: row.id,
-            isBanned: parseIsBanned(row.is_banned),
-            isActive: parseIsActive(row.is_active),
-            expiresAt: row.expires_at,
-            revokedAt: row.revoked_at,
-          }),
-          "EX",
-          3600 // 1 hour cache
-        );
-      }
-    } catch {
-      // Redis cache update failures do not block successful SQLite validation.
-    }
-  }
 
   markApiKeyUsed(db, row.id, now);
 

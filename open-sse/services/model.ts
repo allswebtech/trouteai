@@ -85,6 +85,17 @@ const PROVIDER_MODEL_ALIASES: ProviderModelAliasMap = {
   // Antigravity public model ids already match the upstream wire ids. Keep this map
   // empty so the global resolver cannot rewrite them before routing or logging.
   antigravity: {},
+  // The first-party Anthropic catalog lists dotted ids (and /v1/models shows them), but the
+  // Messages API takes only the dashed form: a dotted id gets a 404 there.
+  anthropic: {
+    "claude-opus-4.8": "claude-opus-4-8",
+    "claude-opus-4.7": "claude-opus-4-7",
+    "claude-opus-4.6": "claude-opus-4-6",
+    "claude-opus-4.5": "claude-opus-4-5",
+    "claude-sonnet-4.6": "claude-sonnet-4-6",
+    "claude-sonnet-4.5": "claude-sonnet-4-5",
+    "claude-haiku-4.5": "claude-haiku-4-5",
+  },
   kiro: {
     "claude-opus-4-7": "claude-opus-4.7",
     "claude-opus-4-6": "claude-opus-4.6",
@@ -110,7 +121,9 @@ const CROSS_PROXY_MODEL_ALIASES: Record<string, string> = {
   "deepseek-v3-2": "deepseek-v3.2",
   "qwen3-coder:480b": "Qwen/Qwen3-Coder-480B-A35B-Instruct",
   "claude-opus-4.5": "claude-opus-4-5-20251101",
-  "anthropic/claude-opus-4.5": "claude-opus-4-5-20251101",
+  // An explicit provider stays: anthropic/ keeps the Anthropic connection (the dashed id), only
+  // the bare legacy name above maps to the dated snapshot.
+  "anthropic/claude-opus-4.5": "anthropic/claude-opus-4-5",
 };
 
 const CROSS_PROXY_MODEL_ALIASES_LOWER = Object.fromEntries(

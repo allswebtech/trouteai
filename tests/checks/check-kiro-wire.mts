@@ -567,10 +567,14 @@ const call = (id: string) => ({
   }) as never;
   let region = "";
   let named = "";
+  let wrongNamed = "";
   let rejected = "";
   try {
     region = (await new KiroService().validateApiKey("fake-kiro-api-key", "auto")).region;
-    named = (await new KiroService().validateApiKey("fake-kiro-api-key", "us-east-1")).region;
+    named = (await new KiroService().validateApiKey("fake-kiro-api-key", "eu-central-1")).region;
+    await new KiroService().validateApiKey("fake-kiro-api-key", "us-east-1").catch((e) => {
+      wrongNamed = String(e?.message || e);
+    });
     globalThis.fetch = (async () => new Response("{}", { status: 403 })) as never;
     await new KiroService().validateApiKey("fake-kiro-api-key", "auto").catch((e) => {
       rejected = String(e?.message || e);
@@ -583,7 +587,12 @@ const call = (id: string) => ({
     region === "eu-central-1",
     `${region}; ${asked.join(" ")}`
   );
-  check("a named region is used as given", named === "us-east-1", named);
+  check("a named region that takes the key is used as given", named === "eu-central-1", named);
+  check(
+    "a named region whose model list refuses the key is refused",
+    wrongNamed.startsWith("Invalid Kiro API key"),
+    wrongNamed
+  );
   check("a key no region takes is refused", rejected.startsWith("Invalid Kiro API key"), rejected);
 }
 

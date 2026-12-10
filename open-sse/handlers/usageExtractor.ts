@@ -1,3 +1,15 @@
+import { nestedCacheCreationInputTokens, readCacheFigures } from "../utils/cacheReport.ts";
+
+/**
+ * A cache write an OpenAI-compatible gateway reports inside the token details, as the cache-write
+ * field; no key when not reported. The top-level field stays out of this branch as before: our own
+ * Claude-to-OpenAI usage puts it there with the write left out of prompt_tokens.
+ */
+function nestedCacheWriteField(usage: Record<string, unknown>) {
+  const write = nestedCacheCreationInputTokens(usage);
+  return write === undefined ? {} : { cache_creation_input_tokens: write };
+}
+
 /**
  * Extract usage from non-streaming response body
  * Handles different provider response formats
@@ -19,14 +31,10 @@ export function extractUsageFromResponse(responseBody, provider) {
     return {
       prompt_tokens: responseBody.usage.prompt_tokens || 0,
       completion_tokens: responseBody.usage.completion_tokens || 0,
-      // DeepSeek native API uses flat prompt_cache_hit_tokens (NOT
-      // prompt_tokens_details.cached_tokens). Fall back to it so V4 cache
-      // gets surfaced into kanban call_logs alongside the OpenAI/Claude paths.
-      cached_tokens:
-        responseBody.usage.prompt_tokens_details?.cached_tokens ??
-        responseBody.usage.input_tokens_details?.cached_tokens ??
-        responseBody.usage.prompt_cache_hit_tokens ??
-        responseBody.usage.cached_tokens,
+      // The nested OpenAI field, or a flat one: DeepSeek's prompt_cache_hit_tokens, MiniMax's
+      // cache_read_input_tokens. A 0 in one spelling does not hide the count in another.
+      cached_tokens: readCacheFigures(responseBody.usage).read ?? undefined,
+      ...nestedCacheWriteField(responseBody.usage),
       reasoning_tokens:
         responseBody.usage.completion_tokens_details?.reasoning_tokens ??
         responseBody.usage.output_tokens_details?.reasoning_tokens ??
@@ -80,7 +88,9 @@ export function extractUsageFromResponse(responseBody, provider) {
         responsesUsage.input_tokens_details?.cached_tokens ??
         responsesUsage.prompt_tokens_details?.cached_tokens ??
         responsesUsage.cache_read_input_tokens,
-      cache_creation_input_tokens: responsesUsage.cache_creation_input_tokens,
+      cache_creation_input_tokens:
+        responsesUsage.cache_creation_input_tokens ??
+        nestedCacheCreationInputTokens(responsesUsage),
       reasoning_tokens:
         responsesUsage.output_tokens_details?.reasoning_tokens ??
         responsesUsage.completion_tokens_details?.reasoning_tokens ??
@@ -90,9 +100,19 @@ export function extractUsageFromResponse(responseBody, provider) {
 
   // Gemini format
   if (responseBody.usageMetadata && typeof responseBody.usageMetadata === "object") {
+    const promptTokens = responseBody.usageMetadata.promptTokenCount || 0;
+    // Context-cache reads are a part of the prompt count, as in the streamed path; a figure
+    // that is not a count or is larger than the prompt is left out rather than priced.
+    const cached = responseBody.usageMetadata.cachedContentTokenCount;
+    const validCached =
+      typeof cached === "number" &&
+      Number.isFinite(cached) &&
+      cached >= 0 &&
+      cached <= promptTokens;
     return {
-      prompt_tokens: responseBody.usageMetadata.promptTokenCount || 0,
+      prompt_tokens: promptTokens,
       completion_tokens: responseBody.usageMetadata.candidatesTokenCount || 0,
+      ...(validCached ? { cached_tokens: cached } : {}),
       reasoning_tokens: responseBody.usageMetadata.thoughtsTokenCount,
     };
   }

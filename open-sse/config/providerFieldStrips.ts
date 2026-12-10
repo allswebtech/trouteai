@@ -16,6 +16,14 @@ export const KNOWN_OFFENDING_FIELDS: readonly string[] = [
   // Codex → GLM or Ollama Cloud), whose strict endpoint rejects it as an extra
   // field. Retrying without it is safe because it only changes output style.
   "verbosity",
+  // A strict OpenAI-compatible upstream that does not implement reasoning_effort
+  // rejects the top-level field with a 400. Retrying once without it falls back to
+  // the model's default effort, which is strictly better than failing the request.
+  "reasoning_effort",
+  // Claude Code's telemetry object. paramSupport.ts already drops it for model ids that name
+  // claude; this catches Claude-shaped gateways whose model id does not, and that answer 400
+  // "diagnostics: Extra inputs are not permitted". It carries nothing the answer needs.
+  "diagnostics",
 ];
 
 /** Return the first known-offending field literally named in a 400 body, or null. */
@@ -38,13 +46,36 @@ export const UNSUPPORTED_PARAM_RE =
   /unsupported\s+parameter\w*(?:\s*\(s\))?[:\s]+["'`]?(\w+)["'`]?/i;
 
 /**
+ * Anthropic's wording for a retired sampling parameter:
+ *   "`temperature` is deprecated for this model."
+ * The name must be in backticks, so plain prose never matches.
+ */
+export const DEPRECATED_PARAM_RE = /`(\w+)`\s+is\s+deprecated\b/i;
+
+// Removing one of these changes what is asked, not how, so auto-learn never strips them. The
+// prototype names are refused too: they are not request fields, and a lookup of one on the body
+// finds Object.prototype instead.
+const NON_STRIPPABLE_PARAMS = new Set([
+  "model",
+  "messages",
+  "input",
+  "contents",
+  "system",
+  "stream",
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+/**
  * Extract a single unsupported parameter name from a 400 error body,
- * or null if the error does not match the known pattern.
+ * or null if the error does not match a known pattern.
  */
 export function detectUnsupportedParam(bodyText: string): string | null {
   if (typeof bodyText !== "string" || !bodyText) return null;
-  const match = UNSUPPORTED_PARAM_RE.exec(bodyText);
-  return match?.[1] ?? null;
+  const name =
+    UNSUPPORTED_PARAM_RE.exec(bodyText)?.[1] ?? DEPRECATED_PARAM_RE.exec(bodyText)?.[1] ?? null;
+  return name && !NON_STRIPPABLE_PARAMS.has(name.toLowerCase()) ? name : null;
 }
 
 /** Immutably drop request fields Groq rejects with a 400. */

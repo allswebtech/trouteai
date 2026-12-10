@@ -1,5 +1,44 @@
 type JsonRecord = Record<string, unknown>;
 
+// `agent_message` is a Responses-only item (a sub-agent's message in Codex's multi-agent mode).
+// A Chat upstream has no such item, so a plaintext one becomes an assistant message and an
+// encrypted or malformed one is skipped like other Responses-only metadata; failing the whole
+// turn over it would stop the conversation.
+function isAgentMessageItem(item: JsonRecord): boolean {
+  return item.type === "agent_message" || item.role === "agent_message";
+}
+
+function collectAgentMessageText(item: JsonRecord): string | null {
+  if (typeof item.content === "string") return item.content;
+  if (typeof item.text === "string") return item.text;
+  if (!Array.isArray(item.content)) return null;
+
+  const textParts: string[] = [];
+  for (const partValue of item.content) {
+    if (typeof partValue === "string") {
+      textParts.push(partValue);
+      continue;
+    }
+    if (!partValue || typeof partValue !== "object" || Array.isArray(partValue)) return null;
+    const part = partValue as JsonRecord;
+    // No partial plaintext envelope and no opaque payload the model cannot use.
+    if (part.type === "encrypted_content") return null;
+    if (part.type !== "input_text" && part.type !== "output_text" && part.type !== "text") {
+      return null;
+    }
+    if (typeof part.text !== "string") return null;
+    textParts.push(part.text);
+  }
+  return textParts.join("\n");
+}
+
+function normalizeAgentMessageForChat(item: JsonRecord): JsonRecord | null {
+  if (!isAgentMessageItem(item)) return null;
+  const text = collectAgentMessageText(item);
+  if (typeof text !== "string" || !text.trim()) return null;
+  return { type: "message", role: "assistant", content: [{ type: "input_text", text }] };
+}
+
 function textPartTypeForRole(role: string): "input_text" | "output_text" {
   return role === "assistant" ? "output_text" : "input_text";
 }
@@ -86,6 +125,11 @@ function normalizeResponsesInputItemForChat(value: unknown): unknown {
   const item = { ...(value as JsonRecord) };
   const hasType = typeof item.type === "string" && item.type.length > 0;
   const hasRole = typeof item.role === "string" && item.role.length > 0;
+
+  const agentMessage = normalizeAgentMessageForChat(item);
+  if (agentMessage) return agentMessage;
+  if (isAgentMessageItem(item)) return { type: "reasoning" };
+
   if (hasType || hasRole) {
     if (!hasType && hasRole) item.type = "message";
     return item;

@@ -3,7 +3,7 @@
  */
 
 import { getDbInstance } from "./core";
-import { backupDbFile } from "./backup";
+import { backupDbFileAwaited } from "./backup";
 import { PROVIDER_ID_TO_ALIAS } from "@trouteai/open-sse/config/providerModels.ts";
 import { invalidateDbCache } from "./readCache";
 import { encrypt, decrypt } from "./encryption";
@@ -11,9 +11,7 @@ import { getProxyRegistryGeneration, resolveProxyForScopeFromRegistry } from "./
 import { getComboModelProvider as getComboEntryProvider } from "@/lib/combos/steps";
 import { requestBodyLimitMbFromEnv } from "@/shared/constants/bodySize";
 import { DEFAULT_RESPONSES_PREVIOUS_RESPONSE_ID_MODE } from "@/shared/constants/responsesPreviousResponseId";
-import {
-  isUntouchedMinimalMenu,
-} from "@/shared/constants/sidebarVisibility";
+import { isUntouchedMinimalMenu } from "@/shared/constants/sidebarVisibility";
 import { type JsonRecord, toRecord } from "./settings/shared";
 import { resolveNoAuthSharedProviderProxy } from "./settings/noAuthProxyFallback";
 
@@ -301,6 +299,8 @@ export async function updateSettings(
   const insert = db.prepare(
     "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('settings', ?, ?)"
   );
+  // The snapshot is taken before the write and awaited, so it holds the values from before it.
+  await backupDbFileAwaited("pre-write");
   const tx = db.transaction(() => {
     const currentRevision = readSettingsRevision(db);
     if (options?.expectedRevision !== undefined && options.expectedRevision !== currentRevision) {
@@ -313,7 +313,6 @@ export async function updateSettings(
     insert.run(SETTINGS_REVISION_KEY, JSON.stringify(currentRevision + 1));
   });
   tx();
-  backupDbFile("pre-write");
   invalidateDbCache("settings"); // Bust the read cache immediately
 
   // Bust proxy resolution cache when proxy toggle settings change
@@ -450,6 +449,7 @@ export async function getProxyForLevel(level: string, id?: string | null) {
 export async function setProxyForLevel(level: string, id: string | null, proxy: ProxyValue) {
   const db = getDbInstance();
   const config = await getProxyConfig();
+  await backupDbFileAwaited("pre-write");
 
   if (level === "global") {
     config.global = proxy || null;
@@ -470,7 +470,6 @@ export async function setProxyForLevel(level: string, id: string | null, proxy: 
     ).run(mapKey, JSON.stringify(map));
   }
 
-  backupDbFile("pre-write");
   bumpProxyConfigGeneration();
   return config;
 }
@@ -770,6 +769,7 @@ export async function setProxyConfig(config: Record<string, unknown>) {
 
   const db = getDbInstance();
   const current = await getProxyConfig();
+  await backupDbFileAwaited("pre-write");
   const insert = db.prepare(
     "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('proxyConfig', ?, ?)"
   );
@@ -792,7 +792,6 @@ export async function setProxyConfig(config: Record<string, unknown>) {
   });
   tx();
 
-  backupDbFile("pre-write");
   bumpProxyConfigGeneration();
   return current;
 }

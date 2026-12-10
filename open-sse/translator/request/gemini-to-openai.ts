@@ -2,6 +2,22 @@ import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
+import { geminiFunctionParameters } from "../helpers/geminiFunctionParameters.ts";
+import {
+  createGeminiToolCallIdPairing,
+  type GeminiToolCallIdPairing,
+} from "../helpers/geminiToolCallIds.ts";
+
+// The value to send for a Gemini `functionResponse`. The tool's own return lives under
+// `response.result`; read it by key presence, not truthiness, so a falsy primitive result
+// (0, false, "") survives instead of being swapped for the wrapper object. Falls back to the
+// whole `response` when there is no `result` key, or {} when the response is absent.
+function functionResponseResult(response: unknown): unknown {
+  if (response && typeof response === "object" && "result" in response) {
+    return (response as Record<string, unknown>).result;
+  }
+  return response ?? {};
+}
 
 // Convert Gemini request to OpenAI format
 export function geminiToOpenAIRequest(model, body, stream) {
@@ -24,7 +40,7 @@ export function geminiToOpenAIRequest(model, body, stream) {
     const config = body.generationConfig;
     if (config.maxOutputTokens) {
       const tempBody = { max_tokens: config.maxOutputTokens, tools: body.tools };
-      result.max_tokens = adjustMaxTokens(tempBody);
+      result.max_tokens = adjustMaxTokens(tempBody, { honorExplicitCap: true });
     }
     if (config.temperature !== undefined) {
       result.temperature = config.temperature;
@@ -50,8 +66,10 @@ export function geminiToOpenAIRequest(model, body, stream) {
     if (body.contents.some((content) => content == null)) {
       throw invalidRequestError("Invalid request: contents holds a null entry.");
     }
+    const toolCallIds = createGeminiToolCallIdPairing("call_gemini_", body.contents);
     for (const content of splitCoLocatedFunctionResponses(body.contents)) {
-      const converted = convertGeminiContentWithReasoning(content);
+      toolCallIds.beginContent(content);
+      const converted = convertGeminiContentWithReasoning(content, toolCallIds);
       if (converted) {
         result.messages.push(converted);
       }
@@ -73,7 +91,7 @@ export function geminiToOpenAIRequest(model, body, stream) {
             function: {
               name: func.name,
               description: func.description || "",
-              parameters: func.parameters || { type: "object", properties: {} },
+              parameters: geminiFunctionParameters(func) || { type: "object", properties: {} },
             },
           });
         }
@@ -117,7 +135,7 @@ function splitCoLocatedFunctionResponses(contents) {
   return out;
 }
 
-function convertGeminiContent(content) {
+function convertGeminiContent(content, toolCallIds: GeminiToolCallIdPairing) {
   const role = content.role === "user" ? "user" : "assistant";
 
   if (!content.parts || !Array.isArray(content.parts)) {
@@ -146,7 +164,7 @@ function convertGeminiContent(content) {
 
     if (part.functionCall) {
       toolCalls.push({
-        id: `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        id: toolCallIds.callId(part.functionCall),
         type: "function",
         function: {
           name: part.functionCall.name,
@@ -158,10 +176,8 @@ function convertGeminiContent(content) {
     if (part.functionResponse) {
       return {
         role: "tool",
-        tool_call_id: part.functionResponse.id || part.functionResponse.name,
-        content: JSON.stringify(
-          part.functionResponse.response?.result || part.functionResponse.response || {}
-        ),
+        tool_call_id: toolCallIds.responseId(part.functionResponse),
+        content: JSON.stringify(functionResponseResult(part.functionResponse.response)),
       };
     }
   }
@@ -197,9 +213,9 @@ function convertGeminiContent(content) {
 // prevents Reasoning Replay Cache from ever seeing
 // it as `reasoning_content`. Split thought parts out first and re-attach the joined
 // text as `reasoning_content` on the resulting message instead.
-function convertGeminiContentWithReasoning(content) {
+function convertGeminiContentWithReasoning(content, toolCallIds: GeminiToolCallIdPairing) {
   if (!content || !Array.isArray(content.parts)) {
-    return convertGeminiContent(content);
+    return convertGeminiContent(content, toolCallIds);
   }
 
   let reasoningContent = "";
@@ -213,10 +229,10 @@ function convertGeminiContentWithReasoning(content) {
   }
 
   if (!reasoningContent) {
-    return convertGeminiContent(content);
+    return convertGeminiContent(content, toolCallIds);
   }
 
-  const converted = convertGeminiContent({ ...content, parts: visibleParts });
+  const converted = convertGeminiContent({ ...content, parts: visibleParts }, toolCallIds);
 
   if (converted && converted.role !== "tool") {
     return { ...converted, reasoning_content: reasoningContent };

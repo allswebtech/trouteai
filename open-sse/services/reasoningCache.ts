@@ -11,6 +11,8 @@
  *   Read:  memory first → DB fallback → miss
  */
 
+import { createHash, type Hash } from "node:crypto";
+
 import {
   clearAllReasoningCache,
   cleanupExpiredReasoning,
@@ -21,6 +23,8 @@ import {
   setReasoningCache,
 } from "../../src/lib/db/reasoningCache.ts";
 import { setIdleAwareInterval } from "@/lib/idleState";
+import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
+import { isInternalReasoningPlaceholder } from "../utils/reasoningPlaceholder.ts";
 
 // ──────────────── Provider/Model Detection ────────────────
 
@@ -42,13 +46,16 @@ const REASONING_REPLAY_PROVIDERS = new Set([
   // 400s with "Param Incorrect: The reasoning_content in the thinking mode
   // must be passed back to the API."
   "xiaomi-mimo",
+  // Command Code is not here: its request builder sends assistant turns as text and tool calls
+  // only, so a replayed reasoning would never reach it, and listing it would only add a cache
+  // lookup to every tool-call turn of every Command Code model.
 ]);
 
 const REASONING_REPLAY_MODEL_PATTERNS = [
   /deepseek-r1/i,
   /deepseek-reasoner/i,
   /deepseek-chat/i,
-  /deepseek[-/]v4[-.](flash|pro)(-free)?/i,
+  /deepseek[-/]v4(?:[-.]\d+)?[-.](flash|pro)(-free)?/i,
   /zen\/deepseek-v4/i,
   // Match native kimi-kN and namespaced kimi/kN families without treating
   // generic aliases such as kimi-latest as strict thinking models.
@@ -61,7 +68,8 @@ const REASONING_REPLAY_MODEL_PATTERNS = [
   /^mimo[-.]?v\d/i,
 ];
 
-const DEEPSEEK_V4_MODEL_PATTERN = /deepseek[-/]v4[-.](flash|pro)/i;
+// v4 and its point releases (v4.1, v4-2, ...): a single separator before the variant missed them.
+const DEEPSEEK_V4_MODEL_PATTERN = /deepseek[-/]v4(?:[-.]\d+)?[-.](flash|pro)/i;
 
 export function isDeepSeekReasoningModel(params: {
   provider: string;
@@ -119,13 +127,21 @@ interface MemoryCacheEntry {
 
 type AssistantMessageLike = {
   role?: unknown;
+  name?: unknown;
+  content?: unknown;
   tool_calls?: unknown;
   reasoning_content?: unknown;
   reasoning?: unknown;
 };
 
 type AssistantMessageCacheContext = {
+  /** Owner of the entries (buildReasoningCacheScope): API key, plus session when known. */
+  scope?: string | null;
+  /** The request's messages before this answer (OpenAI form), for a turn with no tool call. */
+  historyMessages?: AssistantMessageLike[];
+  /** No longer used: a per-request id never repeats on the next turn, so it never matched. */
   requestId?: string;
+  /** No longer used, see requestId. */
   messageIndex?: number;
 };
 
@@ -186,13 +202,29 @@ export function cacheReasoning(
   cacheReasoningByKey(toolCallId, provider, model, reasoning);
 }
 
+/**
+ * The REASONING_REPLAY_ENABLED switch (Settings, Feature flags; on by default). Off: no reasoning
+ * is stored and none is replayed; a provider that needs the field then gets the placeholder its
+ * translator already sends on a cache miss. A failed flag read keeps the default (on).
+ */
+function isReasoningReplayEnabled(): boolean {
+  try {
+    return isFeatureFlagEnabled("REASONING_REPLAY_ENABLED");
+  } catch {
+    return true;
+  }
+}
+
 export function cacheReasoningByKey(
   key: string,
   provider: string,
   model: string,
   reasoning: string
 ): void {
-  if (!key || !reasoning) return;
+  if (!key || !reasoning || !isReasoningReplayEnabled()) return;
+  // The internal "summary unavailable" sentinel is not reasoning: a model that echoes it back
+  // would otherwise have it stored and replayed on every later turn.
+  if (isInternalReasoningPlaceholder(reasoning)) return;
 
   if (reasoning.length > MAX_ENTRY_BYTES) {
     reasoning = reasoning.slice(0, MAX_ENTRY_BYTES);
@@ -219,8 +251,139 @@ export function cacheReasoningByKey(
   }
 }
 
-function buildAssistantMessageCacheKey(requestId: string, messageIndex: number): string {
-  return `request:${requestId}:message:${messageIndex}`;
+// ──────────────── Scoped Keys ────────────────
+
+/** The owner of a request's reasoning entries: its API key, plus its session when known. */
+export function buildReasoningCacheScope(
+  apiKeyId: unknown,
+  sessionKey: string | null | undefined
+): string {
+  const apiKeyScope = `api-key:${String(apiKeyId ?? "local")}`;
+  const session = typeof sessionKey === "string" ? sessionKey.trim() : "";
+  return session ? `${apiKeyScope}\x1f${session}` : apiKeyScope;
+}
+
+/**
+ * Cache key for the reasoning of one tool call. Clients reuse ids such as `call_0`, so inside a
+ * scope the id selects only that owner's entry: another API key or session never gets it.
+ * Without a scope (no request context) the plain id is the key, as before.
+ */
+export function buildToolCallCacheKey(
+  scope: string | null | undefined,
+  toolCallId: string
+): string {
+  const normalizedScope = typeof scope === "string" ? scope.trim() : "";
+  if (!normalizedScope || !toolCallId) return toolCallId;
+  // A lookup key, not a password hash.
+  const digest = createHash("sha256")
+    .update(normalizedScope)
+    .update("\x1f")
+    .update(toolCallId)
+    .digest("hex");
+  return `tool-call:${digest}`;
+}
+
+function stableCacheValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableCacheValue);
+  if (!value || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(
+    Object.keys(record)
+      .filter((key) => key !== "reasoning" && key !== "reasoning_content")
+      .sort()
+      .map((key) => [key, stableCacheValue(record[key])])
+  );
+}
+
+/** Text parts of any dialect become one string, so a client that sends a string back matches. */
+function canonicalizeMessageContent(content: unknown): unknown {
+  if (!Array.isArray(content)) return stableCacheValue(content ?? null);
+  const textParts: string[] = [];
+  for (const part of content) {
+    if (typeof part === "string") {
+      textParts.push(part);
+      continue;
+    }
+    if (!part || typeof part !== "object") return stableCacheValue(content);
+    const record = part as Record<string, unknown>;
+    if (
+      (record.type === "text" || record.type === "input_text" || record.type === "output_text") &&
+      typeof record.text === "string"
+    ) {
+      textParts.push(record.text);
+      continue;
+    }
+    return stableCacheValue(content);
+  }
+  return textParts.join("");
+}
+
+/** What of a message identifies the conversation: role, name, content, tool names and arguments. */
+function canonicalizeHistoryMessage(message: AssistantMessageLike): string {
+  const record = (message && typeof message === "object" ? message : {}) as Record<string, unknown>;
+  const toolCalls = Array.isArray(record.tool_calls)
+    ? record.tool_calls.map((toolCall) => {
+        const call = (toolCall && typeof toolCall === "object" ? toolCall : {}) as Record<
+          string,
+          unknown
+        >;
+        const fn = (
+          call.function && typeof call.function === "object" ? call.function : {}
+        ) as Record<string, unknown>;
+        return stableCacheValue({
+          type: call.type,
+          function: { name: fn.name, arguments: fn.arguments },
+        });
+      })
+    : undefined;
+  return JSON.stringify(
+    stableCacheValue({
+      role: record.role,
+      name: record.name,
+      content: canonicalizeMessageContent(record.content),
+      tool_calls: toolCalls,
+    }) ?? null
+  );
+}
+
+/**
+ * Keys for assistant turns that made no tool call: a digest of the scope and the transcript up
+ * to and including that turn. The write side (answer + the request's history) and the read side
+ * (the next request's history) produce the same key. Built incrementally, so asking for every
+ * turn of one history in order costs one pass over it, not one pass per turn.
+ */
+export function createAssistantMessageCacheKeyer(
+  scope: string | null | undefined,
+  messages: AssistantMessageLike[]
+): (messageIndex: number) => string {
+  const normalizedScope = typeof scope === "string" ? scope.trim() : "";
+  let running: Hash | null = null;
+  let next = 0;
+  const reset = () => {
+    running = createHash("sha256").update(normalizedScope).update("\x1f");
+    next = 0;
+  };
+  return (messageIndex: number) => {
+    if (!normalizedScope || !Array.isArray(messages)) return "";
+    if (!Number.isInteger(messageIndex) || messageIndex < 0) return "";
+    const message = messages[messageIndex];
+    if (!message || message.role !== "assistant") return "";
+    if (!running || messageIndex < next) reset();
+    while (next <= messageIndex) {
+      running!.update(canonicalizeHistoryMessage(messages[next])).update("\x1e");
+      next++;
+    }
+    return `conversation:${running!.copy().digest("hex")}`;
+  };
+}
+
+/** The key of one assistant turn with no tool call; "" without a scope or for another role. */
+export function buildAssistantMessageCacheKey(
+  scope: string | null | undefined,
+  messages: AssistantMessageLike[],
+  messageIndex: number
+): string {
+  return createAssistantMessageCacheKeyer(scope, messages)(messageIndex);
 }
 
 /**
@@ -257,7 +420,7 @@ export function cacheReasoningFromAssistantMessage(
       : typeof message.reasoning === "string" && message.reasoning.length > 0
         ? message.reasoning
         : "";
-  if (!reasoning) return 0;
+  if (!reasoning || isInternalReasoningPlaceholder(reasoning)) return 0;
 
   const toolCallIds = Array.isArray(message.tool_calls)
     ? (message.tool_calls as ToolCallLike[])
@@ -265,22 +428,24 @@ export function cacheReasoningFromAssistantMessage(
         .filter((id) => id.length > 0)
     : [];
   if (toolCallIds.length === 0) {
-    const requestId = context?.requestId?.trim();
-    const messageIndex = context?.messageIndex;
-    if (!requestId || typeof messageIndex !== "number" || !Number.isInteger(messageIndex)) {
-      return 0;
-    }
-
-    cacheReasoningByKey(
-      buildAssistantMessageCacheKey(requestId, messageIndex),
-      provider,
-      model,
-      reasoning
-    );
+    // A turn with no tool call is keyed on the transcript. A real request has at least the user
+    // turn before the answer, so without a history (or a scope) the key could never be read back.
+    const scope = context?.scope;
+    const history = context?.historyMessages;
+    if (!scope || !Array.isArray(history) || history.length === 0) return 0;
+    const messages = [...history, message];
+    const cacheKey = buildAssistantMessageCacheKey(scope, messages, messages.length - 1);
+    if (!cacheKey) return 0;
+    cacheReasoningByKey(cacheKey, provider, model, reasoning);
     return 1;
   }
 
-  cacheReasoningBatch(toolCallIds, provider, model, reasoning);
+  cacheReasoningBatch(
+    toolCallIds.map((id) => buildToolCallCacheKey(context?.scope, id)),
+    provider,
+    model,
+    reasoning
+  );
   return toolCallIds.length;
 }
 
@@ -289,6 +454,7 @@ export function cacheReasoningFromAssistantMessage(
  * Memory first → DB fallback → null (miss).
  */
 export function lookupReasoning(toolCallId: string): string | null {
+  if (!isReasoningReplayEnabled()) return null;
   if (!toolCallId) {
     misses++;
     return null;
@@ -297,6 +463,11 @@ export function lookupReasoning(toolCallId: string): string | null {
   // 1. Check memory
   const mem = memoryCache.get(toolCallId);
   if (mem) {
+    if (isInternalReasoningPlaceholder(mem.reasoning)) {
+      memoryCache.delete(toolCallId);
+      misses++;
+      return null;
+    }
     if (Date.now() < mem.expiresAt) {
       hits++;
       return mem.reasoning;
@@ -306,12 +477,18 @@ export function lookupReasoning(toolCallId: string): string | null {
   }
 
   // 2. Fallback to DB
-  let dbResult: { reasoning: string; provider: string; model: string } | null = null;
+  let dbResult: {
+    reasoning: string;
+    provider: string;
+    model: string;
+    expiresAtMs?: number | null;
+  } | null = null;
   try {
     dbResult = getReasoningCache(toolCallId);
   } catch {
     // DB lookup failure is non-fatal; treat it as a cache miss.
   }
+  if (dbResult && isInternalReasoningPlaceholder(dbResult.reasoning)) dbResult = null;
   if (dbResult) {
     hits++;
     let promotedReasoning = dbResult.reasoning;
@@ -323,7 +500,11 @@ export function lookupReasoning(toolCallId: string): string | null {
       reasoning: promotedReasoning,
       provider: dbResult.provider,
       model: dbResult.model,
-      expiresAt: Date.now() + TTL_MS,
+      // The stored expiry, not a fresh TTL: a promoted entry must not outlive its row.
+      expiresAt:
+        typeof dbResult.expiresAtMs === "number" && Number.isFinite(dbResult.expiresAtMs)
+          ? Math.min(dbResult.expiresAtMs, Date.now() + TTL_MS)
+          : Date.now() + TTL_MS,
       createdAt: Date.now(),
     });
     return promotedReasoning;

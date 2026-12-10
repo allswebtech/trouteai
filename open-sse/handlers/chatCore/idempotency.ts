@@ -21,17 +21,23 @@ type LoggerLike = { debug?: (...args: unknown[]) => void } | null | undefined;
  * model separates panel members; the messages digest separates the judge even when
  * it reuses a panel member's model (the judge body appends the judge directive
  * turn). A genuine client retry (same key, same model, same body) still replays.
+ *
+ * The calling API key is part of the key too: two callers that send the same header key and the
+ * same body must never get each other's answer. A retry from the same caller still replays.
  */
 export function composeIdempotencyKey({
   rawKey,
   provider,
   model,
   messages,
+  apiKeyId,
 }: {
   rawKey: string | null | undefined;
   provider: string;
   model: string;
   messages: unknown;
+  /** The calling API key's id; null or absent when the request carried none. */
+  apiKeyId?: string | null;
 }): string | null {
   if (!rawKey) return null;
   let digest = "";
@@ -43,7 +49,7 @@ export function composeIdempotencyKey({
   } catch {
     digest = "nodigest";
   }
-  return `${rawKey}|${provider}|${model}|${digest}`;
+  return `${rawKey}|${apiKeyId ?? ""}|${provider}|${model}|${digest}`;
 }
 
 /**
@@ -62,6 +68,7 @@ export async function checkIdempotencyCache({
   log,
   echoModel = null,
   requestedModel = null,
+  apiKeyId = null,
 }: {
   clientRawRequest: IdempotencyRequest;
   provider: string;
@@ -74,6 +81,8 @@ export async function checkIdempotencyCache({
   echoModel?: string | null;
   /** The model string the client sent, for the routing headers. */
   requestedModel?: string | null;
+  /** The calling API key's id, so one caller's replay is never served to another. */
+  apiKeyId?: string | null;
 }): Promise<{ hit: { success: true; response: Response } | null; idempotencyKey: string | null }> {
   // NEXA fusion-idempotency fix: namespace the raw header key (see composeIdempotencyKey).
   const rawIdempotencyKey = getIdempotencyKey(clientRawRequest?.headers);
@@ -87,6 +96,7 @@ export async function checkIdempotencyCache({
       (body as { messages?: unknown; input?: unknown; contents?: unknown } | undefined)?.messages ??
       (body as { input?: unknown } | undefined)?.input ??
       (body as { contents?: unknown } | undefined)?.contents,
+    apiKeyId,
   });
   const cachedIdemp = checkIdempotency(idempotencyKey);
   if (cachedIdemp) {

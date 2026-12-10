@@ -31,6 +31,7 @@ import {
   type XmlToolCall,
 } from "./openai-to-claude.ts";
 import { hasToolCallShim, applyToolCallShimToBuffer } from "../helpers/toolCallShim.ts";
+import { declaredToolNames } from "../helpers/claudeToolName.ts";
 import { appendToolCallArgumentDelta } from "../../utils/toolCallArguments.ts";
 import {
   isInternalReasoningPlaceholder,
@@ -181,7 +182,16 @@ export function createClaudeAnswerWriter(
   sink: KiroAnswerSink,
   state: KiroStreamState,
   model: string,
-  options: { inputEstimate?: () => number } = {}
+  options: {
+    inputEstimate?: () => number;
+    /**
+     * The request's tools (a tools array or a name-keyed Map). With them a textual tool call
+     * of a declared tool in the JSON shapes (<tool_call>, TOOL_CALL) is read too, and a call's
+     * name gets the declared spelling ("read" vs "Read"); without them only `<invoke>` is read
+     * and names stay as written.
+     */
+    declaredTools?: unknown;
+  } = {}
 ): KiroAnswerWriter {
   const send = (event: JsonRecord) =>
     sink.enqueue(ENCODER.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
@@ -198,6 +208,11 @@ export function createClaudeAnswerWriter(
   const xmlToolCalls: XmlToolCall[] = [];
   // A Claude model: tool calls come only as Kiro's tool frames (structuredToolCallsOnly).
   const structuredOnly = structuredToolCallsOnly("kiro", model);
+  const declared =
+    options.declaredTools === undefined ? undefined : declaredToolNames(options.declaredTools);
+  const isDeclared = declared
+    ? (name: string) => declared.exact.has(name) || declared.byLower.has(name.toLowerCase())
+    : undefined;
 
   const openBlock = (kind: OpenBlock["kind"], contentBlock: JsonRecord, tool?: ToolCall) => {
     const index = nextIndex++;
@@ -317,7 +332,7 @@ export function createClaudeAnswerWriter(
     // for a Claude model, whose `<invoke>` text is prose).
     const { cleaned, toolCalls } = structuredOnly
       ? { cleaned: text, toolCalls: [] as XmlToolCall[] }
-      : extractXmlInvokeBlocks(text, invoke);
+      : extractXmlInvokeBlocks(text, invoke, isDeclared);
     if (toolCalls.length > 0) {
       if (open?.kind === "text") closeOpen();
       xmlToolCalls.push(...toolCalls);
@@ -515,7 +530,7 @@ export function createClaudeAnswerWriter(
           content_block: {
             type: "tool_use",
             id: call.id,
-            name: normalizeToolName(call.name),
+            name: normalizeToolName(call.name, declared),
             input: {},
           },
         });

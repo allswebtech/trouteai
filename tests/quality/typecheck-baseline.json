@@ -1,5 +1,5 @@
 {
-  "errors": 387,
+  "errors": 384,
   "files": {
     "open-sse/executors/azure-openai.ts": 1,
     "open-sse/executors/chatgpt-web.ts": 1,
@@ -88,9 +88,8 @@
     "src/app/api/providers/test-batch/route.ts": 3,
     "src/app/api/providers/validate/route.ts": 1,
     "src/app/api/resilience/model-cooldowns/route.ts": 1,
-    "src/app/api/settings/cache-config/route.ts": 2,
+    "src/app/api/settings/cache-config/route.ts": 1,
     "src/app/api/settings/database/route.ts": 1,
-    "src/app/api/settings/models-dev/route.ts": 1,
     "src/app/api/settings/proxies/bulk-import/route.ts": 1,
     "src/app/api/settings/proxy/cloudflare-deploy/route.ts": 3,
     "src/app/api/settings/proxy/deno-deploy/route.ts": 4,
@@ -130,7 +129,6 @@
     "src/lib/proxySubscription/parse.ts": 3,
     "src/lib/services/quotaAutoPing.ts": 1,
     "src/lib/skills/webFetchExecution.ts": 1,
-    "src/lib/streamingPiiTransform.ts": 1,
     "src/lib/usage/comboForecast.ts": 1,
     "src/lib/usage/comboHealth.ts": 1,
     "src/lib/usage/comboScoringInspector.ts": 1,

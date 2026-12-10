@@ -16,6 +16,8 @@
  * merely deleting the field. The `reasoning` object is still dropped, since a
  * Responses-shaped client's `reasoning:{...}` cannot itself express "none" and the
  * translator promotes `reasoning_effort` into it downstream when absent).
+ * The OpenAI path also drops `thinking`, which otherwise takes precedence over
+ * `reasoning_effort` when translated to Claude.
  * The existing `normalizeThinkingForModel()` still runs downstream, so models that
  * reject `disabled` are handled exactly as before, and the per-lane
  * unsupported-param strip (open-sse/translator/paramSupport.ts) still removes
@@ -30,6 +32,15 @@
 import { getModelSpec } from "@/shared/constants/modelSpecs";
 
 export const NO_THINKING_PREFIX = "no-think/";
+
+// Ids that already carry a Claude reasoning-effort suffix (the catalog's effort variants, see
+// claudeEffortVariants.ts). A no-think variant of one would lose the suffix's effort at dispatch:
+// applyNoThinkingAlias sets reasoning_effort "none" first, and an explicit effort wins over the
+// suffix. Kiro's "-max" variant counts too, on Claude ids only (other models have real base ids
+// that end in "-max").
+const CLAUDE_EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low)$/i;
+const CLAUDE_MAX_VARIANT_RE = /-max$/i;
+const CLAUDE_NAME_RE = /claude/i;
 
 /** True when `modelId` carries the no-thinking gateway prefix. */
 export function isNoThinkingAlias(modelId: unknown): modelId is string {
@@ -77,6 +88,7 @@ export function applyNoThinkingAlias(
     // per-lane unsupported-param strip (paramSupport.ts), which removes it just
     // like it would have been removed here — same end state, correct on more lanes.
     body.reasoning_effort = "none";
+    delete body.thinking;
   }
   delete body.reasoning;
   return { applied: true, realModel };
@@ -108,6 +120,8 @@ export function shouldExposeNoThinkingAlias(model: CatalogModelEntry): boolean {
   if (typeof id !== "string" || id.length === 0) return false;
   if (model.owned_by === "combo") return false; // combos are virtual
   if (isNoThinkingAlias(id)) return false; // never double-alias
+  if (CLAUDE_EFFORT_SUFFIX_RE.test(id)) return false; // never combine with an effort-suffix id
+  if (CLAUDE_MAX_VARIANT_RE.test(id) && CLAUDE_NAME_RE.test(id)) return false;
 
   const name = bareModelName(id);
   const spec = getModelSpec(name);
@@ -158,7 +172,9 @@ export function appendNoThinkingVariants<T extends CatalogModelEntry>(
     const rawId = model.id as string;
     const qualifiedId = aliasToCanonical ? normalizeProviderPrefix(rawId, aliasToCanonical) : rawId;
     const aliasId = toNoThinkingAlias(qualifiedId);
-    const variant: T = { ...model, id: aliasId, root: aliasId };
+    // root carries no provider prefix: the provider-scoped models route uses it verbatim.
+    const bareRoot = toNoThinkingAlias(bareModelName(qualifiedId));
+    const variant: T = { ...model, id: aliasId, root: bareRoot };
     if (typeof model.name === "string" && model.name) {
       variant.name = `${model.name} (no thinking)`;
     }

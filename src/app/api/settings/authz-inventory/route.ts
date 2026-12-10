@@ -10,6 +10,7 @@ import {
   SPAWN_CAPABLE_PREFIXES,
 } from "@/server/authz/routeGuard";
 import { getCorsStatus } from "@/server/cors/origins";
+import { isSpawnCapableBypassPrefix } from "@/shared/constants/spawnCapablePrefixes";
 
 /**
  * Static MANAGEMENT-tier example prefixes. Render-only — never consulted by
@@ -88,9 +89,10 @@ async function requireInventoryReadAuth(request: Request): Promise<Response | nu
 
 function isBypassableConstant(prefix: string): boolean {
   // A LOCAL_ONLY prefix is bypassable iff it appears in the compile-time
-  // bypass constant AND is not a SPAWN_CAPABLE prefix. Runtime DB state is
+  // bypass constant AND does not reach a SPAWN_CAPABLE path (same, child or
+  // parent, as the runtime guard and the save refuse). Runtime DB state is
   // surfaced separately via `bypassEnabled` / `bypassPrefixes`.
-  if (SPAWN_CAPABLE_PREFIXES.some((p) => p === prefix || prefix.startsWith(p))) {
+  if (isSpawnCapableBypassPrefix(prefix)) {
     return false;
   }
   return LOCAL_ONLY_MANAGE_SCOPE_BYPASS_PREFIXES.some((p) => p === prefix);
