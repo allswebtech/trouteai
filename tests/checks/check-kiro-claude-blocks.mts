@@ -198,9 +198,11 @@ for (const direct of [true, false]) {
         ...(p?.conversationState.currentMessage.userInputMessage.userInputMessageContext?.toolResults || []),
       ];
       const got = ids.map((id) => results.find((r) => r.toolUseId === id));
+      // Both paths say "error": the old path's OpenAI step marks the filled-in result as failed,
+      // and the Kiro step turns that marker into the status.
       check(
-        `${direct ? "direct" : "switch off"}: ${name}: the call without a result is said to be interrupted${direct ? ", as a failed result" : ""}`,
-        got.every((r) => r && r.content?.[0]?.text === SENT && r.status === (direct ? "error" : "success")),
+        `${direct ? "direct" : "switch off"}: ${name}: the call without a result is said to be interrupted, as a failed result`,
+        got.every((r) => r && r.content?.[0]?.text === SENT && r.status === "error"),
         JSON.stringify(got)
       );
     }

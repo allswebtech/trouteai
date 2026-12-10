@@ -263,8 +263,12 @@ function openaiToGeminiBase(
   if (body.top_k !== undefined) {
     result.generationConfig.topK = body.top_k;
   }
-  if (body.stop !== undefined) {
-    result.generationConfig.stopSequences = Array.isArray(body.stop) ? body.stop : [body.stop];
+  // Only non-empty strings: Gemini refuses `stopSequences: [null]` (a client's `stop: null`).
+  const stopSequences = (Array.isArray(body.stop) ? body.stop : [body.stop]).filter(
+    (value) => typeof value === "string" && value !== ""
+  );
+  if (stopSequences.length > 0) {
+    result.generationConfig.stopSequences = stopSequences;
   }
   const maxOutputTokens = capMaxOutputTokens(
     model,
@@ -594,18 +598,12 @@ function openaiToGeminiBase(
               }
               name = sanitizeToolName(name);
 
-              let parsedResp = tryParseJSON(resp);
-              if (parsedResp === null) {
-                parsedResp = { result: resp };
-              } else if (typeof parsedResp !== "object") {
-                parsedResp = { result: parsedResp };
-              }
-
+              // The tool's answer goes as it is, not parsed: see claude-to-gemini.
               toolParts.push({
                 functionResponse: {
                   ...(toolNameOptions.stripFunctionCallId ? {} : { id: fid }),
                   name: name,
-                  response: { result: sanitizeFunctionResponseData(parsedResp) },
+                  response: { result: sanitizeFunctionResponseData(resp) },
                 },
               });
             }

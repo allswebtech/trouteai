@@ -5,7 +5,8 @@
 // - usage in the Responses names (input_tokens / output_tokens) is read;
 // - two non-streamed tool calls without ids get different ids;
 // - Read's `path` / `filePath` becomes `file_path`;
-// - a failed Claude tool_result keeps a "[tool_error: true]" first line for OpenAI targets;
+// - a failed Claude tool_result keeps a "[tool_error: true]" first line for OpenAI targets,
+//   Kiro's old path included;
 // - a Gemini safety stop is a refusal even after a tool call.
 // No network. Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-claude-translate-claude-answer.mts
@@ -372,7 +373,9 @@ for (const [label, raw, want] of [
   const kiro = tools(
     claudeToOpenAIRequest("m", structuredClone(body), false, { _targetFormat: FORMATS.KIRO })
   );
-  check("on to Kiro the result text is unchanged", kiro[0] === "command not found", json(kiro));
+  // The old Kiro path keeps the marker too: its Kiro step turns the line into status "error" and
+  // sends the text without it (checked end to end in check-handoff-translator-fixes).
+  check("on to Kiro the marker line is kept as well", json(kiro) === json(openai), json(kiro));
 }
 
 // ── Gemini safety after a tool call ──────────────────────────────────────────

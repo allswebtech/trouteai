@@ -110,11 +110,8 @@ const toolResult = (toolContent: unknown) => {
     { type: "text", text: "line one" },
     { type: "text", text: "line two" },
   ]);
-  check(
-    "text parts are one string result",
-    json(r) === json({ result: "line one\nline two" }),
-    json(r)
-  );
+  // response.result is the joined text itself (no second { result } wrapper).
+  check("text parts are one string result", json(r) === json("line one\nline two"), json(r));
   check(
     "a plain string result is unchanged",
     json(toolResult("line one\nline two")) === json(r),

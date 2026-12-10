@@ -196,8 +196,8 @@ const toolTurn = (resultContent: unknown, extra: unknown[] = []) =>
   check("the image goes before the functionResponse", parts[1]?.functionResponse !== undefined);
   check(
     "an image-only result says the image is attached",
-    parts[1]?.functionResponse?.response?.result?.result ===
-      "[tool returned an image; see attached]",
+    // The tool's text goes as response.result itself (wrapped once).
+    parts[1]?.functionResponse?.response?.result === "[tool returned an image; see attached]",
     json(parts[1]?.functionResponse?.response)
   );
   check("no base64 in the response text", !json(parts[1]).includes("iVBORw0KGgo="));
@@ -210,7 +210,7 @@ const toolTurn = (resultContent: unknown, extra: unknown[] = []) =>
   ]);
   check(
     "text next to images is kept",
-    parts.at(-1)?.functionResponse?.response?.result?.result === "a screenshot"
+    parts.at(-1)?.functionResponse?.response?.result === "a screenshot"
   );
   check(
     "an HTTPS URL image becomes fileData with its type",
@@ -260,7 +260,7 @@ const toolTurn = (resultContent: unknown, extra: unknown[] = []) =>
   const parts = toolTurn("plain string result");
   check(
     "a string result is unchanged",
-    parts.length === 1 && parts[0].functionResponse.response.result.result === "plain string result"
+    parts.length === 1 && parts[0].functionResponse.response.result === "plain string result"
   );
 }
 

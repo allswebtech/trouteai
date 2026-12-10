@@ -340,7 +340,7 @@ export function claudeToOpenAIResponse(chunk, state) {
 }
 
 // Convert Claude stop_reason to OpenAI finish_reason
-function convertStopReason(reason) {
+export function convertStopReason(reason) {
   switch (reason) {
     case "end_turn":
       return "stop";
@@ -352,6 +352,9 @@ function convertStopReason(reason) {
       return "stop";
     case "refusal":
       return "content_filter";
+    // The answer stopped because the context window is full: cut, not finished.
+    case "model_context_window_exceeded":
+      return "length";
     default:
       return "stop";
   }

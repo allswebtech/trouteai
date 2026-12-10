@@ -97,7 +97,7 @@ export function antigravityToOpenAIRequest(model, body, stream) {
 
   // Convert contents to messages
   if (req.contents && Array.isArray(req.contents)) {
-    const toolCallIds = createGeminiToolCallIdPairing("call_antigravity_");
+    const toolCallIds = createGeminiToolCallIdPairing("call_antigravity_", req.contents);
     for (const content of req.contents) {
       if (content == null) {
         throw invalidRequestError("Invalid request: contents holds a null entry.");

@@ -342,7 +342,8 @@ function openAIToolChoice(choice): KiroToolChoice | undefined {
   if (choice === "none") return { kind: "none" };
   if (choice === "required") return { kind: "any" };
   const name = choice?.function?.name;
-  if (choice?.type === "function" && typeof name === "string" && name) return { kind: "tool", name };
+  if (choice?.type === "function" && typeof name === "string" && name)
+    return { kind: "tool", name };
   return undefined;
 }
 

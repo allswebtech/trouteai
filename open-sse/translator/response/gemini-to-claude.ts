@@ -6,11 +6,7 @@ import {
   isAbortFinishReason,
   normalizeOpenAICompatibleFinishReason,
 } from "../../utils/finishReason.ts";
-import { REVERSE_MAP } from "../../services/claudeCodeToolRemapper.ts";
-
-function normalizeToolName(name: string): string {
-  return REVERSE_MAP[name] ?? name;
-}
+import { declaredToolNames, restoreClaudeToolName } from "../helpers/claudeToolName.ts";
 
 /**
  * Direct Gemini → Claude response translator.
@@ -92,8 +88,12 @@ export function geminiToClaudeResponse(chunk, state) {
         }
         const fc = part.functionCall;
         const rawToolName = fc.name;
-        const restoredToolName = normalizeToolName(
-          caseInsensitiveToolNameLookup(rawToolName, state.toolNameMap) || rawToolName
+        // The spelling the request declared ("Read" for Claude Code, "read" for OpenCode), not
+        // a fixed lowercase form: Claude Code refuses a name it did not declare.
+        const restoredToolName = restoreClaudeToolName(
+          caseInsensitiveToolNameLookup(rawToolName, state.toolNameMap) || rawToolName,
+          declaredToolNames(state.toolSchemas),
+          state.toolNameMap
         );
         const idx = state.contentBlockIndex++;
         const toolId = fc.id || `toolu_${Date.now()}_${idx}`;

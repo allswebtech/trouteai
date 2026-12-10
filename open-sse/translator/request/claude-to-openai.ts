@@ -88,6 +88,17 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     typeof credentials === "object" &&
     !Array.isArray(credentials) &&
     (credentials as JsonRecord)._targetFormat === FORMATS.KIRO;
+  // OpenRouter takes `cache_control` on tool objects and on a lone text part, and the Bedrock
+  // executor reads a lone part's marker as a cache point: for them a marked single text part
+  // keeps its array form (Claude Code marks the last user turn so). The other providers keep
+  // the string form.
+  const routedProvider =
+    credentials !== null && typeof credentials === "object" && !Array.isArray(credentials)
+      ? (credentials as JsonRecord)._provider
+      : null;
+  const openRouterMarkers = preserveCacheControl && routedProvider === "openrouter";
+  const keepMarkedParts =
+    preserveCacheControl && (routedProvider === "openrouter" || routedProvider === "bedrock");
 
   const result: {
     model: string;
@@ -159,7 +170,8 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
         msg,
         preserveCacheControl,
         keepThinkingSignature,
-        keepThinkingSignature
+        keepThinkingSignature,
+        keepMarkedParts
       );
       if (converted) {
         // Hook context (Claude Code's SessionStart / PreToolUse) comes as role "system" in the
@@ -193,11 +205,14 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
   // Fix missing tool responses - OpenAI requires every tool_call to have a response.
   // Runs after regrouping so real results are already adjacent and only a truly
   // unanswered tool_call receives a "[No response received]" placeholder.
-  // For Kiro the placeholder says the call was interrupted (the direct path also marks it failed).
+  // For Kiro the placeholder says the call was interrupted, as a failed result (the error line
+  // becomes Kiro's status "error", as on the direct path).
   fillMissingToolResults(result.messages, OPENAI_TOOL_TURNS, (id) => ({
     role: "tool",
     tool_call_id: id,
-    content: keepThinkingSignature ? INTERRUPTED_TOOL_RESULT : "[No response received]",
+    content: keepThinkingSignature
+      ? `[tool_error: true]\n${INTERRUPTED_TOOL_RESULT}`
+      : "[No response received]",
   }));
 
   const useNativeResponsesWebSearch = shouldUseNativeResponsesWebSearch(credentials);
@@ -234,6 +249,9 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
                 : {}
               : chatStrictFrom(record)),
           },
+          ...(openRouterMarkers && record.cache_control !== undefined
+            ? { cache_control: record.cache_control }
+            : {}),
         };
       })
       .filter((tool): tool is JsonRecord => Boolean(tool));
@@ -350,12 +368,24 @@ function omittedBlocksNotice(types: string[]): string {
   return [...safe].map((type) => `[${type} block omitted: not supported on this route]`).join("\n");
 }
 
+/**
+ * One plain text part becomes a string. With `keepMarked`, a part that carries a cache_control
+ * marker stays an array, or the breakpoint would be lost.
+ */
+function textOrParts(parts: JsonRecord[], keepMarked: boolean): string | JsonRecord[] {
+  const single = parts.length === 1 && parts[0].type === "text";
+  return single && !(keepMarked && parts[0].cache_control !== undefined)
+    ? (parts[0].text as string)
+    : parts;
+}
+
 // Convert single Claude message - returns single message or array of messages
 function convertClaudeMessage(
   msg,
   preserveCacheControl = false,
   keepThinkingSignature = false,
-  kiroTarget = false
+  kiroTarget = false,
+  keepMarkedParts = false
 ) {
   // Preserve system role for mid-conversation system turns.
   // Previously any role that wasn't "user" or "tool" was mapped to "assistant",
@@ -391,21 +421,20 @@ function convertClaudeMessage(
       role: "tool",
       tool_call_id: tr.toolUseId,
       // The OpenAI tool role has no is_error field (strict upstreams refuse unknown message
-      // fields), so a failure stays visible as a first line. Kiro reads is_error its own way.
-      content:
-        tr.isError && !kiroTarget
-          ? tr.content
-            ? `[tool_error: true]\n${tr.content}`
-            : "[tool_error: true]"
-          : tr.content,
+      // fields), so a failure stays visible as a first line. The Kiro step turns that line back
+      // into status "error" (splitToolErrorMarker).
+      content: tr.isError
+        ? tr.content
+          ? `[tool_error: true]\n${tr.content}`
+          : "[tool_error: true]"
+        : tr.content,
     }));
     const { reasoningContent, reasoningSignature, reasoningRedacted } = read;
 
     // If has tool results, return array of tool messages
     if (toolResults.length > 0) {
       if (parts.length > 0) {
-        const textContent = parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts;
-        return [...toolResults, { role: "user", content: textContent }];
+        return [...toolResults, { role: "user", content: textOrParts(parts, keepMarkedParts) }];
       }
       return toolResults;
     }
@@ -414,7 +443,7 @@ function convertClaudeMessage(
     if (toolCalls.length > 0) {
       const result: JsonRecord = { role: "assistant" };
       if (parts.length > 0) {
-        result.content = parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts;
+        result.content = textOrParts(parts, keepMarkedParts);
       }
       result.tool_calls = toolCalls;
       if (reasoningContent !== null) {
@@ -429,7 +458,7 @@ function convertClaudeMessage(
     if (parts.length > 0) {
       const result: JsonRecord = {
         role,
-        content: parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts,
+        content: textOrParts(parts, keepMarkedParts),
       };
       if (reasoningContent !== null && role === "assistant") {
         result.reasoning_content = reasoningContent;

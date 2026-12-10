@@ -9,7 +9,7 @@ import {
   NON_ANTHROPIC_THINKING_PLACEHOLDER,
   prepareClaudeRequest,
 } from "./helpers/claudeHelper.ts";
-import { filterToOpenAIFormat } from "./helpers/openaiHelper.ts";
+import { filterToOpenAIFormat, limitOpenAICacheBreakpoints } from "./helpers/openaiHelper.ts";
 import {
   providerAcceptsPromptCacheBreakpoint,
   providerHonorsOpenAIFormatCacheControl,
@@ -34,10 +34,14 @@ import { normalizeRoles, resolvePreserveDeveloperRole } from "../services/roleNo
 import { demoteMidSystemMessages, hoistLeadingSystemMessage } from "./helpers/strictSystemHoist.ts";
 import { acceptsInlineToolAdditions, hoistToolAdditions } from "./helpers/claudeDeferredTools.ts";
 import {
+  buildToolCallCacheKey,
+  createAssistantMessageCacheKeyer,
   lookupReasoning,
   recordReplay,
   requiresReasoningReplay,
 } from "../services/reasoningCache.ts";
+import { isInternalReasoningPlaceholder } from "../utils/reasoningPlaceholder.ts";
+import { ownMessages } from "./helpers/callerMessages.ts";
 import { normalizeResponsesReasoningEffort } from "./request/openai-responses/helpers.ts";
 import { newResponseId } from "../utils/responseId.ts";
 import { kiroClaudeDirectEnabled } from "../config/kiroClaudeDirect.ts";
@@ -140,25 +144,6 @@ function normalizeOpenAIResponsesRequest(body) {
   return normalized;
 }
 
-function getReasoningCacheRequestId(body: Record<string, unknown> | null | undefined): string {
-  if (!body || typeof body !== "object") return "";
-
-  const requestId =
-    body._reasoningCacheRequestId ??
-    body.reasoningCacheRequestId ??
-    body.request_id ??
-    body.requestId;
-  return typeof requestId === "string" ? requestId.trim() : "";
-}
-
-function getAssistantMessageCacheKey(
-  body: Record<string, unknown> | null | undefined,
-  messageIndex: number
-): string {
-  const requestId = getReasoningCacheRequestId(body);
-  return requestId ? `request:${requestId}:message:${messageIndex}` : "";
-}
-
 function hasNonEmptyReasoningContent(message: Record<string, unknown>): boolean {
   return typeof message.reasoning_content === "string" && message.reasoning_content.length > 0;
 }
@@ -181,6 +166,159 @@ function isReasoningOnlyReplayTarget(provider: unknown, model: unknown): boolean
     /(^|\/)mimo/i.test(normalizedModel) ||
     requiresAuthenticReasoningContent(normalizedProvider, normalizedModel)
   );
+}
+
+type OpenAIReplayContext = {
+  canReplayReasoningOnly: boolean;
+  requiresAuthenticReasoning: boolean;
+  reasoningCacheScope?: string | null;
+  /** Key of a plain assistant turn, by its index (one keyer per pass, see below). */
+  plainTurnKey: (messageIndex: number) => string;
+};
+
+/**
+ * The keys of the plain assistant turns of `messages`, taken before the replay pass changes
+ * any turn: a key is a digest of the transcript up to its turn, which the write side builds
+ * from the turns as the client sent them. Without a scope there are none.
+ */
+function plainTurnKeys(
+  messages: Array<Record<string, unknown>>,
+  scope: string | null | undefined,
+  needed: boolean
+): (messageIndex: number) => string {
+  if (!needed || typeof scope !== "string" || !scope.trim()) return () => "";
+  const keyFor = createAssistantMessageCacheKeyer(scope, messages);
+  const keys = messages.map((msg, index) =>
+    msg?.role === "assistant" && !hasOpenAIToolCalls(msg) ? keyFor(index) : ""
+  );
+  return (messageIndex) => keys[messageIndex] ?? "";
+}
+
+function hasOpenAIToolCalls(msg: Record<string, unknown>): boolean {
+  return Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+}
+
+/**
+ * Reasoning replay for one OpenAI-format assistant turn of a reasoning model: the client's own
+ * reasoning when it sent some, else the cached reasoning of that turn, else (where the upstream
+ * needs the field) the placeholder. Edits the translator's own copy of the message.
+ */
+function replayOpenAIReasoningMessage(
+  msg: Record<string, unknown>,
+  messageIndex: number,
+  ctx: OpenAIReplayContext
+): void {
+  // Moonshot `partial` messages are output prefixes, not completed prior
+  // assistant turns. Never attach replayed or placeholder reasoning to them.
+  if (msg.partial === true) {
+    if (msg.reasoning_content === "") delete msg.reasoning_content;
+    return;
+  }
+
+  // The placeholder a client echoes back is our own scaffolding, not reasoning: look again.
+  // Dropped first, so a real `reasoning` text beside an echoed placeholder still wins.
+  if (isInternalReasoningPlaceholder(msg.reasoning_content)) delete msg.reasoning_content;
+  // `reasoning` is another name for `reasoning_content` on several upstreams (GLM, Kimi), and a
+  // turn that carries both is refused with 400 "duplicate field reasoning_content". The text
+  // goes in `reasoning_content` alone.
+  const reasoningIsPlaceholder = isInternalReasoningPlaceholder(msg.reasoning);
+  if (
+    !hasNonEmptyReasoningContent(msg) &&
+    !reasoningIsPlaceholder &&
+    typeof msg.reasoning === "string" &&
+    msg.reasoning.trim().length > 0
+  ) {
+    msg.reasoning_content = msg.reasoning;
+  }
+  if (
+    typeof msg.reasoning === "string" &&
+    (hasNonEmptyReasoningContent(msg) || reasoningIsPlaceholder)
+  ) {
+    delete msg.reasoning;
+  }
+
+  const hasToolCalls = hasOpenAIToolCalls(msg);
+  // For DeepSeek replay targets, a plain (non-tool-call) assistant turn must
+  // ALSO carry reasoning_content in thinking mode, or DeepSeek V4+ returns 400:
+  // "The reasoning_content in the thinking mode must be passed back to the API."
+  // Enter the replay path when the field is MISSING or empty — not only
+  // when it is already present (the previous gate only matched messages that
+  // already had the field, so stripped-history turns from clients like Cursor
+  // were skipped and forwarded without reasoning_content).
+  const shouldReplayReasoningOnly =
+    !hasToolCalls && ctx.canReplayReasoningOnly && !hasNonEmptyReasoningContent(msg);
+
+  if (!hasToolCalls && !shouldReplayReasoningOnly) {
+    // Strip empty reasoning_content on non-tool-call messages we are NOT
+    // replaying (e.g. non-DeepSeek targets); an empty string has no meaningful
+    // value to send and may confuse some upstreams.
+    if (msg.reasoning_content === "") delete msg.reasoning_content;
+    return;
+  }
+
+  // The client sent the real reasoning: never replace it from the cache.
+  if (hasNonEmptyReasoningContent(msg)) return;
+
+  // Inside the request's scope (its API key and session) only: clients reuse ids such as
+  // `call_0`, and another caller's reasoning must never come back.
+  const firstCall = hasToolCalls ? (msg.tool_calls as Array<{ id?: unknown }>)[0] : null;
+  const cacheKey = hasToolCalls
+    ? typeof firstCall?.id === "string" && firstCall.id
+      ? buildToolCallCacheKey(ctx.reasoningCacheScope, firstCall.id)
+      : ""
+    : ctx.plainTurnKey(messageIndex);
+  if (cacheKey) {
+    const cached = lookupReasoning(cacheKey);
+    if (cached) {
+      msg.reasoning_content = cached;
+      recordReplay();
+      return;
+    }
+  }
+
+  // Native Moonshot K3/K2.7 accepts only the real prior reasoning. If it
+  // was not supplied and the cache missed, leave it absent so upstream can
+  // enforce its contract instead of corrupting history with a placeholder.
+  if (ctx.requiresAuthenticReasoning) {
+    if (msg.reasoning_content === "") delete msg.reasoning_content;
+    return;
+  }
+
+  // Cache miss fallback — use a non-empty placeholder.
+  // Empty string causes DeepSeek V4+ to reject with 400:
+  // "reasoning_content in the thinking mode must be passed back to the API."
+  // Note: injectEmptyReasoningContentForToolCalls may have pre-set
+  // reasoning_content="" before the cache lookup, so we check for
+  // both undefined AND empty string here.
+  //
+  // Applies to tool-call messages AND to plain (non-tool-call) assistant turns
+  // on DeepSeek replay targets. Without the placeholder on plain turns,
+  // a multi-turn text conversation whose reasoning_content the client stripped
+  // is forwarded to DeepSeek without the field and rejected with 400.
+  if (!msg.reasoning_content) msg.reasoning_content = NON_ANTHROPIC_THINKING_PLACEHOLDER;
+}
+
+/**
+ * What of each pivot message the replay cache keys a plain turn on (role, name, content, tool
+ * names and arguments), for the caller's write side: a Responses body has no `messages`.
+ */
+function snapshotReasoningReplayHistory(
+  messages: Array<Record<string, unknown>>
+): Array<Record<string, unknown>> {
+  return messages.map((message) => {
+    const record = message && typeof message === "object" ? message : {};
+    const snapshot: Record<string, unknown> = { role: record.role };
+    if (record.name !== undefined) snapshot.name = record.name;
+    if (record.content !== undefined) snapshot.content = record.content;
+    if (Array.isArray(record.tool_calls)) {
+      snapshot.tool_calls = record.tool_calls.map((toolCall) => {
+        const call = (toolCall ?? {}) as Record<string, unknown>;
+        const fn = (call.function ?? {}) as Record<string, unknown>;
+        return { type: call.type, function: { name: fn.name, arguments: fn.arguments } };
+      });
+    }
+    return snapshot;
+  });
 }
 
 /** @param options.normalizeToolCallId - When true, use 9-char tool call ids (e.g. Mistral); when false, leave ids as-is */
@@ -216,6 +354,14 @@ export function translateRequest(
     preserveCacheControl?: boolean;
     signatureNamespace?: string | null;
     preCompressionBody?: Record<string, unknown> | null;
+    /** The owner of the request's replayed reasoning (buildReasoningCacheScope): API key, session. */
+    reasoningCacheScope?: string | null;
+    /**
+     * Gets the OpenAI-format pivot transcript of a request for a Responses target. A
+     * Responses body has `input`, not `messages`, so the caller cannot rebuild it, and the cache
+     * keys a plain assistant turn on exactly this transcript: the write side digests the same one.
+     */
+    onReasoningReplayHistory?: (messages: Array<Record<string, unknown>>) => void;
     /** UA-detected GitHub Copilot client. Forwarded to translators via the
      *  transient `_copilotClient` credential flag (see openai-responses → openai). */
     copilotClient?: boolean;
@@ -226,8 +372,11 @@ export function translateRequest(
   const hoistDeferredTools =
     sourceFormat === FORMATS.CLAUDE &&
     !(targetFormat === FORMATS.CLAUDE && acceptsInlineToolAdditions(provider));
-  let result =
-    hoistDeferredTools && body && typeof body === "object" ? hoistToolAdditions(body) : body;
+  // The translator edits messages in place (tool call ids, reasoning, roles); a combo shares
+  // message objects between its targets, so it works on its own copies.
+  let result = ownMessages(
+    hoistDeferredTools && body && typeof body === "object" ? hoistToolAdditions(body) : body
+  );
   const use9CharId = options?.normalizeToolCallId === true;
   const preserveDeveloperRole = options?.preserveDeveloperRole;
   const connectionCacheOverride = resolveConnectionCacheOverride(
@@ -345,7 +494,7 @@ export function translateRequest(
           // stripped.
           const preserveCacheControl =
             options?.preserveCacheControl === true &&
-            providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride);
+            providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride, model);
           // The routed provider lets claudeToOpenAIRequest keep service_tier only for targets
           // that take it.
           const hasStep1Provider = provider != null;
@@ -378,6 +527,32 @@ export function translateRequest(
           }
           // Log OpenAI intermediate format
           reqLogger?.logOpenAIRequest?.(result);
+        }
+      }
+
+      // A Responses target loses `messages` in step 2, so the caller gets the OpenAI pivot's
+      // transcript here, for every source format, for the write side (the replay cache keys
+      // plain turns on it). No replay on this pass: the Chat -> Responses step drops
+      // reasoning_content, so a lookup here would only count replays that never reach the
+      // upstream. Run replayOpenAIReasoningMessage here once that step sends reasoning items.
+      if (targetFormat === FORMATS.OPENAI_RESPONSES && Array.isArray(result.messages)) {
+        const pivotProvider = String(provider ?? "");
+        const pivotModel = String(model ?? "");
+        const pivotReasoner =
+          pivotProvider !== "kimi-coding" &&
+          pivotProvider !== "kimi-coding-apikey" &&
+          requiresReasoningReplay({
+            provider: pivotProvider,
+            model: pivotModel,
+            thinkingEnabled: hasThinkingConfig(result),
+            supportsReasoning: supportsReasoning({ provider: pivotProvider, model: pivotModel }),
+            interleavedField:
+              getResolvedModelCapabilities({ provider: pivotProvider, model: pivotModel })
+                ?.interleavedField ?? null,
+          });
+        if (pivotReasoner) {
+          const messages = result.messages as Array<Record<string, unknown>>;
+          options?.onReasoningReplayHistory?.(snapshotReasoningReplayHistory(messages));
         }
       }
 
@@ -446,10 +621,12 @@ export function translateRequest(
     // Preserve client cache_control breakpoints only for providers that
     // honor explicit OpenAI-format markers (DashScope/alibaba, Xiaomi MiMo) when
     // requested upstream; generic/implicit-cache OpenAI providers stay stripped.
+    // The model matters for a provider that serves several vendors (OpenRouter: anthropic/* only).
+    const preserveOpenAICacheControl =
+      options?.preserveCacheControl === true &&
+      providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride, model);
     result = filterToOpenAIFormat(result, {
-      preserveCacheControl:
-        options?.preserveCacheControl === true &&
-        providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride),
+      preserveCacheControl: preserveOpenAICacheControl,
       preservePromptCacheBreakpoint: providerAcceptsPromptCacheBreakpoint(provider),
       // Regression guard: keep client reasoning_content for replay providers.
       preserveReasoningContent: isReasoner,
@@ -458,6 +635,11 @@ export function translateRequest(
       // The same decision normalizeRoles made above; never undo it here.
       preserveDeveloperRole: resolvePreserveDeveloperRole(preserveDeveloperRole, provider),
     });
+    // OpenRouter relays the breakpoints to Anthropic, which takes 4 at most. The Claude target
+    // path caps them in prepareClaudeRequest; Bedrock's executor caps its cache points itself.
+    if (preserveOpenAICacheControl && normalizedProvider === "openrouter") {
+      limitOpenAICacheBreakpoints(result);
+    }
   }
 
   // Final step: prepare request for Claude format endpoints
@@ -473,6 +655,7 @@ export function translateRequest(
     const preserveCache = isClaudePassthrough || options?.preserveCacheControl === true;
     result = prepareClaudeRequest(result, provider, preserveCache, model, {
       fallbackToHeuristicWhenNoMarkers: true,
+      reasoningCacheScope: options?.reasoningCacheScope,
     });
   }
 
@@ -537,122 +720,61 @@ export function translateRequest(
   // could honor reasoning-replay providers.
   if (isReasoner && !isKimiCoding && result.messages && Array.isArray(result.messages)) {
     const canReplayReasoningOnly = isReasoningOnlyReplayTarget(normalizedProvider, normalizedModel);
+    const ctx: OpenAIReplayContext = {
+      canReplayReasoningOnly,
+      requiresAuthenticReasoning: requiresAuthenticReasoning,
+      reasoningCacheScope: options?.reasoningCacheScope,
+      plainTurnKey: plainTurnKeys(
+        result.messages,
+        options?.reasoningCacheScope,
+        canReplayReasoningOnly
+      ),
+    };
 
     for (const [messageIndex, msg] of result.messages.entries()) {
-      if (msg.role !== "assistant") continue;
-      // Moonshot `partial` messages are output prefixes, not completed prior
-      // assistant turns. Never attach replayed or placeholder reasoning to them.
-      if (msg.partial === true) {
-        if (msg.reasoning_content === "") delete msg.reasoning_content;
-        continue;
-      }
+      if (msg?.role !== "assistant") continue;
 
-      // Detect tool calls in either format
-      const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
       // Claude format: tool_use lives in content[] blocks, not msg.tool_calls
       const hasToolUseBlocks =
-        !hasToolCalls &&
+        msg.partial !== true &&
+        !hasOpenAIToolCalls(msg) &&
         Array.isArray(msg.content) &&
         msg.content.some((b) => b?.type === "tool_use");
 
-      // For DeepSeek replay targets, a plain (non-tool-call) assistant turn must
-      // ALSO carry reasoning_content in thinking mode, or DeepSeek V4+ returns 400:
-      // "The reasoning_content in the thinking mode must be passed back to the API."
-      // Enter the replay path when the field is MISSING or empty — not only
-      // when it is already present (the previous gate only matched messages that
-      // already had the field, so stripped-history turns from clients like Cursor
-      // were skipped and forwarded without reasoning_content).
-      const shouldReplayReasoningOnly =
-        !hasToolCalls &&
-        !hasToolUseBlocks &&
-        canReplayReasoningOnly &&
-        !hasNonEmptyReasoningContent(msg);
-
-      if (!hasToolCalls && !hasToolUseBlocks && !shouldReplayReasoningOnly) {
-        // Strip empty reasoning_content on non-tool-call messages we are NOT
-        // replaying (e.g. non-DeepSeek targets); an empty string has no meaningful
-        // value to send and may confuse some upstreams.
-        if (msg.reasoning_content === "") {
-          delete msg.reasoning_content;
-        }
+      if (!hasToolUseBlocks) {
+        replayOpenAIReasoningMessage(msg, messageIndex, ctx);
         continue;
       }
 
-      if (hasToolUseBlocks) {
-        // ── Claude-format message ──
-        // Has tool_use blocks but no thinking block yet.
-        // Reasoning models (Kimi K2, etc.) require a thinking block before tool_use
-        // on multi-turn or they regenerate the same tool call infinitely.
-        const hasThinkingBlock = msg.content.some(
-          (b) => b?.type === "thinking" || b?.type === "redacted_thinking"
+      // ── Claude-format message ──
+      // Has tool_use blocks but no thinking block yet.
+      // Reasoning models (Kimi K2, etc.) require a thinking block before tool_use
+      // on multi-turn or they regenerate the same tool call infinitely.
+      const hasThinkingBlock = msg.content.some(
+        (b) => b?.type === "thinking" || b?.type === "redacted_thinking"
+      );
+      if (hasThinkingBlock) continue;
+
+      const firstToolUseIdx = msg.content.findIndex((b) => b?.type === "tool_use");
+      const firstToolUseId = msg.content[firstToolUseIdx]?.id;
+      let thinking: string | null = null;
+      if (typeof firstToolUseId === "string" && firstToolUseId) {
+        thinking = lookupReasoning(
+          buildToolCallCacheKey(options?.reasoningCacheScope, firstToolUseId)
         );
-        if (hasThinkingBlock) continue;
-
-        const toolUseBlocks = msg.content.filter((b) => b?.type === "tool_use");
-        const firstToolUseId = toolUseBlocks[0]?.id;
-        const firstToolUseIdx = msg.content.findIndex((b) => b?.type === "tool_use");
-
-        // Try reasoning cache first
-        if (firstToolUseId) {
-          const cached = lookupReasoning(firstToolUseId);
-          if (cached) {
-            msg.content.splice(firstToolUseIdx, 0, {
-              type: "thinking",
-              thinking: cached,
-            });
-            recordReplay();
-            continue;
-          }
-        }
+        if (thinking) recordReplay();
+      }
+      if (!thinking) {
         if (requiresAuthenticReasoning) continue;
         // Fallback: inject placeholder (must be non-empty for kimi-coding)
-        msg.content.splice(firstToolUseIdx, 0, {
-          type: "thinking",
-          thinking: NON_ANTHROPIC_THINKING_PLACEHOLDER,
-        });
-        continue;
+        thinking = NON_ANTHROPIC_THINKING_PLACEHOLDER;
       }
-
-      // ── OpenAI-format message ──
-      // Skip if client already provided real reasoning_content
-      if (hasNonEmptyReasoningContent(msg)) {
-        continue;
-      }
-
-      const cacheKey = hasToolCalls
-        ? msg.tool_calls[0]?.id
-        : getAssistantMessageCacheKey(result, 0);
-      if (cacheKey) {
-        const cached = lookupReasoning(cacheKey);
-        if (cached) {
-          msg.reasoning_content = cached;
-          recordReplay();
-          continue;
-        }
-      }
-
-      // Native Moonshot K3/K2.7 accepts only the real prior reasoning. If it
-      // was not supplied and the cache missed, leave it absent so upstream can
-      // enforce its contract instead of corrupting history with a placeholder.
-      if (requiresAuthenticReasoning) {
-        if (msg.reasoning_content === "") delete msg.reasoning_content;
-        continue;
-      }
-
-      // Cache miss fallback — use a non-empty placeholder.
-      // Empty string causes DeepSeek V4+ to reject with 400:
-      // "reasoning_content in the thinking mode must be passed back to the API."
-      // Note: injectEmptyReasoningContentForToolCalls may have pre-set
-      // reasoning_content="" before the cache lookup, so we check for
-      // both undefined AND empty string here.
-      //
-      // Applies to tool-call messages AND to plain (non-tool-call) assistant turns
-      // on DeepSeek replay targets. Without the placeholder on plain turns,
-      // a multi-turn text conversation whose reasoning_content the client stripped
-      // is forwarded to DeepSeek without the field and rejected with 400.
-      if ((hasToolCalls || shouldReplayReasoningOnly) && !msg.reasoning_content) {
-        msg.reasoning_content = NON_ANTHROPIC_THINKING_PLACEHOLDER;
-      }
+      // A new content array: the blocks are the caller's (see ownMessages).
+      msg.content = [
+        ...msg.content.slice(0, firstToolUseIdx),
+        { type: "thinking", thinking },
+        ...msg.content.slice(firstToolUseIdx),
+      ];
     }
   } else if (
     !isReasoner &&
