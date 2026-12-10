@@ -31,8 +31,12 @@ const { dropForeignServerToolUseBlocks } =
   await import("../../open-sse/handlers/chatCore/anthropicPassthroughHistory.ts");
 const { stripOutputConfigFormatForCompat } =
   await import("../../open-sse/handlers/chatCore/outputConfigFormatStrip.ts");
-const { extractRequestToolIdentityMap, toToolNameAliasMap } =
-  await import("../../open-sse/handlers/chatCore/requestToolIdentity.ts");
+const {
+  extractRequestToolIdentityMap,
+  extractRequestToolMetadata,
+  resolveResponseToolNameMap,
+  toToolNameAliasMap,
+} = await import("../../open-sse/handlers/chatCore/requestToolIdentity.ts");
 const { canReadBackPlainTurnReasoning, plainTurnReasoningHistory } =
   await import("../../open-sse/handlers/chatCore/reasoningReplayWrite.ts");
 const { normalizeOpenAICompatibleTools } =
@@ -423,6 +427,65 @@ const check = (name: string, ok: boolean, detail = "") => {
   check("empty body: null", extractRequestToolIdentityMap({}) === null);
   check("alias map check", toToolNameAliasMap(aliases)?.get("mcp_a_b") === "mcp__a__b");
   check("identity map is not an alias map", toToolNameAliasMap(identities) === null);
+
+  // Both channels at once, as handleChatCore reads them.
+  const onlyAliases: any = { _toolNameMap: aliases };
+  const metaAliases = extractRequestToolMetadata(onlyAliases);
+  check(
+    "metadata, only a string _toolNameMap: the aliases come back for the answer",
+    metaAliases.toolNameAliasMap?.get("mcp_a_b") === "mcp__a__b"
+  );
+  check("metadata, only aliases: the key is removed", !("_toolNameMap" in onlyAliases));
+  const bothMeta: any = { _toolNameMap: aliases };
+  Object.defineProperty(bothMeta, "_namespaceToolIdentityMap", {
+    value: identities,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  const metaBoth = extractRequestToolMetadata(bothMeta);
+  check(
+    "metadata, both: identities and aliases kept apart",
+    metaBoth.requestToolIdentityMap === identities &&
+      metaBoth.toolNameAliasMap?.get("mcp_a_b") === "mcp__a__b"
+  );
+  check(
+    "metadata, both: nothing left on the body",
+    !("_toolNameMap" in bothMeta) && !("_namespaceToolIdentityMap" in bothMeta)
+  );
+  const legacyIdentities: any = { _toolNameMap: identities };
+  const metaIdentities = extractRequestToolMetadata(legacyIdentities);
+  check(
+    "metadata, object identities on _toolNameMap: never taken as aliases",
+    metaIdentities.requestToolIdentityMap === identities && metaIdentities.toolNameAliasMap === null
+  );
+  check(
+    "metadata, empty body: both null",
+    JSON.stringify(extractRequestToolMetadata({})) ===
+      JSON.stringify({ requestToolIdentityMap: null, toolNameAliasMap: null })
+  );
+  const kiroNames = new Map([["short", "a-very-long-name"]]);
+  const claudeNames = new Map([["proxy_x", "x"]]);
+  check(
+    "response map: a map written later on the body wins",
+    resolveResponseToolNameMap(kiroNames, claudeNames, aliases) === kiroNames
+  );
+  check(
+    "response map: an empty later map falls through to the Claude passthrough map",
+    resolveResponseToolNameMap(new Map(), claudeNames, aliases) === claudeNames
+  );
+  check(
+    "response map: a string identity channel is the last fallback",
+    resolveResponseToolNameMap(undefined, null, aliases)?.get("mcp_a_b") === "mcp__a__b"
+  );
+  check(
+    "response map: object identities are never aliases",
+    resolveResponseToolNameMap(undefined, null, identities) === null
+  );
+  check(
+    "response map: nothing at all is null",
+    resolveResponseToolNameMap(null, null, null) === null
+  );
 }
 
 // ---- Plain-turn reasoning is kept only where it is read back -------------------------------
@@ -503,6 +566,32 @@ const check = (name: string, ok: boolean, detail = "") => {
   const perCallNs = ((performance.now() - t0) * 1e6) / rounds;
   process.stdout.write(`INFO  plain-turn gate: ${perCallNs.toFixed(0)} ns per answer\n`);
   check("the gate is cheap (under 5 us per answer)", hits === 0 && perCallNs < 5000);
+
+  // What a provider that passes the gate pays per answer: the transcript key (a stable
+  // serialisation and SHA-256 of the whole history). 200 messages, about 500 KB.
+  const { buildAssistantMessageCacheKey } =
+    await import("../../open-sse/services/reasoningCache.ts");
+  const longTranscript = Array.from({ length: 200 }, (_, i) => ({
+    role: i % 2 ? "assistant" : "user",
+    content: `turn ${i} ` + "x".repeat(2500),
+  }));
+  const keyRounds = 50;
+  buildAssistantMessageCacheKey("scope", longTranscript as never, 199);
+  const k0 = performance.now();
+  let keyed = 0;
+  for (let i = 0; i < keyRounds; i++) {
+    if (buildAssistantMessageCacheKey("scope", longTranscript as never, 199)) keyed++;
+  }
+  const perKeyMs = (performance.now() - k0) / keyRounds;
+  process.stdout.write(
+    `INFO  plain-turn key, 200 messages / ${Math.round(
+      JSON.stringify(longTranscript).length / 1024
+    )} KB: ${perKeyMs.toFixed(2)} ms per answer\n`
+  );
+  check(
+    "the transcript key is built (under 20 ms per answer)",
+    keyed === keyRounds && perKeyMs < 20
+  );
 }
 
 // ---- Custom OpenAI-compatible tools ----------------------------------------------------------

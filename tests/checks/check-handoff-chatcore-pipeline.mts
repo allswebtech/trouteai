@@ -23,6 +23,8 @@
 // - Reasoning replay: the reasoning of tool call call_0 is stored under the caller's key, so
 //   another API key reusing call_0 finds nothing; the reasoning of an answer without a tool call
 //   is stored only for a provider that reads it back (DeepSeek), streamed or not.
+// - Gemini: a tool name Gemini must sanitize comes back to an OpenAI client as declared,
+//   streamed and not.
 // - Streaming with a caller's PII transform: the assembled (unmasked) answer is not stored.
 // Fake data only; no network. Run from the repository root:
 //   sh tests/checks/run.sh check-handoff-chatcore-pipeline.mts
@@ -909,6 +911,92 @@ async function send(opts: SendOptions) {
       `${added} row(s)`
     );
   }
+}
+
+// ---- Gemini: a tool name Gemini must sanitize comes back as the client declared it ------------
+{
+  const declared = "mcp:server/tool.name-with:colon";
+  const body = (stream: boolean) => ({
+    model: "m",
+    stream,
+    messages: [{ role: "user", content: "Look it up." }],
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: declared,
+          description: "Look something up.",
+          parameters: { type: "object", properties: { q: { type: "string" } } },
+        },
+      },
+    ],
+  });
+  const geminiAnswer = (name: string) => ({
+    candidates: [
+      {
+        content: { role: "model", parts: [{ functionCall: { name, args: { q: "x" } } }] },
+        finishReason: "STOP",
+        index: 0,
+      },
+    ],
+    usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 1, totalTokenCount: 4 },
+    modelVersion: "gemini-2.5-flash",
+  });
+  // The name Gemini is sent, read from the first request, so the answer uses exactly that one.
+  const probe = await send({
+    provider: "gemini",
+    model: "gemini-2.5-flash",
+    endpoint: "/v1/chat/completions",
+    body: body(false),
+    answer: geminiAnswer("unused"),
+  });
+  const sentDeclarations = (probe.sent[0]?.tools || []).flatMap(
+    (tool: any) => tool?.functionDeclarations || []
+  );
+  const wireName = String(sentDeclarations[0]?.name || "");
+  check(
+    "gemini: the declared name is sanitized on the way out (the check below is not vacuous)",
+    wireName !== "" && wireName !== declared,
+    wireName
+  );
+  const { json } = await send({
+    provider: "gemini",
+    model: "gemini-2.5-flash",
+    endpoint: "/v1/chat/completions",
+    body: body(false),
+    answer: geminiAnswer(wireName),
+  });
+  const plainName = json?.choices?.[0]?.message?.tool_calls?.[0]?.function?.name;
+  check(
+    "gemini, not streamed: the client gets the tool name it declared",
+    plainName === declared,
+    String(plainName)
+  );
+  const sse = `data: ${JSON.stringify(geminiAnswer(wireName))}\n\n`;
+  const streamed = await send({
+    provider: "gemini",
+    model: "gemini-2.5-flash",
+    endpoint: "/v1/chat/completions",
+    body: body(true),
+    sse,
+  });
+  const streamedNames = streamed.text
+    .split("\n")
+    .filter((line) => line.startsWith("data: {"))
+    .flatMap((line) => {
+      try {
+        const chunk = JSON.parse(line.slice(6));
+        return (chunk?.choices?.[0]?.delta?.tool_calls || []).map((c: any) => c?.function?.name);
+      } catch {
+        return [];
+      }
+    })
+    .filter(Boolean);
+  check(
+    "gemini, streamed: the client gets the tool name it declared",
+    streamedNames.length > 0 && streamedNames.every((name: string) => name === declared),
+    JSON.stringify(streamedNames)
+  );
 }
 
 // ---- Streaming with a caller's PII transform: nothing stored ----------------------------------

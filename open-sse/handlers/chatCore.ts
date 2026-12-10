@@ -103,7 +103,10 @@ import { resolveRequestToolIdentity } from "../translator/response/openai-respon
 import { dropForeignServerToolUseBlocks } from "./chatCore/anthropicPassthroughHistory.ts";
 import { normalizeOpenAICompatibleTools } from "./chatCore/openAICompatibleTools.ts";
 import { stripOutputConfigFormatForCompat } from "./chatCore/outputConfigFormatStrip.ts";
-import { extractRequestToolIdentityMap } from "./chatCore/requestToolIdentity.ts";
+import {
+  extractRequestToolMetadata,
+  resolveResponseToolNameMap,
+} from "./chatCore/requestToolIdentity.ts";
 import {
   createSSETransformStreamWithLogger,
   createPassthroughStreamWithLogger,
@@ -2452,9 +2455,9 @@ export async function handleChatCore({
   // the latter is a Kiro/Claude passthrough alias channel with string values,
   // while namespace identities carry `{namespace, name}` for the response
   // seam. Extract first because Kiro merge may reuse `_toolNameMap` below.
-  // The dedicated `_namespaceToolIdentityMap` key wins; a string alias map that a
-  // pivot's second step left on `_toolNameMap` next to it stays for toolNameMap below.
-  const requestToolIdentityMap = extractRequestToolIdentityMap(translatedBody);
+  // Both channels are read before they are removed: the aliases (string values) restore the
+  // tool names a provider had to sanitize, the identities serve the Responses answer.
+  const { requestToolIdentityMap, toolNameAliasMap } = extractRequestToolMetadata(translatedBody);
 
   // Kiro: sanitize tool schemas before dispatch. Kiro returns 400 "Improperly
   // formed request" for unsupported JSON-Schema keywords (anyOf/$ref/if-then,
@@ -2493,14 +2496,15 @@ export async function handleChatCore({
   }
 
   // Extract toolNameMap for response translation (Claude OAuth)
-  const translatedToolNameMap = translatedBody._toolNameMap;
+  const translatedToolNameMap = translatedBody._toolNameMap ?? toolNameAliasMap;
   const nativeClaudeToolNameMap = isClaudePassthrough
     ? buildClaudePassthroughToolNameMap(body)
     : null;
-  const toolNameMap =
-    translatedToolNameMap instanceof Map && translatedToolNameMap.size > 0
-      ? translatedToolNameMap
-      : nativeClaudeToolNameMap;
+  const toolNameMap = resolveResponseToolNameMap(
+    translatedToolNameMap,
+    nativeClaudeToolNameMap,
+    requestToolIdentityMap
+  );
   delete translatedBody._toolNameMap;
   delete translatedBody._disableToolPrefix;
 
@@ -3560,11 +3564,11 @@ export async function handleChatCore({
         ? HTTP_STATUS.RATE_LIMITED
         : isProxyUnreachableFailure
           ? HTTP_STATUS.BAD_GATEWAY
-          : error.name === "TimeoutError" || error.name === "BodyTimeoutError"
-            ? HTTP_STATUS.GATEWAY_TIMEOUT
-            : error.status && typeof error.status === "number"
-              ? error.status
-              : HTTP_STATUS.BAD_GATEWAY;
+            : error.name === "TimeoutError" || error.name === "BodyTimeoutError"
+              ? HTTP_STATUS.GATEWAY_TIMEOUT
+              : error.status && typeof error.status === "number"
+                ? error.status
+                : HTTP_STATUS.BAD_GATEWAY;
     const failureMessage = isRequestAborted
       ? "Request aborted"
       : formatProviderError(error, provider, model, failureStatus);
@@ -4009,9 +4013,7 @@ export async function handleChatCore({
           } else if (isMonthlyQuotaRefusal(provider, statusCode, message)) {
             // A used-up monthly quota comes back when the month turns: the account marking
             // after this answer holds it back until then (never "credits exhausted").
-            console.warn(
-              `[provider] Node ${errorConnectionId} monthly quota used up (${statusCode})`
-            );
+            console.warn(`[provider] Node ${errorConnectionId} monthly quota used up (${statusCode})`);
           } else {
             await updateProviderConnection(errorConnectionId, {
               testStatus: "credits_exhausted",
