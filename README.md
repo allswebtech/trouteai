@@ -207,7 +207,11 @@ it with `TROUTEAI_MAX_HEAP_MB` if the log shows "JavaScript heap out of memory".
 
 Requests to an Anthropic API key ask for redacted thinking unless the client asks for readable
 thinking (`thinking.display: "summarized"`) or negotiates the beta itself. Set
-`TROUTEAI_REDACT_THINKING=false` to never add it. Claude subscription sign-ins are not changed.
+`TROUTEAI_REDACT_THINKING=false` to never add it. Claude subscription sign-ins are not changed:
+redacted thinking is part of Claude Code's own request.
+`TROUTEAI_CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED=true` lets a subscription request that asks
+for readable thinking go without it; together with `TROUTEAI_REDACT_THINKING=false` it applies to
+every subscription request that did not ask for redacted thinking itself.
 
 ## Connect your apps
 
