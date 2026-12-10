@@ -496,6 +496,22 @@ function ensureCodexReasoningSummary(body: Record<string, unknown>): void {
   }
 }
 
+/**
+ * Keep only the reasoning fields the Codex Responses API takes: `effort`, `summary` and
+ * `context` (the official client sends context "all_turns" for Responses Lite). Fields of other
+ * APIs (`enabled`, `max_tokens`, `exclude`) are refused with 400, which failed every combo step
+ * on the same client error.
+ */
+function whitelistCodexReasoning(body: Record<string, unknown>): void {
+  const reasoning = body.reasoning;
+  if (!reasoning || typeof reasoning !== "object" || Array.isArray(reasoning)) return;
+  const record = reasoning as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== "effort" && key !== "summary" && key !== "context") delete record[key];
+  }
+  if (Object.keys(record).length === 0) delete body.reasoning;
+}
+
 function consumeResponsesStoreMarker(body: Record<string, unknown>): unknown {
   const marker = body._trouteaiResponsesStore;
   delete body._trouteaiResponsesStore;
@@ -1358,31 +1374,21 @@ export class CodexExecutor extends BaseExecutor {
     // `input` and into `instructions`, destroying cache eligibility.
     convertSystemToDeveloperRole(body);
 
-    if (nativeCodexPassthrough) {
-      // Passthrough: minimal placeholder instructions.
-      if (
-        !body.instructions ||
-        (typeof body.instructions === "string" && body.instructions.trim() === "")
-      ) {
-        body.instructions = "Follow the developer instructions in the conversation.";
-      }
-    } else {
+    // A native Codex client's `instructions` (or their absence) go on as sent: current Codex
+    // clients send none and the backend takes that, so a placeholder only made the request
+    // differ from the same client talking to Codex directly.
+    // Translated clients (OpenCode, SDKs) are not the Codex CLI, so they never get its persona
+    // (whose sandbox and approval rules tell the model to work around constraints). The backend
+    // needs a value for them, so a neutral one is used when none is left.
+    if (!nativeCodexPassthrough) {
       // The Chat Completions translation lifts the client's system prompt into `instructions`;
       // put it back at the front of `input` so it stays in the cached prefix.
       restoreHoistedInstructionsToInput(body);
-      // Translated: keep the full Codex tool instructions only for tool-capable
-      // requests. Bare chat requests still need a neutral instructions value
-      // because the Codex Responses backend rejects requests without it.
-      const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
       if (
         !body.instructions ||
         (typeof body.instructions === "string" && body.instructions.trim() === "")
       ) {
-        if (hasTools) {
-          body.instructions = CODEX_DEFAULT_INSTRUCTIONS;
-        } else {
-          body.instructions = CODEX_CHAT_DEFAULT_INSTRUCTIONS;
-        }
+        body.instructions = CODEX_CHAT_DEFAULT_INSTRUCTIONS;
       }
     }
 
@@ -1448,8 +1454,15 @@ export class CodexExecutor extends BaseExecutor {
     // Model suffix aliases (for example gpt-5.5-xhigh) represent an
     // explicit model selection, so they must override client-injected defaults such
     // as OpenCode's automatic reasoning.effort=medium for GPT-5-family requests.
+    // `enabled: false` (another API's switch) asks for no reasoning: it wins over the connection
+    // default, but an effort the request chose still wins over it.
+    const disabledEffort = reasoningRecord?.enabled === false ? "none" : undefined;
     const rawEffort =
-      modelEffort || explicitReasoning || requestReasoningEffort || fallbackReasoningEffort;
+      modelEffort ||
+      explicitReasoning ||
+      requestReasoningEffort ||
+      disabledEffort ||
+      fallbackReasoningEffort;
 
     if (rawEffort) {
       const clampedEffort = clampEffort(cleanModel, rawEffort);
@@ -1459,7 +1472,10 @@ export class CodexExecutor extends BaseExecutor {
         effort: clampedEffort === "ultra" ? "max" : clampedEffort,
       };
     }
-    ensureCodexReasoningSummary(body);
+    whitelistCodexReasoning(body);
+    // A native client's reasoning object stays as sent: a summary (and its include) it did not ask
+    // for is a rewrite. Translated clients get summaries.
+    if (!nativeCodexPassthrough) ensureCodexReasoningSummary(body);
     if (isCompactRequest) {
       delete body.include;
     }
