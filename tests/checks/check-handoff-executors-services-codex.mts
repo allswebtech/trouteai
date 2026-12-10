@@ -160,5 +160,49 @@ const keys = (v: unknown) =>
   );
 }
 
+// ---- parallel_tool_calls ----------------------------------------------------------------------
+// A Chat client's explicit choice reaches the Responses body and the Codex backend; the false that
+// Responses Lite requires survives the translated path's field list.
+{
+  const { openaiToOpenAIResponsesRequest } =
+    await import("../../open-sse/translator/request/openai-responses/toResponses.ts");
+  for (const value of [true, false]) {
+    const responses = openaiToOpenAIResponsesRequest(
+      "gpt-5.5",
+      { model: "gpt-5.5", messages: [{ role: "user", content: "hi" }], parallel_tool_calls: value },
+      true,
+      {}
+    ) as Json;
+    check(
+      `Chat -> Responses: parallel_tool_calls ${value} is kept`,
+      responses.parallel_tool_calls === value,
+      String(responses.parallel_tool_calls)
+    );
+    const out = run({ model: "gpt-5.5", input, parallel_tool_calls: value });
+    check(
+      `Codex translated path: parallel_tool_calls ${value} reaches the backend`,
+      out.parallel_tool_calls === value,
+      String(out.parallel_tool_calls)
+    );
+  }
+  const plain = openaiToOpenAIResponsesRequest(
+    "gpt-5.5",
+    { model: "gpt-5.5", messages: [{ role: "user", content: "hi" }] },
+    true,
+    {}
+  ) as Json;
+  check("Chat -> Responses: no choice, no field", !("parallel_tool_calls" in plain));
+  const bogus = openaiToOpenAIResponsesRequest(
+    "gpt-5.5",
+    { model: "gpt-5.5", messages: [{ role: "user", content: "hi" }], parallel_tool_calls: "no" },
+    true,
+    {}
+  ) as Json;
+  check(
+    "Chat -> Responses: a non-boolean value is not passed on",
+    !("parallel_tool_calls" in bogus)
+  );
+}
+
 write(failed === 0 ? "PASS  check-handoff-executors-services-codex" : `FAIL  ${failed} case(s)`);
 process.exit(failed === 0 ? 0 : 1);

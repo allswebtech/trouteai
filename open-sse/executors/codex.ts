@@ -1568,6 +1568,10 @@ export class CodexExecutor extends BaseExecutor {
       "client_metadata",
       // GPT-5 output verbosity ({ verbosity } — normalized above by normalizeCodexVerbosity).
       "text",
+      // The client's tool-parallelism choice (the official client sends it too), and the false
+      // that Responses Lite requires (enforceCodexResponsesLiteParallelToolCalls): without it
+      // here a Lite request on the translated path is refused upstream.
+      "parallel_tool_calls",
       // Internal markers used by TRouteAI pipeline
       "_trouteaiResponsesStore",
     ]);
