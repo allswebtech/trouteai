@@ -652,7 +652,12 @@ export async function resolveNativeWebSearchModel(): Promise<string | null> {
 
 // ── The loop ─────────────────────────────────────────────────────────────
 
-const newId = (prefix: string) => `${prefix}${randomBytes(12).toString("base64url")}`;
+// Hex, never base64url: Anthropic takes a server tool id only as ^srvtoolu_[a-zA-Z0-9_]+$, and a
+// base64url id has a "-" about one time in five, which made the next turn on Anthropic a 400.
+const newId = (prefix: string) => `${prefix}${randomBytes(12).toString("hex")}`;
+
+/** A new id for an emulated server tool call (`srvtoolu_` + 24 hex characters). */
+export const newServerToolUseId = () => newId("srvtoolu_");
 
 type Usage = {
   input_tokens: number;
@@ -899,7 +904,7 @@ export async function runWebSearchEmulation(args: WebSearchEmulationArgs): Promi
         }
         if (block.name === fetchFnName && fetchTool) {
           const url = String((block.input as JsonRecord | undefined)?.url || "").trim();
-          const srvId = newId("srvtoolu_");
+          const srvId = newServerToolUseId();
           push({
             type: "server_tool_use",
             id: srvId,
@@ -976,7 +981,7 @@ export async function runWebSearchEmulation(args: WebSearchEmulationArgs): Promi
           continue;
         }
         const query = String((block.input as JsonRecord | undefined)?.query || "").trim();
-        const srvId = newId("srvtoolu_");
+        const srvId = newServerToolUseId();
         push({
           type: "server_tool_use",
           id: srvId,
