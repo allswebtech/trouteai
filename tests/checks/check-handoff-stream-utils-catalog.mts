@@ -256,5 +256,46 @@ initTranslators();
   );
 }
 
+// effort_tiers metadata: Max for the Kiro models whose live-schema effort list has it.
+{
+  const { extendCodexGpt56EffortValues, CANONICAL_EFFORT_VALUES } =
+    await import("../../src/shared/reasoning/effortStandardization.ts");
+  const { enrichCatalogModelEntry } = await import("../../src/lib/modelMetadataRegistry.ts");
+  const tiers = (provider: string, model: string) =>
+    extendCodexGpt56EffortValues(provider, model, CANONICAL_EFFORT_VALUES);
+  check("kiro claude-opus-5: Max listed", tiers("kiro", "claude-opus-5").includes("max"));
+  check(
+    "kr/claude-sonnet-4.6 (prefixed): Max listed",
+    tiers("kr", "kr/claude-sonnet-4.6").includes("max")
+  );
+  check(
+    "kiro claude-sonnet-4.5 (budget only): no Max",
+    !tiers("kiro", "claude-sonnet-4.5").includes("max")
+  );
+  check(
+    "Max listed once, after the canonical five",
+    JSON.stringify(tiers("kiro", "claude-opus-5.5")) ===
+      JSON.stringify([...CANONICAL_EFFORT_VALUES, "max"])
+  );
+  check(
+    "another provider's Claude model: unchanged",
+    JSON.stringify(tiers("anthropic", "claude-opus-5")) === JSON.stringify(CANONICAL_EFFORT_VALUES)
+  );
+  check(
+    "Codex GPT-5.6 tiers unchanged",
+    tiers("codex", "gpt-5.6-sol").includes("ultra") &&
+      !tiers("codex", "gpt-5.6-luna").includes("ultra")
+  );
+  const row = enrichCatalogModelEntry({
+    id: "kr/claude-opus-5",
+    object: "model",
+    created: 1,
+    owned_by: "kr",
+    root: "claude-opus-5",
+  }) as Record<string, unknown>;
+  const found = JSON.stringify(row).match(/"effort_tiers":(\[[^\]]*\])/)?.[1] || "";
+  check("the catalog row of kr/claude-opus-5 lists Max", found.includes('"max"'), found);
+}
+
 process.stdout.write(failed ? `\n${failed} FAILED\n` : "\nall passed\n");
 process.exit(failed ? 1 : 0);
