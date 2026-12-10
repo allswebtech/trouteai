@@ -632,6 +632,53 @@ const toolNames = (r: Rec) => (r.tools ?? []).map((t: Rec) => t.function?.name ?
   );
 }
 
+// --- namespace identities survive a pivot to Claude and Gemini ---------------------------------
+// The Responses -> Chat step keeps {namespace, name} for each flattened name; the Claude and Gemini
+// steps write their own alias map on `_toolNameMap`, so the identities travel on their own key and
+// chatCore reads them from there.
+{
+  const { translateRequest, initTranslators } = await import("../../open-sse/translator/index.ts");
+  const { extractRequestToolIdentityMap } =
+    await import("../../open-sse/handlers/chatCore/requestToolIdentity.ts");
+  await initTranslators?.();
+  const body = {
+    model: "m",
+    input: "hi",
+    tools: [
+      {
+        type: "namespace",
+        name: "mcp_git",
+        tools: [{ name: "exec", description: "Git", parameters: { type: "object" } }],
+      },
+    ],
+  };
+  for (const [target, model] of [
+    ["claude", "claude-sonnet-4-5"],
+    ["gemini", "gemini-3-pro-preview"],
+  ] as const) {
+    const out = translateRequest(
+      "openai-responses",
+      target,
+      model,
+      structuredClone(body),
+      false,
+      null,
+      target
+    ) as Rec;
+    const ids = extractRequestToolIdentityMap(out);
+    const pair = ids ? [...ids.values()][0] : null;
+    check(
+      `Responses -> ${target}: the namespace identity reaches chatCore`,
+      ids instanceof Map && pair?.namespace === "mcp_git" && pair?.name === "exec",
+      JSON.stringify(ids ? [...ids] : null)
+    );
+    check(
+      `Responses -> ${target}: the identity map never reaches the wire`,
+      !JSON.stringify(out).includes("_namespaceToolIdentityMap")
+    );
+  }
+}
+
 write(
   failed ? `\nFAIL  ${failed} check(s) failed` : "\nPASS  all Responses tool translation checks"
 );

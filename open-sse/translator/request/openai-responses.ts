@@ -989,8 +989,17 @@ export function openaiResponsesToOpenAIRequest(
   delete result.prompt_cache_retention;
 
   if (namespaceToolIdentityMap.size > 0) {
-    // chatCore extracts and deletes this transient side channel before dispatch.
+    // chatCore extracts and deletes these transient side channels before dispatch.
     // Non-enumerability keeps internal request metadata off the upstream wire.
+    // Two keys on purpose: `_toolNameMap` is also the alias channel of openai-to-claude and
+    // openai-to-gemini, which overwrite it on a pivot, so the identity map has a name of its own;
+    // `_toolNameMap` stays for the readers that use only it (the executors, openai-to-kiro).
+    Object.defineProperty(result, "_namespaceToolIdentityMap", {
+      value: namespaceToolIdentityMap,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
     Object.defineProperty(result, "_toolNameMap", {
       value: namespaceToolIdentityMap,
       enumerable: false,
