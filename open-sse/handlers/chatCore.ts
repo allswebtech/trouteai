@@ -316,6 +316,7 @@ import {
   buildReasoningCacheScope,
   cacheReasoningFromAssistantMessage,
 } from "../services/reasoningCache.ts";
+import { plainTurnReasoningHistory } from "./chatCore/reasoningReplayWrite.ts";
 import { sanitizeOpenAITool } from "../services/toolSchemaSanitizer.ts";
 import { isCompactResponsesEndpoint } from "../executors/codex.ts";
 import { buildCodexQuotaPersistence } from "./chatCore/codexQuota.ts";
@@ -4664,7 +4665,9 @@ export async function handleChatCore({
       const msg = firstChoice?.message;
       cacheReasoningFromAssistantMessage(msg, provider, model, {
         scope: reasoningCacheScope,
-        historyMessages: reasoningWriteHistory(translatedBody, reasoningReplayHistory),
+        historyMessages: plainTurnReasoningHistory(msg, provider, model, () =>
+          reasoningWriteHistory(translatedBody, reasoningReplayHistory)
+        ),
       });
     } catch {
       // Cache capture is non-critical — never block the response
@@ -5146,7 +5149,9 @@ export async function handleChatCore({
         const msg = choices?.[0]?.message;
         cacheReasoningFromAssistantMessage(msg, provider, model, {
           scope: reasoningCacheScope,
-          historyMessages: reasoningWriteHistory(translatedBody, reasoningReplayHistory),
+          historyMessages: plainTurnReasoningHistory(msg, provider, model, () =>
+            reasoningWriteHistory(translatedBody, reasoningReplayHistory)
+          ),
         });
       } catch {
         // Cache capture is non-critical — never block the stream

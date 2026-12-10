@@ -7,16 +7,22 @@
 //   are dropped for Anthropic only; a marker-less body gets prompt-cache breakpoints on Anthropic,
 //   a body with its own markers and a Claude Code body (subscription or API key) are left as sent.
 // - A custom OpenAI-compatible provider keeps a Responses request's custom tool as its
-//   { input } function, not a schema-less one.
+//   { input } function, not a schema-less one, and its nameless hosted tools (file_search,
+//   code_interpreter, mcp, web_search) are left out instead of failing the request.
 // - Non-streamed answers get the request's tool schemas: a Claude client gets the tool name it
 //   declared, and a Responses client gets custom_tool_call items and the collaboration plaintext
 //   marker, as streamed answers do.
 // - Idempotency: two API keys with the same Idempotency-Key get separate answers, the same key
-//   gets the replay.
-// - Semantic cache: the stored entry carries the answer's real cost, and a hit closes its own
-//   pending entry, not an older one on the same model and connection.
+//   gets the replay, and the replay window set in Settings is the one used.
+// - OpenRouter's anthropic/* models keep a Claude Code client's cache_control markers (the
+//   decision; other OpenRouter models do not).
+// - Semantic cache: the stored entry carries the answer's real cost, a hit closes its own
+//   pending entry, not an older one on the same model and connection, and a hit is replayed in
+//   the format the client reads even when that depends on the user agent given apart from the
+//   headers.
 // - Reasoning replay: the reasoning of tool call call_0 is stored under the caller's key, so
-//   another API key reusing call_0 finds nothing.
+//   another API key reusing call_0 finds nothing; the reasoning of an answer without a tool call
+//   is stored only for a provider that reads it back (DeepSeek), streamed or not.
 // - Streaming with a caller's PII transform: the assembled (unmasked) answer is not stored.
 // Fake data only; no network. Run from the repository root:
 //   sh tests/checks/run.sh check-handoff-chatcore-pipeline.mts
@@ -50,6 +56,8 @@ type SendOptions = {
   createPiiTransform?: unknown;
   providerSpecificData?: Record<string, unknown>;
   sse?: string;
+  userAgent?: string;
+  log?: Record<string, unknown>;
 };
 
 const claudeAnswer = (model: string) => ({
@@ -98,7 +106,8 @@ async function send(opts: SendOptions) {
       apiKeyInfo: opts.apiKeyInfo ?? null,
       connectionId: opts.connectionId ?? null,
       createPiiTransform: opts.createPiiTransform ?? null,
-      log: quiet,
+      ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
+      log: opts.log ?? quiet,
     } as never);
     const text = result?.response ? await result.response.text() : "";
     let json: any = null;
@@ -506,6 +515,55 @@ async function send(opts: SendOptions) {
   );
 }
 
+{
+  // Nameless hosted tools have no function form: they are left out, the request goes through.
+  const body = {
+    model: "m",
+    stream: false,
+    input: [{ role: "user", content: [{ type: "input_text", text: "go" }] }],
+    tools: [
+      { type: "file_search", vector_store_ids: ["vs_1"] },
+      { type: "code_interpreter", container: { type: "auto" } },
+      { type: "mcp", server_label: "docs", server_url: "https://mcp.example.test" },
+      { type: "web_search" },
+      { type: "custom", name: "apply_patch", description: "patch" },
+    ],
+  };
+  const { sent, json } = await send({
+    provider: "openai-compatible-test",
+    model: "some-model",
+    body,
+    endpoint: "/v1/responses",
+    providerSpecificData: { baseUrl: "https://compat.example.test/v1" },
+    answer: {
+      id: "x",
+      object: "chat.completion",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    },
+  });
+  // web_search reaches a Chat provider as TRouteAI's own web search function (the emulation).
+  const types = (sent[0]?.tools ?? []).map((t: any) => `${t?.type}:${t?.function?.name ?? ""}`);
+  check(
+    "openai-compatible + Responses: hosted tools without a name do not fail the request",
+    sent.length === 1 && !json?.error,
+    `${sent.length} call(s), ${JSON.stringify(json?.error ?? null)}`
+  );
+  check(
+    "openai-compatible + Responses: only function tools reach the provider",
+    types.length === 2 &&
+      types.includes("function:apply_patch") &&
+      types.every((type: string) => type.startsWith("function:")),
+    types.join(",")
+  );
+  body.tools.forEach((tool, i) =>
+    check(
+      `openai-compatible + Responses: the client's tool ${i} is unchanged`,
+      !("function" in tool)
+    )
+  );
+}
+
 // ---- Idempotency ---------------------------------------------------------------------------
 {
   const chatAnswer = (text: string) => ({
@@ -615,6 +673,139 @@ async function send(opts: SendOptions) {
   usage.clearPendingRequests();
 }
 
+// ---- Idempotency: the window set in Settings -----------------------------------------------
+{
+  const { updateSettings } = await import("../../src/lib/db/settings.ts");
+  const chatAnswer = (text: string) => ({
+    id: `chatcmpl-${text}`,
+    object: "chat.completion",
+    model: "gpt-4o-mini",
+    choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+  });
+  const opts = {
+    provider: "openai",
+    model: "gpt-4o-mini",
+    endpoint: "/v1/chat/completions",
+    headers: { "idempotency-key": "idem-window-1" },
+    apiKeyInfo: { id: "key-W" },
+  };
+  const body = () => ({ model: "m", stream: false, messages: [{ role: "user", content: "win" }] });
+  await updateSettings({ idempotencyWindowMs: 40 });
+  await send({ ...opts, body: body(), answer: chatAnswer("first") });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const late = await send({ ...opts, body: body(), answer: chatAnswer("second") });
+  check(
+    "idempotency: past a 40 ms window set in Settings the request reaches the provider",
+    late.sent.length === 1 && late.json?.choices?.[0]?.message?.content === "second",
+    `${late.sent.length} call(s), ${late.json?.choices?.[0]?.message?.content}`
+  );
+  await updateSettings({ idempotencyWindowMs: 60_000 });
+  await send({
+    ...opts,
+    headers: { "idempotency-key": "idem-window-2" },
+    body: body(),
+    answer: chatAnswer("kept"),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const replay = await send({
+    ...opts,
+    headers: { "idempotency-key": "idem-window-2" },
+    body: body(),
+    answer: chatAnswer("new"),
+  });
+  check(
+    "idempotency: within a longer window set in Settings the replay is served",
+    replay.sent.length === 0 && replay.json?.choices?.[0]?.message?.content === "kept",
+    `${replay.sent.length} call(s), ${replay.json?.choices?.[0]?.message?.content}`
+  );
+  await updateSettings({ idempotencyWindowMs: 0 });
+}
+
+// ---- OpenRouter anthropic/* keeps the client's cache_control ---------------------------------
+{
+  // The decision is taken on the model sent upstream: OpenRouter serves several vendors and only
+  // its anthropic/* models honour the markers. (Keeping them through the Claude -> OpenAI
+  // conversion is the translator's part.)
+  const body = () => ({
+    model: "m",
+    max_tokens: 50,
+    stream: false,
+    system: [
+      { type: "text", text: "Long stable system prompt.", cache_control: { type: "ephemeral" } },
+    ],
+    messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+  });
+  const openaiAnswer = {
+    id: "chatcmpl-or",
+    object: "chat.completion",
+    choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+  };
+  const preserved = async (model: string) => {
+    const lines: string[] = [];
+    await send({
+      provider: "openrouter",
+      model,
+      body: body(),
+      headers: { "user-agent": CLAUDE_CODE_UA },
+      userAgent: CLAUDE_CODE_UA,
+      answer: openaiAnswer,
+      log: { ...quiet, debug: (tag: unknown, msg: unknown) => lines.push(`${tag} ${msg}`) },
+    });
+    return lines.some((line) => line.startsWith("CACHE Preserving client cache_control"));
+  };
+  check(
+    "openrouter anthropic/*: a Claude Code client's cache_control is kept",
+    await preserved("anthropic/claude-sonnet-4.5")
+  );
+  check(
+    "openrouter openai/*: the markers are not kept (the check above is not vacuous)",
+    !(await preserved("openai/gpt-4o-mini"))
+  );
+}
+
+// ---- Semantic cache: replayed in the format the client reads -------------------------------
+{
+  // A Responses body on the Chat endpoint is answered as Responses for a Codex CLI client; the
+  // user agent comes as its own option, not in the headers.
+  const codexUa = "codex-cli/9.9.9";
+  const body = () => ({
+    model: "m",
+    stream: false,
+    temperature: 0,
+    input: [{ role: "user", content: [{ type: "input_text", text: "Semantic format check." }] }],
+  });
+  const opts = {
+    provider: "openai",
+    model: "gpt-4o-mini",
+    endpoint: "/v1/chat/completions",
+    apiKeyInfo: { id: "key-fmt" },
+    userAgent: codexUa,
+    answer: {
+      id: "chatcmpl-fmt",
+      object: "chat.completion",
+      model: "gpt-4o-mini",
+      choices: [
+        { index: 0, message: { role: "assistant", content: "Teal" }, finish_reason: "stop" },
+      ],
+      usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+    },
+  };
+  const first = await send({ ...opts, body: body() });
+  const second = await send({ ...opts, body: body() });
+  check(
+    "semantic cache: the first answer is in the Responses format",
+    first.json?.object === "response",
+    String(first.json?.object)
+  );
+  check(
+    "semantic cache: the second request is a hit in the same format",
+    second.sent.length === 0 && second.json?.object === "response",
+    `${second.sent.length} call(s), ${second.json?.object}`
+  );
+}
+
 // ---- Reasoning replay is scoped to the API key -----------------------------------------------
 {
   const answer = {
@@ -661,6 +852,63 @@ async function send(opts: SendOptions) {
     rc.lookupReasoning(rc.buildToolCallCacheKey(scopeR2, "call_0")) === null
   );
   check("reasoning: the bare id is not written", rc.lookupReasoning("call_0") === null);
+}
+
+// ---- Reasoning of an answer without a tool call ---------------------------------------------
+{
+  const reasoningRows = () =>
+    (getDbInstance() as any).prepare("SELECT COUNT(*) AS n FROM reasoning_cache").get().n as number;
+  const plainAnswer = (model: string, reasoning: string) => ({
+    id: "chatcmpl-plain",
+    object: "chat.completion",
+    model,
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content: "Sunny.", reasoning_content: reasoning },
+        finish_reason: "stop",
+      },
+    ],
+    usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+  });
+  const plainSse = (model: string, reasoning: string) =>
+    `data: {"id":"c2","object":"chat.completion.chunk","model":"${model}","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"${reasoning}"},"finish_reason":null}]}\n\n` +
+    `data: {"id":"c2","object":"chat.completion.chunk","model":"${model}","choices":[{"index":0,"delta":{"content":"Sunny."},"finish_reason":null}]}\n\n` +
+    `data: {"id":"c2","object":"chat.completion.chunk","model":"${model}","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\n\n` +
+    "data: [DONE]\n\n";
+  const cases = [
+    { provider: "openai", model: "o4-mini", stream: false, expect: 0 },
+    { provider: "openai", model: "o4-mini", stream: true, expect: 0 },
+    { provider: "deepseek", model: "deepseek-v4-pro", stream: false, expect: 1 },
+    { provider: "deepseek", model: "deepseek-v4-pro", stream: true, expect: 1 },
+  ];
+  for (const [i, c] of cases.entries()) {
+    const before = reasoningRows();
+    const reasoning = `plain reasoning ${i}`;
+    await send({
+      provider: c.provider,
+      model: c.model,
+      endpoint: "/v1/chat/completions",
+      body: {
+        model: "m",
+        stream: c.stream,
+        messages: [{ role: "user", content: `weather today, case ${i}?` }],
+      },
+      apiKeyInfo: { id: "key-plain" },
+      ...(c.stream
+        ? { sse: plainSse(c.model, reasoning) }
+        : { answer: plainAnswer(c.model, reasoning) }),
+    });
+    if (c.stream) await new Promise((resolve) => setTimeout(resolve, 50));
+    const added = reasoningRows() - before;
+    check(
+      `reasoning without a tool call, ${c.provider} ${c.stream ? "streamed" : "not streamed"}: ${
+        c.expect ? "stored for the replay" : "not stored"
+      }`,
+      added === c.expect,
+      `${added} row(s)`
+    );
+  }
 }
 
 // ---- Streaming with a caller's PII transform: nothing stored ----------------------------------

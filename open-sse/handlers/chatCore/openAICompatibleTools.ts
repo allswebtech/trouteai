@@ -1,28 +1,67 @@
 import { FORMATS } from "../../translator/formats.ts";
+import {
+  IMAGE_GENERATION_TOOL_TYPES,
+  TOOL_SEARCH_TOOL_TYPES,
+} from "../../translator/request/openai-responses/helpers.ts";
 
 type Tool = Record<string, unknown>;
+
+// Tool types the Responses translator turns into Chat function tools (or drops) by its own rule.
+// It refuses every other type with an error, and passes web_search through with its own type,
+// which a provider that takes only function tools rejects: those are handled below as for any
+// other format. Keep in step with the tool handling in openai-responses.ts.
+const RESPONSES_TRANSLATOR_TOOL_TYPES = new Set([
+  "function",
+  "custom",
+  "command",
+  "namespace",
+  "local_shell",
+]);
+
+function responsesTranslatorTakes(tool: Tool): boolean {
+  const type = typeof tool.type === "string" ? tool.type : "";
+  return (
+    !type ||
+    RESPONSES_TRANSLATOR_TOOL_TYPES.has(type) ||
+    TOOL_SEARCH_TOOL_TYPES.test(type) ||
+    IMAGE_GENERATION_TOOL_TYPES.test(type) ||
+    !!tool.function
+  );
+}
 
 /**
  * Tools for a custom OpenAI-compatible provider: tools without a name and without `.function`
  * are dropped (they cannot be converted), named non-function tools become function tools so the
  * translator does not throw on the unknown type.
  *
- * A Responses request is left as it is: its translator has dedicated handling for custom,
- * namespace, tool_search, local_shell and hosted tools (a custom tool gets its
- * { input: string } schema, a namespace its children), and turning them into plain functions
- * here would lose that before the format-aware conversion runs.
+ * A Responses request keeps the tools its translator converts by its own rule (custom,
+ * namespace, tool_search, local_shell, image generation): a custom tool gets its
+ * { input: string } schema there and a namespace its children, which turning them into plain
+ * functions here would lose. Its other hosted tools (web_search, file_search, code_interpreter,
+ * mcp, computer_use_preview, ...) are still dropped when nameless or turned into functions when
+ * named, as for other formats: the translator would refuse the request on most of them and send
+ * web_search on as a non-function tool.
  */
 export function normalizeOpenAICompatibleTools(
   tools: Tool[],
   sourceFormat: string
 ): { tools: Tool[]; dropped: number } {
-  if (sourceFormat === FORMATS.OPENAI_RESPONSES) return { tools, dropped: 0 };
+  const isResponses = sourceFormat === FORMATS.OPENAI_RESPONSES;
+  const keep = (tool: Tool) =>
+    isResponses ? responsesTranslatorTakes(tool) : !tool.type || tool.type === "function";
+
+  // A non-object entry cannot be converted: dropped like a nameless tool.
+  const isTool = (tool: unknown): tool is Tool => !!tool && typeof tool === "object";
+  // Nothing to change (the usual case): the same array, no copy.
+  if (tools.every((tool) => isTool(tool) && (keep(tool) || !!tool.function))) {
+    return { tools, dropped: 0 };
+  }
 
   const before = tools.length;
   const normalized = tools
-    .filter((tool) => !tool.type || tool.type === "function" || !!tool.function || !!tool.name)
+    .filter((tool) => isTool(tool) && (keep(tool) || !!tool.function || !!tool.name))
     .map((tool) => {
-      if (!tool.type || tool.type === "function" || tool.function) return tool;
+      if (keep(tool) || tool.function) return tool;
       return {
         type: "function",
         function: {

@@ -10,7 +10,12 @@
 // - foreign server_tool_use blocks and their results are dropped, Anthropic's own kept;
 // - output_config.format is removed copy-on-write for third-party Claude hosts only;
 // - the namespace identity map is read from its own key first, and a string alias map left next
-//   to it stays on the body.
+//   to it stays on the body;
+// - the reasoning of an answer without a tool call is kept only for targets whose replay reads it
+//   back (DeepSeek, Xiaomi MiMo, Moonshot's own-reasoning models), with a micro-benchmark;
+// - a custom OpenAI-compatible provider: a Responses request keeps the tools its translator
+//   converts, drops nameless hosted tools, turns named ones into functions, and an unchanged
+//   list is the same array.
 // Fake data only; no network.
 //   sh tests/checks/run.sh check-handoff-chatcore-helpers.mts
 for (const level of ["log", "info", "debug", "warn", "error"] as const) console[level] = () => {};
@@ -28,6 +33,10 @@ const { stripOutputConfigFormatForCompat } =
   await import("../../open-sse/handlers/chatCore/outputConfigFormatStrip.ts");
 const { extractRequestToolIdentityMap, toToolNameAliasMap } =
   await import("../../open-sse/handlers/chatCore/requestToolIdentity.ts");
+const { canReadBackPlainTurnReasoning, plainTurnReasoningHistory } =
+  await import("../../open-sse/handlers/chatCore/reasoningReplayWrite.ts");
+const { normalizeOpenAICompatibleTools } =
+  await import("../../open-sse/handlers/chatCore/openAICompatibleTools.ts");
 const { FORMATS } = await import("../../open-sse/translator/formats.ts");
 
 let failed = 0;
@@ -414,6 +423,143 @@ const check = (name: string, ok: boolean, detail = "") => {
   check("empty body: null", extractRequestToolIdentityMap({}) === null);
   check("alias map check", toToolNameAliasMap(aliases)?.get("mcp_a_b") === "mcp__a__b");
   check("identity map is not an alias map", toToolNameAliasMap(identities) === null);
+}
+
+// ---- Plain-turn reasoning is kept only where it is read back -------------------------------
+{
+  const readBack: Array<[string, string, boolean]> = [
+    ["deepseek", "deepseek-v4-pro", true],
+    ["deepseek", "deepseek-chat", true],
+    ["openrouter", "deepseek/deepseek-v4-flash", true],
+    ["xiaomi-mimo", "mimo-v2-pro", true],
+    ["openrouter", "xiaomi/mimo-v2-flash", true],
+    ["moonshot", "kimi-k3", true],
+    ["kiro", "claude-sonnet-4.5", false],
+    ["claude", "claude-sonnet-4-5", false],
+    ["anthropic", "claude-opus-4-1", false],
+    ["gemini", "gemini-2.5-pro", false],
+    ["openai", "o4-mini", false],
+    ["fireworks", "qwen3-235b-thinking", false],
+    ["kimi-coding", "kimi-k3", false],
+    ["kimi-coding-apikey", "deepseek-v4-pro", false],
+    ["", "", false],
+  ];
+  for (const [provider, model, expected] of readBack) {
+    check(
+      `plain-turn reasoning ${provider || "(none)"} ${model || "(none)"}: ${expected ? "kept" : "not kept"}`,
+      canReadBackPlainTurnReasoning(provider, model) === expected
+    );
+  }
+  check(
+    "provider case and spaces do not matter",
+    canReadBackPlainTurnReasoning(" DeepSeek ", " X ") === true
+  );
+  check("odd inputs are false", canReadBackPlainTurnReasoning(null, undefined) === false);
+
+  let calls = 0;
+  const history = () => {
+    calls++;
+    return [{ role: "user", content: "q" }];
+  };
+  const toolTurn = { role: "assistant", tool_calls: [{ id: "call_1" }], reasoning_content: "r" };
+  const plainTurn = { role: "assistant", content: "a", reasoning_content: "r" };
+  check(
+    "a tool-call answer needs no transcript",
+    plainTurnReasoningHistory(toolTurn, "deepseek", "deepseek-v4-pro", history) === undefined &&
+      calls === 0
+  );
+  check(
+    "a plain answer for a non-replay target: no transcript, not even built",
+    plainTurnReasoningHistory(plainTurn, "kiro", "claude-sonnet-4.5", history) === undefined &&
+      calls === 0
+  );
+  check(
+    "a plain answer for DeepSeek gets the transcript",
+    plainTurnReasoningHistory(plainTurn, "deepseek", "deepseek-v4-pro", history)?.length === 1 &&
+      calls === 1
+  );
+  check(
+    "an empty tool_calls array counts as a plain answer",
+    Array.isArray(
+      plainTurnReasoningHistory(
+        { ...plainTurn, tool_calls: [] },
+        "deepseek",
+        "deepseek-v4-pro",
+        history
+      )
+    )
+  );
+  check(
+    "a missing message is a plain answer (the cache writes nothing for it)",
+    plainTurnReasoningHistory(null, "kiro", "claude-sonnet-4.5", history) === undefined
+  );
+
+  const rounds = 200_000;
+  const t0 = performance.now();
+  let hits = 0;
+  for (let i = 0; i < rounds; i++) {
+    if (canReadBackPlainTurnReasoning(i % 2 ? "kiro" : "openrouter", "claude-sonnet-4.5")) hits++;
+  }
+  const perCallNs = ((performance.now() - t0) * 1e6) / rounds;
+  process.stdout.write(`INFO  plain-turn gate: ${perCallNs.toFixed(0)} ns per answer\n`);
+  check("the gate is cheap (under 5 us per answer)", hits === 0 && perCallNs < 5000);
+}
+
+// ---- Custom OpenAI-compatible tools ----------------------------------------------------------
+{
+  const kept = [
+    { type: "function", name: "f", parameters: { type: "object" } },
+    { type: "custom", name: "apply_patch" },
+    { type: "namespace", name: "mcp__x", tools: [{ name: "q" }] },
+    { type: "local_shell" },
+    { type: "tool_search" },
+    { type: "image_generation" },
+    { type: "command", name: "run" },
+    { type: "function", function: { name: "g" } },
+  ];
+  const same = normalizeOpenAICompatibleTools(kept, FORMATS.OPENAI_RESPONSES);
+  check(
+    "Responses: tools its translator converts are kept, same array",
+    same.tools === kept && same.dropped === 0
+  );
+  const hosted = [
+    { type: "file_search", vector_store_ids: ["vs"] },
+    { type: "code_interpreter", container: { type: "auto" } },
+    { type: "mcp", server_label: "docs" },
+    { type: "computer_use_preview", display_width: 1 },
+    { type: "web_search" },
+    { type: "web_search_preview", name: "search" },
+    { type: "custom", name: "apply_patch" },
+    null,
+  ] as Array<Record<string, unknown>>;
+  const out = normalizeOpenAICompatibleTools(hosted, FORMATS.OPENAI_RESPONSES);
+  check(
+    "Responses: nameless hosted tools and non-objects dropped and counted",
+    out.dropped === 6,
+    String(out.dropped)
+  );
+  check(
+    "Responses: a named hosted tool becomes a function, the custom tool stays custom",
+    out.tools.length === 2 &&
+      out.tools[0].type === "function" &&
+      (out.tools[0].function as Record<string, unknown>).name === "search" &&
+      out.tools[1].type === "custom",
+    JSON.stringify(out.tools)
+  );
+  check("Responses: the client's tool objects are not changed", !("function" in hosted[5]!));
+  const chatSame = [{ type: "function", function: { name: "f" } }, { function: { name: "g" } }];
+  check(
+    "other formats: an all-function list is the same array",
+    normalizeOpenAICompatibleTools(chatSame, FORMATS.OPENAI).tools === chatSame
+  );
+  const chat = normalizeOpenAICompatibleTools(
+    [{ type: "custom", name: "x" }, { type: "local_shell" }],
+    FORMATS.OPENAI
+  );
+  check(
+    "other formats: unchanged rule (named -> function, nameless dropped)",
+    chat.dropped === 1 && chat.tools.length === 1 && chat.tools[0].type === "function"
+  );
 }
 
 process.stdout.write(failed === 0 ? "PASS  all\n" : `FAIL  ${failed} case(s)\n`);
