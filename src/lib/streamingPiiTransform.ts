@@ -17,8 +17,8 @@ import {
   type TextBuffers,
 } from "./sseTextBuffers";
 
-// The generic flush skips metadata with the same rule as the live pass (classifyField and the
-// envelope's own usage subtree), so fields such as `provider` or `native_finish_reason` are
+// The generic flush skips metadata with the same rule as the live pass (classifyField, the
+// envelope's own usage subtree and token log probabilities), so fields such as `provider` or `native_finish_reason` are
 // never cleared to "" or filled with buffered answer text.
 function clearGenericDeltas(obj: any, parentKey = "", location: EnvelopeLocation = "root"): void {
   if (!obj || typeof obj !== "object") return;
@@ -27,7 +27,7 @@ function clearGenericDeltas(obj: any, parentKey = "", location: EnvelopeLocation
     const val = obj[key];
     if (typeof val === "string") {
       if (classifyField(key, parentKey, location) !== null) obj[key] = "";
-    } else if (val && typeof val === "object" && !isMetadataSubtree(key, location)) {
+    } else if (val && typeof val === "object" && !isMetadataSubtree(key, location, parentKey)) {
       clearGenericDeltas(
         val,
         isArray ? parentKey : key,
@@ -75,7 +75,7 @@ function populateGenericRemaining(
     const val = obj[key];
     if (typeof val === "string") {
       populateGenericBufferField(getBuffers, obj, key, compositeKey, parentKey, location);
-    } else if (val && typeof val === "object" && !isMetadataSubtree(key, location)) {
+    } else if (val && typeof val === "object" && !isMetadataSubtree(key, location, parentKey)) {
       populateGenericRemaining(
         getBuffers,
         val,
@@ -292,6 +292,10 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
         const buffers = getBuffers(`${idx}_0`);
         if (!cand.content) cand.content = {};
         cand.content.parts = [];
+        // The held-back text has no tokens of its own: the cloned chunk's token log
+        // probabilities were already sent and would count twice.
+        delete cand.logprobsResult;
+        delete cand.avgLogprobs;
 
         if (buffers.content) {
           cand.content.parts.push({ text: buffers.content });

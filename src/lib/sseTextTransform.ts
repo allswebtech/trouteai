@@ -85,11 +85,20 @@ export function nextEnvelopeLocation(
 }
 
 /**
- * True for the envelope's own metering subtree (`usage`, `usageMetadata`, `timings`, ...),
- * which is not walked. Only at the envelope: the same names inside tool input or other
- * payload are user data and are still processed.
+ * True for a subtree that is not walked: the envelope's own metering subtree (`usage`,
+ * `usageMetadata`, `timings`, ...), and the token log probabilities of a choice or candidate
+ * (`choices[].logprobs`, `candidates[].logprobsResult`), whose tokens describe the answer and
+ * would otherwise be spliced into it. Only at those places: the same names inside tool input or
+ * other payload are user data and are still processed. `parentKey` is the key of the object
+ * that holds `key`, as in classifyField.
  */
-export function isMetadataSubtree(key: string, location: EnvelopeLocation = "payload"): boolean {
+export function isMetadataSubtree(
+  key: string,
+  location: EnvelopeLocation = "payload",
+  parentKey = ""
+): boolean {
+  if (key === "logprobs" && parentKey === "choices") return true;
+  if (key === "logprobsResult" && parentKey === "candidates") return true;
   if (location === "root") {
     return (
       key === "usage" ||
@@ -493,7 +502,7 @@ export function createSseTextTransform(
                 obj[key] = processor(val, field, isStopSignal, compositeKey, isSnapshot, fieldName);
                 matched = true;
               } else if (typeof obj[key] === "object") {
-                if (isMetadataSubtree(key, location)) continue;
+                if (isMetadataSubtree(key, location, parentKey)) continue;
                 sanitizeObject(
                   obj[key],
                   choiceIdx,

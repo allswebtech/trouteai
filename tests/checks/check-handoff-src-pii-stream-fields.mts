@@ -683,6 +683,97 @@ const resp: Array<[string | null, unknown]> = [
   );
 }
 
+// ── Token log probabilities ─────────────────────────────────────────────────────────────
+// `choices[].logprobs` (Chat) and `candidates[].logprobsResult` (Gemini) describe the answer's
+// tokens; they are not answer text. They pass as they are, in the live pass and in the flush,
+// and their tokens never land in the answer.
+{
+  const lp = (...tokens: string[]) => ({
+    content: tokens.map((token) => ({
+      token,
+      logprob: -0.5,
+      bytes: [...new TextEncoder().encode(token)],
+      top_logprobs: [
+        { token, logprob: -0.5, bytes: null },
+        { token: "Hi", logprob: -2, bytes: null },
+      ],
+    })),
+    refusal: null,
+  });
+  const chunk = (choice: Record<string, unknown>) => ({
+    id: "c1",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "m",
+    choices: [{ index: 0, ...choice }],
+  });
+  const input: Array<[string | null, unknown]> = [
+    [null, chunk({ delta: { role: "assistant", content: "Hello " }, logprobs: lp("Hello") })],
+    [null, chunk({ delta: { content: "world" }, logprobs: lp(" world") })],
+    [null, chunk({ delta: { content: ", mail me@exa" }, logprobs: null })],
+    [null, chunk({ delta: { content: "mple.com" }, logprobs: null })],
+    [null, chunk({ delta: {}, finish_reason: "stop", logprobs: lp("") })],
+  ];
+  const { frames } = await run(sse(input) + "data: [DONE]\n\n");
+  const chunks = frames.filter((f) => typeof f.data === "object");
+  const content = chunks.map((f) => f.data.choices?.[0]?.delta?.content ?? "").join("");
+  check(
+    "logprobs: the answer text is whole and masked, no token spliced in",
+    content === `Hello world, mail ${MASK}`,
+    content
+  );
+  const tokens = chunks.flatMap((f) =>
+    (f.data.choices?.[0]?.logprobs?.content ?? []).flatMap((t: any) => [
+      t.token,
+      ...t.top_logprobs.map((top: any) => top.token),
+    ])
+  );
+  check(
+    "logprobs: every token and top token passes as it is",
+    JSON.stringify(tokens) ===
+      JSON.stringify(["Hello", "Hello", "Hi", " world", " world", "Hi", "", "", "Hi"]),
+    JSON.stringify(tokens)
+  );
+  check(
+    "logprobs: the flush sends the finish reason once",
+    chunks.filter((f) => f.data.choices.some((c: any) => c.finish_reason)).length === 1
+  );
+
+  const gemini = (text: string, token: string) => ({
+    candidates: [
+      {
+        index: 0,
+        content: { role: "model", parts: [{ text }] },
+        logprobsResult: {
+          topCandidates: [{ candidates: [{ token, logProbability: -0.5 }] }],
+          chosenCandidates: [{ token, logProbability: -0.5 }],
+        },
+        avgLogprobs: -0.5,
+      },
+    ],
+  });
+  const g = await run(
+    sse([
+      [null, gemini("Hello ", "Hello")],
+      [null, gemini("world", " world")],
+    ])
+  );
+  const gChunks = g.frames.filter((f) => typeof f.data === "object");
+  const gText = gChunks
+    .map((f) => f.data.candidates?.[0]?.content?.parts?.[0]?.text ?? "")
+    .join("");
+  check("logprobs: Gemini text is whole", gText === "Hello world", gText);
+  const gTokens = gChunks.flatMap((f) => {
+    const r = f.data.candidates?.[0]?.logprobsResult;
+    return r ? [r.chosenCandidates[0].token, r.topCandidates[0].candidates[0].token] : [];
+  });
+  check(
+    "logprobs: Gemini tokens pass as they are",
+    JSON.stringify(gTokens) === JSON.stringify(["Hello", "Hello", " world", " world"]),
+    JSON.stringify(gTokens)
+  );
+}
+
 // ── Cost: a long Claude answer through the transform ────────────────────────────────────
 {
   const many: Array<[string | null, unknown]> = [
