@@ -353,6 +353,68 @@ for (const [name, body] of [
   );
 }
 
+// Claude Code's session header: two Claude Code sessions with the same opening get two cache
+// partitions; one session keeps one; a key in the body still wins; any letter case is read.
+{
+  const withHeaders = async (clientHeaders: Record<string, string> | null) => {
+    const prepared = executor.withCodexClientIdentity({
+      model: "gpt-5.3-codex",
+      body: structuredClone(turn1),
+      stream: true,
+      credentials: creds,
+      clientHeaders,
+    } as never) as { body: unknown; credentials: Record<string, unknown> };
+    const outBody = (await executor.transformRequest(
+      "gpt-5.3-codex",
+      prepared.body,
+      true,
+      prepared.credentials as never
+    )) as Record<string, unknown>;
+    const headers = executor.buildHeaders(prepared.credentials as never, true) as Record<
+      string,
+      string
+    >;
+    return { key: outBody.prompt_cache_key, session: headers.session_id };
+  };
+  const a = await withHeaders({
+    "x-claude-code-session-id": "11111111-1111-4111-8111-111111111111",
+  });
+  const a2 = await withHeaders({
+    "X-Claude-Code-Session-Id": "11111111-1111-4111-8111-111111111111",
+  });
+  const b = await withHeaders({
+    "x-claude-code-session-id": "22222222-2222-4222-8222-222222222222",
+  });
+  const none = await withHeaders(null);
+  check(
+    "Claude Code session header: two sessions, two cache keys",
+    a.key === "11111111-1111-4111-8111-111111111111" &&
+      b.key === "22222222-2222-4222-8222-222222222222",
+    `${String(a.key)} / ${String(b.key)}`
+  );
+  check("Claude Code session header: any letter case, the same key", a2.key === a.key);
+  check("Claude Code session header: session_id header follows", a.session === a.key);
+  check(
+    "without the header the derived key stays as before",
+    none.key === resolveCodexPromptCacheKey(creds, turn1) && none.key !== a.key
+  );
+  check(
+    "a key in the body still wins over the header",
+    resolveCodexPromptCacheKey(
+      creds,
+      { ...turn1, prompt_cache_key: "client-key-1" },
+      {
+        "x-claude-code-session-id": "11111111-1111-4111-8111-111111111111",
+      }
+    ) === "client-key-1"
+  );
+  check(
+    "an unsafe header value is ignored",
+    resolveCodexPromptCacheKey(creds, turn1, { "x-claude-code-session-id": "a b\nc" }) ===
+      resolveCodexPromptCacheKey(creds, turn1)
+  );
+}
+
 const t0 = performance.now();
 for (let i = 0; i < 2000; i++) resolveCodexPromptCacheKey(creds, turn2);
 const per = (performance.now() - t0) / 2000;

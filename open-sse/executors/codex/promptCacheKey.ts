@@ -8,6 +8,8 @@
  *
  *   1. `prompt_cache_key`, then `session_id` / `conversation_id` from the body;
  *   2. a session in Anthropic-style `metadata` (`session_id`, or the JSON `user_id`);
+ *   2b. Claude Code's own session header (`x-claude-code-session-id`), so two Claude Code
+ *      sessions routed to Codex get two cache partitions;
  *   3. a UUID derived from what a conversation starts with and never changes (instructions, the
  *      leading system/developer message, the first user message) plus the account and model;
  *   4. the workspace id, only for a request with nothing to key on.
@@ -168,16 +170,29 @@ export function deriveCodexConversationCacheKey(
   );
 }
 
+/** Claude Code's session header among the client's headers (any letter case), or null. */
+export function claudeCodeSessionHeader(
+  clientHeaders: Record<string, string> | null | undefined
+): string | null {
+  if (!clientHeaders || typeof clientHeaders !== "object") return null;
+  for (const [name, value] of Object.entries(clientHeaders)) {
+    if (name.toLowerCase() === "x-claude-code-session-id") return normalizeCodexSessionId(value);
+  }
+  return null;
+}
+
 /** The prompt-cache key / session id for this request (see the order at the top). */
 export function resolveCodexPromptCacheKey(
   credentials: CodexCacheKeyCredentials | null | undefined,
-  body: JsonRecord | null
+  body: JsonRecord | null,
+  clientHeaders?: Record<string, string> | null
 ): string | null {
   return (
     normalizeCodexSessionId(body?.prompt_cache_key) ||
     normalizeCodexSessionId(body?.session_id) ||
     normalizeCodexSessionId(body?.conversation_id) ||
     codexMetadataSessionId(body) ||
+    claudeCodeSessionHeader(clientHeaders) ||
     deriveCodexConversationCacheKey(body, credentials) ||
     normalizeCodexSessionId(credentials?.providerSpecificData?.workspaceId) ||
     null

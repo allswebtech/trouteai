@@ -903,7 +903,8 @@ export class CodexExecutor extends BaseExecutor {
   withCodexClientIdentity<T extends ExecuteInput>(input: T): T {
     const sessionId = this.getPromptCacheSessionId(
       input.credentials,
-      input.body as Record<string, unknown> | null
+      input.body as Record<string, unknown> | null,
+      input.clientHeaders
     );
     const identity = createCodexClientIdentity(
       sessionId,
@@ -1227,9 +1228,10 @@ export class CodexExecutor extends BaseExecutor {
    */
   private getPromptCacheSessionId(
     credentials: ProviderCredentials | null | undefined,
-    body: Record<string, unknown> | null
+    body: Record<string, unknown> | null,
+    clientHeaders?: Record<string, string> | null
   ): string | null {
-    return resolveCodexPromptCacheKey(credentials, body);
+    return resolveCodexPromptCacheKey(credentials, body, clientHeaders);
   }
 
   /**
