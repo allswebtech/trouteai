@@ -40,9 +40,6 @@ export const METADATA_KEYS = new Set([
   "refusal",
   "name",
   "event",
-  // OpenRouter routing details.
-  "provider",
-  "format",
   // Responses API ids and opaque values.
   "call_id",
   "item_id",
@@ -51,14 +48,35 @@ export const METADATA_KEYS = new Set([
   "response_id",
   "previous_response_id",
   "status",
-  // Anthropic usage details and thinking signatures, and request ids of OpenAI-like servers.
-  "inference_geo",
-  "speed",
-  "signature",
-  "request_id",
-  // Mistral pads every streamed chunk with a random run of letters and digits in "p".
-  "p",
 ]);
+
+const atEnvelope = (_parentKey: string, location: EnvelopeLocation) =>
+  location === "root" || ENVELOPE_USAGE_CONTAINERS.has(location);
+
+// Names that are protocol values only where a provider puts them. Anywhere else (tool input, a
+// Gemini functionCall.args object, user data) the same name is text and is processed.
+const SCOPED_METADATA_KEYS: Record<
+  string,
+  (parentKey: string, location: EnvelopeLocation) => boolean
+> = {
+  // Mistral pads every streamed chunk with a random run of letters and digits in "p".
+  p: (_parentKey, location) => location === "root",
+  // OpenRouter routing details, and its reasoning records' format.
+  provider: (_parentKey, location) => location === "root",
+  format: (parentKey) => parentKey === "reasoning_details",
+  // Request ids of OpenAI-like servers and Anthropic usage details.
+  request_id: atEnvelope,
+  speed: atEnvelope,
+  inference_geo: atEnvelope,
+  // Thinking signatures: Claude blocks and deltas, reasoning records, and the signature a Chat
+  // delta carries for its reasoning.
+  signature: (parentKey) =>
+    parentKey === "delta" ||
+    parentKey === "content_block" ||
+    parentKey === "content" ||
+    parentKey === "reasoning_details",
+  reasoning_signature: (parentKey) => parentKey === "delta",
+};
 
 /**
  * Where a value sits, seen from the root of the SSE JSON event:
@@ -143,6 +161,42 @@ export function isClaudeErrorEvent(json: any): boolean {
     typeof json.error === "object" &&
     !Array.isArray(json.error)
   );
+}
+
+// An OpenAI-format stream that fails midway ends with a frame whose root `error` object says why:
+// the gateway's in-band error (`choices[].finish_reason: "error"` beside `error`) or a context
+// overflow (`{"error":{"message","type","code"}}`, no choices). Like the Claude error frame it
+// closes the answer: the held-back tails go out before it, its strings are masked as values of
+// their own (never through an answer buffer), and its protocol values pass as they are.
+export function isRootErrorFrame(json: any): boolean {
+  return (
+    !!json &&
+    typeof json === "object" &&
+    !Array.isArray(json) &&
+    !!json.error &&
+    typeof json.error === "object" &&
+    !Array.isArray(json.error) &&
+    !isClaudeErrorEvent(json) &&
+    !(typeof json.type === "string" && json.type.startsWith("response."))
+  );
+}
+
+// What an agent acts on (OpenAI `code` such as context_length_exceeded, `type`, `param`): never
+// masked.
+const ERROR_PROTOCOL_KEYS = new Set(["code", "type", "param"]);
+
+function redactErrorObject(obj: any, redact: (text: string) => string, parentKey = "error"): void {
+  if (!obj || typeof obj !== "object") return;
+  const isArray = Array.isArray(obj);
+  for (const key of Object.keys(obj)) {
+    const value = obj[key];
+    if (typeof value === "string") {
+      if (ERROR_PROTOCOL_KEYS.has(key) || classifyField(key, parentKey) === null) continue;
+      obj[key] = redact(value);
+    } else if (value && typeof value === "object") {
+      redactErrorObject(value, redact, isArray ? parentKey : key);
+    }
+  }
 }
 
 type ClaudeStreamedPath = { holder: any; field: string; category: FieldCategory };
@@ -239,6 +293,10 @@ export function classifyField(
     (location === "root" || ENVELOPE_USAGE_CONTAINERS.has(location))
   ) {
     return null;
+  }
+  const scoped = SCOPED_METADATA_KEYS[key];
+  if (scoped && Object.hasOwn(SCOPED_METADATA_KEYS, key)) {
+    return scoped(parentKey, location) ? null : "content";
   }
   if (METADATA_KEYS.has(key)) {
     return null;
@@ -438,7 +496,8 @@ export function createSseTextTransform(
           let matched = false;
 
           const claudeError = !responsesStream && isClaudeErrorEvent(json);
-          const isStopSignal = claudeError || checkIfStopSignal(json);
+          const rootError = !responsesStream && !claudeError && isRootErrorFrame(json);
+          const isStopSignal = claudeError || rootError || checkIfStopSignal(json);
           const isSnapshot = checkIfSnapshot(json);
 
           // Walk the strings of the chunk and process each one, except metadata (classifyField
@@ -467,6 +526,8 @@ export function createSseTextTransform(
             const isArray = Array.isArray(obj);
 
             for (const key of Object.keys(obj)) {
+              // The error object of an error frame is masked on its own (below).
+              if (rootError && obj === json && key === "error") continue;
               if (typeof obj[key] === "string") {
                 const val = obj[key];
                 // In Chat chunks and other text shapes `reasoning` and `reasoning_content` keep
@@ -551,6 +612,11 @@ export function createSseTextTransform(
           } else if (claudeEvent) {
             matched = sanitizeClaudeEvent();
           } else {
+            if (rootError) {
+              redactErrorObject(json.error, (text) =>
+                processor(text, "content", false, "0_0", true)
+              );
+            }
             sanitizeObject(json, 0, 0);
           }
 
@@ -571,7 +637,11 @@ export function createSseTextTransform(
             // A Claude stop signal passes its own frame (the flush drains every block that
             // still holds a tail, and the frame before may be a `ping`); other stop signals
             // keep the last frame as the template, as before.
-            const flushBase = claudeEvent ? json : lastJson || json;
+            // An error frame that comes first is a template without its error: the tails go out
+            // as answer text, and the error goes out once, in its own frame.
+            const flushBase = claudeEvent
+              ? json
+              : lastJson || (rootError ? { ...json, error: undefined } : json);
             emitFlushed(
               onFlush(flushBase, isJsonStream, lastContentJson || lastJson || json),
               controller,

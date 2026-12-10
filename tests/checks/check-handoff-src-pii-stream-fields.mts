@@ -69,6 +69,11 @@ async function run(input: string, chunkSize = 0): Promise<{ text: string; frames
   }
   return { text, frames };
 }
+const chunk0 = (content: string) => ({
+  id: "c0",
+  object: "chat.completion.chunk",
+  choices: [{ index: 0, delta: { content }, finish_reason: null }],
+});
 const sse = (frames: Array<[string | null, unknown]>) =>
   frames
     .map(([event, data]) => `${event ? `event: ${event}\n` : ""}data: ${JSON.stringify(data)}\n\n`)
@@ -680,6 +685,185 @@ const resp: Array<[string | null, unknown]> = [
     "responses error event: no Claude delta is made up for it",
     responsesError.frames.every((f) => f.data?.type !== "content_block_delta"),
     responsesError.frames.map((f) => f.data?.type).join(" ")
+  );
+}
+
+// ── OpenAI-format error frames: a stream that fails midway ────────────────────────────────
+// The gateway's in-band error (`finish_reason: "error"` beside `error`) and a context overflow
+// (`{"error":{...}}` with no choices) end the answer like the Claude error frame: the whole answer
+// goes out before it as answer text, the error message is masked where it sits, and its code and
+// type stay as they are (an OpenAI agent compacts on context_length_exceeded).
+{
+  const answer = `${"The build log says the step failed. ".repeat(9)}Contact ops@example.com now`;
+  const masked = answer.replace("ops@example.com", MASK);
+  const words = answer.match(/.{1,17}/gs) || [];
+  const chunk = (content: string) => ({
+    id: "c1",
+    object: "chat.completion.chunk",
+    choices: [{ index: 0, delta: { content }, finish_reason: null }],
+  });
+  const inband = {
+    object: "chat.completion.chunk",
+    choices: [{ index: 0, delta: {}, finish_reason: "error" }],
+    error: {
+      message: "Upstream failed, see admin@example.com",
+      type: "server_error",
+      code: "server_error",
+    },
+  };
+  const overflow = {
+    error: {
+      message: "prompt is too long: 210000 tokens > 200000 maximum",
+      type: "invalid_request_error",
+      code: "context_length_exceeded",
+    },
+  };
+  const chatText = (frames: Frame[]) =>
+    frames
+      .filter((f) => Array.isArray(f.data?.choices) && !f.data?.error)
+      .map((f) => f.data.choices.map((c: any) => c.delta?.content ?? "").join(""))
+      .join("");
+  const expectChatError = (
+    name: string,
+    frames: Frame[],
+    want: { message: string; type: string; code: string }
+  ) => {
+    const errors = frames.filter((f) => f.data && typeof f.data === "object" && f.data.error);
+    check(`${name}: one error frame`, errors.length === 1, String(errors.length));
+    check(
+      `${name}: the error keeps its masked message, its type and its code`,
+      errors[0]?.data.error.message === want.message &&
+        errors[0]?.data.error.type === want.type &&
+        errors[0]?.data.error.code === want.code,
+      JSON.stringify(errors.map((f) => f.data.error))
+    );
+    const at = frames.findIndex((f) => f.data && typeof f.data === "object" && f.data.error);
+    check(
+      `${name}: the whole answer goes out before the error, masked`,
+      chatText(frames.slice(0, at)) === masked && chatText(frames.slice(at)) === "",
+      JSON.stringify(chatText(frames)).slice(-80)
+    );
+  };
+  for (const chunkSize of [0, 7]) {
+    const label = chunkSize ? ", 7-byte chunks" : "";
+    const a = await run(
+      sse([...words.map((w) => [null, chunk(w)] as [null, unknown]), [null, inband]]) +
+        "data: [DONE]\n\n",
+      chunkSize
+    );
+    expectChatError(`chat in-band error${label}`, a.frames, {
+      message: `Upstream failed, see ${MASK}`,
+      type: "server_error",
+      code: "server_error",
+    });
+    check(
+      `chat in-band error${label}: the error frame still says finish_reason error`,
+      a.frames.some((f) => f.data?.error && f.data.choices?.[0]?.finish_reason === "error")
+    );
+    const b = await run(
+      sse([...words.map((w) => [null, chunk(w)] as [null, unknown]), [null, overflow]]),
+      chunkSize
+    );
+    expectChatError(`chat context overflow${label}`, b.frames, overflow.error);
+  }
+  // An error frame as the first frame: no answer is made up, the error goes out once.
+  const first = await run(sse([[null, inband]]));
+  check(
+    "chat in-band error first: one frame, masked",
+    first.frames.filter((f) => f.data?.error).length === 1 &&
+      first.frames[0]?.data?.error?.message === `Upstream failed, see ${MASK}`,
+    JSON.stringify(first.frames.map((f) => f.data))
+  );
+}
+
+// ── Metadata names are protocol values only where providers put them ───────────────────
+// Mistral's `p` padding sits at the root of a chunk; the same names inside tool input (a Gemini
+// functionCall.args object with a `p`, `format` or `provider` field) are user data and masked.
+{
+  const gemini = {
+    candidates: [
+      {
+        content: {
+          role: "model",
+          parts: [
+            {
+              functionCall: {
+                name: "send",
+                args: {
+                  p: "a@example.com",
+                  format: "b@example.com",
+                  provider: "c@example.com",
+                  request_id: "d@example.com",
+                },
+              },
+            },
+          ],
+        },
+        finishReason: "STOP",
+      },
+    ],
+  };
+  const g = await run(sse([[null, gemini]]));
+  const args = g.frames.find((f) => f.data?.candidates)?.data.candidates[0].content.parts[0]
+    .functionCall.args;
+  check(
+    "gemini functionCall.args fields named p, format, provider, request_id are masked",
+    !!args && Object.values(args).every((v) => v === MASK),
+    JSON.stringify(args)
+  );
+  const mistral = await run(
+    sse([
+      [null, { ...chunk0("Hi there"), p: "abcDEF123someone@example.com" }],
+      [
+        null,
+        {
+          ...chunk0(" friend"),
+          p: "zz",
+          choices: [{ index: 0, delta: { content: " friend" }, finish_reason: "stop" }],
+        },
+      ],
+    ])
+  );
+  check(
+    "mistral's root p padding passes as it is and never lands in the answer",
+    mistral.frames[0]?.data?.p === "abcDEF123someone@example.com" &&
+      !mistral.text.includes('"content":"abcDEF'),
+    mistral.text.slice(0, 200)
+  );
+  const sig = await run(
+    sse([
+      [null, chunk0("Thinking done.")],
+      [
+        null,
+        {
+          id: "c",
+          object: "chat.completion.chunk",
+          choices: [
+            {
+              index: 0,
+              delta: { reasoning_signature: "sig+someone@example.com/==" },
+              finish_reason: null,
+            },
+          ],
+        },
+      ],
+      [
+        null,
+        {
+          id: "c",
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        },
+      ],
+    ])
+  );
+  check(
+    "a Chat delta's reasoning signature passes as it is and never lands in the answer text",
+    sig.frames.some(
+      (f) => f.data?.choices?.[0]?.delta?.reasoning_signature === "sig+someone@example.com/=="
+    ) &&
+      !sig.frames.some((f) => String(f.data?.choices?.[0]?.delta?.content ?? "").includes("sig+")),
+    sig.text.slice(0, 400)
   );
 }
 
