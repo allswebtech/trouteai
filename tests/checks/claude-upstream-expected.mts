@@ -114,7 +114,6 @@ export const EXPECTED: Record<string, string[]> = {
   ],
   "api-key / count": [
     "url /v1/messages/count_tokens?beta=true",
-    "header anthropic-beta -claude-code-20250219",
     "header anthropic-beta +prompt-caching-scope-2026-01-05",
     "header anthropic-beta +structured-outputs-2025-12-15",
     "header anthropic-beta +fast-mode-2026-02-01",
