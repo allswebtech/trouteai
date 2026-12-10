@@ -182,9 +182,34 @@ type OpenAIReplayContext = {
 };
 
 /**
- * The keys of the plain assistant turns of `messages`, taken before the replay pass changes
- * any turn: a key is a digest of the transcript up to its turn, which the write side builds
- * from the turns as the client sent them. Without a scope there are none.
+ * Will the replay pass look this plain assistant turn up in the cache? The same reading as
+ * replayOpenAIReasoningMessage, without changing the turn: not for a tool-call turn, a Claude-format
+ * turn with tool_use blocks or a `partial` prefix, and not when the turn carries real reasoning
+ * (`reasoning_content`, or `reasoning` under its other name; an echoed placeholder is not).
+ */
+function plainTurnNeedsLookup(msg: Record<string, unknown> | null | undefined): boolean {
+  if (!msg || msg.role !== "assistant" || msg.partial === true || hasOpenAIToolCalls(msg)) {
+    return false;
+  }
+  if (Array.isArray(msg.content) && msg.content.some((b) => b?.type === "tool_use")) return false;
+  const own = msg.reasoning_content;
+  if (typeof own === "string" && own.length > 0 && !isInternalReasoningPlaceholder(own)) {
+    return false;
+  }
+  const alias = msg.reasoning;
+  return !(
+    typeof alias === "string" &&
+    alias.trim().length > 0 &&
+    !isInternalReasoningPlaceholder(alias)
+  );
+}
+
+/**
+ * The keys of the plain assistant turns of `messages` that the replay pass will look up, taken
+ * before the pass changes any turn: a key is a digest of the transcript up to its turn, which the
+ * write side builds from the turns as the client sent them. Without a scope there are none, and
+ * nothing is hashed when every plain turn already carries its reasoning (the transcript digest
+ * costs time in proportion to the conversation).
  */
 function plainTurnKeys(
   messages: Array<Record<string, unknown>>,
@@ -192,12 +217,18 @@ function plainTurnKeys(
   needed: boolean
 ): (messageIndex: number) => string {
   if (!needed || typeof scope !== "string" || !scope.trim()) return () => "";
-  const keyFor = createAssistantMessageCacheKeyer(scope, messages);
-  const keys = messages.map((msg, index) =>
-    msg?.role === "assistant" && !hasOpenAIToolCalls(msg) ? keyFor(index) : ""
-  );
-  return (messageIndex) => keys[messageIndex] ?? "";
+  let keyFor: ((messageIndex: number) => string) | null = null;
+  const keys = new Map<number, string>();
+  messages.forEach((msg, index) => {
+    if (!plainTurnNeedsLookup(msg)) return;
+    keyFor ??= createAssistantMessageCacheKeyer(scope, messages);
+    keys.set(index, keyFor(index));
+  });
+  return (messageIndex) => keys.get(messageIndex) ?? "";
 }
+
+/** For tests only: the plain-turn keys the replay pass would look up. */
+export const __replayTest = { plainTurnKeys };
 
 function hasOpenAIToolCalls(msg: Record<string, unknown>): boolean {
   return Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;

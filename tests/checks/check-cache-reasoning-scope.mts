@@ -247,6 +247,80 @@ check("a database entry is promoted", rc.lookupReasoning("call_short") === "shor
 await new Promise((r) => setTimeout(r, 2_200));
 check("and expires with its row, not two hours later", rc.lookupReasoning("call_short") === null);
 
+// ── Plain-turn keys only for turns that are looked up ─────────────────────────────────────
+// The transcript digest of a plain turn costs time in proportion to the conversation. It is taken
+// only for a plain turn the replay pass will look up: none when every plain turn carries its own
+// reasoning. A turn without reasoning (or with only the echoed placeholder) gets the key the write
+// side builds.
+{
+  const { translateRequest } = await import("../../open-sse/translator/index.ts");
+  const replay = (await import("../../open-sse/translator/index.ts")).__replayTest;
+  const scope = "key-1:session-1";
+  const convo = (n: number, size: number, withReasoning: (i: number) => unknown) => {
+    const messages: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < n; i++) {
+      messages.push({ role: "user", content: `question ${i} ${"q".repeat(size)}` });
+      const reasoning = withReasoning(i);
+      messages.push({
+        role: "assistant",
+        content: `answer ${i} ${"a".repeat(size)}`,
+        ...(reasoning === undefined ? {} : { reasoning_content: reasoning }),
+      });
+    }
+    messages.push({ role: "user", content: "next" });
+    return messages;
+  };
+  const full = convo(4, 10, (i) => `thought ${i}`);
+  const fullKeys = replay?.plainTurnKeys(full, scope, true);
+  check(
+    "every plain turn has its reasoning: no transcript key is taken",
+    !!fullKeys && full.every((_m, i) => fullKeys(i) === ""),
+    String(!!fullKeys)
+  );
+  const gap = convo(4, 10, (i) =>
+    i === 1 ? undefined : i === 2 ? NON_ANTHROPIC_THINKING_PLACEHOLDER : `t${i}`
+  );
+  const gapKeys = replay?.plainTurnKeys(gap, scope, true);
+  const keyed = gap
+    .map((_m, i) => (gapKeys ? gapKeys(i) : ""))
+    .map((k, i) => (k ? i : -1))
+    .filter((i) => i >= 0);
+  check(
+    "only the turns without real reasoning get a key, the write side's key",
+    JSON.stringify(keyed) === JSON.stringify([3, 5]) &&
+      gapKeys?.(3) === rc.buildAssistantMessageCacheKey(scope, gap as never, 3) &&
+      gapKeys?.(5) === rc.buildAssistantMessageCacheKey(scope, gap as never, 5),
+    JSON.stringify(keyed)
+  );
+  // Cost on a long conversation where every turn carries its reasoning (DeepSeek, 400 messages).
+  for (const size of [2048, 20480]) {
+    const body = { model: "deepseek-v4-pro", messages: convo(200, size, (i) => `thought ${i}`) };
+    const run = () =>
+      translateRequest(
+        "openai",
+        "openai",
+        "deepseek-v4-pro",
+        structuredClone(body),
+        false,
+        null,
+        "deepseek",
+        null,
+        {
+          reasoningCacheScope: scope,
+        } as never
+      );
+    run();
+    const rounds = 10;
+    const t0 = performance.now();
+    for (let i = 0; i < rounds; i++) run();
+    const ms = (performance.now() - t0) / rounds;
+    check(
+      `400 messages of ${size / 1024} KB, every turn with reasoning: ${ms.toFixed(2)} ms per request`,
+      ms < 50
+    );
+  }
+}
+
 rc.clearReasoningCacheAll();
 if (failed === 0) process.stdout.write("PASS  all reasoning scope checks\n");
 process.exit(failed ? 1 : 0);
