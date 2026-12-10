@@ -3,6 +3,7 @@
 // state, following the handlers submodule pattern (chatCore/, responseSanitizer/).
 import { normalizeOpenAICompatibleFinishReasonString } from "../../utils/finishReason.ts";
 import { TRUNCATED_STREAM_FINISH_REASON, hasSseDoneMarker } from "./truncation.ts";
+import { stripObfuscationZeroWidth } from "../../utils/zeroWidth.ts";
 
 type AccumulatedToolCall = {
   id: string;
@@ -22,7 +23,7 @@ type GeminiSSEAccumulator = {
 };
 
 function stripZeroWidth(value: unknown): unknown {
-  if (typeof value === "string") return value.replace(/[\u200B-\u200D\uFEFF]/g, "");
+  if (typeof value === "string") return stripObfuscationZeroWidth(value);
   return value;
 }
 
@@ -93,7 +94,7 @@ export function matchTextualToolCall(text: string): { name: string; rawArgs: str
  * Gemini/Antigravity models emit instead of a native functionCall part.
  */
 function tryParseTextualToolCall(text: string): { name: string; args: unknown } | null {
-  const normalized = text.replace(/[\u200B-\u200D\uFEFF]/g, "");
+  const normalized = stripObfuscationZeroWidth(text);
   const match = matchTextualToolCall(normalized);
   if (!match) return null;
   const name = match.name;

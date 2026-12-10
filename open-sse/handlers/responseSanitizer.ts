@@ -9,6 +9,11 @@ import {
   extractThinkingFromContent,
 } from "./responseSanitizer/reasoning.ts";
 import { normalizeResponsesContextUsage } from "../utils/normalizeResponsesContextUsage.ts";
+import { stripObfuscationZeroWidth } from "../utils/zeroWidth.ts";
+import {
+  normalizeArrayContentChunk,
+  normalizeArrayContentMessage,
+} from "../utils/arrayContentDelta.ts";
 export {
   extractThinkingFromContent,
   shouldParseTextualReasoningTags,
@@ -71,7 +76,7 @@ function deleteOpenAICompatibleReasoningFields(record: JsonRecord): void {
 }
 
 function stripZeroWidthText(value: string): string {
-  return value.replace(/[\u200B-\u200D\uFEFF]/g, "");
+  return stripObfuscationZeroWidth(value);
 }
 
 function stripZeroWidthToolArgumentJson(value: unknown): string {
@@ -477,8 +482,16 @@ function applyTextualToolCallSanitization(sanitized: JsonRecord, msgRecord: Json
 }
 
 function sanitizeMessage(msg: unknown, options: ParseOptions = {}): unknown {
-  const msgRecord = toRecord(msg);
-  if (!msgRecord) return msg;
+  const original = toRecord(msg);
+  if (!original) return msg;
+  // Typed text/thinking part arrays (some reasoning models) become the string `content` and
+  // `reasoning_content` the Chat contract requires, on a copy so the provider body stays as it
+  // came. The string then gets the same cleanup as any other answer text below.
+  let msgRecord = original;
+  if (Array.isArray(original.content)) {
+    msgRecord = { ...original };
+    normalizeArrayContentMessage(msgRecord);
+  }
 
   const sanitized: JsonRecord = {};
 
@@ -1099,6 +1112,10 @@ export function sanitizeStreamingChunk(parsed: unknown): unknown {
     }
     return parsedRecord;
   }
+
+  // Fold typed content-part arrays (reasoning models' thinking chunks) and numeric content into
+  // the string `content` / `reasoning_content` the chat-chunk contract requires.
+  normalizeArrayContentChunk(parsedRecord);
 
   // Build sanitized chunk
   const sanitized: JsonRecord = {};

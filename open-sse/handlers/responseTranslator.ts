@@ -24,6 +24,7 @@ import { stripEmptyOptionalToolArgs } from "../translator/response/openai-respon
 import { matchTextualToolCall } from "./sseParser/geminiResponse.ts";
 import { stripGeminiPlaceholderArgs } from "../translator/helpers/geminiPlaceholderArgs.ts";
 import { cacheCreationInPrompt } from "../translator/helpers/usageCacheWrite.ts";
+import { stripObfuscationZeroWidth } from "../utils/zeroWidth.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -85,7 +86,7 @@ function parseTextualToolCall(text: unknown): { name: string; args: unknown } | 
   // into argument strings. Normalize those variants before parsing so the
   // response is still surfaced as a structured OpenAI tool call.
   // One linear pass (the old expression backtracked over long runs of spaces in an answer).
-  const normalized = text.replace(/[\u200B-\u200D\uFEFF]/g, "");
+  const normalized = stripObfuscationZeroWidth(text);
   const match = matchTextualToolCall(normalized);
   if (!match) return null;
   const name = match.name;

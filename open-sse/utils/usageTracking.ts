@@ -164,6 +164,32 @@ export function addBufferToUsage(usage) {
   return result;
 }
 
+/**
+ * Keep `cache_creation_in_prompt` when a usage rebuilt from the same counts replaces `from` (the
+ * finish chunk's usage is rebuilt from the buffered stream usage, which has no such flag). Only
+ * when both say the same prompt total: a different total is a different count, and the flag may
+ * not hold for it. A Chat client chained to another gateway reads the flag to tell whether the
+ * cache write is inside prompt_tokens.
+ */
+export function carryCacheCreationMarker<T>(from: unknown, to: T): T {
+  if (!from || typeof from !== "object" || !to || typeof to !== "object") return to;
+  const source = from as Record<string, unknown>;
+  const target = to as Record<string, unknown>;
+  const promptTotal = (usage: Record<string, unknown>) => usage.prompt_tokens ?? usage.input_tokens;
+  if (promptTotal(source) === undefined || promptTotal(source) !== promptTotal(target)) return to;
+  for (const key of ["prompt_tokens_details", "input_tokens_details"]) {
+    const sourceDetails = source[key] as Record<string, unknown> | undefined;
+    const flag = sourceDetails?.cache_creation_in_prompt;
+    if (typeof flag !== "boolean") continue;
+    const targetDetails = target[key];
+    target[key] = {
+      ...(targetDetails && typeof targetDetails === "object" ? targetDetails : {}),
+      cache_creation_in_prompt: flag,
+    };
+  }
+  return to;
+}
+
 export function filterUsageForFormat(
   usage,
   targetFormat,
