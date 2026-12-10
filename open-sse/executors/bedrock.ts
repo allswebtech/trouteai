@@ -87,14 +87,76 @@ function normalizeRole(role) {
   return "user";
 }
 
+// Bedrock takes tool ids that match ^[a-zA-Z0-9_-]+$ (at most 64 characters). An id outside that
+// gets a stable form (cleaned text plus a short hash of the original, so the same id maps the
+// same way on every request and the prompt cache holds); a request-wide allocator also keeps it
+// from landing on another valid id of the same request.
+const BEDROCK_TOOL_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+const BEDROCK_TOOL_ID_MAX = 64;
+
+function fnv1a32Hex(value) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
 function normalizeToolUseId(value) {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (BEDROCK_TOOL_ID_PATTERN.test(trimmed) && trimmed.length <= BEDROCK_TOOL_ID_MAX) {
+    return trimmed;
+  }
+  const cleaned = trimmed.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+  return `${cleaned}_${fnv1a32Hex(trimmed)}`;
+}
+
+/** One id mapping for a whole request: every call and its result get the same id. */
+function createToolUseIdNormalizer(messages) {
+  const usedIds = new Set();
+  const note = (id) => {
+    if (typeof id !== "string") return;
+    const trimmed = id.trim();
+    if (BEDROCK_TOOL_ID_PATTERN.test(trimmed) && trimmed.length <= BEDROCK_TOOL_ID_MAX) {
+      usedIds.add(trimmed);
+    }
+  };
+  for (const message of messages) {
+    if (!message || typeof message !== "object") continue;
+    if (message.role === "tool") note(message.tool_call_id);
+    for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) note(call?.id);
+    for (const block of Array.isArray(message.content) ? message.content : []) {
+      if (block?.type === "tool_use") note(block.id);
+      if (block?.type === "tool_result") note(block.tool_use_id);
+    }
+  }
+  const mappedIds = new Map();
+  return (value) => {
+    const base = normalizeToolUseId(value);
+    if (!base) return null;
+    const original = value.trim();
+    if (base === original) return base;
+    const known = mappedIds.get(original);
+    if (known) return known;
+    let candidate = base;
+    for (let counter = 1; usedIds.has(candidate); counter++) {
+      const suffix = `_${counter}`;
+      candidate = `${base.slice(0, BEDROCK_TOOL_ID_MAX - suffix.length)}${suffix}`;
+    }
+    usedIds.add(candidate);
+    mappedIds.set(original, candidate);
+    return candidate;
+  };
 }
 
 function textBlocksFromContent(content, options = {}) {
   if (typeof content === "string") return content.trim() ? [{ text: content }] : [];
   if (!Array.isArray(content)) return [];
 
+  const normalizeId = options.normalizeId || normalizeToolUseId;
   const blocks = [];
   const pushPart = (part) => {
     if (typeof part === "string") {
@@ -118,12 +180,14 @@ function textBlocksFromContent(content, options = {}) {
       return;
     }
     if (type === "tool_use" && typeof p.id === "string" && typeof p.name === "string") {
-      const rawId = normalizeToolUseId(p.id);
-      if (rawId && options.skipToolUseIds?.has(rawId)) return;
-      if (rawId && !options.answeredToolUseIds?.has(rawId)) return;
+      // A call without an id has no result to pair with: it is left out, like its result.
+      const toolUseId = normalizeId(p.id);
+      if (!toolUseId) return;
+      if (options.skipToolUseIds?.has(toolUseId)) return;
+      if (!options.answeredToolUseIds?.has(toolUseId)) return;
       blocks.push({
         toolUse: {
-          toolUseId: rawId || `toolu_${randomUUID()}`,
+          toolUseId,
           name: p.name,
           input: asRecord(p.input),
         },
@@ -131,9 +195,11 @@ function textBlocksFromContent(content, options = {}) {
       return;
     }
     if (type === "tool_result" && typeof p.tool_use_id === "string") {
+      const toolUseId = normalizeId(p.tool_use_id);
+      if (!toolUseId) return;
       blocks.push({
         toolResult: {
-          toolUseId: p.tool_use_id,
+          toolUseId,
           content: [{ text: toText(p.content) }],
           status: p.is_error ? "error" : "success",
         },
@@ -196,19 +262,19 @@ function toolResultContentFromMessage(message) {
   return [{ text: toText(content) || " " }];
 }
 
-function collectAnsweredToolUseIds(messages) {
+function collectAnsweredToolUseIds(messages, normalizeId = normalizeToolUseId) {
   const answered = new Set();
   for (const message of messages) {
     if (!message || typeof message !== "object") continue;
     if (message.role === "tool") {
-      const id = normalizeToolUseId(message.tool_call_id);
+      const id = normalizeId(message.tool_call_id);
       if (id) answered.add(id);
     }
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content) {
       const p = asRecord(part);
       if (p.type !== "tool_result") continue;
-      const id = normalizeToolUseId(p.tool_use_id);
+      const id = normalizeId(p.tool_use_id);
       if (id) answered.add(id);
     }
   }
@@ -223,25 +289,42 @@ function getToolResultIdFromBlock(block) {
   return normalizeToolUseId(block?.toolResult?.toolUseId);
 }
 
-function isToolResultOnlyMessage(message) {
-  // A cache point after a tool result does not make it a different kind of message: consecutive
-  // tool results still merge into one user turn.
+function isEmptyTurnFiller(block) {
+  return block?.text === " " && Object.keys(block).length === 1;
+}
+
+function messageHasToolResult(message) {
   return (
-    message?.role === "user" &&
-    Array.isArray(message.content) &&
-    message.content.some((block) => Boolean(getToolResultIdFromBlock(block))) &&
-    message.content.every(
-      (block) => Boolean(getToolResultIdFromBlock(block)) || isCachePointBlock(block)
-    )
+    Array.isArray(message?.content) &&
+    message.content.some((block) => Boolean(getToolResultIdFromBlock(block)))
   );
 }
 
-function mergeConsecutiveToolResultMessages(messages) {
+/**
+ * Converse wants user and assistant turns to alternate. Turns of the same role become one (a
+ * tool result and the user's next text share a user turn, the results first), and a filler
+ * block is dropped once there is real content. A plain user turn never takes in a later
+ * tool-result turn: that would make a result that does not follow its call look as if it did.
+ */
+function mergeConsecutiveMessagesByRole(messages) {
   const merged = [];
   for (const message of messages) {
     const previous = merged[merged.length - 1];
-    if (isToolResultOnlyMessage(previous) && isToolResultOnlyMessage(message)) {
-      previous.content.push(...message.content);
+    const sameRole =
+      previous?.role === message?.role &&
+      Array.isArray(previous.content) &&
+      Array.isArray(message.content);
+    const plainUserBeforeToolResult =
+      sameRole &&
+      previous.role === "user" &&
+      messageHasToolResult(message) &&
+      !messageHasToolResult(previous);
+    if (sameRole && !plainUserBeforeToolResult) {
+      const content = [...previous.content, ...message.content];
+      const hasContent = content.some((block) => !isEmptyTurnFiller(block));
+      previous.content = hasContent
+        ? content.filter((block) => !isEmptyTurnFiller(block))
+        : content.slice(0, 1);
       continue;
     }
     merged.push(message);
@@ -287,7 +370,7 @@ function enforceCachePointLimit(system, messages) {
 }
 
 function sanitizeBedrockToolPairs(messages) {
-  const normalized = mergeConsecutiveToolResultMessages(messages);
+  const normalized = mergeConsecutiveMessagesByRole(messages);
   const validResultCounts = new Map();
 
   for (let i = 0; i < normalized.length; i++) {
@@ -334,14 +417,15 @@ function sanitizeBedrockToolPairs(messages) {
 function messagesFromOpenAI(messages, cachePoints = false) {
   const converted = [];
   const pendingToolUseIds = new Set();
-  const answeredToolUseIds = collectAnsweredToolUseIds(messages);
+  const normalizeId = createToolUseIdNormalizer(messages);
+  const answeredToolUseIds = collectAnsweredToolUseIds(messages, normalizeId);
 
   for (const message of messages) {
     if (!message || typeof message !== "object") continue;
     if (message.role === "system" || message.role === "developer") continue;
 
     if (message.role === "tool") {
-      const toolUseId = normalizeToolUseId(message.tool_call_id) || `toolu_${randomUUID()}`;
+      const toolUseId = normalizeId(message.tool_call_id) || `toolu_${randomUUID()}`;
       pendingToolUseIds.delete(toolUseId);
       answeredToolUseIds.add(toolUseId);
       const content = [
@@ -366,13 +450,12 @@ function messagesFromOpenAI(messages, cachePoints = false) {
     }
 
     const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-    const toolCallIds = new Set(
-      toolCalls.map((call) => normalizeToolUseId(call?.id)).filter(Boolean)
-    );
+    const toolCallIds = new Set(toolCalls.map((call) => normalizeId(call?.id)).filter(Boolean));
     const content = textBlocksFromContent(message.content, {
       skipToolUseIds: toolCallIds,
       answeredToolUseIds,
       cachePoints,
+      normalizeId,
     });
     for (const call of toolCalls) {
       const fn = asRecord(call.function);
@@ -383,7 +466,7 @@ function messagesFromOpenAI(messages, cachePoints = false) {
       } catch {
         input = { arguments: rawArgs };
       }
-      const toolUseId = normalizeToolUseId(call.id) || `toolu_${randomUUID()}`;
+      const toolUseId = normalizeId(call.id) || `toolu_${randomUUID()}`;
       if (pendingToolUseIds.has(toolUseId)) continue;
       if (!answeredToolUseIds.has(toolUseId)) continue;
       pendingToolUseIds.add(toolUseId);
@@ -414,7 +497,9 @@ function messagesFromOpenAI(messages, cachePoints = false) {
     converted.push({ role: "user", content: [{ text: " " }] });
   }
 
-  return dropStrayCachePoints(sanitizeBedrockToolPairs(converted));
+  // Unpaired tool blocks are gone now, so a second merge cannot glue a result to the wrong call;
+  // it joins the user turns that dropping them left side by side.
+  return dropStrayCachePoints(mergeConsecutiveMessagesByRole(sanitizeBedrockToolPairs(converted)));
 }
 
 function toolConfigFromOpenAI(tools, toolChoice) {

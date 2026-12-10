@@ -39,6 +39,7 @@ import { createOpenAIAnswerWriter } from "./kiro/openaiAnswer.ts";
 import { noteKiroRefusal } from "./kiro/refusalTally.ts";
 import {
   findKiroProfileArn,
+  kiroApiKeyRuntimeHost,
   kiroRuntimeHost,
   resolveKiroRuntimeRegion,
 } from "../services/kiroRegion.ts";
@@ -310,7 +311,11 @@ function kiroBodyWithoutThinkingDirective(
   if (Array.isArray(history)) {
     for (const item of history) {
       const turn = (item as JsonRecord | undefined)?.userInputMessage as JsonRecord | undefined;
-      if (turn && typeof turn.content === "string" && KIRO_THINKING_DIRECTIVE_LINE.test(turn.content)) {
+      if (
+        turn &&
+        typeof turn.content === "string" &&
+        KIRO_THINKING_DIRECTIVE_LINE.test(turn.content)
+      ) {
         turn.content = withoutKiroThinkingLine(turn.content);
       }
     }
@@ -688,9 +693,16 @@ export class KiroExecutor extends BaseExecutor {
     // Center accounts (e.g. eu-central-1) are rejected by the default us-east-1 host; only the
     // regional endpoint accepts the region-bound token + profileArn. The region follows the
     // profile actually sent.
-    const psd = (credentials.providerSpecificData || {}) as { region?: unknown };
+    const psd = (credentials.providerSpecificData || {}) as {
+      region?: unknown;
+      authMethod?: unknown;
+    };
     const region = resolveKiroRuntimeRegion({ region: psd.region, profileArn });
-    const url = `${kiroRuntimeHost(region)}/generateAssistantResponse`;
+    // A long-lived API key chats only on the regional Amazon Q host, us-east-1 included: the
+    // CodeWhisperer host there takes the key but answers 400 REQUEST_BODY_INVALID to its chat.
+    const runtimeHost =
+      psd.authMethod === "api_key" ? kiroApiKeyRuntimeHost(region) : kiroRuntimeHost(region);
+    const url = `${runtimeHost}/generateAssistantResponse`;
     const headers = this.buildHeaders(credentials, stream);
     mergeUpstreamExtraHeaders(headers, upstreamExtraHeaders);
     const transformedBody = (await this.transformRequest(model, body, stream, credentials)) as

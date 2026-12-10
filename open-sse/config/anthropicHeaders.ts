@@ -9,8 +9,11 @@ import {
 
 export const ANTHROPIC_VERSION_HEADER = "2023-06-01";
 
+/** The Claude Code client identity beta. */
+export const CLAUDE_CODE_BETA = "claude-code-20250219";
+
 const ANTHROPIC_BETA_BASE = Object.freeze([
-  "claude-code-20250219",
+  CLAUDE_CODE_BETA,
   "oauth-2025-04-20",
   "interleaved-thinking-2025-05-14",
   "context-management-2025-06-27",
@@ -29,8 +32,10 @@ const ANTHROPIC_BETA_BASE = Object.freeze([
 const CLAUDE_OAUTH_EXTRA_BETAS = Object.freeze(["fine-grained-tool-streaming-2025-05-14"]);
 
 export const ANTHROPIC_BETA_FULL = ANTHROPIC_BETA_BASE.join(",");
+// A plain API-key request is neither OAuth nor the Claude Code client: those identity betas stay
+// in the full and the subscription sets only.
 export const ANTHROPIC_BETA_API_KEY = ANTHROPIC_BETA_BASE.filter(
-  (beta) => beta !== "oauth-2025-04-20"
+  (beta) => beta !== "oauth-2025-04-20" && beta !== CLAUDE_CODE_BETA
 ).join(",");
 export const ANTHROPIC_BETA_CLAUDE_OAUTH = [
   ...ANTHROPIC_BETA_BASE.slice(0, 3),
@@ -185,18 +190,22 @@ export function mergeClientAnthropicBeta(
  * Merge the client's negotiated `anthropic-beta` into an outgoing header set. `seedWhenAbsent` is
  * for Anthropic-format upstreams with no beta set of their own (`anthropic-compatible-*`): the
  * header then starts empty, so the allowlist still decides what goes and nothing the client did
- * not send is added. A merge that leaves nothing sets no header. Mutates `headers`.
+ * not send is added. A merge that leaves nothing sets no header. `alsoAllow` adds betas to the
+ * allowlist for this call only. Mutates `headers`.
  */
 export function applyClientAnthropicBeta(
   headers: Record<string, string>,
   clientBeta: string | null | undefined,
-  options: { seedWhenAbsent?: boolean; model?: string | null } = {}
+  options: { seedWhenAbsent?: boolean; model?: string | null; alsoAllow?: readonly string[] } = {}
 ): void {
   if (typeof clientBeta !== "string" || !clientBeta.trim()) return;
   const existingKey = Object.keys(headers).find((key) => key.toLowerCase() === "anthropic-beta");
   const key = existingKey ?? (options.seedWhenAbsent ? "anthropic-beta" : null);
   if (!key) return;
-  const merged = mergeClientAnthropicBeta(headers[key] ?? "", clientBeta, undefined, {
+  const allow = options.alsoAllow?.length
+    ? [...FORWARDABLE_CLIENT_BETAS, ...options.alsoAllow]
+    : FORWARDABLE_CLIENT_BETAS;
+  const merged = mergeClientAnthropicBeta(headers[key] ?? "", clientBeta, allow, {
     model: options.model,
   });
   if (merged) headers[key] = merged;

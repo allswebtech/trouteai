@@ -4,7 +4,10 @@ import {
   requestWantsHighReasoning,
 } from "./base/reasoningStartTimeout.ts";
 import { getRegistryEntry } from "../config/providerRegistry.ts";
-import { dropUnissuedThinking } from "../translator/helpers/claudeHelper.ts";
+import {
+  dropUnissuedThinking,
+  normalizeClaudeFinalAssistantWhitespace,
+} from "../translator/helpers/claudeHelper.ts";
 import {
   resolveAlternateFormat,
   type AlternateFormat,
@@ -49,7 +52,11 @@ import {
   resolveKeyForRequest,
 } from "../services/apiKeyRotator.ts";
 import type { KeyHealth } from "../services/apiKeyRotator.ts";
-import { getOpenAICompatibleType, isClaudeCodeCompatible } from "../services/provider.ts";
+import {
+  getOpenAICompatibleType,
+  getTargetFormat,
+  isClaudeCodeCompatible,
+} from "../services/provider.ts";
 import {
   runWithOnPersist,
   getRefreshLeadMs,
@@ -106,8 +113,11 @@ import {
   selectBetaFlags,
   stainlessArch,
   stainlessOS,
+  stripClaudeSystemPrefixBlocks,
   stripProxyToolPrefix,
 } from "./claudeIdentity.ts";
+// Kept importable from "./base.ts" for existing importers; it lives with the identity code.
+export { stripClaudeSystemPrefixBlocks } from "./claudeIdentity.ts";
 import { withForcedResponsesUpstream } from "./forceResponsesUpstream.ts";
 import { resolveProviderUserAgentOverride } from "./providerUserAgentOverride.ts";
 import {
@@ -303,30 +313,6 @@ function readNestedThinkingBudget(body: unknown): number | null {
     if (Number.isFinite(n)) return n;
   }
   return null;
-}
-
-/**
- * Remove the billing-header line and the Claude Code sentinel from a Claude system-block array
- * before they are re-prepended. When a client sent the sentinel and its own instructions in one
- * block, strip only the sentinel prefix so the instructions survive; drop the block only when
- * nothing remains. Keeps retries idempotent and avoids stacking that breaks prompt-cache prefix
- * matching. Mutates `sysBlocks` in place.
- */
-export function stripClaudeSystemPrefixBlocks(
-  sysBlocks: Array<Record<string, unknown>>,
-  sentinel: string
-): void {
-  for (let i = sysBlocks.length - 1; i >= 0; i--) {
-    const text = sysBlocks[i]?.text;
-    if (typeof text !== "string") continue;
-    if (text.startsWith("x-anthropic-billing-header:")) {
-      sysBlocks.splice(i, 1);
-    } else if (text.startsWith(sentinel)) {
-      const rest = text.slice(sentinel.length).replace(/^\s+/, "");
-      if (rest) sysBlocks[i] = { ...sysBlocks[i], text: rest };
-      else sysBlocks.splice(i, 1);
-    }
-  }
 }
 
 /**
@@ -1371,6 +1357,17 @@ export class BaseExecutor {
             // Some providers (e.g. Mistral) require the last message to be user
             // or tool and reject trailing assistant text messages with 400.
             tb.messages = stripTrailingAssistantForProvider(stripped, this.provider);
+            // The Messages API reads an assistant-last turn as a prefill and refuses one that
+            // ends in whitespace (400). Compression can leave such a tail after translation, and
+            // Claude-format relays (anthropic-compatible-*) take the same rule.
+            if (
+              isClaude ||
+              getTargetFormat(this.provider, requestCredentials?.providerSpecificData) === "claude"
+            ) {
+              tb.messages = normalizeClaudeFinalAssistantWhitespace(
+                tb.messages as Parameters<typeof normalizeClaudeFinalAssistantWhitespace>[0]
+              ) as Record<string, unknown>[];
+            }
           }
         }
 

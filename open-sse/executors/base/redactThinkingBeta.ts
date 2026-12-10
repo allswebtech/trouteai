@@ -10,9 +10,20 @@
 // client itself negotiated a redact-thinking beta in its own anthropic-beta.
 //
 // Claude OAuth exception: `redact-thinking-2026-02-12` is part of the Claude Code OAuth wire
-// fingerprint, so on an OAuth request the header is left untouched.
+// fingerprint, so on an OAuth request the header is left untouched unless the operator sets
+// TROUTEAI_CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED=true (off by default).
 
 type EnvLike = Record<string, string | undefined>;
+
+export const CLAUDE_OAUTH_SUMMARIZED_THINKING_ENV =
+  "TROUTEAI_CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED";
+
+/** True only when the operator lets a Claude subscription request drop the redact beta. */
+export function isClaudeOAuthSummarizedThinkingUnredacted(env: EnvLike = process.env): boolean {
+  const raw = env[CLAUDE_OAUTH_SUMMARIZED_THINKING_ENV];
+  if (typeof raw !== "string") return false;
+  return ["true", "1", "yes", "on"].includes(raw.trim().toLowerCase());
+}
 
 export const REDACT_THINKING_BETA_PREFIX = "redact-thinking-";
 
@@ -53,7 +64,8 @@ export function shouldSuppressRedactThinking(
  * Remove `redact-thinking-*` tokens (any casing) from the outbound anthropic-beta header when
  * the client asked for readable summarized thinking (or the operator disabled the beta) and the
  * client did not negotiate redact-thinking itself. An OAuth request is left untouched — the beta
- * is part of its wire fingerprint. Mutates `headers`; returns true when the header changed.
+ * is part of its wire fingerprint — unless the operator opted in (see above). Mutates `headers`;
+ * returns true when the header changed.
  */
 export function stripRedactThinkingBetaForVisibleThinking(
   headers: Record<string, string>,
@@ -61,8 +73,8 @@ export function stripRedactThinkingBetaForVisibleThinking(
   clientHeaders?: Record<string, string> | null,
   options: { claudeOAuth?: boolean; env?: EnvLike } = {}
 ): boolean {
-  if (options.claudeOAuth === true) return false;
   const env = options.env ?? process.env;
+  if (options.claudeOAuth === true && !isClaudeOAuthSummarizedThinkingUnredacted(env)) return false;
   const clientBeta = clientHeaders
     ? (Object.entries(clientHeaders).find(([key]) => key.toLowerCase() === "anthropic-beta")?.[1] ??
       null)

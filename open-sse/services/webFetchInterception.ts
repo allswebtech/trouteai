@@ -37,10 +37,17 @@ function isBuiltInWebFetchTool(tool: unknown): tool is JsonRecord {
   return WEB_FETCH_TOOL_TYPES.has(toolType) && !toolRecord.function;
 }
 
-function isBuiltInWebFetchToolChoice(toolChoice: unknown): boolean {
+function isBuiltInWebFetchToolChoice(toolChoice: unknown, toolNames: Set<string>): boolean {
   const choice = toRecord(toolChoice);
   const toolType = typeof choice.type === "string" ? choice.type : "";
-  return WEB_FETCH_TOOL_TYPES.has(toolType);
+  if (WEB_FETCH_TOOL_TYPES.has(toolType)) return true;
+  // Anthropic names a server tool by name ({ type: "tool", name: "web_fetch" }). A client tool of
+  // its own named web_fetch keeps its forced choice.
+  return (
+    !toolNames.has("web_fetch") &&
+    (toolType === "tool" || toolType === "function") &&
+    (choice.name === "web_fetch" || toRecord(choice.function).name === "web_fetch")
+  );
 }
 
 function buildFallbackParameters(): JsonRecord {
@@ -66,7 +73,11 @@ function buildFallbackParameters(): JsonRecord {
   };
 }
 
-function buildFallbackTool(targetFormat?: string | null): JsonRecord {
+/**
+ * The fallback tool in the shape of the body it is put into: the client's, before translation
+ * (as for web search), so the translator converts it like any other tool.
+ */
+function buildFallbackTool(bodyFormat?: string | null): JsonRecord {
   const name = TROUTEAI_WEB_FETCH_FALLBACK_TOOL_NAME;
   const description = [
     "Fetch and extract the content of a specific URL.",
@@ -77,8 +88,14 @@ function buildFallbackTool(targetFormat?: string | null): JsonRecord {
   // Responses API expects FLAT function tools ({ type, name, parameters }), whereas
   // Chat Completions expects NESTED ({ type, function: { name, parameters } }) — see
   // the identical note in webSearchFallback.ts.
-  if (targetFormat === FORMATS.OPENAI_RESPONSES) {
+  if (bodyFormat === FORMATS.OPENAI_RESPONSES) {
     return { type: "function", name, description, parameters };
+  }
+
+  // Anthropic Messages takes flat Anthropic tools ({ name, input_schema }); a nested function
+  // tool in a Claude body is refused by Anthropic and dropped by the Claude translator.
+  if (bodyFormat === FORMATS.CLAUDE) {
+    return { name, description, input_schema: parameters };
   }
 
   return {
@@ -158,10 +175,12 @@ export function prepareWebFetchFallbackBody<T extends WebFetchFallbackBody>(
     return true;
   });
 
-  const isResponsesTarget = options.targetFormat === FORMATS.OPENAI_RESPONSES;
+  // Called before translation, so the injected tool and choice speak the client's format; a
+  // caller without a source format keeps the target's.
+  const bodyFormat = options.sourceFormat ?? options.targetFormat;
 
   if (!toolNames.has(TROUTEAI_WEB_FETCH_FALLBACK_TOOL_NAME)) {
-    preservedTools.unshift(buildFallbackTool(options.targetFormat));
+    preservedTools.unshift(buildFallbackTool(bodyFormat));
   }
 
   const nextBody: T = {
@@ -169,11 +188,13 @@ export function prepareWebFetchFallbackBody<T extends WebFetchFallbackBody>(
     tools: preservedTools as T["tools"],
   };
 
-  if (isBuiltInWebFetchToolChoice(body.tool_choice)) {
+  if (isBuiltInWebFetchToolChoice(body.tool_choice, toolNames)) {
     nextBody.tool_choice = (
-      isResponsesTarget
-        ? { type: "function", name: TROUTEAI_WEB_FETCH_FALLBACK_TOOL_NAME }
-        : { type: "function", function: { name: TROUTEAI_WEB_FETCH_FALLBACK_TOOL_NAME } }
+      bodyFormat === FORMATS.CLAUDE
+        ? { type: "tool", name: TROUTEAI_WEB_FETCH_FALLBACK_TOOL_NAME }
+        : bodyFormat === FORMATS.OPENAI_RESPONSES
+          ? { type: "function", name: TROUTEAI_WEB_FETCH_FALLBACK_TOOL_NAME }
+          : { type: "function", function: { name: TROUTEAI_WEB_FETCH_FALLBACK_TOOL_NAME } }
     ) as T["tool_choice"];
   }
 

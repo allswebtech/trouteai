@@ -92,8 +92,30 @@ function buildProviderRequest(
   };
 }
 
-function initProviderState(provider: ZedProviderName, model: string): Record<string, unknown> {
-  if (provider === ZED_PROVIDER.anthropic) return initState(FORMATS.CLAUDE);
+/**
+ * The Claude translator sends the client's tools as `proxy_<name>` and records the names in
+ * `_toolNameMap` on the request it builds. The map is taken off that request here (a Map would
+ * reach Zed as an empty object) and handed to the stream, which gives tool calls their names
+ * back.
+ */
+function takeZedToolNameMap(providerRequest: unknown): Map<string, string> | null {
+  if (!providerRequest || typeof providerRequest !== "object") return null;
+  const record = providerRequest as Record<string, unknown>;
+  const map = record._toolNameMap;
+  delete record._toolNameMap;
+  return map instanceof Map && map.size > 0 ? (map as Map<string, string>) : null;
+}
+
+function initProviderState(
+  provider: ZedProviderName,
+  model: string,
+  toolNameMap?: Map<string, string> | null
+): Record<string, unknown> {
+  if (provider === ZED_PROVIDER.anthropic) {
+    const state: Record<string, unknown> = initState(FORMATS.CLAUDE);
+    if (toolNameMap) state.toolNameMap = toolNameMap;
+    return state;
+  }
   if (provider === ZED_PROVIDER.google) return initState(FORMATS.GEMINI);
   if (provider === ZED_PROVIDER.openai) return initState(FORMATS.OPENAI_RESPONSES);
   const state = initState(FORMATS.OPENAI);
@@ -191,13 +213,13 @@ function wrapZedCompletionStream(
   response: Response,
   provider: ZedProviderName,
   model: string,
-  options?: { suppressThinkClose?: boolean }
+  options?: { suppressThinkClose?: boolean; toolNameMap?: Map<string, string> | null }
 ): Response {
   if (!response.ok || !response.body) return response;
 
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  const state = initProviderState(provider, model);
+  const state = initProviderState(provider, model, options?.toolNameMap);
   if (options?.suppressThinkClose) {
     // Responses API clients (and UA/header-opted-out clients) must not see the
     // textual `</think>` close marker — same policy chatCore applies (incl. the
@@ -324,6 +346,7 @@ export class ZedHostedExecutor extends BaseExecutor {
     const zedCredentials = credentials as ZedCredentials;
     const { provider } = await this.resolveModel(model, zedCredentials, signal, log);
     const providerRequest = buildProviderRequest(provider, model, body, stream, credentials);
+    const toolNameMap = takeZedToolNameMap(providerRequest);
     const bodyRecord = (body ?? {}) as Record<string, unknown>;
     const payload = {
       thread_id: bodyRecord.thread_id || (credentials as Record<string, unknown>)?._clientSessionId,
@@ -358,7 +381,7 @@ export class ZedHostedExecutor extends BaseExecutor {
     const suppressThinkClose = resolveZedSuppressThinkClose(clientHeaders, clientResponseFormat);
 
     const wrapped = response.ok
-      ? wrapZedCompletionStream(response, provider, model, { suppressThinkClose })
+      ? wrapZedCompletionStream(response, provider, model, { suppressThinkClose, toolNameMap })
       : response;
     return {
       response: wrapped,
@@ -413,7 +436,9 @@ export class ZedHostedExecutor extends BaseExecutor {
 export default ZedHostedExecutor;
 
 export const __test__ = {
+  buildProviderRequest,
   normalizeZedProvider,
+  takeZedToolNameMap,
   unwrapZedLine,
   wrapZedCompletionStream,
 };
