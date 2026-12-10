@@ -311,7 +311,11 @@ function kiroBodyWithoutThinkingDirective(
   if (Array.isArray(history)) {
     for (const item of history) {
       const turn = (item as JsonRecord | undefined)?.userInputMessage as JsonRecord | undefined;
-      if (turn && typeof turn.content === "string" && KIRO_THINKING_DIRECTIVE_LINE.test(turn.content)) {
+      if (
+        turn &&
+        typeof turn.content === "string" &&
+        KIRO_THINKING_DIRECTIVE_LINE.test(turn.content)
+      ) {
         turn.content = withoutKiroThinkingLine(turn.content);
       }
     }
