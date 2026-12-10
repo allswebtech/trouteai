@@ -29,7 +29,7 @@ const MODELS: Array<[string, number]> = [
   ["claude-opus-4.6", 5],
   ["claude-opus-4-6", 5],
   ["claude-opus-4-6-20251031", 5],
-  ["claude-sonnet-5", 3],
+  ["claude-sonnet-5", 2],
   ["claude-sonnet-4.6", 3],
   ["claude-sonnet-4-6", 3],
   ["claude-sonnet-4-6-20251031", 3],
