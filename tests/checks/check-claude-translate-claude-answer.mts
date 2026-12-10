@@ -374,7 +374,7 @@ for (const [label, raw, want] of [
     claudeToOpenAIRequest("m", structuredClone(body), false, { _targetFormat: FORMATS.KIRO })
   );
   // The old Kiro path keeps the marker too: its Kiro step turns the line into status "error" and
-  // sends the text without it (checked end to end in check-handoff-translator-fixes).
+  // sends the text without it (checked end to end in check-translator-cross-format).
   check("on to Kiro the marker line is kept as well", json(kiro) === json(openai), json(kiro));
 }
 
