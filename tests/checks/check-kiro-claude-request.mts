@@ -22,6 +22,8 @@
 //      no result for (INTERRUPTED_TOOL_RESULT), which both paths word the same. Such a result that
 //      goes as text (no tool use of the turn before it) has a "[tool_error: true]" line after its
 //      header on the direct path only (and the conversation id may differ with that text).
+//      (Kept for older trees: the old path's OpenAI step now marks a failed or filled-in result,
+//      and its Kiro step turns the marker into status "error", so both paths send the same.)
 //   R4 adaptive thinking whose output_config.effort is missing (or empty, or not a string), on a
 //      model id that names no effort: the direct path asks for "high", so it is compared with the
 //      old path given the same body plus output_config.effort "high" (what Claude Code sends).
@@ -930,9 +932,10 @@ const S5 = "claude-sonnet-5";
   const statuses = p
     ? (current(p).userInputMessageContext?.toolResults || []).map((r: Json) => r.status).join(",")
     : "";
+  // Both paths send the failed result as "error" now, so no rule has to excuse a difference.
   check(
-    "tool_result with is_error: status error on Kiro, the other result success (R3)",
-    statuses === "error,success" && res.used.includes("R3"),
+    "tool_result with is_error: status error on Kiro, the other result success, on both paths",
+    statuses === "error,success" && res.ok && !res.used.includes("R3"),
     `${statuses}; ${res.detail}`
   );
 }

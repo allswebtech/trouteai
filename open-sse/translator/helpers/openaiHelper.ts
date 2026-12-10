@@ -335,8 +335,8 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
 export function limitOpenAICacheBreakpoints(body, limit = 4): number {
   if (!body || typeof body !== "object") return 0;
   const marked: Array<{ tool: number } | { message: number; part: number }> = [];
-  const isMarked = (value) =>
-    !!value && typeof value === "object" && value.cache_control !== undefined;
+  // A null or false marker is no breakpoint (as countCacheBreakpoints in claudeHelper counts).
+  const isMarked = (value) => !!value && typeof value === "object" && !!value.cache_control;
   if (Array.isArray(body.tools)) {
     body.tools.forEach((tool, index) => {
       if (isMarked(tool)) marked.push({ tool: index });

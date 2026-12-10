@@ -176,9 +176,10 @@ type Rec = Record<string, any>;
       frs[1].name === "beta",
     JSON.stringify(frs)
   );
+  // The tool's text goes as response.result itself (wrapped once, never parsed).
   check(
     "empty tool result still answers the call",
-    frs[1] && JSON.stringify(frs[1].response) === '{"result":{"result":""}}',
+    frs[1] && JSON.stringify(frs[1].response) === '{"result":""}',
     JSON.stringify(frs[1]?.response)
   );
 }
@@ -259,10 +260,17 @@ type Rec = Record<string, any>;
     },
     false
   ) as Rec;
+  // The tool's text is not parsed any more: JSON-looking text stays one string, so Gemini never
+  // sees a `$ref` key in the response (an object result is still cleaned, see the Claude case).
   const text = JSON.stringify(r.contents);
+  const fr = r.contents
+    .flatMap((c: Rec) => c.parts)
+    .find((p: Rec) => p.functionResponse)?.functionResponse;
   check(
     "OpenAI -> Gemini tool result has no $ref key",
-    !text.includes('"$ref"') && text.includes('"_ref"'),
+    !!fr &&
+      Object.keys(fr.response).join() === "result" &&
+      fr.response.result === JSON.stringify({ $ref: "#/defs/a", v: 1 }),
     text.slice(-120)
   );
   const c = claudeToGeminiRequest(

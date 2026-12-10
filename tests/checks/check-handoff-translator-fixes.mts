@@ -14,9 +14,10 @@
 //   - reasoning replay: `reasoning` and `reasoning_content` never both reach a replay upstream,
 //     the placeholder a client echoes is not reasoning, replayed reasoning stays inside its
 //     scope (API key and session) on the OpenAI and the Claude target paths, a Responses target
-//     replays on the OpenAI pivot and reports that transcript, and translateRequest never
+//     reports the OpenAI pivot's transcript (and counts no replay), and translateRequest never
 //     changes the caller's messages;
-//   - Gemini thought signatures are looked up per model family.
+//   - a Gemini thought signature stored by the answer stream is found by the next request on the
+//     same connection; per-family scoping only once the store and the lookup scope alike.
 // No network: the translators are called directly.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-handoff-translator-fixes.mts
@@ -461,6 +462,21 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
     count(six) === 4 &&
       six.tools.every((t: Json) => !t.cache_control) &&
       six.messages[0].content[0].cache_control !== undefined
+  );
+  // A null marker is no breakpoint: it must not push a real one out.
+  const withNull: Json = {
+    tools: [{ ...tool, cache_control: null }],
+    messages: [
+      {
+        role: "user",
+        content: ["a", "b", "c", "d"].map((text) => ({ type: "text", text, cache_control: EPH })),
+      },
+    ],
+  };
+  check(
+    "cap: a null marker does not count, the 4 real ones stay",
+    limitOpenAICacheBreakpoints(withNull) === 0 &&
+      withNull.messages[0].content.every((p: Json) => p.cache_control === EPH)
   );
   check(
     "cap: nothing to do on a body without markers or a non-object",
@@ -911,8 +927,10 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
     replay(plainBody(), scopeB)?.reasoning_content === NON_ANTHROPIC_THINKING_PLACEHOLDER
   );
 
-  // Responses target: the replay runs on the OpenAI pivot and the transcript is reported.
+  // Responses target: the OpenAI pivot's transcript is reported for the write side. The Chat ->
+  // Responses step drops reasoning_content, so nothing is replayed (or counted) on that pass.
   let reported: Json = null;
+  const statsBefore = reasoningCache.getReasoningCacheServiceStats();
   const responses = translateRequest(
     "openai",
     "openai-responses",
@@ -938,6 +956,12 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
   check(
     "Responses target: the body is a Responses body",
     Array.isArray(responses.input) && responses.messages === undefined
+  );
+  const statsAfter = reasoningCache.getReasoningCacheServiceStats();
+  check(
+    "Responses target: no replay is counted for reasoning the upstream never gets",
+    statsAfter.replays === statsBefore.replays && statsAfter.hits === statsBefore.hits,
+    `${statsBefore.replays}->${statsAfter.replays}, hits ${statsBefore.hits}->${statsAfter.hits}`
   );
   let claudeReported: Json = null;
   translateRequest(
@@ -1122,47 +1146,90 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
   );
 }
 
-// --- Gemini thought signatures per model family -------------------------------------------------
+// --- Gemini thought signatures: the answer stream stores, the next request finds -------------
+// The store (createSSEStream's namespace for the connection) and the lookup (translateRequest's
+// signatureNamespace) must key a signature the same way, or a Gemini 3 tool loop loses it. This
+// goes through both real paths, so it fails when only one side scopes the key.
 {
+  const { createSSEStream } = await import("../../open-sse/utils/stream.ts");
   signatures.clearGeminiThoughtSignatures?.();
-  const conn = "conn-1";
+  const conn = "conn-sig-1";
   const model = "gemini-3-pro-preview";
   const sig = "R2VtaW5pU2lnbmF0dXJlRm9yVGVzdHMxMjM0NTY3ODkwYWJjZGVmZ2hpams=";
-  signatures.storeGeminiThoughtSignature(
-    signatures.buildGeminiThoughtSignatureKey(
-      signatures.scopeGeminiThoughtSignatureNamespace(conn, model),
-      "call_s"
-    ),
-    sig
-  );
-  const out = translateRequest(
-    "openai",
-    "gemini",
-    model,
-    {
-      messages: [
-        { role: "user", content: "go" },
-        {
-          role: "assistant",
-          content: null,
-          tool_calls: [
-            { id: "call_s", type: "function", function: { name: "f", arguments: "{}" } },
+  const answer = {
+    candidates: [
+      {
+        content: {
+          role: "model",
+          parts: [
+            {
+              functionCall: { id: "call_s", name: "f", args: {} },
+              thoughtSignature: sig,
+            },
           ],
         },
-        { role: "tool", tool_call_id: "call_s", content: "r" },
-      ],
-    },
-    false,
-    null,
-    "gemini",
-    null,
-    { signatureNamespace: conn }
-  ) as Json;
-  const call = out.contents.flatMap((c: Json) => c.parts).find((p: Json) => p.functionCall);
+        finishReason: "STOP",
+      },
+    ],
+    usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 },
+    modelVersion: model,
+  };
+  const upstream = new Response(`data: ${JSON.stringify(answer)}\n\n`)
+    .body as ReadableStream<Uint8Array>;
+  const relayed = await new Response(
+    upstream.pipeThrough(
+      createSSEStream({
+        targetFormat: "gemini",
+        sourceFormat: "openai",
+        provider: "gemini",
+        model,
+        connectionId: conn,
+        body: { model, messages: [{ role: "user", content: "go" }] },
+      }) as never
+    )
+  ).text();
   check(
-    "Gemini: the signature stored under the model family's namespace is found",
-    call?.thoughtSignature === sig,
-    json(call).slice(0, 160)
+    "Gemini stream: the client gets the call",
+    relayed.includes('"call_s"'),
+    relayed.slice(0, 160)
+  );
+  const next = (namespace: string) =>
+    translateRequest(
+      "openai",
+      "gemini",
+      model,
+      {
+        messages: [
+          { role: "user", content: "go" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              { id: "call_s", type: "function", function: { name: "f", arguments: "{}" } },
+            ],
+          },
+          { role: "tool", tool_call_id: "call_s", content: "r" },
+        ],
+      },
+      false,
+      null,
+      "gemini",
+      null,
+      { signatureNamespace: namespace }
+    ) as Json;
+  const callOf = (out: Json) =>
+    out.contents.flatMap((c: Json) => c.parts).find((p: Json) => p.functionCall);
+  const found = callOf(next(conn));
+  check(
+    "Gemini: the signature the answer stream stored is found by the next request",
+    found?.thoughtSignature === sig,
+    String(json(found)).slice(0, 160)
+  );
+  const other = callOf(next("conn-sig-2"));
+  check(
+    "Gemini: another connection does not get it",
+    other?.thoughtSignature !== sig,
+    String(json(other)).slice(0, 160)
   );
 }
 

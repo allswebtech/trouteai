@@ -40,7 +40,6 @@ import {
   recordReplay,
   requiresReasoningReplay,
 } from "../services/reasoningCache.ts";
-import { scopeGeminiThoughtSignatureNamespace } from "../services/geminiThoughtSignatureStore.ts";
 import { isInternalReasoningPlaceholder } from "../utils/reasoningPlaceholder.ts";
 import { ownMessages } from "./helpers/callerMessages.ts";
 import { normalizeResponsesReasoningEffort } from "./request/openai-responses/helpers.ts";
@@ -352,7 +351,7 @@ export function translateRequest(
     /** The owner of the request's replayed reasoning (buildReasoningCacheScope): API key, session. */
     reasoningCacheScope?: string | null;
     /**
-     * Gets the OpenAI-format transcript the reasoning replay read for a Responses target. A
+     * Gets the OpenAI-format pivot transcript of a request for a Responses target. A
      * Responses body has `input`, not `messages`, so the caller cannot rebuild it, and the cache
      * keys a plain assistant turn on exactly this transcript: the write side digests the same one.
      */
@@ -525,9 +524,11 @@ export function translateRequest(
         }
       }
 
-      // A Responses target loses `messages` in step 2, so the reasoning replay runs here, on the
-      // OpenAI pivot, for every source format; the caller gets that transcript for the write
-      // side (the replay cache keys plain turns on it).
+      // A Responses target loses `messages` in step 2, so the caller gets the OpenAI pivot's
+      // transcript here, for every source format, for the write side (the replay cache keys
+      // plain turns on it). No replay on this pass: the Chat -> Responses step drops
+      // reasoning_content, so a lookup here would only count replays that never reach the
+      // upstream. Run replayOpenAIReasoningMessage here once that step sends reasoning items.
       if (targetFormat === FORMATS.OPENAI_RESPONSES && Array.isArray(result.messages)) {
         const pivotProvider = String(provider ?? "");
         const pivotModel = String(model ?? "");
@@ -545,23 +546,6 @@ export function translateRequest(
           });
         if (pivotReasoner) {
           const messages = result.messages as Array<Record<string, unknown>>;
-          const canReplayReasoningOnly = isReasoningOnlyReplayTarget(pivotProvider, pivotModel);
-          const ctx: OpenAIReplayContext = {
-            canReplayReasoningOnly,
-            requiresAuthenticReasoning: requiresAuthenticReasoningContent(
-              pivotProvider,
-              pivotModel
-            ),
-            reasoningCacheScope: options?.reasoningCacheScope,
-            plainTurnKey: plainTurnKeys(
-              messages,
-              options?.reasoningCacheScope,
-              canReplayReasoningOnly
-            ),
-          };
-          messages.forEach((msg, index) => {
-            if (msg?.role === "assistant") replayOpenAIReasoningMessage(msg, index, ctx);
-          });
           options?.onReasoningReplayHistory?.(snapshotReasoningReplayHistory(messages));
         }
       }
@@ -578,16 +562,7 @@ export function translateRequest(
             hasNs || hasPreCompression || hasCopilot || hasProvider
               ? {
                   ...(credentials && typeof credentials === "object" ? credentials : {}),
-                  // Per model family: a Claude and a Gemini model on one connection never
-                  // read each other's thought signatures (the stream side keys them the same).
-                  ...(hasNs
-                    ? {
-                        _signatureNamespace: scopeGeminiThoughtSignatureNamespace(
-                          options.signatureNamespace,
-                          model
-                        ),
-                      }
-                    : {}),
+                  ...(hasNs ? { _signatureNamespace: options.signatureNamespace } : {}),
                   ...(hasPreCompression ? { _preCompressionBody: options.preCompressionBody } : {}),
                   ...(hasCopilot ? { _copilotClient: true } : {}),
                   // Routed provider id so target translators can apply provider-specific
