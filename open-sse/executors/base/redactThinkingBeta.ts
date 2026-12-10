@@ -64,7 +64,8 @@ export function shouldSuppressRedactThinking(
  * Remove `redact-thinking-*` tokens (any casing) from the outbound anthropic-beta header when
  * the client asked for readable summarized thinking (or the operator disabled the beta) and the
  * client did not negotiate redact-thinking itself. An OAuth request is left untouched — the beta
- * is part of its wire fingerprint — unless the operator opted in (see above). Mutates `headers`; returns true when the header changed.
+ * is part of its wire fingerprint — unless the operator opted in (see above). Mutates `headers`;
+ * returns true when the header changed.
  */
 export function stripRedactThinkingBetaForVisibleThinking(
   headers: Record<string, string>,
