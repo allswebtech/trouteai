@@ -555,6 +555,134 @@ const resp: Array<[string | null, unknown]> = [
   );
 }
 
+// ── Claude error frame: a stream that fails midway ─────────────────────────────────────
+// The error frame ends the answer. Every held-back tail goes out before it as a typed delta of
+// its own block, the error message is masked where it sits, and nothing comes after it: the
+// message never goes through an answer buffer, so it neither goes out empty nor comes back at
+// the end glued to the answer's tail.
+{
+  const answer = "Hello there, mail err@example.com please, the report is ready";
+  const thinking = "Check think@example.com first";
+  const error = {
+    type: "error",
+    error: { type: "overloaded_error", message: "Overloaded, write to ops@example.com" },
+  };
+  const start: [string | null, unknown] = [
+    "message_start",
+    { type: "message_start", message: { id: "msg_e", role: "assistant", content: [] } },
+  ];
+  const textBlock = (index: number): Array<[string | null, unknown]> => [
+    [
+      "content_block_start",
+      { type: "content_block_start", index, content_block: { type: "text", text: "" } },
+    ],
+    [
+      "content_block_delta",
+      { type: "content_block_delta", index, delta: { type: "text_delta", text: answer } },
+    ],
+  ];
+  const masked = answer.replace("err@example.com", MASK);
+  const expectError = (name: string, frames: Frame[], blocks: number[]) => {
+    const errors = frames.filter((f) => f.data?.type === "error");
+    check(`${name}: one error frame`, errors.length === 1, String(errors.length));
+    const at = frames.findIndex((f) => f.data?.type === "error");
+    check(
+      `${name}: the error message is masked where it sits`,
+      errors[0]?.data.error.message === `Overloaded, write to ${MASK}` &&
+        errors[0]?.data.error.type === "overloaded_error" &&
+        errors[0]?.event === "error",
+      JSON.stringify(errors.map((f) => f.data.error))
+    );
+    const before = frames.slice(0, at);
+    for (const index of blocks) {
+      check(
+        `${name}: block ${index} is sent in full before the error`,
+        claudeText(before, index, "text_delta") === masked,
+        claudeText(before, index, "text_delta")
+      );
+    }
+    check(
+      `${name}: the drained tails carry the content_block_delta event line`,
+      before
+        .filter((f) => f.data?.type === "content_block_delta")
+        .every((f) => f.event === "content_block_delta")
+    );
+    check(`${name}: nothing comes after the error`, at === frames.length - 1, String(at));
+  };
+
+  const one = sse([start, ...textBlock(0), ["error", error]]);
+  expectError("claude error", (await run(one)).frames, [0]);
+  expectError("claude error, 7-byte chunks", (await run(one, 7)).frames, [0]);
+
+  // Two blocks still open: a thinking block and a text block, both drained before the error.
+  const two = await run(
+    sse([
+      start,
+      [
+        "content_block_start",
+        {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "thinking", thinking: "" },
+        },
+      ],
+      [
+        "content_block_delta",
+        { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking } },
+      ],
+      ...textBlock(1),
+      ["error", error],
+    ])
+  );
+  expectError("claude error, two open blocks", two.frames, [1]);
+  const at = two.frames.findIndex((f) => f.data?.type === "error");
+  check(
+    "claude error, two open blocks: the thinking is sent in full before the error",
+    claudeText(two.frames.slice(0, at), 0, "thinking_delta") ===
+      thinking.replace("think@example.com", MASK)
+  );
+
+  // An error after the answer has ended: the tails were drained by message_stop already.
+  const late = await run(
+    sse([
+      start,
+      ...textBlock(0),
+      ["content_block_stop", { type: "content_block_stop", index: 0 }],
+      ["message_stop", { type: "message_stop" }],
+      ["error", error],
+    ])
+  );
+  check(
+    "claude error after message_stop: the answer is sent once, the error once",
+    claudeText(late.frames, 0, "text_delta") === masked &&
+      late.frames.filter((f) => f.data?.type === "error").length === 1 &&
+      late.frames.at(-1)?.data?.error?.message === `Overloaded, write to ${MASK}`
+  );
+
+  // A Responses `error` event keeps its fields at the root: it is not a Claude frame and is
+  // never answered with Claude deltas.
+  const responsesError = await run(
+    sse([
+      [
+        "response.output_text.delta",
+        {
+          type: "response.output_text.delta",
+          output_index: 0,
+          content_index: 0,
+          item_id: "msg_r",
+          delta: "Partial answer",
+        },
+      ],
+      ["error", { type: "error", code: "server_error", message: "Upstream failed" }],
+    ])
+  );
+  check(
+    "responses error event: no Claude delta is made up for it",
+    responsesError.frames.every((f) => f.data?.type !== "content_block_delta"),
+    responsesError.frames.map((f) => f.data?.type).join(" ")
+  );
+}
+
 // ── Cost: a long Claude answer through the transform ────────────────────────────────────
 {
   const many: Array<[string | null, unknown]> = [

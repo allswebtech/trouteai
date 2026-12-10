@@ -3,6 +3,7 @@ import {
   createSseTextTransform,
   FieldCategory,
   classifyField,
+  isClaudeErrorEvent,
   isMetadataSubtree,
   nextEnvelopeLocation,
   omitEmittedOpaqueReasoningFromFlush,
@@ -210,12 +211,13 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
 
     // 1. Claude: one typed delta per held-back field and content block. A block stop drains
     // that block only; message end and the end of the stream drain them all. A `ping` last is
-    // still a Claude stream.
+    // still a Claude stream, and an error frame drains them all before it goes out.
     if (
       typeof lastJson.type === "string" &&
       (lastJson.type.startsWith("message") ||
         lastJson.type.startsWith("content_block") ||
-        lastJson.type === "ping")
+        lastJson.type === "ping" ||
+        isClaudeErrorEvent(lastJson))
     ) {
       const frames: any[] = [];
       const drainBlock = (index: number, buffers: TextBuffers) => {

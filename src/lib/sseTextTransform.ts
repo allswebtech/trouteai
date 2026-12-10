@@ -122,6 +122,20 @@ export function isClaudeStreamEvent(json: any): boolean {
   return !!json && typeof json.type === "string" && CLAUDE_EVENT_TYPES.has(json.type);
 }
 
+// A Claude stream that fails midway ends with `{"type":"error","error":{"type","message"}}`. It
+// closes the answer: the held-back tails go out before it, and its message is masked as a value
+// of its own, never through an answer buffer (it would come back later as the answer's tail).
+// A Responses `error` event keeps its fields at the root and is not this frame.
+export function isClaudeErrorEvent(json: any): boolean {
+  return (
+    !!json &&
+    json.type === "error" &&
+    !!json.error &&
+    typeof json.error === "object" &&
+    !Array.isArray(json.error)
+  );
+}
+
 type ClaudeStreamedPath = { holder: any; field: string; category: FieldCategory };
 
 // The fields of a Claude frame that stream through the rolling buffers.
@@ -414,7 +428,8 @@ export function createSseTextTransform(
 
           let matched = false;
 
-          const isStopSignal = checkIfStopSignal(json);
+          const claudeError = !responsesStream && isClaudeErrorEvent(json);
+          const isStopSignal = claudeError || checkIfStopSignal(json);
           const isSnapshot = checkIfSnapshot(json);
 
           // Walk the strings of the chunk and process each one, except metadata (classifyField
@@ -517,7 +532,7 @@ export function createSseTextTransform(
             return touched;
           };
 
-          const claudeEvent = isClaudeStreamEvent(json);
+          const claudeEvent = claudeError || isClaudeStreamEvent(json);
           const isResponses = typeof json.type === "string" && json.type.startsWith("response.");
           if (isResponses) {
             responsesStream = true;
