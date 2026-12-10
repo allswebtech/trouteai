@@ -4,7 +4,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button, Input, Modal } from "@/shared/components";
 import { Rows, GroupHead, SwitchRow, FieldBlock, StatePill } from "@/shared/components/easy";
 import type { PillKind } from "@/shared/constants/stateWords";
-import { isSpawnCapableBypassPrefix } from "@/shared/constants/spawnCapablePrefixes";
+import {
+  isRefusedBypassPrefix,
+  savableBypassPrefixes,
+} from "@/shared/constants/spawnCapablePrefixes";
 import { useTranslations } from "next-intl";
 
 type TierName = "LOCAL_ONLY" | "ALWAYS_PROTECTED" | "MANAGEMENT" | "CLIENT_API" | "PUBLIC";
@@ -163,9 +166,8 @@ export default function AuthzSection() {
     const trimmed = newPrefixInput.trim();
     if (!trimmed) return;
     // The same rule as the save (same, under, or parent of a spawn-capable path): a refused
-    // prefix never enters the draft, since it could not be saved and a locked row cannot be
-    // removed.
-    if (isSpawnCapableBypassPrefix(trimmed)) {
+    // prefix never enters the draft, since it could not be saved.
+    if (isRefusedBypassPrefix(trimmed)) {
       setStatus({ type: "error", message: t("authz.error.BYPASS_PREFIX_NOT_ALLOWED") });
       return;
     }
@@ -177,8 +179,9 @@ export default function AuthzSection() {
     setNewPrefixInput("");
   };
 
+  // Every saved row can be removed, a refused one too (it is ignored at runtime and dropped on
+  // the next save).
   const handleRemovePrefix = (prefix: string) => {
-    if (isSpawnCapableBypassPrefix(prefix)) return;
     setDraftPrefixes((prev) => prev.filter((p) => p !== prefix));
   };
 
@@ -203,7 +206,8 @@ export default function AuthzSection() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           localOnlyManageScopeBypassEnabled: draftEnabled,
-          localOnlyManageScopeBypassPrefixes: draftPrefixes,
+          // A row saved before its path was refused is left out, so the save is accepted.
+          localOnlyManageScopeBypassPrefixes: savableBypassPrefixes(draftPrefixes),
           currentPassword,
         }),
       });
@@ -288,7 +292,7 @@ export default function AuthzSection() {
             )}
           </div>
           {draftPrefixes.map((prefix) => {
-            const locked = isSpawnCapableBypassPrefix(prefix);
+            const refused = isRefusedBypassPrefix(prefix);
             return (
               <div
                 key={prefix}
@@ -297,16 +301,16 @@ export default function AuthzSection() {
               >
                 <span className="min-w-0 flex-1">
                   <code className="block break-all font-mono text-[13px]">{prefix}</code>
-                  {locked && (
+                  {refused && (
                     <span className="block text-[12px] text-error">
-                      {t("authz.bypass.cli_tools_runtime_note")}
+                      {t("authz.bypass.refused_saved_note")}
                     </span>
                   )}
                 </span>
                 <Button
                   variant="ghost"
                   onClick={() => handleRemovePrefix(prefix)}
-                  disabled={locked || submitting}
+                  disabled={submitting}
                 >
                   {t("remove")}
                 </Button>

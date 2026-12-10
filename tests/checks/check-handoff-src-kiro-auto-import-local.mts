@@ -158,5 +158,47 @@ check(
     !isSpawnCapableBypassPrefix("/api/oauth/cursor/")
 );
 
+// A list saved before such a path was refused (it holds "/api/oauth/" or "/api/") must not lock the
+// access page: the page leaves refused rows out of every save, so a save without them, or one that
+// only turns the bypass off, is accepted; every row can be removed.
+{
+  const { savableBypassPrefixes } =
+    await import("../../src/shared/constants/spawnCapablePrefixes.ts");
+  const saved = ["/api/oauth/", "/api/my-route/", "/api/", KIRO];
+  const kept = savableBypassPrefixes(saved);
+  check(
+    "a saved list loses only its refused rows",
+    JSON.stringify(kept) === JSON.stringify(["/api/my-route/"]),
+    JSON.stringify(kept)
+  );
+  for (const enabled of [true, false]) {
+    const parsed = updateSettingsSchema.safeParse({
+      localOnlyManageScopeBypassEnabled: enabled,
+      localOnlyManageScopeBypassPrefixes: kept,
+    });
+    check(
+      `the page's save is accepted with the bypass ${enabled ? "on" : "off"}`,
+      parsed.success === true
+    );
+  }
+  check(
+    "the whole saved list is still refused by the schema",
+    updateSettingsSchema.safeParse({ localOnlyManageScopeBypassPrefixes: saved }).success === false
+  );
+  const page = (await import("node:fs")).readFileSync(
+    "src/app/(dashboard)/dashboard/settings/components/AuthzSection.tsx",
+    "utf8"
+  );
+  check(
+    "the access page saves the list without refused rows",
+    /localOnlyManageScopeBypassPrefixes:\s*savableBypassPrefixes\(draftPrefixes\)/.test(page)
+  );
+  check(
+    "the access page never disables Remove for a refused row",
+    !/disabled=\{locked/.test(page) &&
+      !/if \(isSpawnCapableBypassPrefix\(prefix\)\) return;/.test(page)
+  );
+}
+
 write(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

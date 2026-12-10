@@ -38,3 +38,22 @@ export function isSpawnCapableBypassPrefix(prefix: string): boolean {
     (denied) => prefix === denied || prefix.startsWith(denied) || denied.startsWith(prefix)
   );
 }
+
+/**
+ * The rule the settings schema applies to a bypass prefix: refused when it reaches a
+ * spawn-capable path, with or without its trailing slash (`/api/oauth` is `/api/oauth/`).
+ */
+export function isRefusedBypassPrefix(prefix: string): boolean {
+  const normalized = prefix.endsWith("/") ? prefix : `${prefix}/`;
+  return isSpawnCapableBypassPrefix(prefix) || isSpawnCapableBypassPrefix(normalized);
+}
+
+/**
+ * A saved list as it can be saved again: without the prefixes the schema refuses. A row saved
+ * before a path joined SPAWN_CAPABLE_PREFIXES (for example `/api/oauth/`) is ignored at runtime
+ * anyway; sending it back would make every save of the access page fail, even one that only turns
+ * the bypass off.
+ */
+export function savableBypassPrefixes(prefixes: readonly string[]): string[] {
+  return prefixes.filter((prefix) => !isRefusedBypassPrefix(prefix));
+}

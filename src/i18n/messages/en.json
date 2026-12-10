@@ -6339,7 +6339,8 @@
           "placeholder": "/api/my-route/",
           "empty": "None set. This is the same as off."
         },
-        "cli_tools_runtime_note": "Spawn-capable prefix. Compile-time deny; cannot be made bypassable. Shown read-only."
+        "cli_tools_runtime_note": "Spawn-capable prefix. Compile-time deny; cannot be made bypassable. Shown read-only.",
+        "refused_saved_note": "Reaches a local-only path that can never be bypassed, so it is ignored. It is removed when you save."
       },
       "password": {
         "prompt": {
