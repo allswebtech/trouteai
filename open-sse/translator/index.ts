@@ -215,21 +215,27 @@ function replayOpenAIReasoningMessage(
     return;
   }
 
+  // The placeholder a client echoes back is our own scaffolding, not reasoning: look again.
+  // Dropped first, so a real `reasoning` text beside an echoed placeholder still wins.
+  if (isInternalReasoningPlaceholder(msg.reasoning_content)) delete msg.reasoning_content;
   // `reasoning` is another name for `reasoning_content` on several upstreams (GLM, Kimi), and a
   // turn that carries both is refused with 400 "duplicate field reasoning_content". The text
   // goes in `reasoning_content` alone.
+  const reasoningIsPlaceholder = isInternalReasoningPlaceholder(msg.reasoning);
   if (
     !hasNonEmptyReasoningContent(msg) &&
+    !reasoningIsPlaceholder &&
     typeof msg.reasoning === "string" &&
     msg.reasoning.trim().length > 0
   ) {
     msg.reasoning_content = msg.reasoning;
   }
-  if (typeof msg.reasoning === "string" && hasNonEmptyReasoningContent(msg)) {
+  if (
+    typeof msg.reasoning === "string" &&
+    (hasNonEmptyReasoningContent(msg) || reasoningIsPlaceholder)
+  ) {
     delete msg.reasoning;
   }
-  // The placeholder a client echoes back is our own scaffolding, not reasoning: look again.
-  if (isInternalReasoningPlaceholder(msg.reasoning_content)) delete msg.reasoning_content;
 
   const hasToolCalls = hasOpenAIToolCalls(msg);
   // For DeepSeek replay targets, a plain (non-tool-call) assistant turn must

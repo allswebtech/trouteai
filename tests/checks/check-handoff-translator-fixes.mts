@@ -834,6 +834,42 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
       b.reasoning_content === "only" && !("reasoning" in b),
       json(b)
     );
+    const echoed = translateRequest(
+      "openai",
+      "openai",
+      model,
+      {
+        model,
+        ...history({ reasoning: "real", reasoning_content: NON_ANTHROPIC_THINKING_PLACEHOLDER }),
+      },
+      true,
+      null,
+      provider
+    ) as Json;
+    const c = echoed.messages.find((m: Json) => m.role === "assistant");
+    check(
+      `${provider}: real reasoning beside an echoed placeholder becomes reasoning_content`,
+      c.reasoning_content === "real" && !("reasoning" in c),
+      json(c)
+    );
+    const echoedBoth = translateRequest(
+      "openai",
+      "openai",
+      model,
+      {
+        model,
+        ...history({ reasoning: NON_ANTHROPIC_THINKING_PLACEHOLDER }),
+      },
+      true,
+      null,
+      provider
+    ) as Json;
+    const d = echoedBoth.messages.find((m: Json) => m.role === "assistant");
+    check(
+      `${provider}: an echoed placeholder in reasoning is not promoted as real reasoning`,
+      !("reasoning" in d) && d.reasoning_content !== "real",
+      json(d)
+    );
   }
 
   // Scoped tool-call reasoning.

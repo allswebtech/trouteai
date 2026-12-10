@@ -57,10 +57,11 @@ export function claimToolCallSlot<O>(
 /**
  * Every tool result moved right after the assistant turn that issued its call, in that turn's
  * call order (a reused call id pairs per turn, see claimToolCallSlot); a result whose id matches
- * no call is dropped, and of two results for one call the first stays. Results that follow a call
- * with their id are paired first; only then may a result sent before its call take a call that
- * is still open, so a stray early copy never takes a later turn's call from that turn's own
- * result. A turn that repeats an id keeps one result per call, in call order.
+ * no call is dropped. Of two results for one call, the one that follows the call stays (the
+ * first of those): results that follow a call with their id are paired first, and a result sent
+ * before its call is used only when no later result answers that call, so a stray early copy
+ * never takes a later turn's call from that turn's own result. A turn that repeats an id keeps
+ * one result per call, in call order.
  */
 export function regroupToolResults<T>(items: T[], shape: ToolTurnShape<T>): T[] {
   type Slot = ToolCallSlot<number> & { result?: T };
