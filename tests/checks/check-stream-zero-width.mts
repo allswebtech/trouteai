@@ -102,5 +102,52 @@ check(
   );
 }
 
+// Antigravity's collected answer and the Gemini textual tool call use the same rule: an emoji
+// sequence or a Persian half-space in a tool argument stays, an obfuscated word is cleaned.
+{
+  const { stripZeroWidth, parseAntigravityTextualToolCall } =
+    await import("../../open-sse/executors/antigravity/sseCollect.ts");
+  const { geminiToOpenAIResponse } =
+    await import("../../open-sse/translator/response/gemini-to-openai.ts");
+  const family = `👨${ZWJ}👩${ZWJ}👧`;
+  const persian = `می${ZWNJ}روم`;
+  const args = stripZeroWidth({ note: family, words: [persian, `c${ZWJ}ursor`] }) as any;
+  check(
+    "Antigravity tool arguments: emoji and half-space kept, obfuscation removed",
+    args.note === family && args.words[0] === persian && args.words[1] === "cursor",
+    JSON.stringify(args)
+  );
+  const parsed = parseAntigravityTextualToolCall(
+    `[Tool call: save]\nArguments: ${JSON.stringify({ note: family })}`
+  ) as any;
+  check(
+    "Antigravity textual tool call: an emoji sequence in its arguments is kept",
+    parsed?.name === "save" && parsed?.args?.note === family,
+    JSON.stringify(parsed)
+  );
+  const state: any = { functionIndex: 0, toolCalls: new Map(), messageId: "m", model: "gemini" };
+  const chunk = {
+    candidates: [
+      {
+        content: {
+          role: "model",
+          // Text before the call: the call is read again from the cleaned text.
+          parts: [
+            { text: `Saving it.[Tool call: save]\nArguments: ${JSON.stringify({ note: family })}` },
+          ],
+        },
+        finishReason: "STOP",
+      },
+    ],
+  };
+  const out = JSON.stringify(geminiToOpenAIResponse(chunk, state) ?? null);
+  check(
+    "Gemini textual tool call: an emoji sequence in its arguments is kept",
+    out.includes("save") &&
+      out.includes(JSON.stringify(JSON.stringify({ note: family })).slice(1, -1)),
+    out.slice(0, 300)
+  );
+}
+
 process.stdout.write(failed === 0 ? "PASS  all\n" : `FAIL  ${failed} case(s)\n`);
 process.exit(failed === 0 ? 0 : 1);
