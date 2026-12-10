@@ -78,6 +78,46 @@ check(
   await order()
 );
 
+// Adding an account again in the same millisecond, many times: it keeps its place, and the
+// others keep theirs, every time.
+let steady = true;
+let seen = "";
+for (let i = 0; i < 40; i++) {
+  await add("alpha");
+  const now = await order();
+  if (now !== "delta,beta,alpha,gamma") {
+    steady = false;
+    seen = now;
+    break;
+  }
+}
+check("adding alpha again forty times keeps every account in its place", steady, seen);
+let placed = true;
+for (let i = 0; i < 40; i++) {
+  await add("gamma", 2);
+  const now = await order();
+  if (now !== "delta,gamma,beta,alpha") {
+    placed = false;
+    seen = now;
+    break;
+  }
+  await add("gamma", 4);
+  if ((await order()) !== "delta,beta,alpha,gamma") {
+    placed = false;
+    seen = await order();
+    break;
+  }
+}
+check("moving gamma to place 2 and back forty times lands it there each time", placed, seen);
+
+// The dashboard's edit of one account's place, to a later place: it lands there.
+await updateProviderConnection(c, { priority: 4 });
+check(
+  "an edit that moves gamma down to place 4 makes it the last",
+  (await order()) === "delta,beta,alpha,gamma",
+  await order()
+);
+
 const first = await order();
 let same = true;
 for (let i = 0; i < 20; i++) same &&= (await order()) === first;

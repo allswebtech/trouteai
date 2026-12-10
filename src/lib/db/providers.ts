@@ -456,7 +456,12 @@ export async function createProviderConnection(data: JsonRecord) {
     // A given priority renumbers the provider's accounts, as updateProviderConnection does.
     const existingProvider = toStringOrNull(existing.provider);
     if (data.priority !== undefined && existingProvider) {
-      _reorderConnections(db, existingProvider, existingId);
+      _reorderConnections(
+        db,
+        existingProvider,
+        existingId,
+        movedDown(toRecord(existing).priority, data.priority)
+      );
     }
     invalidateDbCache("connections"); // Bust connections read cache, as the insert path does
     return withNullableRateLimitOverrides(
@@ -794,7 +799,7 @@ export async function updateProviderConnection(id: string, data: JsonRecord) {
       typeof existingRecord.provider === "string"
         ? existingRecord.provider
         : String(existingRecord.provider || "");
-    _reorderConnections(db, providerId, id);
+    _reorderConnections(db, providerId, id, movedDown(existingRecord.priority, data.priority));
   }
 
   return withNullableRateLimitOverrides(
@@ -1021,21 +1026,36 @@ export async function reorderProviderConnections(providerId: string) {
   _reorderConnections(db, providerId);
 }
 
+/** True when an account's new priority is a later place than its old one. */
+function movedDown(oldPriority: unknown, newPriority: unknown): boolean {
+  const before = Number(oldPriority);
+  const after = Number(newPriority);
+  return Number.isFinite(before) && Number.isFinite(after) && after > before;
+}
+
 /**
  * Renumber a provider's accounts 1..n by priority. On equal priority the account just written
- * (`writtenId`) comes first, as it asked for that place; then the newest; then the id, so two
- * rows written in the same millisecond never swap places from run to run.
+ * (`writtenId`) takes the place it asked for: it goes before the account already there, or after
+ * it when it moved to a later place (moving the second of four to place 4 makes it the last, not
+ * the third). Then the newest; then the id, so two rows written in the same millisecond never
+ * swap places from run to run. A row already at its place is not written again.
  */
-function _reorderConnections(db: DbLike, providerId: string, writtenId: string | null = null) {
+function _reorderConnections(
+  db: DbLike,
+  providerId: string,
+  writtenId: string | null = null,
+  writtenMovedDown = false
+) {
   const rows = db
     .prepare(
-      "SELECT id, priority, updated_at FROM provider_connections WHERE provider = ? ORDER BY priority ASC, CASE WHEN id = ? THEN 0 ELSE 1 END, updated_at DESC, id ASC"
+      "SELECT id, priority, updated_at FROM provider_connections WHERE provider = ? ORDER BY priority ASC, CASE WHEN id = ? THEN ? ELSE 1 END, updated_at DESC, id ASC"
     )
-    .all(providerId, writtenId);
+    .all(providerId, writtenId, writtenMovedDown ? 2 : 0);
 
   const update = db.prepare("UPDATE provider_connections SET priority = ? WHERE id = ?");
   rows.forEach((row, index) => {
     const current = toRecord(row);
+    if (current.priority === index + 1) return;
     update.run(index + 1, current.id);
   });
 }
