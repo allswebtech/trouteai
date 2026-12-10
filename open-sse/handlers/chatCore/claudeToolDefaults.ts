@@ -11,6 +11,8 @@ type UnknownRecord = Record<string, unknown>;
  * definitions survive strict gateways, while leaving any tool that already declares a
  * type (incl. built-in tool types) untouched.
  *
+ * A `type` that is null, an empty string or an explicit undefined counts as missing.
+ *
  * Non-array input is returned unchanged; defaulted entries are new objects so the
  * caller's original tool objects are not mutated. Non-object array entries (null,
  * primitives, arrays) are passed through untouched rather than wrapped — spreading
@@ -20,7 +22,8 @@ export function defaultClaudeToolType(tools: unknown): unknown {
   if (!Array.isArray(tools)) return tools;
   return tools.map((tool) => {
     if (tool && typeof tool === "object" && !Array.isArray(tool)) {
-      return (tool as UnknownRecord).type ? tool : { type: "custom", ...(tool as UnknownRecord) };
+      // `type` goes after the spread: a tool's own `type: null | "" | undefined` must not win.
+      return (tool as UnknownRecord).type ? tool : { ...(tool as UnknownRecord), type: "custom" };
     }
     return tool;
   });

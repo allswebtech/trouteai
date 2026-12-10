@@ -128,6 +128,7 @@ function truncateToolList(
   bodyToSend: Body,
   provider: string | null | undefined,
   bypassDefaultToolLimit: boolean,
+  targetFormat?: string | null,
   log?: LoggerLike
 ): Body {
   if (!Array.isArray(bodyToSend.tools)) return bodyToSend;
@@ -147,6 +148,10 @@ function truncateToolList(
   }
 
   if (bypassDefaultToolLimit === true) return bodyToSend;
+  // The Anthropic Messages API has no tool-count limit. The generic default cap is meant for
+  // OpenAI-style providers and dropped Claude Code built-ins (Read, Write, Skill, ...) behind a
+  // large MCP catalog. A documented or learned limit (above) still applies.
+  if (targetFormat === FORMATS.CLAUDE) return bodyToSend;
 
   const effectiveToolLimit = getEffectiveToolLimit(provider);
   if (bodyToSend.tools.length > effectiveToolLimit) {
@@ -165,8 +170,60 @@ function truncateToolList(
   return bodyToSend;
 }
 
+/**
+ * OpenAI's own Chat Completions API documents only `reasoning_effort` and answers 400
+ * "Unknown parameter: 'reasoning'" for the `reasoning` object other clients send. Keep the effort
+ * on the supported field (`reasoning_effort` first, then `reasoning.effort`, the order the effort
+ * readers use) and drop the object. Compatible providers that accept the object, and Responses
+ * targets, are left alone. Returns a new body only when something changes.
+ */
+function foldReasoningForOpenAIChat(
+  body: Body,
+  provider: string | null | undefined,
+  targetFormat: string
+): Body {
+  if (provider !== "openai" || targetFormat !== FORMATS.OPENAI) return body;
+  if (!Object.hasOwn(body, "reasoning")) return body;
+  const next: Body = { ...body };
+  const reasoning = next.reasoning;
+  const effort =
+    next.reasoning_effort ??
+    (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning)
+      ? (reasoning as Body).effort
+      : undefined);
+  if (typeof effort === "string" && effort.length > 0) next.reasoning_effort = effort;
+  delete next.reasoning;
+  return next;
+}
+
 // Test-only: exercise tool-list truncation without the full async body pipeline.
-export const __test = { truncateToolList, collectRequiredToolNames, toolName };
+export const __test = {
+  truncateToolList,
+  collectRequiredToolNames,
+  toolName,
+  foldReasoningForOpenAIChat,
+  responsesBodyPrefixMessages,
+};
+
+// A Responses body carries its stable prefix in `instructions` plus the leading system/developer
+// input items; put them in the message shape the prefix analyzer reads.
+function responsesBodyPrefixMessages(body: Body): Array<{ role: string; content: string }> {
+  const messages: Array<{ role: string; content: string }> = [];
+  if (typeof body.instructions === "string" && body.instructions.length > 0) {
+    messages.push({ role: "system", content: body.instructions });
+  }
+  if (!Array.isArray(body.input)) return messages;
+  for (const item of body.input) {
+    const record = item && typeof item === "object" ? (item as Body) : null;
+    if (record?.role !== "system" && record?.role !== "developer") break;
+    messages.push({
+      role: "system",
+      content:
+        typeof record.content === "string" ? record.content : JSON.stringify(record.content ?? ""),
+    });
+  }
+  return messages;
+}
 
 // Inject prompt_cache_key only for providers that support it.
 async function injectPromptCacheKey(
@@ -175,15 +232,19 @@ async function injectPromptCacheKey(
   targetFormat: string,
   connectionCacheOverride: ConnectionCacheOverride | null
 ): Promise<Body> {
+  const isChat = targetFormat === FORMATS.OPENAI && Array.isArray(bodyToSend.messages);
+  // Mistral's Responses API takes the same key; other Responses targets are not known to.
+  const isResponses = targetFormat === FORMATS.OPENAI_RESPONSES && provider === "mistral";
   if (
-    targetFormat === FORMATS.OPENAI &&
+    (isChat || isResponses) &&
     providerSupportsCaching(provider, undefined, connectionCacheOverride) &&
     !bodyToSend.prompt_cache_key &&
-    Array.isArray(bodyToSend.messages) &&
     !["nvidia", "codex", "xai"].includes(provider)
   ) {
     const { generatePromptCacheKey } = await import("@/lib/promptCache");
-    const cacheKey = generatePromptCacheKey(bodyToSend.messages);
+    const cacheKey = generatePromptCacheKey(
+      isChat ? (bodyToSend.messages as never) : responsesBodyPrefixMessages(bodyToSend)
+    );
     if (cacheKey) {
       bodyToSend = { ...bodyToSend, prompt_cache_key: cacheKey };
     }
@@ -238,7 +299,15 @@ export async function prepareUpstreamBody(opts: {
     model: payloadRuleModel,
     log,
   });
-  bodyToSend = truncateToolList(bodyToSend, provider, bypassDefaultToolLimit ?? false, log);
+  // After the sanitizers, which read `reasoning.effort`, and after payload rules can add it.
+  bodyToSend = foldReasoningForOpenAIChat(bodyToSend, provider, targetFormat);
+  bodyToSend = truncateToolList(
+    bodyToSend,
+    provider,
+    bypassDefaultToolLimit ?? false,
+    targetFormat,
+    log
+  );
   const connectionCacheOverride = resolveConnectionCacheOverride(credentials?.providerSpecificData);
   bodyToSend = await injectPromptCacheKey(
     bodyToSend,
