@@ -140,4 +140,79 @@ for (const direct of [true, false]) {
   );
 }
 
+// ---- execute(): the request's declared tools reach the direct writer ----------------------------
+// A JSON-shaped textual call (<tool_call>) is read only for a tool the request declared, and its
+// name gets the declared spelling. execute() takes the names from the Kiro payload's tool specs.
+{
+  const realFetch = globalThis.fetch;
+  const run = async (tools: unknown[] | null) => {
+    globalThis.fetch = (async () => {
+      const frames = [
+        ...text('<tool_call>{"name":"Read_File","arguments":{"path":"/a"}}</tool_call>'),
+        ...closing("END_TURN"),
+      ];
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            for (const f of frames) c.enqueue(f);
+            c.close();
+          },
+        }),
+        { status: 200 }
+      );
+    }) as never;
+    try {
+      const { response } = (await new KiroExecutor().execute({
+        model: "deepseek-3.2",
+        body: {
+          _answerFormat: "claude",
+          conversationState: {
+            chatTriggerType: "MANUAL",
+            conversationId: "c",
+            currentMessage: {
+              userInputMessage: {
+                content: "hi",
+                modelId: "deepseek-3.2",
+                origin: "AI_EDITOR",
+                ...(tools ? { userInputMessageContext: { tools } } : {}),
+              },
+            },
+            history: [],
+          },
+        },
+        stream: true,
+        credentials: {
+          accessToken: "t",
+          providerSpecificData: { profileArn: "arn:aws:codewhisperer:us-east-1:1:profile/X" },
+        },
+        log: { warn() {}, info() {}, debug() {}, error() {} },
+        clientResponseFormat: "claude",
+      } as never)) as { response: Response };
+      const events = (await response.text())
+        .split("\n")
+        .filter((l) => l.startsWith("data: "))
+        .map((l) => JSON.parse(l.slice(6)));
+      return events
+        .filter((e) => e.type === "content_block_start" && e.content_block?.type === "tool_use")
+        .map((e) => e.content_block.name);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  };
+  const declared = await run([
+    { toolSpecification: { name: "read_file", inputSchema: { json: { type: "object" } } } },
+  ]);
+  check(
+    "direct, execute(): a <tool_call> of a declared tool is a tool call with the declared spelling",
+    declared.length === 1 && declared[0] === "read_file",
+    JSON.stringify(declared)
+  );
+  const undeclared = await run(null);
+  check(
+    "direct, execute(): without declared tools the same text stays text",
+    undeclared.length === 0,
+    JSON.stringify(undeclared)
+  );
+}
+
 if (failed) process.exitCode = 1;

@@ -136,6 +136,27 @@ export const KIRO_INCOMPLETE_ANSWER: KiroStreamError = {
 
 export const KIRO_DEFAULT_CONTEXT_WINDOW = 200000;
 
+/**
+ * The tool names the request declared to Kiro (its tool specs, as the model sees them), for the
+ * answer writer: a textual tool call of a declared tool is read, and a call's name gets the
+ * declared spelling. Undefined for a request without tools.
+ */
+export function readKiroDeclaredTools(body: unknown): Array<{ name: string }> | undefined {
+  const tools = (
+    (body as JsonRecord | null | undefined)?.conversationState as
+      | { currentMessage?: { userInputMessage?: { userInputMessageContext?: JsonRecord } } }
+      | undefined
+  )?.currentMessage?.userInputMessage?.userInputMessageContext?.tools;
+  if (!Array.isArray(tools)) return undefined;
+  const names: Array<{ name: string }> = [];
+  for (const tool of tools) {
+    const name = (tool as { toolSpecification?: { name?: unknown } } | null)?.toolSpecification
+      ?.name;
+    if (typeof name === "string" && name) names.push({ name });
+  }
+  return names.length > 0 ? names : undefined;
+}
+
 /** The client's `stop` / `max_tokens`, stashed by the request builder as `_clientLimits`. */
 export type KiroClientLimits = { stop?: string[]; maxTokens?: number };
 
@@ -459,7 +480,8 @@ export type KiroAnswerWriterFactory = (
   model: string,
   // The client's own format: "claude" for a Claude client also on the path through OpenAI chunks;
   // the request's input-token estimate, for an answer whose input Kiro does not report.
-  options?: { clientFormat?: string; inputEstimate?: () => number }
+  // The request's declared tools (readKiroDeclaredTools), read by the Anthropic writer.
+  options?: { clientFormat?: string; inputEstimate?: () => number; declaredTools?: unknown }
 ) => KiroAnswerWriter;
 
 /**
@@ -489,6 +511,7 @@ export function kiroAnswerStream(
     signal?: AbortSignal | null;
     clientFormat?: string;
     inputEstimate?: () => number;
+    declaredTools?: unknown;
     // Called for every refusal Kiro sends in this answer (each attempt), for the refusal counts.
     onRefusalSeen?: ((category: string) => void) | null;
   },
@@ -1272,6 +1295,7 @@ export function kiroAnswerStream(
         writer = createWriter(controller, state, model, {
           clientFormat: opts.clientFormat || "",
           inputEstimate: opts.inputEstimate,
+          declaredTools: opts.declaredTools,
         });
       },
       async pull(controller) {

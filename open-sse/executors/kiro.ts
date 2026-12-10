@@ -29,6 +29,7 @@ import {
   kiroRefusalStopDetails,
   kiroStreamErrorOf,
   readKiroClientLimits,
+  readKiroDeclaredTools,
   readKiroStopMetadata,
   type KiroClientLimits,
   type KiroNextAttempt,
@@ -752,6 +753,7 @@ export class KiroExecutor extends BaseExecutor {
             thinkingExpected: kiroThinkingDirectiveSent(tbDirect),
             limits: readKiroClientLimits(body),
             answerFormat,
+            declaredTools: readKiroDeclaredTools(transformedBody),
           }
         );
         directResponse.headers.set("x-trouteai-answering-model", knownRefusalFallback);
@@ -802,6 +804,7 @@ export class KiroExecutor extends BaseExecutor {
       headers,
       transformedBody: transformedBody as Record<string, unknown>,
       limits: readKiroClientLimits(body),
+      declaredTools: readKiroDeclaredTools(transformedBody),
       model,
       signal,
       log,
@@ -839,6 +842,7 @@ export class KiroExecutor extends BaseExecutor {
     headers: Record<string, string>;
     transformedBody: Record<string, unknown>;
     limits: KiroClientLimits | null;
+    declaredTools?: unknown;
     model: string;
     signal?: AbortSignal | null;
     log?: ExecutorLog | null;
@@ -1005,6 +1009,7 @@ export class KiroExecutor extends BaseExecutor {
     const response = this.transformEventStreamToSSE(peeked.response, answeringModel, {
       thinkingExpected: kiroThinkingDirectiveSent(sentBody),
       limits: ctx.limits,
+      declaredTools: ctx.declaredTools,
       answerFormat,
       clientFormat: typeof ctx.clientResponseFormat === "string" ? ctx.clientResponseFormat : "",
       // Only when Kiro reports no context share: the final usage then keeps this estimate.
@@ -1044,6 +1049,8 @@ export class KiroExecutor extends BaseExecutor {
       // The client's own format ("claude" for a Claude client on the path through OpenAI chunks).
       clientFormat?: string;
       inputEstimate?: () => number;
+      // The request's declared tools (readKiroDeclaredTools), for the Anthropic writer.
+      declaredTools?: unknown;
       onRefusal?: KiroRefusalHook | null;
       onRefusalSeen?: ((category: string) => void) | null;
       signal?: AbortSignal | null;
