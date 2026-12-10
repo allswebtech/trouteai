@@ -144,6 +144,23 @@ export function normalizeExecutorResult(
   };
 }
 
+/**
+ * Is this a high-effort reasoning turn, whose first byte may come late? The body says so for most
+ * providers. An executor that knows more (GLM: the effort-tier models always think hard, and a
+ * connection's default thinking type applies when the client chose none) answers through its own
+ * `wantsHighReasoningStart`, so this outer timer gets the same floor as the executor's own one.
+ */
+function wantsHighReasoningStart(executor: unknown, model: string, body: unknown): boolean {
+  if (requestWantsHighReasoning(body)) return true;
+  const own = (executor as { wantsHighReasoningStart?: unknown } | null)?.wantsHighReasoningStart;
+  if (typeof own !== "function") return false;
+  try {
+    return own.call(executor, model, body) === true;
+  } catch {
+    return false;
+  }
+}
+
 export async function executeWithUpstreamStartTimeout<T>({
   executor,
   provider,
@@ -168,7 +185,7 @@ export async function executeWithUpstreamStartTimeout<T>({
     executor,
     provider,
     model,
-    body === undefined ? undefined : requestWantsHighReasoning(body)
+    body === undefined ? undefined : wantsHighReasoningStart(executor, model, body)
   );
   if (timeoutMs <= 0) return execute(signal);
   if (signal.aborted) throw createAbortError(signal);

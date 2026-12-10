@@ -197,5 +197,78 @@ try {
   executor.config = savedConfig;
 }
 
+// GLM through chatCore's outer start timer: glm-5.2-max thinks at max effort even when the body
+// names no effort, and a connection's default thinking type counts too. The outer timer asks the
+// executor (wantsHighReasoningStart), so it gets the floor the executor's own timer has.
+{
+  const glm = (await getExecutor("glm")) as any;
+  const saved = glm.config;
+  const answerLate = () =>
+    new Promise<{ ok: true }>((resolve) => setTimeout(() => resolve({ ok: true }), 600));
+  const outer = async (model: string, config: Record<string, unknown>) => {
+    glm.config = { ...saved, ...config, timeoutMs: 150 };
+    const started = Date.now();
+    try {
+      await executeWithUpstreamStartTimeout({
+        executor: glm,
+        provider: "glm",
+        model,
+        signal: new AbortController().signal,
+        log: null,
+        body: { model, messages: [{ role: "user", content: "hi" }] },
+        execute: answerLate,
+      });
+      return { ok: true, ms: Date.now() - started };
+    } catch (error) {
+      return { ok: false, ms: Date.now() - started, error: String((error as Error)?.name) };
+    } finally {
+      glm.config = saved;
+    }
+  };
+  const max = await outer("glm-5.2-max", {});
+  check(
+    "GLM glm-5.2-max, effort-free body: the outer start timer has the reasoning floor",
+    max.ok === true && max.ms >= 600,
+    JSON.stringify(max)
+  );
+  const byDefault = await outer("glm-5.2", { requestDefaults: { thinkingType: "enabled" } });
+  check(
+    "GLM, a connection that turns thinking on by default: the outer timer has the floor",
+    byDefault.ok === true,
+    JSON.stringify(byDefault)
+  );
+  const plain = await outer("glm-5.2", {});
+  check(
+    "GLM glm-5.2 without thinking: the outer timer still ends at the short timeout",
+    plain.ok === false && plain.ms < 600,
+    JSON.stringify(plain)
+  );
+  const broken = {
+    getTimeoutMs: () => 150,
+    wantsHighReasoningStart: () => {
+      throw new Error("boom");
+    },
+  };
+  let threw = "";
+  try {
+    await executeWithUpstreamStartTimeout({
+      executor: broken,
+      provider: "x",
+      model: "m",
+      signal: new AbortController().signal,
+      log: null,
+      body: { messages: [] },
+      execute: answerLate,
+    });
+  } catch (error) {
+    threw = String((error as Error)?.name);
+  }
+  check(
+    "an executor whose own check throws keeps the normal timeout",
+    threw === "TimeoutError",
+    threw
+  );
+}
+
 process.stdout.write(failed === 0 ? "PASS  all\n" : `FAIL  ${failed} case(s)\n`);
 process.exit(failed === 0 ? 0 : 1);
