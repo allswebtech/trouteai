@@ -10,6 +10,10 @@ import {
   type ProviderCredentials,
 } from "./base.ts";
 import {
+  raiseStartTimeoutForReasoning,
+  requestWantsHighReasoning,
+} from "./base/reasoningStartTimeout.ts";
+import {
   buildGlmBaseHeaders,
   buildGlmChatUrl,
   buildGlmCodingHeaders,
@@ -405,6 +409,29 @@ export class GlmExecutor extends DefaultExecutor {
     return translated;
   }
 
+  /**
+   * Is this GLM request a high-effort reasoning turn, so its first byte may come late? Judged
+   * from the model and the client body, without translating it. The client body alone misses two
+   * cases: the effort-tier models always think at high or max effort even when the body names
+   * no effort, and a connection's default thinking type applies when the client chose none.
+   */
+  wantsHighReasoningStart(model: string, body: unknown): boolean {
+    if (parseGlm52Effort(model)) return true;
+    if (requestWantsHighReasoning(body)) return true;
+    const record = asRecord(body);
+    const defaultType = (this.config.requestDefaults as JsonRecord | null | undefined)
+      ?.thinkingType;
+    if (!record || typeof defaultType !== "string") return false;
+    // The same rule as applyGlmRequestDefaults: only a missing or object thinking, without a type.
+    const clientThinking = asRecord(record.thinking);
+    if (record.thinking !== undefined && !clientThinking) return false;
+    if (clientThinking?.type !== undefined) return false;
+    return requestWantsHighReasoning({
+      ...record,
+      thinking: { ...clientThinking, type: defaultType },
+    });
+  }
+
   private async executeTransport(
     input: ExecuteInput,
     transport: GlmTransport
@@ -429,8 +456,13 @@ export class GlmExecutor extends DefaultExecutor {
       transport
     );
 
-    // A high-effort reasoning request gets the same raised start floor as other providers.
-    const fetchStartTimeoutMs = this.getFetchStartTimeoutMs(input.body);
+    // A high-effort reasoning request gets the same raised start floor as other providers. The
+    // body actually sent is read too: translation can add a thinking block the client did not send.
+    const fetchStartTimeoutMs = raiseStartTimeoutForReasoning(
+      this.getTimeoutMs(),
+      this.wantsHighReasoningStart(input.model, input.body) ||
+        requestWantsHighReasoning(transformedBody)
+    );
     const timeoutController = fetchStartTimeoutMs > 0 ? new AbortController() : null;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     if (timeoutController) {

@@ -165,19 +165,29 @@ const transform = (
       });
     })) as typeof fetch;
   try {
-    const send = async (body: Json) => {
+    const makeExecutor = (requestDefaults?: Json) => {
       const executor = new GlmExecutor("glm");
       // A short configured start timeout, so the raised floor (180 s) is what decides.
       (executor as unknown as { config: Json }).config = {
         ...(executor as unknown as { config: Json }).config,
         timeoutMs: 40,
+        ...(requestDefaults ? { requestDefaults } : {}),
       };
+      return executor;
+    };
+    const send = async (
+      body: Json,
+      model = "glm-5.1",
+      transport: "openai" | "anthropic" = "openai",
+      requestDefaults?: Json
+    ) => {
+      const executor = makeExecutor(requestDefaults);
       try {
         const out = await (
           executor as unknown as { executeTransport: (i: unknown, t: string) => Promise<Json> }
         ).executeTransport(
-          { model: "glm-5.1", body, stream: false, credentials: creds, clientHeaders: {} },
-          "openai"
+          { model, body, stream: false, credentials: creds, clientHeaders: {} },
+          transport
         );
         return `status ${out.response.status}`;
       } catch (error) {
@@ -200,6 +210,74 @@ const transform = (
     }
     const low = await send({ model: "glm-5.1", messages: msgs, reasoning_effort: "low" });
     check("timer: a low effort keeps the configured timeout", low === "TimeoutError", low);
+
+    // The effort-tier models think at high or max effort although the body names no effort.
+    for (const model of ["glm-5.2-high", "glm-5.2-max"]) {
+      const got = await send({ model, messages: msgs }, model, "anthropic");
+      check(`timer: ${model} with an effort-free body waits past it`, got === "status 200", got);
+    }
+    // Even when a tiny max_tokens leaves no room for a thinking block in the sent body.
+    const tiny = await send(
+      { model: "glm-5.2-max", messages: msgs, max_tokens: 64 },
+      "glm-5.2-max",
+      "anthropic"
+    );
+    check("timer: glm-5.2-max with a tiny max_tokens waits past it", tiny === "status 200", tiny);
+    // A connection whose default thinking type turns thinking on.
+    for (const transport of ["openai", "anthropic"] as const) {
+      const got = await send({ model: "glm-5.1", messages: msgs }, "glm-5.1", transport, {
+        thinkingType: "enabled",
+      });
+      check(
+        `timer: a connection default thinking "enabled" waits past it (${transport})`,
+        got === "status 200",
+        got
+      );
+    }
+    const plainAnthropic = await send({ model: "glm-5.1", messages: msgs }, "glm-5.1", "anthropic");
+    check(
+      "timer: a plain request on the Anthropic transport keeps the configured timeout",
+      plainAnthropic === "TimeoutError",
+      plainAnthropic
+    );
+
+    // The same decision without a request, for a caller that has only the model and the body.
+    const wants = (model: string, body: Json, requestDefaults?: Json) =>
+      (
+        makeExecutor(requestDefaults) as unknown as {
+          wantsHighReasoningStart: (m: string, b: unknown) => boolean;
+        }
+      ).wantsHighReasoningStart(model, body);
+    const decisions: Array<[string, boolean, boolean]> = [
+      ["plain glm-5.1", wants("glm-5.1", { messages: msgs }), false],
+      ["glm-5.2-max", wants("glm-5.2-max", { messages: msgs }), true],
+      ["glm-5.2-high", wants("glm-5.2-high", { messages: msgs }), true],
+      ["client high effort", wants("glm-5.1", { messages: msgs, reasoning_effort: "high" }), true],
+      ["default enabled", wants("glm-5.1", { messages: msgs }, { thinkingType: "enabled" }), true],
+      [
+        "default adaptive, client low effort",
+        wants("glm-5.1", { messages: msgs, reasoning_effort: "low" }, { thinkingType: "adaptive" }),
+        false,
+      ],
+      [
+        "client disabled wins over default enabled",
+        wants(
+          "glm-5.1",
+          { messages: msgs, thinking: { type: "disabled" } },
+          { thinkingType: "enabled" }
+        ),
+        false,
+      ],
+      [
+        "non-object thinking keeps the default off",
+        wants("glm-5.1", { messages: msgs, thinking: "on" }, { thinkingType: "enabled" }),
+        false,
+      ],
+      ["no body", wants("glm-5.1", null as unknown as Json, { thinkingType: "enabled" }), false],
+    ];
+    for (const [name, got, want] of decisions) {
+      check(`decision: ${name} -> ${want}`, got === want, String(got));
+    }
   } finally {
     globalThis.fetch = realFetch;
   }
