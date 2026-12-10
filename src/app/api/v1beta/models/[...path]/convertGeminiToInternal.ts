@@ -177,7 +177,7 @@ export function convertGeminiToInternal(
   if (geminiBody.contents) {
     // Calls without an id get one from their position (stable bytes across turns), and a
     // response without an id answers the oldest open call of the same function.
-    const toolCallIds = createGeminiToolCallIdPairing("call_gemini_");
+    const toolCallIds = createGeminiToolCallIdPairing("call_gemini_", geminiBody.contents);
     for (const content of geminiBody.contents) {
       toolCallIds.beginContent(content);
       const converted = convertContent(content, toolCallIds);

@@ -287,6 +287,38 @@ const textCandidate = (text: string, finishReason?: string) => ({
     json(state.upstreamError)
   );
 }
+
+// The native v1beta route: a generated id never repeats an id the client already set itself.
+{
+  const out = convertGeminiToInternal(
+    {
+      contents: [
+        { role: "user", parts: [{ text: "go" }] },
+        { role: "model", parts: [{ functionCall: { name: "f", args: {} } }] },
+        { role: "user", parts: [{ functionResponse: { name: "f", response: { ok: 1 } } }] },
+        { role: "model", parts: [{ functionCall: { id: "call_gemini_0", name: "g", args: {} } }] },
+        {
+          role: "user",
+          parts: [{ functionResponse: { id: "call_gemini_0", name: "g", response: { ok: 2 } } }],
+        },
+      ],
+    } as any,
+    "gemini-2.5-pro",
+    false
+  ) as any;
+  const callIds = out.messages.flatMap((m: any) => (m.tool_calls || []).map((c: any) => c.id));
+  const resultIds = out.messages
+    .filter((m: any) => m.role === "tool")
+    .map((m: any) => m.tool_call_id);
+  check(
+    "v1beta: a generated call id skips the client's own ids, results stay paired",
+    callIds.length === 2 &&
+      new Set(callIds).size === 2 &&
+      callIds[1] === "call_gemini_0" &&
+      json(resultIds) === json(callIds),
+    json({ callIds, resultIds })
+  );
+}
 {
   const state: any = { toolCalls: new Map(), doneMarkerSeen: false };
   geminiToOpenAIResponse(gchunk(textCandidate("partial")), state);
