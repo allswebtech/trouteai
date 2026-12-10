@@ -21,6 +21,7 @@ import {
   type ConnectionCacheOverride,
 } from "../../utils/cacheControlPolicy.ts";
 import { FORMATS } from "../../translator/formats.ts";
+import { foldReasoningForOpenAIChat } from "../../services/gpt5SamplingGuard.ts";
 import { sanitizeRequestForResolvedTarget } from "../../services/targetRequestSanitizer.ts";
 
 type LoggerLike = { debug?: (...args: unknown[]) => void } | null | undefined;
@@ -168,32 +169,6 @@ function truncateToolList(
     );
   }
   return bodyToSend;
-}
-
-/**
- * OpenAI's own Chat Completions API documents only `reasoning_effort` and answers 400
- * "Unknown parameter: 'reasoning'" for the `reasoning` object other clients send. Keep the effort
- * on the supported field (`reasoning_effort` first, then `reasoning.effort`, the order the effort
- * readers use) and drop the object. Compatible providers that accept the object, and Responses
- * targets, are left alone. Returns a new body only when something changes.
- */
-function foldReasoningForOpenAIChat(
-  body: Body,
-  provider: string | null | undefined,
-  targetFormat: string
-): Body {
-  if (provider !== "openai" || targetFormat !== FORMATS.OPENAI) return body;
-  if (!Object.hasOwn(body, "reasoning")) return body;
-  const next: Body = { ...body };
-  const reasoning = next.reasoning;
-  const effort =
-    next.reasoning_effort ??
-    (reasoning && typeof reasoning === "object" && !Array.isArray(reasoning)
-      ? (reasoning as Body).effort
-      : undefined);
-  if (typeof effort === "string" && effort.length > 0) next.reasoning_effort = effort;
-  delete next.reasoning;
-  return next;
 }
 
 // Test-only: exercise tool-list truncation without the full async body pipeline.

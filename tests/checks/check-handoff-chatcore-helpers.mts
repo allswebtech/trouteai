@@ -195,7 +195,13 @@ const check = (name: string, ok: boolean, detail = "") => {
 
 // ---- reasoning object for OpenAI Chat --------------------------------------------------------
 {
-  const fold = __test.foldReasoningForOpenAIChat;
+  // It lives where upstream keeps it (services/gpt5SamplingGuard.ts); the handler uses that one.
+  const { foldReasoningForOpenAIChat: fold } =
+    await import("../../open-sse/services/gpt5SamplingGuard.ts");
+  check(
+    "the handler uses the services fold for OpenAI Chat",
+    __test.foldReasoningForOpenAIChat === fold
+  );
   const body: any = { model: "o4", reasoning: { effort: "high" }, messages: [] };
   const out: any = fold(body, "openai", FORMATS.OPENAI);
   check(
