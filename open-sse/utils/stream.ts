@@ -45,6 +45,7 @@ import { buildErrorBody } from "./error.ts";
 import { contextOverflowStreamFrame, inbandStreamErrorFrame } from "./contextOverflowError.ts";
 import { parseTextualToolCallCandidate, isValidToolCallHeaderPrefix } from "./textualToolCall.ts";
 import { recordToolLatency } from "../services/toolLatencyTracker.ts";
+import { scopeGeminiThoughtSignatureNamespace } from "../services/geminiThoughtSignatureStore.ts";
 import { extractToolSchemaMap } from "../translator/response/openai-responses/toolSchemas.ts";
 import {
   generateSessionId,
@@ -735,7 +736,9 @@ export function createSSEStream(options: StreamOptions = {}) {
     requestToolIdentityMap = null,
     routingFacts = null,
   } = options;
-  const signatureNamespace = connectionId;
+  // Gemini thought signatures are stored per connection and model family; the next request's
+  // lookup (translateRequest) scopes its namespace the same way.
+  const signatureNamespace = scopeGeminiThoughtSignatureNamespace(connectionId, model);
   // When the first answer event went to the client (thinking counts): the usage record's time to
   // the first token is measured to it (onComplete's firstOutputAt), not to the end.
   let firstOutputAt = 0;

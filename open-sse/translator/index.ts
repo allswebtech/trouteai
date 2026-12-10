@@ -46,6 +46,7 @@ import { normalizeResponsesReasoningEffort } from "./request/openai-responses/he
 import { newResponseId } from "../utils/responseId.ts";
 import { kiroClaudeDirectEnabled } from "../config/kiroClaudeDirect.ts";
 import { isKiroAnthropicAnswer } from "./response/kiro-to-claude.ts";
+import { scopeGeminiThoughtSignatureNamespace } from "../services/geminiThoughtSignatureStore.ts";
 
 bootstrapTranslatorRegistry();
 export { register } from "./registry.ts";
@@ -568,7 +569,16 @@ export function translateRequest(
             hasNs || hasPreCompression || hasCopilot || hasProvider
               ? {
                   ...(credentials && typeof credentials === "object" ? credentials : {}),
-                  ...(hasNs ? { _signatureNamespace: options.signatureNamespace } : {}),
+                  // Scoped by model family, the same key the answer stream stores under, so a Claude
+                  // model on the same connection never replays a Gemini signature.
+                  ...(hasNs
+                    ? {
+                        _signatureNamespace: scopeGeminiThoughtSignatureNamespace(
+                          options.signatureNamespace,
+                          model
+                        ),
+                      }
+                    : {}),
                   ...(hasPreCompression ? { _preCompressionBody: options.preCompressionBody } : {}),
                   ...(hasCopilot ? { _copilotClient: true } : {}),
                   // Routed provider id so target translators can apply provider-specific

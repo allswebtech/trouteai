@@ -393,7 +393,10 @@ import {
   isClaudeCodeCompatibleProvider,
   resolveClaudeCodeCompatibleSessionId,
 } from "../services/claudeCodeCompatible.ts";
-import { setGeminiThoughtSignatureMode } from "../services/geminiThoughtSignatureStore.ts";
+import {
+  scopeGeminiThoughtSignatureNamespace,
+  setGeminiThoughtSignatureMode,
+} from "../services/geminiThoughtSignatureStore.ts";
 import { fetchLiveProviderLimits } from "@/lib/usage/providerLimits";
 import { isClaudeExtraUsageBlockEnabled } from "@/lib/providers/claudeExtraUsage";
 import {
@@ -4634,7 +4637,8 @@ export async function handleChatCore({
           // The request's tool schemas, read from the same body as the streamed path: JSON
           // arguments sent as a string are decoded, null "omit" values and the synthetic Gemini
           // `reason` are dropped, and tool names get the spelling the request declared.
-          extractToolSchemaMap(finalBody || body)
+          extractToolSchemaMap(finalBody || body),
+          scopeGeminiThoughtSignatureNamespace(connectionId, model)
         )
       : responseBody;
 

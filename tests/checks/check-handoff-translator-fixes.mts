@@ -1267,6 +1267,60 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
     other?.thoughtSignature !== sig,
     String(json(other)).slice(0, 160)
   );
+  // A Claude model on the same connection (Antigravity serves both in the Gemini format) must not
+  // replay a Gemini signature: the key carries the model family.
+  const claudeOut = translateRequest(
+    "openai",
+    "gemini",
+    "claude-sonnet-4-5",
+    {
+      messages: [
+        { role: "user", content: "go" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "call_s", type: "function", function: { name: "f", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_s", content: "r" },
+      ],
+    },
+    false,
+    null,
+    "gemini",
+    null,
+    { signatureNamespace: conn }
+  ) as Json;
+  const claudeCall = callOf(claudeOut);
+  check(
+    "Gemini: a Claude model on the same connection does not get the Gemini signature",
+    claudeCall?.thoughtSignature !== sig,
+    String(json(claudeCall)).slice(0, 160)
+  );
+
+  // The same round trip without streaming: the non-streamed answer stores under the scoped key.
+  signatures.clearGeminiThoughtSignatures?.();
+  const { translateNonStreamingResponse } =
+    await import("../../open-sse/handlers/responseTranslator.ts");
+  translateNonStreamingResponse(
+    answer,
+    "gemini",
+    "openai",
+    null,
+    null,
+    signatures.scopeGeminiThoughtSignatureNamespace(conn, model)
+  );
+  const foundNonStream = callOf(next(conn));
+  check(
+    "Gemini non-streamed: the signature the answer stored is found by the next request",
+    foundNonStream?.thoughtSignature === sig,
+    String(json(foundNonStream)).slice(0, 160)
+  );
+  check(
+    "Gemini non-streamed: another connection does not get it",
+    callOf(next("conn-sig-2"))?.thoughtSignature !== sig
+  );
 }
 
 // --- null tools for a Claude target ------------------------------------------------------------

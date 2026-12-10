@@ -160,13 +160,17 @@ function findBestMessageText(output: unknown[]): {
  * @param toolSchemas - Optional Map<toolName, parameters schema> of the request's tools, so tool
  *   arguments a model sent as JSON in a string are decoded for a Claude client, and optional
  *   arguments are cleaned up as on the streamed answer
+ * @param signatureNamespace - Where a Gemini thought signature of a tool call is stored: the
+ *   connection scoped by model family, as the streamed answer stores it, so the next request's
+ *   lookup finds it (null: the bare call id, which a namespaced lookup never reads)
  */
 export function translateNonStreamingResponse(
   responseBody: unknown,
   targetFormat: string,
   sourceFormat: string,
   toolNameMap?: Map<string, string> | null,
-  toolSchemas?: Map<string, JsonRecord> | null
+  toolSchemas?: Map<string, JsonRecord> | null,
+  signatureNamespace: string | null = null
 ): unknown {
   // If already in source format, return as-is
   if (targetFormat === sourceFormat) {
@@ -446,7 +450,7 @@ export function translateNonStreamingResponse(
                     // captured from an earlier thinking-only part.
                     const sig = partThoughtSig || pendingThoughtSignature;
                     if (sig) {
-                      const sigKey = buildGeminiThoughtSignatureKey(null, toolCallId);
+                      const sigKey = buildGeminiThoughtSignatureKey(signatureNamespace, toolCallId);
                       storeGeminiThoughtSignature(sigKey, sig);
                     }
 
