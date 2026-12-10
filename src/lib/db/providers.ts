@@ -186,7 +186,8 @@ export async function getRawProviderConnections(
   if (conditions.length > 0) {
     sql += " WHERE " + conditions.join(" AND ");
   }
-  sql += " ORDER BY priority ASC, updated_at DESC";
+  // id last: rows written in the same millisecond keep one order from read to read.
+  sql += " ORDER BY priority ASC, updated_at DESC, id ASC";
   if (limit !== undefined) {
     sql += " LIMIT @limit OFFSET @offset";
     params.limit = limit;
@@ -351,6 +352,7 @@ export async function createProviderConnection(data: JsonRecord) {
       // neither side carries a username (legacy rows created before this
       // disambiguation existed).
       const incomingUsername = toStringOrNull(providerSpecificData.username);
+      const incomingProfileArn = toStringOrNull(providerSpecificData.profileArn)?.trim() || null;
       const emailMatches = db
         .prepare(
           "SELECT * FROM provider_connections WHERE provider = ? AND auth_type = 'oauth' AND email = ?"
@@ -358,9 +360,19 @@ export async function createProviderConnection(data: JsonRecord) {
         .all(data.provider, data.email) as JsonRecord[];
       existing =
         emailMatches.find((row) => {
-          const existingUsername = toStringOrNull(
-            parseProviderSpecificData(row.provider_specific_data)?.username
-          );
+          const existingData = parseProviderSpecificData(row.provider_specific_data);
+          // A Kiro / AWS profile that differs is another account under the same e-mail. Only
+          // two different profiles decide it: a profile lookup can fail, so one side without
+          // a profile is not proof of a different account.
+          const existingProfileArn = toStringOrNull(existingData?.profileArn)?.trim() || null;
+          if (
+            incomingProfileArn &&
+            existingProfileArn &&
+            incomingProfileArn !== existingProfileArn
+          ) {
+            return false;
+          }
+          const existingUsername = toStringOrNull(existingData?.username);
           if (incomingUsername && existingUsername) {
             return incomingUsername === existingUsername;
           }
@@ -444,7 +456,7 @@ export async function createProviderConnection(data: JsonRecord) {
     // A given priority renumbers the provider's accounts, as updateProviderConnection does.
     const existingProvider = toStringOrNull(existing.provider);
     if (data.priority !== undefined && existingProvider) {
-      _reorderConnections(db, existingProvider);
+      _reorderConnections(db, existingProvider, existingId);
     }
     invalidateDbCache("connections"); // Bust connections read cache, as the insert path does
     return withNullableRateLimitOverrides(
@@ -554,7 +566,7 @@ export async function createProviderConnection(data: JsonRecord) {
   _insertConnectionRow(db, encryptConnectionFields({ ...connection }));
   const providerId = toStringOrNull(data.provider);
   if (providerId) {
-    _reorderConnections(db, providerId);
+    _reorderConnections(db, providerId, toStringOrNull(connection.id));
   }
   backupDbFile("pre-write");
   invalidateDbCache("connections"); // Bust connections read cache
@@ -782,7 +794,7 @@ export async function updateProviderConnection(id: string, data: JsonRecord) {
       typeof existingRecord.provider === "string"
         ? existingRecord.provider
         : String(existingRecord.provider || "");
-    _reorderConnections(db, providerId);
+    _reorderConnections(db, providerId, id);
   }
 
   return withNullableRateLimitOverrides(
@@ -1009,12 +1021,17 @@ export async function reorderProviderConnections(providerId: string) {
   _reorderConnections(db, providerId);
 }
 
-function _reorderConnections(db: DbLike, providerId: string) {
+/**
+ * Renumber a provider's accounts 1..n by priority. On equal priority the account just written
+ * (`writtenId`) comes first, as it asked for that place; then the newest; then the id, so two
+ * rows written in the same millisecond never swap places from run to run.
+ */
+function _reorderConnections(db: DbLike, providerId: string, writtenId: string | null = null) {
   const rows = db
     .prepare(
-      "SELECT id, priority, updated_at FROM provider_connections WHERE provider = ? ORDER BY priority ASC, updated_at DESC"
+      "SELECT id, priority, updated_at FROM provider_connections WHERE provider = ? ORDER BY priority ASC, CASE WHEN id = ? THEN 0 ELSE 1 END, updated_at DESC, id ASC"
     )
-    .all(providerId);
+    .all(providerId, writtenId);
 
   const update = db.prepare("UPDATE provider_connections SET priority = ? WHERE id = ?");
   rows.forEach((row, index) => {

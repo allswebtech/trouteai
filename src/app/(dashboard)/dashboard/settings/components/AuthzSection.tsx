@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button, Input, Modal } from "@/shared/components";
 import { Rows, GroupHead, SwitchRow, FieldBlock, StatePill } from "@/shared/components/easy";
 import type { PillKind } from "@/shared/constants/stateWords";
+import { isSpawnCapableBypassPrefix } from "@/shared/constants/spawnCapablePrefixes";
 import { useTranslations } from "next-intl";
 
 type TierName = "LOCAL_ONLY" | "ALWAYS_PROTECTED" | "MANAGEMENT" | "CLIENT_API" | "PUBLIC";
@@ -158,14 +159,16 @@ export default function AuthzSection() {
 
   const spawnCapable = useMemo(() => inventory?.spawnCapablePrefixes ?? [], [inventory]);
 
-  const isSpawnCapable = useCallback(
-    (prefix: string) => spawnCapable.some((p) => prefix === p || prefix.startsWith(p)),
-    [spawnCapable]
-  );
-
   const handleAddPrefix = () => {
     const trimmed = newPrefixInput.trim();
     if (!trimmed) return;
+    // The same rule as the save (same, under, or parent of a spawn-capable path): a refused
+    // prefix never enters the draft, since it could not be saved and a locked row cannot be
+    // removed.
+    if (isSpawnCapableBypassPrefix(trimmed)) {
+      setStatus({ type: "error", message: t("authz.error.BYPASS_PREFIX_NOT_ALLOWED") });
+      return;
+    }
     if (draftPrefixes.includes(trimmed)) {
       setNewPrefixInput("");
       return;
@@ -175,7 +178,7 @@ export default function AuthzSection() {
   };
 
   const handleRemovePrefix = (prefix: string) => {
-    if (isSpawnCapable(prefix)) return;
+    if (isSpawnCapableBypassPrefix(prefix)) return;
     setDraftPrefixes((prev) => prev.filter((p) => p !== prefix));
   };
 
@@ -285,7 +288,7 @@ export default function AuthzSection() {
             )}
           </div>
           {draftPrefixes.map((prefix) => {
-            const locked = isSpawnCapable(prefix);
+            const locked = isSpawnCapableBypassPrefix(prefix);
             return (
               <div
                 key={prefix}

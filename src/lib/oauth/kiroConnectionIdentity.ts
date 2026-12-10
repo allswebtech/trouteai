@@ -48,6 +48,12 @@ function disagreesOnAccount(
   return Boolean(clientId && storedClientId && clientId !== storedClientId);
 }
 
+/** True when the connection and the login both have a profile and they differ. */
+function disagreesOnProfile(connection: KiroConnectionLike, profileArn: string): boolean {
+  const stored = trimmed(providerData(connection).profileArn);
+  return Boolean(profileArn && stored && stored !== profileArn);
+}
+
 /** Find an existing Kiro account without comparing OAuth tokens or API keys. */
 export function findKiroConnectionByIdentity(
   connections: KiroConnectionLike[],
@@ -80,9 +86,15 @@ export function findKiroConnectionByIdentity(
     if (match) return match;
   }
 
+  // The same e-mail with another profile is another account (one person can have a Builder ID
+  // and an organization login, or profiles in two regions). Only two different profiles decide
+  // it: a profile lookup can fail, so a side without a profile still matches on the e-mail.
   const email = folded(identity.email);
   if (email) {
-    const match = candidates.find((connection) => folded(connection.email) === email);
+    const match = candidates.find(
+      (connection) =>
+        folded(connection.email) === email && !disagreesOnProfile(connection, profileArn)
+    );
     if (match) return match;
   }
 
