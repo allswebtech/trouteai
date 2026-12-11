@@ -10,9 +10,11 @@ import WebSocket from "ws";
 
 process.on("warning", () => {});
 
-const { MuseSparkWebExecutor, __setMuseSparkWebSocketForTesting } = await import(
-  "../../open-sse/executors/muse-spark-web.ts"
-);
+const {
+  MuseSparkWebExecutor,
+  __setMuseSparkWebSocketForTesting,
+  __setMuseSparkFreshTokenFetcherForTesting,
+} = await import("../../open-sse/executors/muse-spark-web.ts");
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -20,7 +22,12 @@ const check = (name: string, ok: boolean, detail = "") => {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 };
 
-// The two GraphQL steps before the socket answer as a working session would.
+// The steps before the socket answer as a working session would: the two GraphQL calls, and the
+// fresh token a real browser reads from the meta.ai page (no browser starts here).
+__setMuseSparkFreshTokenFetcherForTesting(async () => ({
+  ok: true,
+  token: "ecto1:" + "made-up-fresh-value",
+}));
 globalThis.fetch = (async () =>
   new Response(JSON.stringify({ data: {} }), {
     status: 200,
@@ -77,6 +84,7 @@ handshakeStatus = 500;
 }
 
 restoreWs();
+__setMuseSparkFreshTokenFetcherForTesting(undefined);
 await new Promise<void>((resolve) => server.close(() => resolve()));
 
 if (failed > 0) process.exitCode = 1;

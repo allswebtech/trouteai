@@ -44,8 +44,9 @@ const KNOWN_PLANS: Record<string, KnownPlanShape> = {
     ],
   },
   // DeepSeek is prepaid in USD — its balance API is already wired (deepseekQuotaFetcher)
-  // and shown on the quota page. fair-share supports the `usd` unit (COUNTABLE_UNITS),
-  // so set a USD budget here ("fixado por valor"); the proxy sums each key's USD cost.
+  // and shown on the quota page. `usd` is one of the countable units fair-share adds up
+  // in the quota store, so set a USD budget here ("fixado por valor"); the proxy sums
+  // each key's USD cost.
   deepseek: {
     provider: "deepseek",
     dimensions: [{ unit: "usd", window: "monthly", limit: Number.EPSILON }],
@@ -71,6 +72,12 @@ const KNOWN_PLANS: Record<string, KnownPlanShape> = {
       { unit: "tokens", window: "5h", limit: Number.EPSILON },
       { unit: "tokens", window: "weekly", limit: Number.EPSILON },
     ],
+  },
+  // Muse Code subscriptions (Everyday / High / Power / contributor) have no
+  // TRouteAI-side balance API. Upstream 429 bodies carry `error.resets_at`.
+  "muse-code": {
+    provider: "muse-code",
+    dimensions: [{ unit: "tokens", window: "weekly", limit: Number.EPSILON }],
   },
   // Xiaomi MiMo token plan (platform.xiaomimimo.com/token-plan) is a MONTHLY
   // allowance with no balance API. Default seeds the "lite" plan's 4.1B-token

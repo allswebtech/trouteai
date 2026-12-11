@@ -2,6 +2,8 @@
 
 import { useTranslations } from "next-intl";
 
+import Icon from "./Icon";
+import { Spinner } from "./Loading";
 import type { GoogleLoopbackHint } from "@/lib/oauth/utils/googleLoopbackHint";
 import type { PkceLoopbackMismatchHint } from "@/lib/oauth/utils/pkceLoopbackWarning";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
@@ -57,7 +59,7 @@ export function OAuthDeviceCodePanel({
         <div className="bg-primary/10 p-4 rounded-lg">
           <p className="text-xs text-text-muted mb-1">{t("deviceCodeYourCode")}</p>
           <div className="flex items-center justify-center gap-2">
-            <p className="text-2xl font-mono font-bold text-primary">{deviceData.user_code}</p>
+            <p className="text-2xl font-mono font-semibold text-primary">{deviceData.user_code}</p>
             <Button
               size="sm"
               variant="ghost"
@@ -70,15 +72,18 @@ export function OAuthDeviceCodePanel({
               className="mt-3 flex items-center justify-center gap-1 text-xs text-text-muted"
               aria-label={t("deviceCodeWaiting")}
             >
-              <span className="material-symbols-outlined text-sm">schedule</span>
+              <Icon name="schedule" size={14} />
               <span>{formatDeviceCodeRemaining(secondsRemaining)}</span>
             </div>
           )}
         </div>
       </div>
       {polling && (
-        <div className="flex items-center justify-center gap-2 text-sm text-text-muted">
-          <span className="material-symbols-outlined animate-spin">progress_activity</span>
+        <div
+          role="status"
+          className="flex items-center justify-center gap-2 text-sm text-text-muted"
+        >
+          <Spinner decorative size="sm" />
           {t("deviceCodeWaiting")}
         </div>
       )}
@@ -89,6 +94,7 @@ export function OAuthDeviceCodePanel({
 type OAuthLoopbackMismatchPanelProps = {
   providerName: string;
   hint: PkceLoopbackMismatchHint;
+  onManualInput: () => void;
   onClose: () => void;
 };
 
@@ -103,6 +109,7 @@ type OAuthLoopbackMismatchPanelProps = {
 export function OAuthLoopbackMismatchPanel({
   providerName,
   hint,
+  onManualInput,
   onClose,
 }: OAuthLoopbackMismatchPanelProps) {
   const t = useTranslations("oauthModal");
@@ -138,19 +145,19 @@ export function OAuthLoopbackMismatchPanel({
     <>
       <div className="space-y-4">
         <div className="flex items-start gap-3">
-          <div className="size-10 shrink-0 rounded-full bg-amber-500/15 flex items-center justify-center">
-            <span className="material-symbols-outlined text-xl text-amber-500">lan</span>
+          <div className="size-10 shrink-0 rounded-full bg-warning/15 flex items-center justify-center">
+            <Icon name="lan" size={20} className="text-warning" />
           </div>
           <div>
-            <h3 className="text-base font-semibold">{t("loopbackMismatchTitle")}</h3>
+            <h3 className="text-base">{t("loopbackMismatchTitle")}</h3>
             <p className="text-xs text-text-muted mt-0.5 font-mono">
               {hint.dashboardHost}:{hint.dashboardPort}
             </p>
           </div>
         </div>
 
-        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3">
-          <p className="text-xs font-semibold uppercase tracking-wide text-amber-500 mb-1">
+        <div className="rounded-lg border border-warning/30 bg-warning/10 p-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-warning mb-1">
             {t("loopbackMismatchWhatHappened")}
           </p>
           <p className="text-sm text-text-muted">
@@ -174,7 +181,12 @@ export function OAuthLoopbackMismatchPanel({
                   <p className="text-sm">{step.body}</p>
                   {step.value && (
                     <div className="flex gap-2 mt-1.5">
-                      <Input value={step.value} readOnly className="flex-1 font-mono text-xs" />
+                      <Input
+                        value={step.value}
+                        readOnly
+                        className="flex-1"
+                        inputClassName="text-xs"
+                      />
                       <Button
                         variant="secondary"
                         icon={copied === step.copyId ? "check" : "content_copy"}
@@ -194,6 +206,9 @@ export function OAuthLoopbackMismatchPanel({
         <p className="text-xs text-text-muted">{t("loopbackMismatchAlternative")}</p>
       </div>
       <div className="flex gap-2">
+        <Button onClick={onManualInput} fullWidth>
+          {t("popupBlocked")}
+        </Button>
         <Button onClick={onClose} variant="secondary" fullWidth>
           {t("cancel")}
         </Button>
@@ -216,7 +231,7 @@ function OAuthGoogleLoopbackNotice({ hint }: { hint: GoogleLoopbackHint }) {
 
   const command = (value: string, id: string) => (
     <div className="flex gap-2 mt-1.5">
-      <Input value={value} readOnly className="flex-1 font-mono text-xs" />
+      <Input value={value} readOnly className="flex-1" inputClassName="text-xs" />
       <Button
         size="sm"
         variant="secondary"
@@ -227,10 +242,10 @@ function OAuthGoogleLoopbackNotice({ hint }: { hint: GoogleLoopbackHint }) {
   );
 
   return (
-    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 space-y-3">
+    <div className="rounded-lg border border-warning/30 bg-warning/10 p-3 space-y-3">
       <div>
-        <p className="text-sm font-semibold text-amber-500">
-          <span className="material-symbols-outlined text-sm align-middle mr-1">warning</span>
+        <p className="text-sm font-semibold text-warning">
+          <Icon name="warning" size={14} className="align-middle mr-1" />
           {t("googleLoopbackTitle")}
         </p>
         <p className="text-xs text-text-muted mt-1">
@@ -261,7 +276,9 @@ function OAuthGoogleLoopbackNotice({ hint }: { hint: GoogleLoopbackHint }) {
         </p>
       </div>
 
-      <p className="text-xs text-text-muted">{t("googleLoopbackHeadlessAlt")}</p>
+      <p className="text-xs text-text-muted">
+        {t("googleLoopbackHeadlessAlt")}
+      </p>
     </div>
   );
 }
@@ -286,8 +303,8 @@ function OAuthRemoteAccessNotices({
   }
 
   return (
-    <div className="rounded-lg border border-primary/30 bg-primary-soft p-3 text-xs text-text-main">
-      <span className="material-symbols-outlined text-sm align-middle mr-1">info</span>
+    <div className="rounded-lg border border-info/30 bg-info/10 p-3 text-xs text-info">
+      <Icon name="info" size={14} className="align-middle mr-1" />
       {t("remoteAccessInfo")}
     </div>
   );
@@ -334,7 +351,7 @@ export function OAuthManualInputPanel({
         <div>
           <p className="text-sm font-medium mb-2">{t("step1OpenUrl")}</p>
           <div className="flex gap-2">
-            <Input value={authUrl} readOnly className="flex-1 font-mono text-xs" />
+            <Input value={authUrl} readOnly className="flex-1" inputClassName="text-xs" />
             <Button
               variant="secondary"
               icon={copied === "auth_url" ? "check" : "content_copy"}
@@ -351,15 +368,25 @@ export function OAuthManualInputPanel({
               code: (chunks) => <code className="font-mono">{chunks}</code>,
             })}
           </p>
+          {provider === "zed-hosted" && (
+            <p className="text-xs text-warning mb-2">
+              After signing in, Zed redirects to a local address like{" "}
+              <code className="font-mono">http://127.0.0.1:&lt;port&gt;/?user_id=...</code> which
+              the browser may show as unreachable — that is expected. Copy the FULL URL from the
+              browser address bar (the access token is inside it) and paste it above.
+            </p>
+          )}
           <Input
             value={callbackUrl}
             onChange={(event) => onCallbackUrlChange(event.target.value)}
             placeholder={
               provider === "claude" || provider === "cline"
                 ? "code#state or /callback?code=..."
-                : placeholderUrl
+                : provider === "zed-hosted"
+                  ? "http://127.0.0.1:<port>/?user_id=...&access_token=..."
+                  : placeholderUrl
             }
-            className="font-mono text-xs"
+            inputClassName="text-xs"
           />
         </div>
       </div>

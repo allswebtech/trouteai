@@ -9,20 +9,28 @@
  */
 
 import { spawn } from "child_process";
-import { writeFile, readFile } from "fs/promises";
+import type { ChildProcess } from "child_process";
+import { writeFile, readFile, mkdir, realpath } from "fs/promises";
 import { rmSync } from "fs";
-import { join } from "path";
+import { dirname, join } from "path";
 import { tmpdir } from "os";
 import { runtimePlatform } from "@/shared/utils/runtimePlatform";
 import { randomUUID, createHash } from "crypto";
 import { logger } from "../../../open-sse/utils/logger.ts";
 import type { PluginManifestWithDefaults, Permission } from "./manifest";
 import type { Plugin, PluginContext, PluginResult } from "./index";
+import { buildPermissionModelArgs } from "./permissionModel";
 
 const log = logger("PLUGIN_LOADER");
 
 const DEFAULT_HOOK_TIMEOUT = 10_000;
 const SIGKILL_GRACE_MS = 3_000;
+
+// One-way notification hooks: nothing reads their answer and they fire per request
+// (onStreamComplete once per finished stream). A timeout drops only that call and never
+// kills the child: the kill path has no respawn, so one slow delivery would leave the
+// plugin dead while it is still shown active. Blocking and lifecycle hooks keep the kill.
+const NOTIFICATION_HOOKS: ReadonlySet<string> = new Set(["onStreamComplete"]);
 
 // stdout/stderr forwarding hygiene — cap how much of a plugin's own console
 // output we relay per stream, so a runaway/misbehaving plugin can't flood memory or
@@ -45,6 +53,20 @@ export interface LoadedPlugin {
   manifest: PluginManifestWithDefaults;
   plugin: Plugin;
   cleanup: () => void;
+}
+
+export interface LoadPluginOptions {
+  /** Run the plugin host under the Node.js permission model (PLUGIN_PERMISSION_MODEL_ENABLED).
+   *  Off when omitted: the host is spawned exactly as without the flag. */
+  permissionModel?: boolean;
+  /** Directory the plugin may read under the permission model (default: the entry's dir). */
+  pluginDir?: string;
+  /** Plugin data directory, opened by `file-read` / `file-write` under the permission model. */
+  dataDir?: string;
+
+  /** Per-call IPC hook timeout in ms. Defaults to DEFAULT_HOOK_TIMEOUT (10s); injectable
+   *  so tests can exercise the timeout paths without waiting out the production value. */
+  hookTimeoutMs?: number;
 }
 
 /**
@@ -83,6 +105,37 @@ function forwardChildOutput(
       newlineIndex = buffer.indexOf("\n");
     }
   });
+}
+
+/** Children already escalating to SIGKILL. Prevents re-arming a second timer + listener
+ *  for a child that is already being killed. */
+const escalating = new WeakSet<ChildProcess>();
+
+/**
+ * SIGTERM has already been sent; escalate to SIGKILL if the child ignores it.
+ *
+ * Must be idempotent per child. Every hook timeout hits this path, and a plugin that
+ * traps SIGTERM keeps taking calls, so re-arming would add one exit listener plus one
+ * killTimer closure per timeout — Node starts printing MaxListenersExceededWarning at 11.
+ * One pending kill per child is also all that is useful: SIGKILL cannot be ignored, so a
+ * second timer would only re-signal a corpse.
+ */
+function escalateToSigkill(child: ChildProcess): void {
+  if (escalating.has(child)) return;
+  escalating.add(child);
+
+  const onExit = () => {
+    clearTimeout(killTimer);
+    escalating.delete(child);
+  };
+  const killTimer = setTimeout(() => {
+    child.removeListener("exit", onExit);
+    escalating.delete(child);
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+  }, SIGKILL_GRACE_MS);
+  child.once("exit", onExit);
 }
 
 /**
@@ -141,8 +194,10 @@ process.on("message", async (msg) => {
  */
 export async function loadPlugin(
   entryPoint: string,
-  manifest: PluginManifestWithDefaults
+  manifest: PluginManifestWithDefaults,
+  options: LoadPluginOptions = {}
 ): Promise<LoadedPlugin> {
+  const hookTimeoutMs = options.hookTimeoutMs ?? DEFAULT_HOOK_TIMEOUT;
   // Integrity check: if the manifest declares an integrity field, verify the entry point.
   // Missing integrity is OK for backward compatibility; mismatched integrity is a fatal error.
   const integrityField = (manifest as unknown as Record<string, unknown>).integrity;
@@ -196,7 +251,21 @@ export async function loadPlugin(
     PLUGIN_NAME: manifest.name,
   };
 
-  const child = spawn(process.execPath, ["--no-warnings", hostScriptPath, entryPoint], {
+  // Opt-in sandbox: with the flag off the argv below is exactly ["--no-warnings", host, entry].
+  let permissionArgs: string[] = [];
+  if (options.permissionModel === true) {
+    try {
+      const sandbox = await preparePermissionModel(hostScriptPath, entryPoint, manifest, options);
+      permissionArgs = sandbox.args;
+      env.PLUGIN_DATA_DIR = sandbox.dataDir;
+    } catch (err) {
+      removeHostScript(hostScriptPath);
+      throw err;
+    }
+  }
+
+  const hostArgs = ["--no-warnings", ...permissionArgs, hostScriptPath, entryPoint];
+  const child = spawn(process.execPath, hostArgs, {
     windowsHide: true,
     env,
     // stdout/stderr must be piped (not "ignore") so the plugin's own
@@ -254,24 +323,27 @@ export async function loadPlugin(
     removeHostScript(hostScriptPath);
   });
 
-  // Call a hook in the child process with timeout + SIGTERM + SIGKILL escalation
-  const callHook = (
-    hook: string,
-    payload: unknown,
-    timeout = DEFAULT_HOOK_TIMEOUT
-  ): Promise<unknown> => {
+  // Call a hook in the child process with a timeout. Blocking/lifecycle hooks escalate
+  // SIGTERM → SIGKILL on timeout; NOTIFICATION_HOOKS only drop the pending call.
+  const callHook = (hook: string, payload: unknown, timeout = hookTimeoutMs): Promise<unknown> => {
     return new Promise((resolve, reject) => {
       const id = String(++callCounter);
       const timer = setTimeout(() => {
         pendingCalls.delete(id);
+        if (NOTIFICATION_HOOKS.has(hook)) {
+          // A late answer for this id is ignored: its pending entry is gone and ids are
+          // never reused.
+          log.warn("plugin.notification_hook_timeout_dropped", {
+            name: manifest.name,
+            hook,
+            timeout,
+          });
+          resolve(undefined);
+          return;
+        }
         child.kill("SIGTERM");
         // Escalate to SIGKILL if plugin ignores SIGTERM
-        const killTimer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {}
-        }, SIGKILL_GRACE_MS);
-        child.once("exit", () => clearTimeout(killTimer));
+        escalateToSigkill(child);
         reject(new Error(`Plugin hook '${hook}' timed out after ${timeout}ms`));
       }, timeout);
 
@@ -331,15 +403,16 @@ export async function loadPlugin(
     };
     registeredHooks.push("onError");
   }
-  // ── Lifecycle hooks (fire-and-forget, errors logged but don't block) ──
+  // ── Lifecycle and notification hooks (fire-and-forget, errors logged but don't block) ──
   const lifecycleHooks: Array<{
-    key: "onInstall" | "onActivate" | "onDeactivate" | "onUninstall";
+    key: "onInstall" | "onActivate" | "onDeactivate" | "onUninstall" | "onStreamComplete";
     manifestFlag: boolean;
   }> = [
     { key: "onInstall", manifestFlag: manifest.hooks.onInstall },
     { key: "onActivate", manifestFlag: manifest.hooks.onActivate },
     { key: "onDeactivate", manifestFlag: manifest.hooks.onDeactivate },
     { key: "onUninstall", manifestFlag: manifest.hooks.onUninstall },
+    { key: "onStreamComplete", manifestFlag: manifest.hooks.onStreamComplete },
   ];
 
   for (const { key, manifestFlag } of lifecycleHooks) {
@@ -367,17 +440,40 @@ export async function loadPlugin(
   const cleanup = () => {
     child.kill("SIGTERM");
     // Escalate to SIGKILL after grace period
-    const killTimer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {}
-    }, SIGKILL_GRACE_MS);
-    child.once("exit", () => clearTimeout(killTimer));
+    escalateToSigkill(child);
     removeHostScript(hostScriptPath);
     log.info("loader.cleanup", { name: manifest.name });
   };
 
   return { name: manifest.name, manifest, plugin, cleanup };
+}
+
+/**
+ * Resolve the Node.js permission-model flags for one plugin host. Paths are canonicalized
+ * because the permission model checks real paths; the data directory is created only when
+ * the manifest declares a permission that opens it.
+ */
+async function preparePermissionModel(
+  hostScriptPath: string,
+  entryPoint: string,
+  manifest: PluginManifestWithDefaults,
+  options: LoadPluginOptions
+): Promise<{ args: string[]; dataDir: string }> {
+  const permissions = manifest.requires.permissions;
+  const pluginDir = await realpath(options.pluginDir ?? dirname(entryPoint));
+  let dataDir = options.dataDir ?? join(pluginDir, "data");
+  if (permissions.includes("file-write") || permissions.includes("file-read")) {
+    await mkdir(dataDir, { recursive: true });
+    dataDir = await realpath(dataDir);
+  }
+  const args = buildPermissionModelArgs({
+    hostScriptPath: await realpath(hostScriptPath),
+    pluginDir,
+    dataDir,
+    permissions,
+  });
+  log.info("loader.permission_model", { name: manifest.name, args });
+  return { args, dataDir };
 }
 
 /**

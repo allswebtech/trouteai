@@ -4,23 +4,17 @@
  * DELETE /api/playground/presets/[id]  — delete a preset (204 on success)
  *
  * Auth: optional (extractApiKey + isValidApiKey; required when REQUIRE_API_KEY=true).
- * All DB access via src/lib/db/playgroundPresets (never raw SQL).
- * PUT body validated via PlaygroundPresetUpdateSchema.
- * All error paths via buildErrorBody.
+ * Hard Rule #5: all DB access via src/lib/db/playgroundPresets (never raw SQL).
+ * Hard Rule #7: PUT body validated via PlaygroundPresetUpdateSchema.
+ * Hard Rule: all error paths via buildErrorBody.
  */
 
 import { z } from "zod";
 import { buildErrorBody, sanitizeErrorMessage } from "@trouteai/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
-import { extractApiKey, isValidApiKey } from "@/sse/services/auth";
-import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
-import {
-  getPlaygroundPreset,
-  updatePlaygroundPreset,
-  deletePlaygroundPreset,
-} from "@/lib/db/playgroundPresets";
+import { getPlaygroundPresetRepository } from "@/lib/db/playgroundPresets";
+import { checkPlaygroundPresetAuth } from "@/lib/api/playgroundPresetAuth";
 import { PlaygroundPresetUpdateSchema } from "@/shared/schemas/playground";
-import { isRequireApiKeyEnabled } from "@/shared/utils/featureFlags";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Methods": "GET, PUT, DELETE, OPTIONS",
@@ -34,26 +28,13 @@ function errorResp(status: number, message: string): Response {
   });
 }
 
-// Same check as the list route (../route.ts): a presented API key must be valid; without one the
-// dashboard session of the Playground page is accepted in place of a key.
 async function checkAuth(request: Request): Promise<Response | null> {
-  const apiKeyRaw = extractApiKey(request);
-  if (apiKeyRaw) {
-    if (!(await isValidApiKey(apiKeyRaw))) {
-      return errorResp(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
-    }
-    return null;
-  }
-  const managementError = await requireManagementAuth(request);
-  if (!managementError) return null;
-  if (isRequireApiKeyEnabled()) {
-    return errorResp(HTTP_STATUS.UNAUTHORIZED, "Authentication required");
-  }
-  return null;
+  const error = await checkPlaygroundPresetAuth(request);
+  return error ? errorResp(HTTP_STATUS.UNAUTHORIZED, error) : null;
 }
 
 function validateId(id: unknown): { valid: true; id: string } | { valid: false; error: Response } {
-  const result = z.uuid().safeParse(id);
+  const result = z.string().uuid().safeParse(id);
   if (!result.success) {
     return {
       valid: false,
@@ -80,11 +61,11 @@ export async function GET(
 
   const { id: rawId } = await params;
   const validation = validateId(rawId);
-  if (!validation.valid) return validation.error;
+  if (validation.valid === false) return validation.error;
   const { id } = validation;
 
   try {
-    const preset = getPlaygroundPreset(id);
+    const preset = await getPlaygroundPresetRepository().findById(id);
     if (!preset) {
       return errorResp(HTTP_STATUS.NOT_FOUND, `Preset not found: ${id}`);
     }
@@ -114,7 +95,7 @@ export async function PUT(
 
   const { id: rawId } = await params;
   const validation = validateId(rawId);
-  if (!validation.valid) return validation.error;
+  if (validation.valid === false) return validation.error;
   const { id } = validation;
 
   // Parse JSON body
@@ -125,7 +106,7 @@ export async function PUT(
     return errorResp(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
   }
 
-  // Validate body
+  // Validate body (Hard Rule #7)
   const parsed = PlaygroundPresetUpdateSchema.safeParse(rawBody);
   if (!parsed.success) {
     const firstIssue = parsed.error.issues[0];
@@ -137,7 +118,7 @@ export async function PUT(
   const patch = parsed.data;
 
   try {
-    const updated = updatePlaygroundPreset(id, {
+    const updated = await getPlaygroundPresetRepository().update(id, {
       ...(patch.name !== undefined ? { name: patch.name } : {}),
       ...(patch.endpoint !== undefined ? { endpoint: patch.endpoint } : {}),
       ...(patch.model !== undefined ? { model: patch.model } : {}),
@@ -174,11 +155,11 @@ export async function DELETE(
 
   const { id: rawId } = await params;
   const validation = validateId(rawId);
-  if (!validation.valid) return validation.error;
+  if (validation.valid === false) return validation.error;
   const { id } = validation;
 
   try {
-    const deleted = deletePlaygroundPreset(id);
+    const deleted = await getPlaygroundPresetRepository().deleteById(id);
     if (!deleted) {
       return errorResp(HTTP_STATUS.NOT_FOUND, `Preset not found: ${id}`);
     }

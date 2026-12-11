@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isAuthenticated } from "@/shared/utils/apiAuth";
 import { parseIntegerQueryParam } from "@/lib/api/queryIntegerParam";
+export const dynamic = "force-dynamic";
+import { isAuthenticated } from "@/shared/utils/apiAuth";
 import {
   listSemanticCacheEntries,
   deleteSemanticCacheBySignature,

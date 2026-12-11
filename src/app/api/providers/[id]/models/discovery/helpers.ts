@@ -1,5 +1,12 @@
+import { resolveLocalProviderBaseUrl } from "@/shared/utils/localProviderBaseUrl";
 import { isSelfHostedChatProvider } from "@/shared/constants/providers";
 import { getStaticModelsForProvider, type LocalCatalogModel } from "@/lib/providers/staticModels";
+import { SAFE_OUTBOUND_FETCH_PRESETS, safeOutboundFetch } from "@/shared/network/safeOutboundFetch";
+import { getProviderValidationGuard } from "@/shared/network/outboundUrlGuardPolicy";
+import {
+  buildOllamaShowUrl,
+  enrichOllamaModelsWithCapabilities,
+} from "@/lib/providerModels/ollamaCapabilities";
 
 export type JsonRecord = Record<string, unknown>;
 
@@ -13,10 +20,10 @@ export function toNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-export function getProviderBaseUrl(providerSpecificData: unknown): string | null {
+export function getProviderBaseUrl(providerSpecificData: unknown, provider = ""): string | null {
   const data = asRecord(providerSpecificData);
   const baseUrl = data.baseUrl;
-  return typeof baseUrl === "string" && baseUrl.trim().length > 0 ? baseUrl : null;
+  return resolveLocalProviderBaseUrl(provider, baseUrl);
 }
 
 export function normalizeAzureOpenAIBaseUrl(baseUrl: string) {
@@ -65,6 +72,48 @@ export function mergeLocalCatalogModels<T extends LocalCatalogModel, U extends L
 // the curated catalog there would risk stale-duplicate/conflicting entries.
 const LIVE_DISCOVERY_SPECIALTY_MERGE_PROVIDERS = new Set<string>(["openrouter"]);
 
+// capability fields the sync normalizer derives from an upstream card
+// (endpoints, provenance, vision, token limits, ...). The dashboard import reads
+// them from the live-discovery response, which otherwise only carries the raw
+// card, so imports defaulted endpoints to "Assumed" and lost vision/limits.
+const DISCOVERED_CAPABILITY_FIELDS = [
+  "supportedEndpoints",
+  "endpointCapabilitySource",
+  "supportsVision",
+  "supportsTools",
+  "supportsThinking",
+  "supportedThinkingEfforts",
+  "defaultThinkingEffort",
+  "inputTokenLimit",
+  "outputTokenLimit",
+  "contextWindow",
+  "dimensions",
+  "supportedInputTypes",
+  "modelType",
+] as const;
+
+// Copy the normalized capability fields onto the matching raw live models.
+// The raw list, its order and every raw field are kept as they were: only the
+// capability fields above are added, and a raw model with no normalized twin
+// (filtered out as non-selectable) is returned unchanged.
+export function enrichLiveModelsWithDiscoveredCapabilities<T>(
+  liveModels: T[],
+  discoveredModels: ReadonlyArray<{ id: string }>
+): T[] {
+  const byId = new Map(discoveredModels.map((model) => [model.id, asRecord(model)]));
+  return liveModels.map((model) => {
+    const record = asRecord(model);
+    const id = toNonEmptyString(record.id);
+    const discovered = id ? byId.get(id) : undefined;
+    if (!discovered) return model;
+    const capabilities: JsonRecord = {};
+    for (const field of DISCOVERED_CAPABILITY_FIELDS) {
+      if (discovered[field] !== undefined) capabilities[field] = discovered[field];
+    }
+    return Object.keys(capabilities).length > 0 ? ({ ...record, ...capabilities } as T) : model;
+  });
+}
+
 // Fold the embeddings/rerank subset of the static catalog into a successful
 // live-discovery response, additively and deduped by id, without touching
 // chat/image/video/audio entries — scoped to
@@ -101,4 +150,36 @@ export function buildNamedOpenAiStyleHeaders(
   }
 
   return headers;
+}
+
+// Ollama's OpenAI-compatible /v1/models response carries no capability
+// data, so every local model looked like a chat model and image/embedding
+// requests were routed to text-only models. Probe /api/show per model (bounded
+// concurrency, failures degrade to the unenriched entry) to recover the
+// advertised capabilities. Lives here rather than inline in route.ts to keep the
+// route file under its frozen file-size cap.
+export async function enrichOllamaLocalModels(
+  models: unknown[],
+  baseUrl: string,
+  proxy: unknown,
+  token: string | null | undefined
+): Promise<JsonRecord[]> {
+  const showUrl = buildOllamaShowUrl(baseUrl);
+  return enrichOllamaModelsWithCapabilities(models, async (modelId) => {
+    try {
+      const showResponse = await safeOutboundFetch(showUrl, {
+        ...SAFE_OUTBOUND_FETCH_PRESETS.modelsProbe,
+        // Same guard tier as the discovery probe above: local-first, so LAN
+        // Ollama hosts are reachable while the outbound guard stays enforced.
+        guard: getProviderValidationGuard(),
+        proxyConfig: proxy,
+        method: "POST",
+        headers: buildOptionalBearerHeaders(token),
+        body: JSON.stringify({ model: modelId, verbose: false }),
+      });
+      return showResponse.ok ? await showResponse.json() : null;
+    } catch {
+      return null;
+    }
+  });
 }

@@ -7,10 +7,11 @@
  *
  * Three mechanisms are applied in sequence:
  *
- *   1. Per-model bucket gating (accountBuckets.isBucketSaturated):
- *      A connection whose 5h, 7d, or per-model 7d:<model> window is saturated
- *      for the requested model is moved to a DEPRIORITIZED tail rather than
- *      dropped. If EVERY connection is saturated, all are eligible again
+ *   1. Per-model bucket gating (accountBuckets.isBucketSaturated and
+ *      isModelWindowSaturated):
+ *      A connection whose 5h or 7d window is saturated, or whose model-scoped
+ *      weekly window covering the target's own model is exhausted, is moved to a DEPRIORITIZED tail
+ *      rather than dropped. If EVERY connection is saturated, all are eligible again
  *      (fail-open: a quota-share combo is never hard-blocked here).
  *
  *   2. DRR (Deficit Round Robin):
@@ -31,8 +32,11 @@
  * Part of: the Quota Sharing Engine (dedicated quota-share strategy).
  */
 
-import { isBucketSaturated } from "../../../src/lib/quota/accountBuckets.ts";
-import { incrementInflight, decrementInflight, getInflight } from "./quotaShareInflight.ts";
+import {
+  isBucketSaturated,
+  isModelWindowSaturated,
+} from "../../../src/lib/quota/accountBuckets.ts";
+import { reserveInflight, getInflight } from "./quotaShareInflight.ts";
 import type { ResolvedComboTarget } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -71,30 +75,21 @@ function getDrrDeficits(comboName: string): Map<string, number> {
 // Mechanism 1 — per-model bucket gating
 // ---------------------------------------------------------------------------
 
-/** Extract the bare model name from "<provider>/<model>" (or pass through). */
-function bareModelName(modelStr: string): string {
-  const slash = modelStr.indexOf("/");
-  return slash >= 0 ? modelStr.slice(slash + 1) : modelStr;
-}
-
 /**
  * Return the eligible (non-saturated) targets. Fail-open: when every target is
  * saturated, the original list is returned so the combo is never hard-blocked.
  */
 function filterEligibleBySaturation(
   targets: ResolvedComboTarget[],
-  modelStr: string,
   nowMs: number
 ): ResolvedComboTarget[] {
-  const modelName = bareModelName(modelStr);
-
   const eligible = targets.filter((target) => {
     const connId = target.connectionId ?? "";
     if (connId === "") return true; // no connection → cannot be saturation-scored
     const saturated =
       isBucketSaturated(connId, "5h", nowMs) ||
       isBucketSaturated(connId, "7d", nowMs) ||
-      (modelName !== "" && isBucketSaturated(connId, `7d:${modelName}`, nowMs));
+      isModelWindowSaturated(connId, target.modelStr, nowMs);
     return !saturated;
   });
 
@@ -180,11 +175,17 @@ function applyDrr(targets: ResolvedComboTarget[], comboName: string): ResolvedCo
   if (targets.length <= 1) return targets.slice();
 
   const deficits = getDrrDeficits(comboName);
-  const totalWeight = targets.reduce((sum, t) => sum + normalizeWeight(t.weight), 0);
+  const weights = targets.map((t) => normalizeWeight(t.weight));
+  const weightedTotal = weights.reduce((sum, w) => sum + w, 0);
+  // A 0 disables a target only relative to weighted siblings. The combo resolver turns an
+  // unset step weight into 0, so an all-zero set is an unweighted combo, not an all-disabled
+  // one: share evenly instead of returning definition order, which pinned the first target.
+  const unweighted = weightedTotal <= 0;
+  const totalWeight = unweighted ? targets.length : weightedTotal;
 
   // Add each target's quantum (weight share) to its deficit.
-  for (const target of targets) {
-    const quantum = normalizeWeight(target.weight) / totalWeight;
+  for (const [index, target] of targets.entries()) {
+    const quantum = (unweighted ? 1 : weights[index]) / totalWeight;
     deficits.set(target.executionKey, (deficits.get(target.executionKey) ?? 0) + quantum);
   }
 
@@ -206,8 +207,9 @@ function applyDrr(targets: ResolvedComboTarget[], comboName: string): ResolvedCo
   return [winner, ...rest];
 }
 
-/** Weights default to 1 and are floored at 1 to keep quantum math well-defined. */
+/** Weights default to 1. Explicit 0 stays 0 so the operator can disable a target. */
 function normalizeWeight(weight: number | undefined): number {
+  if (weight === 0) return 0;
   return Number.isFinite(weight) && (weight as number) > 0 ? (weight as number) : 1;
 }
 
@@ -270,14 +272,12 @@ export interface QuotaShareOptions {
  *
  * @param targets    Resolved combo targets (the combo's eligible step entries).
  * @param comboName  Combo name; used as the DRR state key.
- * @param modelStr   Requested model string, e.g. "anthropic/claude-opus-4".
  * @param nowMs      Current epoch ms for bucket/in-flight checks; defaults to Date.now().
  * @param options    Optional pre-resolved data (per-connection concurrency caps).
  */
 export function selectQuotaShareTarget(
   targets: ResolvedComboTarget[],
   comboName: string,
-  modelStr: string,
   nowMs: number = Date.now(),
   options?: QuotaShareOptions
 ): QuotaShareResult {
@@ -288,7 +288,7 @@ export function selectQuotaShareTarget(
   }
 
   // 1) Per-model bucket gating.
-  const eligible = filterEligibleBySaturation(targets, modelStr, nowMs);
+  const eligible = filterEligibleBySaturation(targets, nowMs);
   const saturatedDeprioritized = targets.filter((t) => !eligible.includes(t));
 
   // 1b) Per-connection concurrency gating: connections already at their
@@ -315,21 +315,11 @@ export function selectQuotaShareTarget(
 
   // Reserve the winner's in-flight slot immediately.
   const winnerConnectionId = winner.connectionId ?? "";
-  if (winnerConnectionId) incrementInflight(winnerConnectionId, undefined, nowMs);
+  const release = reserveInflight(winnerConnectionId, undefined, nowMs);
 
   // Fallback order: winner → remaining-with-room → at-cap → saturated. Both
   // deprioritized tiers stay dispatchable so the combo is never hard-blocked.
   const orderedTargets = [winner, ...rest, ...atCap, ...saturatedDeprioritized];
-
-  // Idempotent decrement callback for the caller's finally/abort path. Uses the
-  // selection-time clock so the slot (stamped nowMs + lease) is never treated as
-  // expired here — it decrements the live count deterministically.
-  let released = false;
-  const release = (): void => {
-    if (released) return;
-    released = true;
-    if (winnerConnectionId) decrementInflight(winnerConnectionId, nowMs);
-  };
 
   return { target: winner, orderedTargets, decrementInflight: release };
 }

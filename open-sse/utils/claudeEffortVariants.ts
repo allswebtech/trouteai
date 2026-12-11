@@ -30,7 +30,10 @@
  * whose Kiro effort list has "max"). Ultra remains a Codex-only preset and is not synthesized here.
  */
 import { getModelSpec } from "@/shared/constants/modelSpecs";
+import { extendCodexGpt56EffortValues } from "@/shared/reasoning/effortStandardization";
 import { supportsXHighEffort } from "../config/providerModels.ts";
+import { isAntigravityClaudeTierFamilyBase } from "./antigravityLiteralModelIds.ts";
+import { isDevinLiteralModelIdProvider } from "./devinLiteralModelIds.ts";
 import { kiroEffortForModel } from "../translator/request/openai-to-kiro/adaptiveThinking.ts";
 
 /** Base reasoning-effort levels advertised for every effort-capable Claude model. */
@@ -46,6 +49,8 @@ export type ClaudeEffortVariantLevel =
   | typeof CLAUDE_MAX_EFFORT_LEVEL;
 
 // Ids that already carry a reasoning-effort suffix — never double-suffix them.
+// Kept byte-identical to the sibling copies in noThinkingAlias.ts and
+// ccDiscoveryAliases.ts — do NOT add "max" here.
 const CLAUDE_EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low)$/i;
 // The Kiro "-max" variant is an effort id too (dispatch strips it like the others): kept apart
 // from the shared pattern above, so a second catalog pass never synthesizes levels on top of it.
@@ -75,6 +80,17 @@ export function formatClaudeEffortLabel(level: string): string {
 }
 
 /**
+ * Whether `bareModelId` (no provider prefix, no effort suffix) is a real,
+ * effort-capable Claude-family model — the single source of truth used both to
+ * decide whether the catalog should advertise an effort variant AND whether
+ * dispatch-time stripping should unwind one back to this model.
+ */
+export function isKnownClaudeEffortBaseModel(bareModelId: string): boolean {
+  const spec = getModelSpec(bareModelId);
+  return spec?.supportsThinking === true && CLAUDE_NAME_RE.test(bareModelId);
+}
+
+/**
  * Whether the catalog should advertise reasoning-effort variants for this entry.
  *
  * Rule: a thinking-capable Claude-family base model. Combos are virtual, and ids
@@ -94,11 +110,20 @@ export function shouldExposeClaudeEffortVariants(
   if (CLAUDE_EFFORT_SUFFIX_RE.test(id)) return false;
   if (CLAUDE_MAX_VARIANT_RE.test(id)) return false;
 
-  const name = bareModelName(id);
-  const spec = getModelSpec(name);
-  if (!spec) return false;
+  // Devin CLI catalogs (devin-cli / devin-cli-agentic / devin-desktop, aliases
+  // dv / dva) embed the tier in the model id itself — every tier is already a
+  // distinct catalog id, and the gateway keeps those ids literal (see
+  // devinLiteralModelIds.ts). Synthesizing `-<level>` variants on top of them
+  // would advertise unroutable phantom ids like `dva/claude-opus-5-max-low`.
+  const providerSlash = id.indexOf("/");
+  if (providerSlash > 0 && isDevinLiteralModelIdProvider(id.slice(0, providerSlash))) {
+    return false;
+  }
+  // Antigravity Claude 5.x tiers are real catalog ids kept literal at dispatch
+  // (antigravityLiteralModelIds.ts) — never synthesize phantom tiers on a bare id.
+  if (isAntigravityClaudeTierFamilyBase(id)) return false;
 
-  return spec.supportsThinking === true && CLAUDE_NAME_RE.test(name);
+  return isKnownClaudeEffortBaseModel(bareModelName(id));
 }
 
 /**
@@ -135,7 +160,7 @@ export function claudeEffortLevelsFor(providerId: string, modelId: string): stri
   ) {
     levels.push(CLAUDE_MAX_EFFORT_LEVEL);
   }
-  return levels;
+  return extendCodexGpt56EffortValues(providerId, modelId, levels);
 }
 
 function createEffortVariant<T extends CatalogModelEntry>(

@@ -1,35 +1,34 @@
-import { useRef, useState } from "react";
-import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
+import { useState } from "react";
 import {
   parseProviderImportFile,
   type ParsedProviderImportEntry,
   type ProviderImportParseError,
 } from "./parseProviderImportFile";
+import {
+  applyImportHttpOutcome,
+  networkImportFailure,
+  readImportResponse,
+  type ImportResult,
+} from "./providerImportFeedback";
 
-export type ImportResult = { success: number; failed: number; total: number };
+export type { ImportResult };
 
 /**
- * All state + handlers for `ImportProvidersFromFileModal`, split into a hook purely
- * to keep the component's own function under the repo's max-lines-per-function ratchet.
- * Behavior is unchanged — this is a pure extraction, not a refactor.
+ * State + handlers for ImportProvidersFromFileModal.
  */
 export function useImportProvidersFromFile(onImported: () => Promise<void>) {
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const [fileName, setFileName] = useState("");
   const [entries, setEntries] = useState<ParsedProviderImportEntry[]>([]);
   const [errors, setErrors] = useState<ProviderImportParseError[]>([]);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
-  // Why the last Import press did not go through (the server refused it, or no answer came).
-  const [importError, setImportError] = useState<string | null>(null);
 
   const resetParsed = () => {
     setEntries([]);
     setErrors([]);
     setSelected(new Set());
     setResult(null);
-    setImportError(null);
   };
 
   const handleFile = async (file: File) => {
@@ -60,7 +59,6 @@ export function useImportProvidersFromFile(onImported: () => Promise<void>) {
     if (importing) return;
     setFileName("");
     resetParsed();
-    if (fileInputRef.current) fileInputRef.current.value = "";
     onClose();
   };
 
@@ -68,38 +66,36 @@ export function useImportProvidersFromFile(onImported: () => Promise<void>) {
     const toImport = entries.filter((_, idx) => selected.has(idx));
     if (toImport.length === 0) return;
     setImporting(true);
-    setImportError(null);
     try {
       const res = await fetch("/api/providers/import", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ entries: toImport }),
-      }).catch((err: unknown) => {
-        setImportError(err instanceof Error ? err.message : String(err));
-        return null;
       });
-      if (!res) return;
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        setResult({ success: data.success ?? 0, failed: data.failed ?? 0, total: data.total ?? 0 });
-        await onImported();
-      } else {
-        setImportError(extractApiErrorMessage(data, `HTTP ${res.status}`));
+      const parsed = await readImportResponse(res);
+      const outcome = applyImportHttpOutcome(parsed, parsed.data);
+      setResult(outcome.result);
+      if (outcome.shouldRefresh) {
+        try {
+          await onImported();
+        } catch {
+          /* refresh failure must not replace the import result */
+        }
       }
+    } catch (err) {
+      setResult(networkImportFailure(err));
     } finally {
       setImporting(false);
     }
   };
 
   return {
-    fileInputRef,
     fileName,
     entries,
     errors,
     selected,
     importing,
     result,
-    importError,
     handleFile,
     toggleRow,
     toggleAll,

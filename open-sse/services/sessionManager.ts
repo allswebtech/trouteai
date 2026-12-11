@@ -7,6 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { setIdleAwareInterval } from "@/lib/idleState";
+import { resolveTtlMsFromEnv } from "../utils/ttlFromEnv.ts";
 
 interface SessionEntry {
   createdAt: number;
@@ -42,8 +43,10 @@ const sessions = new Map<string, SessionEntry>();
 // Hard cap on active sessions to prevent memory exhaustion
 const MAX_SESSIONS = 200;
 
-// Auto-cleanup sessions older than 15 minutes (reduced from 30)
-const SESSION_TTL_MS = 15 * 60 * 1000;
+// Auto-cleanup sessions older than the TTL (15 minutes by default, reduced from 30).
+// Operators with long agent sessions can raise it via TROUTEAI_SESSION_TTL_MIN
+// without a rebuild; invalid values (blank/NaN/≤0) keep the default.
+const SESSION_TTL_MS = resolveTtlMsFromEnv("TROUTEAI_SESSION_TTL_MIN", 15);
 // Pauses while the server is idle: sessions are only added on requests.
 setIdleAwareInterval(
   "session-sweep",

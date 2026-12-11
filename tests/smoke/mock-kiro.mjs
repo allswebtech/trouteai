@@ -13,7 +13,11 @@
 // The server-level checks of kiro-stream-failures.mjs use MOCK-HTTP-<KIND>-<id> (an HTTP error
 // from every account, see httpErrorScript) and MOCK-ECHO-<id> (an answer that says what the
 // request asked Kiro for).
-// TRouteAI must run with TROUTEAI_KIRO_RUNTIME_URL=http://127.0.0.1:<port>.
+// Kiro's sign-in services answer too (the refresh of an account's token, see refreshRoute below):
+// POST /social/refreshToken as Kiro's own auth service, POST /oidc/token and /oidc/client/register
+// as AWS SSO OIDC (IAM Identity Center and Builder ID accounts); GET /__refreshes lists them.
+// TRouteAI must run with TROUTEAI_KIRO_RUNTIME_URL=http://127.0.0.1:<port> (and, for the sign-in
+// services, TROUTEAI_KIRO_AUTH_URL the same).
 // Usage: node mock-kiro.mjs <port>
 import { randomBytes } from "node:crypto";
 import http from "node:http";
@@ -152,7 +156,8 @@ const HTTP_ERRORS = {
     type: "ThrottlingException",
     message: "I am experiencing high traffic, please try again shortly.",
     reason: "INSUFFICIENT_MODEL_CAPACITY",
-  },  // Kiro's answer to a prompt over the model's window: the same on every account.
+  },
+  // Kiro's answer to a prompt over the model's window: the same on every account.
   TOOLONG: {
     status: 400,
     type: "ValidationException",
@@ -565,6 +570,62 @@ function answer(body) {
   return [...textFrames("Hello! How can I help?"), ...end("END_TURN")];
 }
 
+// Kiro's sign-in services, for the refresh of an account's token (kiro-refresh-e2e.mjs). A
+// refresh token "trouteai-fake-refresh-<name>" works once, as AWS's refresh tokens do: the answer
+// rotates it to "<name>-r<n>" with a new access token "trouteai-fake-kiro-access-<name>-r<n>",
+// and the old one is refused from then on, so a second refresh with the same token shows. One
+// with "-refused" in it is always refused, as for an account whose sign-in was revoked. The
+// answer comes after KIRO_MOCK_REFRESH_MS (default 300 ms), so two refreshes at once overlap.
+// A refusal has the shape of AWS SSO OIDC's (400 invalid_grant, InvalidGrantException).
+const REFRESH_MS = Number(process.env.KIRO_MOCK_REFRESH_MS ?? 300);
+const usedRefreshTokens = new Set();
+const refreshes = [];
+let rotation = 0;
+function refreshRoute(kind, body) {
+  const token = typeof body.refreshToken === "string" ? body.refreshToken : "";
+  const refuse = (status, error, type) => ({
+    status,
+    headers: { "x-amzn-errortype": type },
+    json: { error, error_description: "Invalid refresh token provided" },
+  });
+  if (kind === "register")
+    return {
+      status: 200,
+      json: {
+        clientId: `trouteai-fake-client-r${++rotation}`,
+        clientSecret: `trouteai-fake-client-secret-r${rotation}`,
+        clientSecretExpiresAt: Math.floor(Date.now() / 1000) + 90 * 86400,
+      },
+    };
+  if (
+    kind === "oidc" &&
+    (!body.clientId || !body.clientSecret || body.grantType !== "refresh_token")
+  )
+    return refuse(400, "invalid_client", "InvalidClientException");
+  if (!token.startsWith("trouteai-fake-refresh-") || token.includes("-refused"))
+    return refuse(400, "invalid_grant", "InvalidGrantException");
+  if (usedRefreshTokens.has(token)) return refuse(400, "invalid_grant", "InvalidGrantException");
+  usedRefreshTokens.add(token);
+  const name = token.slice("trouteai-fake-refresh-".length).replace(/-r\d+$/, "");
+  const n = ++rotation;
+  return {
+    status: 200,
+    json: {
+      accessToken: `trouteai-fake-kiro-access-${name}-r${n}`,
+      refreshToken: `trouteai-fake-refresh-${name}-r${n}`,
+      expiresIn: 3600,
+      ...(kind === "social"
+        ? { profileArn: "arn:aws:codewhisperer:us-east-1:000000000000:profile/MOCK" }
+        : { tokenType: "Bearer" }),
+    },
+  };
+}
+const REFRESH_PATHS = {
+  "/social/refreshToken": "social",
+  "/oidc/token": "oidc",
+  "/oidc/client/register": "register",
+};
+
 http
   .createServer((req, res) => {
     const chunks = [];
@@ -579,6 +640,28 @@ http
       if (req.method === "GET" && req.url === "/__received") {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(received));
+        return;
+      }
+      // Every refresh: its kind, the refresh token it presented, the answer and when it ran.
+      if (req.method === "GET" && req.url === "/__refreshes") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(refreshes));
+        return;
+      }
+      const refreshKind = req.method === "POST" && REFRESH_PATHS[req.url?.split("?")[0] || ""];
+      if (refreshKind) {
+        const rec = {
+          kind: refreshKind,
+          token: String(body.refreshToken || ""),
+          start: Date.now(),
+        };
+        refreshes.push(rec);
+        await new Promise((resolve) => setTimeout(resolve, REFRESH_MS));
+        const out = refreshRoute(refreshKind, body);
+        Object.assign(rec, { status: out.status, end: Date.now() });
+        if (out.status === 200 && refreshKind !== "register") rec.rotatedTo = out.json.refreshToken;
+        res.writeHead(out.status, { "content-type": "application/json", ...out.headers });
+        res.end(JSON.stringify(out.json));
         return;
       }
       if (req.method === "POST" && req.url?.startsWith("/generateAssistantResponse")) {
@@ -622,6 +705,15 @@ http
             ...httpError.headers,
           });
           res.end(JSON.stringify(httpError.json));
+          return;
+        }
+        // An access token that ran out ("-expired" in a test account's token): Kiro's 401.
+        if (String(req.headers.authorization || "").includes("-expired")) {
+          rec.status = 401;
+          // Which test account's token it was (they all end in "-expired"): fake tokens only.
+          rec.expiredToken = String(req.headers.authorization).replace(/^Bearer /, "");
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ message: HTTP_ERRORS[401].message, reason: null }));
           return;
         }
         // The "limited" test account is at its monthly limit, as Kiro answers it.

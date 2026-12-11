@@ -1,15 +1,30 @@
 import { NextResponse } from "next/server";
-import { getComboById, updateCombo, deleteCombo, getComboByName, getCombos } from "@/lib/localDb";
+import { z } from "zod";
+import { getComboById, updateCombo, deleteCombo, getComboByName, getCombos } from "@/lib/db/combos";
 import { validateCompositeTiersConfig } from "@/lib/combos/compositeTiers";
+import { isReservedComboName } from "@/lib/combos/autoNames";
 import { normalizeComboModels } from "@/lib/combos/steps";
+import { buildComboConnectionLabels } from "@/lib/combos/controlCenterAccountLabels";
 import { validateComboDAG, clampComboDepth } from "@trouteai/open-sse/services/combo.ts";
+import { buildErrorBody, sanitizeErrorMessage } from "@trouteai/open-sse/utils/error.ts";
+import { resolveCanonicalProviderModel } from "@trouteai/open-sse/services/model.ts";
 import { updateComboSchema } from "@/shared/validation/schemas";
+import {
+  RESERVED_COMBO_NAME_MESSAGE,
+  requiresQuotaOnlyComboRefExecute,
+} from "@/shared/validation/schemas/combo";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { QUOTA_MODEL_PREFIX } from "@/lib/quota/quotaModelNaming";
 import { comboErrorResponse } from "@/lib/api/comboErrorResponse";
-import { ComboInvariantError } from "@/lib/combos/invariants";
+import { ComboInvariantError, ComboReferencedError } from "@/lib/combos/invariants";
 import { buildComboNameCollisionWarning } from "@/lib/combos/modelNameCollision";
+import { stripDeadComboConfigKeys } from "@/lib/combos/deadConfigKeys";
+import {
+  comboWithCapabilityRouteSteps,
+  normalizeComboCapabilityRoutes,
+} from "@/lib/combos/capabilityRoutes";
+import { withHiddenComboMembers } from "@/lib/combos/hiddenComboMembers";
 
 // Minimal shape for the fields we read off a combo row in this route.
 // `getComboById` returns a structurally `JsonRecord`-typed object, so we
@@ -20,6 +35,7 @@ type ComboRowShape = {
   config?: unknown;
   models?: unknown;
   strategy?: string;
+  routes?: Record<string, unknown>;
   isActive?: boolean;
   allowedProviders?: string[];
   system_message?: string;
@@ -27,47 +43,6 @@ type ComboRowShape = {
   context_cache_protection?: boolean;
   context_length?: number | null;
 };
-
-/**
- * Keys that were present in older combo configs but have since been
- * removed from comboRuntimeConfigSchema. The dashboard modal sanitises the three
- * UI-level keys (timeoutMs, healthCheckEnabled, healthCheckTimeoutMs) before PUT,
- * but older stored configs also carry these 12 keys which were spread back
- * into the body on edit+save. We strip them server-side so removed keys don't
- * accumulate in `combos.data` and so the next read produces a clean config.
- *
- * Idempotent — running twice is a no-op.
- */
-const LEGACY_REMOVED_COMBO_CONFIG_KEYS = Object.freeze([
-  "queueDepth",
-  "fallbackDelayMs",
-  "handoffProviders",
-  "maxComboDepth",
-  "manifestRouting",
-  "complexityAwareRouting",
-  "pipeline_enabled",
-  "pipelineConcurrency",
-  "shadowRouting",
-  "evalRouting",
-  "resetAwareEnabled",
-  "resetAwareWindow",
-]);
-
-function stripLegacyComboConfigKeys(rawConfig) {
-  if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig)) {
-    return rawConfig;
-  }
-  let mutated = false;
-  const next = {};
-  for (const [key, value] of Object.entries(rawConfig)) {
-    if (LEGACY_REMOVED_COMBO_CONFIG_KEYS.includes(key)) {
-      mutated = true;
-      continue;
-    }
-    next[key] = value;
-  }
-  return mutated ? next : rawConfig;
-}
 
 // GET /api/combos/[id] - Get combo by ID
 export async function GET(request, { params }) {
@@ -82,7 +57,21 @@ export async function GET(request, { params }) {
       return comboErrorResponse("COMBO_007", 404, { id }, request);
     }
 
-    return NextResponse.json(combo);
+    // the control center renders the account each target is pinned to.
+    // The browser cannot read the connection table, so resolve the current
+    // account display names here and ship them next to the combo row.
+    // The labels are cosmetic: a failed lookup must not turn the whole combo
+    // read into a 500, so fall back to no labels (the client then shows the
+    // step label or the full connection id).
+    let connectionLabels: Record<string, string> = {};
+    try {
+      connectionLabels = buildComboConnectionLabels(combo);
+    } catch (error) {
+      console.warn("Failed to resolve combo connection labels:", error);
+    }
+
+    const [annotated] = await withHiddenComboMembers([combo]);
+    return NextResponse.json({ ...(annotated ?? combo), connectionLabels });
   } catch (error) {
     console.log("Error fetching combo:", error);
     return comboErrorResponse("INTERNAL_001", 500, undefined, request);
@@ -111,7 +100,7 @@ export async function PUT(request, { params }) {
     const validation = validateBody(updateComboSchema, rawBody);
     if (isValidationFailure(validation)) {
       // Surface the first field-level issue so clients can highlight the
-      // offending field without parsing the full issues array.
+      // offending field without parsing the full issues array (Bug 3).
       const firstDetail = validation.error.details?.[0] ?? null;
       return comboErrorResponse(
         "COMBO_002",
@@ -136,9 +125,21 @@ export async function PUT(request, { params }) {
         request
       );
     }
+    const requestedName = validation.data.name;
+    const comboName = requestedName ?? currentCombo.name;
+    if (
+      requestedName !== undefined &&
+      requestedName !== currentCombo.name.trim() &&
+      isReservedComboName(requestedName)
+    ) {
+      return comboErrorResponse(
+        "COMBO_002",
+        400,
+        { firstField: "name", firstMessage: sanitizeErrorMessage(RESERVED_COMBO_NAME_MESSAGE) },
+        request
+      );
+    }
     const allCombos = await getCombos();
-
-    const comboName = validation.data.name || currentCombo.name;
     const normalizedUpdate = { ...validation.data };
     if (normalizedUpdate.compressionOverride !== undefined) {
       const legacyCompressionOverride = normalizedUpdate.compressionOverride;
@@ -157,7 +158,18 @@ export async function PUT(request, { params }) {
       delete normalizedUpdate.compressionOverride;
     }
     if (normalizedUpdate.config && typeof normalizedUpdate.config === "object") {
-      normalizedUpdate.config = stripLegacyComboConfigKeys(normalizedUpdate.config);
+      normalizedUpdate.config = stripDeadComboConfigKeys(normalizedUpdate.config);
+    }
+    if (normalizedUpdate.routes && typeof normalizedUpdate.routes === "object") {
+      normalizedUpdate.routes = normalizeComboCapabilityRoutes(normalizedUpdate.routes, {
+        comboName: String(comboName),
+        allCombos: allCombos as never,
+      }) as typeof normalizedUpdate.routes;
+    }
+    // the runtime reads `universal_handoff` before the camelCase alias,
+    // so a stale stored alias must not shadow a validated update (or null-clear).
+    if (normalizedUpdate.universal_handoff !== undefined) {
+      normalizedUpdate.universalHandoff = undefined;
     }
 
     const body = normalizedUpdate.models
@@ -173,11 +185,105 @@ export async function PUT(request, { params }) {
           }),
         }
       : normalizedUpdate;
+
+    const currentRoutes =
+      currentCombo.routes &&
+      typeof currentCombo.routes === "object" &&
+      !Array.isArray(currentCombo.routes)
+        ? currentCombo.routes
+        : {};
+    const bodyRoutes =
+      body.routes && typeof body.routes === "object" && !Array.isArray(body.routes)
+        ? (body.routes as Record<string, unknown>)
+        : {};
+    const explicitChat =
+      bodyRoutes.chat && typeof bodyRoutes.chat === "object" && !Array.isArray(bodyRoutes.chat)
+        ? (bodyRoutes.chat as Record<string, unknown>)
+        : null;
+    if (explicitChat) {
+      // routes.chat is accepted for schema compatibility, but the top-level
+      // fields remain the canonical Chat plan for legacy clients and runtime.
+      body.models = explicitChat.models as typeof body.models;
+      body.strategy = explicitChat.strategy as typeof body.strategy;
+      body.config = (explicitChat.config ?? {}) as typeof body.config;
+    } else {
+      const storedChat =
+        currentRoutes.chat &&
+        typeof currentRoutes.chat === "object" &&
+        !Array.isArray(currentRoutes.chat)
+          ? (currentRoutes.chat as Record<string, unknown>)
+          : null;
+      const updatesChatPlan =
+        body.models !== undefined || body.strategy !== undefined || body.config !== undefined;
+      if (storedChat && updatesChatPlan) {
+        body.routes = {
+          ...currentRoutes,
+          ...bodyRoutes,
+          chat: {
+            ...storedChat,
+            ...(body.models !== undefined ? { models: body.models } : {}),
+            ...(body.strategy !== undefined ? { strategy: body.strategy } : {}),
+            ...(body.config !== undefined ? { config: body.config } : {}),
+          },
+        } as typeof body.routes;
+      }
+    }
+
+    if (body.overrideAllowedProviders === true) {
+      delete body.overrideAllowedProviders;
+      const currentProviders = Array.isArray(currentCombo.allowedProviders)
+        ? currentCombo.allowedProviders
+        : [];
+      // Only widen an EXISTING restriction (COMBO_008). When the combo
+      // currently has no allowedProviders restriction, currentProviders is
+      // empty and unioning it with the new step providers would synthesize a
+      // brand-new allowlist out of nothing — the opposite of "no restriction".
+      const routeModels =
+        body.routes && typeof body.routes === "object" && !Array.isArray(body.routes)
+          ? Object.values(body.routes).flatMap((route) =>
+              route && typeof route === "object" && !Array.isArray(route)
+                ? ((route as { models?: unknown }).models ?? [])
+                : []
+            )
+          : [];
+      const providerSteps = [
+        ...(Array.isArray(body.models) ? body.models : []),
+        ...(Array.isArray(routeModels) ? routeModels : []),
+      ] as Array<{ providerId?: string; provider?: string; model?: string }>;
+      if (
+        providerSteps.length > 0 &&
+        body.allowedProviders === undefined &&
+        currentProviders.length > 0
+      ) {
+        const stepProviders = providerSteps
+          .map((m) => {
+            if (m.providerId) return m.providerId;
+            if (m.provider) return m.provider;
+            if (typeof m.model !== "string" || !m.model.includes("/")) return "";
+            const [aliasOrProvider, ...rest] = m.model.split("/");
+            return resolveCanonicalProviderModel(aliasOrProvider, rest.join("/")).provider || "";
+          })
+          .filter((p): p is string => Boolean(p));
+        body.allowedProviders = Array.from(new Set([...currentProviders, ...stepProviders]));
+      }
+    }
+
     const nextComboState = {
       ...currentCombo,
       ...body,
       name: comboName,
     };
+    if (requiresQuotaOnlyComboRefExecute(nextComboState as never)) {
+      return comboErrorResponse(
+        "COMBO_002",
+        400,
+        {
+          firstField: "config.nestedComboMode",
+          firstMessage: "Quota-only combo references require nestedComboMode execute",
+        },
+        request
+      );
+    }
     const compositeValidation = validateCompositeTiersConfig(nextComboState);
     if (compositeValidation.success === false) {
       const failure = compositeValidation as {
@@ -206,9 +312,11 @@ export async function PUT(request, { params }) {
     }
 
     // Validate nested combo DAG (no circular references, max depth)
-    if (body.models) {
+    if (body.models || body.routes) {
       // Update the combo in the list temporarily for validation
-      const updatedCombos = allCombos.map((c) => (c.id === id ? { ...c, ...body } : c));
+      const updatedCombos = allCombos.map((c) =>
+        comboWithCapabilityRouteSteps(c.id === id ? { ...c, ...body } : c)
+      );
       if (comboName) {
         const configuredDepth = clampComboDepth(
           (nextComboState as { config?: { maxComboDepth?: unknown } }).config?.maxComboDepth
@@ -233,9 +341,8 @@ export async function PUT(request, { params }) {
 
     const combo = await updateCombo(id, body);
 
-    // Auto sync to Cloud if enabled
 
-    // A combo renamed to a real model id is a supported pattern
+    // a combo renamed to a real model id is a supported pattern
     // (bare-model-id provider fallback), so it is never rejected.
     // Surface it as a non-blocking warning instead of silently shadowing it.
     const warning = comboName ? buildComboNameCollisionWarning(String(comboName)) : null;
@@ -249,12 +356,28 @@ export async function PUT(request, { params }) {
   }
 }
 
+// PATCH /api/combos/[id] - partial update. PUT merges the body onto the stored
+// combo, so both verbs share one handler (same shape as /api/providers/[id]).
+export async function PATCH(request, ctx) {
+  return PUT(request, ctx);
+}
+
 // DELETE /api/combos/[id] - Delete combo
 export async function DELETE(request, { params }) {
   const authError = await requireManagementAuth(request);
   if (authError) return authError;
 
   try {
+    const query = request?.url ? new URL(request.url).searchParams : null;
+    const guard = z
+      .enum(["true", "false"])
+      .nullable()
+      .safeParse(query?.get("preserveReferences") ?? null);
+    if (!guard.success) {
+      return NextResponse.json(buildErrorBody(400, "Invalid preserveReferences value"), {
+        status: 400,
+      });
+    }
     const { id } = await params;
     const existingCombo = (await getComboById(id)) as ComboRowShape | null;
     if (!existingCombo) {
@@ -268,38 +391,23 @@ export async function DELETE(request, { params }) {
         request
       );
     }
-    // A combo that another combo still points at would leave a dead nested step behind.
-    const referencedBy = ((await getCombos()) as unknown as ComboRowShape[])
-      .filter((other) => other.id !== existingCombo.id && Array.isArray(other.models))
-      .filter((other) =>
-        (other.models as unknown[]).some((step) =>
-          typeof step === "string"
-            ? step === existingCombo.name
-            : !!step &&
-              typeof step === "object" &&
-              (step as { kind?: unknown; comboName?: unknown }).kind === "combo-ref" &&
-              (step as { comboName?: unknown }).comboName === existingCombo.name
-        )
-      )
-      .map((other) => other.name);
-    if (referencedBy.length > 0) {
-      return comboErrorResponse(
-        "COMBO_004",
-        409,
-        { name: existingCombo.name, reason: "used-by-combo", usedBy: referencedBy },
-        request
-      );
-    }
-    const success = await deleteCombo(id);
+    const success = await deleteCombo(id, { preserveReferences: guard.data !== "false" });
 
     if (!success) {
       return comboErrorResponse("COMBO_007", 404, { id }, request);
     }
 
-    // Auto sync to Cloud if enabled
 
     return NextResponse.json({ success: true });
   } catch (error) {
+    if (error instanceof ComboReferencedError) {
+      return comboErrorResponse(
+        "COMBO_009",
+        409,
+        { firstMessage: sanitizeErrorMessage(error.message) },
+        request
+      );
+    }
     console.log("Error deleting combo:", error);
     return comboErrorResponse("INTERNAL_001", 500, undefined, request);
   }

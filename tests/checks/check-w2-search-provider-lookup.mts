@@ -40,5 +40,12 @@ check(getSearchProvider("brave-search")?.id === "brave-search", "brave-search is
 check(getSearchProvider("no-such-search") === null, "an unknown real-looking name is unknown");
 check(selectProvider("brave-search", "news")?.id === "brave-search", "brave-search serves news");
 check(selectProvider("perplexity-search", "news") === null, "perplexity-search serves no news");
-check(selectProvider()?.id === "searxng-search", "automatic choice is still the cheapest one");
+// The automatic choice is the cheapest provider that is not last-resort only: a keyless SearXNG
+// at its default local address is reached only by name or as the last step.
+const auto = selectProvider();
+check(
+  !!auto && auto.costPerQuery === 0 && !auto.fallbackOnly && !auto.explicitOnly,
+  "automatic choice is still the cheapest one"
+);
+check(auto?.id !== "searxng-search", "automatic choice skips the last-resort SearXNG");
 check(supportsSearchType("exa-search", "web") === true, "exa-search supports web");

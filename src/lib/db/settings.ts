@@ -3,17 +3,49 @@
  */
 
 import { getDbInstance } from "./core";
-import { backupDbFileAwaited } from "./backup";
-import { PROVIDER_ID_TO_ALIAS } from "@trouteai/open-sse/config/providerModels.ts";
-import { invalidateDbCache } from "./readCache";
-import { encrypt, decrypt } from "./encryption";
-import { getProxyRegistryGeneration, resolveProxyForScopeFromRegistry } from "./proxies";
-import { getComboModelProvider as getComboEntryProvider } from "@/lib/combos/steps";
-import { requestBodyLimitMbFromEnv } from "@/shared/constants/bodySize";
-import { DEFAULT_RESPONSES_PREVIOUS_RESPONSE_ID_MODE } from "@/shared/constants/responsesPreviousResponseId";
+import { backupDbFile, backupDbFileAwaited } from "./backup";
 import { isUntouchedMinimalMenu } from "@/shared/constants/sidebarVisibility";
+import { PROVIDER_ID_TO_ALIAS } from "@trouteai/open-sse/config/providerModels.ts";
+import {
+  getProxyRefusalSeq,
+  hasProxyRefusals,
+  proxyEgressKey,
+  proxySetAsideSeq,
+} from "@trouteai/open-sse/utils/proxyRefusalMemory.ts";
+import { isProxySkipRecentlyFailedEnabled } from "@/shared/utils/featureFlags";
+import { invalidateDbCache } from "./readCache";
+import { applyOptInJobSettings } from "./optInJobs";
+import { encrypt, decrypt } from "./encryption";
+import {
+  getProxyRegistryGeneration,
+  hasBlockingProxyAssignment,
+  resolveProxyForScopeFromRegistry,
+} from "./proxies";
+import { syncRotatingEgressExemptions } from "./proxies/rotatingEgress";
+import { isEgressBucketedLockScope } from "@trouteai/open-sse/config/providerErrorRules.ts";
+import { getComboModelProvider as getComboEntryProvider } from "@/lib/combos/steps";
+import {
+  normalizeRequestBodyLimitMb,
+  requestBodyLimitMbFromEnv,
+} from "@/shared/constants/bodySize";
+import { DEFAULT_RESPONSES_PREVIOUS_RESPONSE_ID_MODE } from "@/shared/constants/responsesPreviousResponseId";
+import { decodeUserinfo } from "@/shared/utils/decodeUserinfo";
 import { type JsonRecord, toRecord } from "./settings/shared";
 import { resolveNoAuthSharedProviderProxy } from "./settings/noAuthProxyFallback";
+import { PROXY_BULK_IMPORT_LIMIT_DEFAULT } from "@/shared/constants/proxyBulkImport";
+import { createBankedResetAutoApplyDefaults } from "@/shared/constants/bankedResetAutoApply";
+import { DEFAULT_NEW_CONNECTION_PROXY_ENABLED } from "@/shared/constants/newConnectionProxy.mjs";
+
+/**
+ * Settings values stored encrypted at rest (AES-256-GCM via ./encryption).
+ * Read and write must stay in sync — a key that is encrypted on write but not
+ * decrypted on read hands ciphertext to the consumer, which fails as a silent
+ * auth error rather than a visible one. Both paths derive from this set.
+ */
+const ENCRYPTED_SETTING_KEYS: ReadonlySet<string> = new Set([
+  "oidcClientSecret",
+  "entraGraphClientSecret",
+]);
 
 type ProxyValue = JsonRecord | string | null;
 type ProxyResolutionResult = {
@@ -21,12 +53,20 @@ type ProxyResolutionResult = {
   level: string;
   levelId: string | null;
   source?: string;
+  // Set when "direct" is a decision rather than the absence of a proxy, so a
+  // consumer that has a fallback scope knows not to override the decision.
+  directBy?: "global-disabled" | "connection-disabled";
+  // Present only when a pool's `session` strategy chose the member from a session key.
+  rotationStrategy?: "session";
 };
-type ProxyResolutionCacheEntry = {
+// State observed when a resolution started; an entry is stored only if it still holds.
+type ProxyResolutionStamp = {
   generation: number;
   registryGeneration: number;
-  result: ProxyResolutionResult;
+  // Proxy refusal memory sequence (see isCachedPoolMemberSetAside).
+  refusalSeq: number;
 };
+type ProxyResolutionCacheEntry = ProxyResolutionStamp & { result: ProxyResolutionResult };
 
 const PROXY_RESOLUTION_CACHE_MAX_ENTRIES = 100;
 
@@ -44,17 +84,16 @@ export function bumpProxyConfigGeneration() {
 
 function cacheProxyResolution(
   connectionId: string,
-  generation: number,
-  registryGeneration: number,
+  stamp: ProxyResolutionStamp,
   result: ProxyResolutionResult
 ) {
-  if (generation !== proxyConfigGeneration) return;
-  if (registryGeneration !== getProxyRegistryGeneration()) return;
+  if (stamp.generation !== proxyConfigGeneration) return;
+  if (stamp.registryGeneration !== getProxyRegistryGeneration()) return;
   if (proxyResolutionCache.size >= PROXY_RESOLUTION_CACHE_MAX_ENTRIES) {
     const oldestKey = proxyResolutionCache.keys().next().value;
     if (oldestKey) proxyResolutionCache.delete(oldestKey);
   }
-  proxyResolutionCache.set(connectionId, { generation, registryGeneration, result });
+  proxyResolutionCache.set(connectionId, { ...stamp, result });
 }
 type ProxyMap = Record<string, ProxyValue>;
 
@@ -148,33 +187,89 @@ function applySidebarLayoutLegacyDefault(settings: Record<string, unknown>): voi
   settings.hiddenSidebarItems = [];
 }
 
+/**
+ * Merge stored rows over the defaults. `databaseSettings` rows go first and only fill keys the
+ * defaults already know, so a `settings` row for the same key always wins.
+ */
+function applyStoredSettingRows(settings: Record<string, unknown>, rows: unknown[]): void {
+  const isFallbackRow = (row: unknown) => toRecord(row).namespace === "databaseSettings";
+  const ordered = [...rows.filter(isFallbackRow), ...rows.filter((row) => !isFallbackRow(row))];
+  for (const row of ordered) {
+    const record = toRecord(row);
+    const key = typeof record.key === "string" ? record.key : null;
+    const rawValue = typeof record.value === "string" ? record.value : null;
+    if (!key || rawValue === null || key.startsWith("_")) continue;
+    if (isFallbackRow(row) && !(key in settings)) continue;
+    try {
+      settings[key] = JSON.parse(rawValue);
+    } catch {
+      settings[key] = rawValue;
+    }
+  }
+}
+
 export async function getSettings() {
   const db = getDbInstance();
-  const rows = db.prepare("SELECT key, value FROM key_value WHERE namespace = 'settings'").all();
+  const rows = db
+    .prepare(
+      "SELECT namespace, key, value FROM key_value WHERE namespace IN ('settings', 'databaseSettings')"
+    )
+    .all() as Array<{ namespace?: string; key?: string; value?: string }>;
   const settings: Record<string, unknown> = {
+    cloudEnabled: false,
+    tailscaleEnabled: false,
+    tailscaleUrl: "",
     stickyRoundRobinLimit: 3,
     disableSessionStickiness: false,
+    // Global connection-aware expansion fallback for group-B combo strategies is opt-in.
+    connectionAwareExpansion: false,
     promptCacheAffinityEnabled: true,
+    geminiPromptCacheMode: "off",
     comboStrategy: "fallback",
     comboStickyRoundRobinLimit: null, // null = inherit stickyRoundRobinLimit (a literal default here shadows the documented batched-rotation default of 3)
     providerStrategies: {},
     // Per-operator quota row visibility (dashboard usage tab). Keyed by
     // provider id → { hidden: [<quota visibility key>] }. Independent of the
-    // model catalog's isHidden/isDeleted flags (collectHiddenQuotaModelIds in
+    // model catalog's isHidden flag (collectHiddenQuotaModelIds in
     // ProviderLimits/utils.tsx) — this is a personal view preference, not an
     // admin model-catalog edit.
     quotaVisibility: {},
+    // Per-operator Quota Tracker provider group order (drag-to-reorder), written
+    // through by ProviderLimits/useProviderOrder. Empty = no server order (the
+    // dashboard keeps its localStorage order, else the built-in PROVIDER_ORDER).
+    // Display-only; never touches connection priority.
+    quotaProviderOrder: [],
+    // operator-configurable ceiling for POST /api/settings/proxies/bulk-import.
+    // Resolved through resolveProxyBulkImportLimit at both enforcement points.
+    proxyBulkImportLimit: PROXY_BULK_IMPORT_LIMIT_DEFAULT,
     requestRetry: 3,
     maxRetryIntervalSec: 30,
     antigravitySignatureCacheMode: "enabled",
+    // Null means inherit ANTIGRAVITY_CREDITS. Keep it distinct from a saved "off".
+    antigravityCreditsMode: null,
     requireLogin: true,
+    // Passkey sign-in is opt-in. "off" leaves password login exactly as it is.
+    passkeyMode: "off",
     oidcEnabled: false,
+    oidcDisablePasswordLogin: false,
     oidcIssuer: "",
     oidcClientId: "",
     oidcClientSecret: "",
     oidcScopes: ["openid", "profile", "email"],
     oidcRedirectPath: "/api/auth/oidc/callback",
     oidcAllowedSubjects: [], // optional sub or email whitelist
+    oidcAdmissionClaim: null, // optional ID-token role/group admission policy
+    // Entra ID SSO for /v1/* (see docs/security/ENTRA_SSO.md). Off by default:
+    // enabling it only ADDS a way to authenticate — static API keys keep working.
+    entraSsoEnabled: false,
+    entraAuthorityHost: "",
+    entraTenantId: "",
+    entraClientId: "",
+    entraApiAudience: "",
+    entraGroupMappings: [],
+    entraDefaultKeyGroupId: null, // null = users matching no mapping are denied
+    entraGraphFallbackEnabled: false,
+    entraGraphClientSecret: "",
     // Every page by default (see applySidebarLayoutLegacyDefault for pre-existing layouts).
     hiddenSidebarItems: [],
     hiddenSidebarGroupLabels: [],
@@ -201,6 +296,7 @@ export async function getSettings() {
       enabled: false,
       supportedModels: [
         "claude-fable-5",
+        "claude-opus-5-5",
         "claude-opus-5",
         "claude-opus-4-8",
         "claude-opus-4-7",
@@ -217,18 +313,23 @@ export async function getSettings() {
     idempotencyWindowMs: 5000,
     wsAuth: false,
     maxBodySizeMb: requestBodyLimitMbFromEnv(process.env.MAX_BODY_SIZE_BYTES),
-    debugMode: true,
+    // opt-in only — a fresh install (or one missing the persisted key)
+    // must not run in debug mode; installs that persisted `true` keep it.
+    debugMode: false,
     // Opt-in diagnostic: when true, the chat handler emits a `log.debug("TOOLS", …)`
     // line per request summarizing tool count + MCP/hosted/client source breakdown.
     logToolSources: false,
-    // LOCAL_ONLY manage-scope bypass policy defaults: kill-switch on, no
-    // bypassable prefixes until an operator adds one in the Settings UI. Changes
-    // hot-reload via `applyRuntimeSettings` → `getAuthzBypassSnapshot()`.
+    // LOCAL_ONLY manage-scope bypass policy defaults: kill-switch on, and the read-only
+    // `/api/resilience/connections` bypassable (it spawns nothing; a remote caller still needs a
+    // dashboard session or a manage-scope key). Changes hot-reload via `applyRuntimeSettings` →
+    // `getAuthzBypassSnapshot()`.
     localOnlyManageScopeBypassEnabled: true,
-    localOnlyManageScopeBypassPrefixes: [],
+    localOnlyManageScopeBypassPrefixes: ["/api/resilience/connections"],
     customBannedSignals: [],
+    autoDisableBannedScope: "all",
     proxyEnabled: true,
     perKeyProxyEnabled: false,
+    defaultNewConnectionProxyEnabled: DEFAULT_NEW_CONNECTION_PROXY_ENABLED,
     customSystemPromptEnabled: false,
     customSystemPrompt: "",
     // Opt-in filter that hides paid-only models from the /v1/models catalog.
@@ -236,8 +337,36 @@ export async function getSettings() {
     // (`:free` suffix, zero-price pricing, or FREE_MODEL_BUDGETS membership). Default
     // false preserves prior behaviour; opt-in only.
     hidePaidModels: false,
-    // Combos page switch: /v1/models lists only the owner's combos (routing unchanged).
+    // The old name of exposeCombosOnly: /v1/models lists only the owner's combos (routing unchanged).
     modelsCombosOnly: false,
+    // Opt-in, default off: same shape as hidePaidModels above, but requires a
+    // live hard-stop-guaranteed quota check for non-keyless free candidates.
+    // See open-sse/services/autoCombo/strictZeroCostFilter.ts.
+    freeAccessPolicy: "off",
+    // ON by default — providers whose curated verdict is `tos: "avoid"` (e.g. Antigravity)
+    // must not receive `auto` traffic on a fresh install. Opt out with PATCH /api/settings.
+    excludeTosAvoid: true,
+    // Opt-in filter that hides auto/* virtual combos from the /v1/models catalog.
+    // User-defined combos are unaffected; routing still works for hidden ids sent explicitly.
+    hideAutoCombos: false,
+    // Opt-in filter that hides no-think/* gateway variants from the /v1/models catalog.
+    // Routing still works for hidden ids sent explicitly.
+    hideNoThinkVariants: false,
+    // `exposeCombosOnly` (the public /v1/models listing advertises only combos) has no default
+    // here: unset, the switch saved under its old name `modelsCombosOnly` still applies
+    // (resolveCombosOnly in src/app/api/v1/models/catalog.ts), and unset reads as off.
+    // Opt-in "lean catalog": one switch that applies hideAutoCombos +
+    // hideNoThinkVariants + no effort-suffix variants + canonical-only prefixes to
+    // /v1/models. Catalog-only — hidden ids still route when sent explicitly.
+    leanCatalog: false,
+    // Opt-in explicit model exposure allow/deny list, mirrored into the
+    // auto/* combo candidate pool (open-sse/services/autoCombo/modelExposureFilter.ts)
+    // so a denied model can't sneak back in via combo routing — the same trap
+    // already fixed once for hidePaidModels.
+    // src/shared/utils/modelExposureList.ts for the matching predicate. Empty
+    // arrays preserve prior behaviour; opt-in only.
+    modelVisibilityAllowlist: [],
+    modelVisibilityDenylist: [],
     // Opt-in per-connection auto-ping that warms a Codex OAuth connection's
     // quota window right after it resets, so the first real request doesn't land in
     // a cold window. `connections` maps connection id -> enabled. Default empty map
@@ -245,21 +374,36 @@ export async function getSettings() {
     // connection on, since pinging burns a small amount of real quota
     // (never mutate/consume on the operator's behalf by default).
     codexAutoPing: { connections: {} },
+    antigravityAutoPing: { connections: {} },
+    // Opt-in auto-apply of banked resets (Codex credits, Claude grants, Claude weekly
+    // session reset). OFF and dry-run by default — never redeems on the operator's behalf
+    // until enabled. Stored values are merged with these defaults by
+    // mergeBankedResetAutoApplySettings (src/lib/usage/bankedResetPolicy.ts).
+    bankedResetAutoApply: createBankedResetAutoApplyDefaults(),
+    // Opt-in auto-spend of Codex reset credits that are about to expire. Spending a
+    // credit mutates upstream account state, so this is off by default (Hard Rule
+    // spirit: never consume on the operator's behalf until they opt in).
+    // `enabled` is the master switch; `connections` narrows it to specific ids
+    // (absent = every eligible Codex connection; `{}` = nobody). `maxPerDay` is a
+    // per-connection ceiling and `horizonHours` how close to expiry a credit must be.
+    codexSpendExpiringResetCredits: {
+      enabled: false,
+      horizonHours: 24,
+      maxPerDay: 1,
+    },
+    // opt-in per-connection Claude proactive warmup (empty = off for everyone).
+    claudeWarmup: { connections: {} },
+    // Operator-set CLI client-version overrides for the Claude Code / Codex
+    // identity presets (open-sse/config/cliVersions.ts). Empty record = no
+    // override: resolution falls back to the env var, then the captured pin.
+    cliVersionOverrides: {},
   };
-  for (const row of rows) {
-    const record = toRecord(row);
-    const key = typeof record.key === "string" ? record.key : null;
-    const rawValue = typeof record.value === "string" ? record.value : null;
-    if (!key || rawValue === null || key.startsWith("_")) continue;
-    try {
-      settings[key] = JSON.parse(rawValue);
-    } catch {
-      settings[key] = rawValue;
-    }
-  }
+  applyStoredSettingRows(settings, rows);
 
-  if (typeof settings.oidcClientSecret === "string") {
-    settings.oidcClientSecret = decrypt(settings.oidcClientSecret) ?? "";
+  for (const encryptedKey of ENCRYPTED_SETTING_KEYS) {
+    if (typeof settings[encryptedKey] === "string") {
+      settings[encryptedKey] = decrypt(settings[encryptedKey] as string) ?? "";
+    }
   }
   applySessionAffinityLegacyFallback(settings);
   applySidebarLayoutLegacyDefault(settings);
@@ -280,6 +424,23 @@ export async function getSettings() {
   return settings;
 }
 
+/**
+ * The `maxBodySizeMb` an operator saved, or null if they never did. getSettings() cannot tell these
+ * apart because it fills the key with the default.
+ */
+export function getSavedRequestBodyLimitMb(): number | null {
+  const row = getDbInstance()
+    .prepare("SELECT value FROM key_value WHERE namespace = 'settings' AND key = 'maxBodySizeMb'")
+    .get();
+  const rawValue = toRecord(row).value;
+  if (typeof rawValue !== "string") return null;
+  try {
+    return normalizeRequestBodyLimitMb(JSON.parse(rawValue));
+  } catch {
+    return null;
+  }
+}
+
 export async function updateSettings(
   updates: Record<string, unknown>,
   options?: { expectedRevision?: number }
@@ -295,19 +456,24 @@ export async function updateSettings(
     }
   }
 
+  // Snapshot the state BEFORE the write, and wait for it: a snapshot started after the
+  // commit holds the new value, so it could not roll this change back. A failed routine
+  // snapshot is logged and must not block the settings write.
+  await backupDbFileAwaited("pre-write").catch((error: unknown) => {
+    console.error("[DB] Pre-write backup failed:", error instanceof Error ? error.message : error);
+  });
+
   const db = getDbInstance();
   const insert = db.prepare(
     "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('settings', ?, ?)"
   );
-  // The snapshot is taken before the write and awaited, so it holds the values from before it.
-  await backupDbFileAwaited("pre-write");
   const tx = db.transaction(() => {
     const currentRevision = readSettingsRevision(db);
     if (options?.expectedRevision !== undefined && options.expectedRevision !== currentRevision) {
       throw new SettingsRevisionConflictError(currentRevision);
     }
     for (const [key, value] of Object.entries(updates)) {
-      const toStore = key === "oidcClientSecret" ? encrypt(value as string) : value;
+      const toStore = ENCRYPTED_SETTING_KEYS.has(key) ? encrypt(value as string) : value;
       insert.run(key, JSON.stringify(toStore));
     }
     insert.run(SETTINGS_REVISION_KEY, JSON.stringify(currentRevision + 1));
@@ -332,6 +498,7 @@ export async function updateSettings(
       error instanceof Error ? error.message : error
     );
   }
+  await applyOptInJobSettings(updates, nextSettings);
 
   // Onboarding / setup finished → one-shot Codex catalog revalidation (init case).
   if (setupJustCompleted) {
@@ -385,8 +552,8 @@ function migrateProxyEntry(value: unknown): JsonRecord | null {
       port:
         url.port ||
         (url.protocol === "socks5:" ? "1080" : url.protocol === "https:" ? "443" : "8080"),
-      username: url.username ? decodeURIComponent(url.username) : "",
-      password: url.password ? decodeURIComponent(url.password) : "",
+      username: url.username ? decodeUserinfo(url.username) : "",
+      password: url.password ? decodeUserinfo(url.password) : "",
     };
   } catch {
     const parts = value.split(":");
@@ -449,7 +616,9 @@ export async function getProxyForLevel(level: string, id?: string | null) {
 export async function setProxyForLevel(level: string, id: string | null, proxy: ProxyValue) {
   const db = getDbInstance();
   const config = await getProxyConfig();
-  await backupDbFileAwaited("pre-write");
+  await backupDbFileAwaited("pre-write").catch((error: unknown) => {
+    console.error("[DB] Pre-write backup failed:", error instanceof Error ? error.message : error);
+  });
 
   if (level === "global") {
     config.global = proxy || null;
@@ -478,28 +647,102 @@ export async function deleteProxyForLevel(level: string, id: string | null) {
   return setProxyForLevel(level, id, null);
 }
 
+// With PROXY_SKIP_RECENTLY_FAILED on, a pool member set aside AFTER its resolution started is
+// not re-served from the cache: the cascade runs again so the pool can pick another member.
+// Once per set-aside event: the new entry records the sequence it started from, so a member
+// the pool hands back anyway (every member set aside) is then served from the cache instead
+// of costing a DB cascade on every request. Legacy single-proxy levels have no alternative
+// and stay cached, like a result without a proxy. The flag is read last, only on a real hit.
+function isCachedPoolMemberSetAside(entry: ProxyResolutionCacheEntry): boolean {
+  const { result } = entry;
+  if (!hasProxyRefusals() || result.source !== "registry" || result.proxy == null) return false;
+  const setAsideSeq = proxySetAsideSeq(proxyEgressKey(result.proxy));
+  if (setAsideSeq === null || setAsideSeq <= entry.refusalSeq) return false;
+  return isProxySkipRecentlyFailedEnabled();
+}
+
+// Providers that need a STABLE egress across requests, never rotated under them by this
+// cache-invalidation path: opencode's free-tier quota is bucketed by egress IP
+// (EGRESS_BUCKETED_LOCK_PROVIDERS — rotating would fragment one connection's quota across
+// several IPs), and grok-web's cf_clearance cookie is pinned to the IP/User-Agent/TLS
+// fingerprint that earned it (src/shared/providers/webSessionCredentials.ts "grok-web" —
+// rotating the egress would turn every subsequent request into a Cloudflare 403).
+function requiresStableEgress(provider: string | null): boolean {
+  if (!provider) return false;
+  return isEgressBucketedLockScope(provider) || provider.toLowerCase() === "grok-web";
+}
+
+// The chat-path cache (below) exists so a hot connection does not pay the full resolution
+// cascade on every request, but it must not FREEZE a rotating pool's choice: the registry
+// resolver (resolveProxyForScopeFromRegistry, called directly by every rotation test)
+// re-runs its strategy on every call and rotates correctly, while the cache here returned
+// the same first-resolved member forever. A cached member is stale whenever it came
+// from a live scope pool (source: "registry") and the connection is not in the two populations
+// above that need a pinned egress instead: the caller then falls through to the full cascade,
+// which re-invokes resolveProxyForScopeFromRegistry and applies the pool's own selection
+// strategy (round-robin advances, sticky holds until its window elapses, random reshuffles) —
+// no new strategy is introduced here.
+// One exception for an egress-bucketed provider: when its pool runs the `session` strategy
+// and the request carries a session key, each conversation already gets one stable member,
+// so the cascade re-runs to hash this key. grok-web stays pinned whatever the strategy.
+function isCachedPoolMemberDue(
+  entry: ProxyResolutionCacheEntry,
+  db: ReturnType<typeof getDbInstance>,
+  connectionId: string,
+  sessionKey?: string | null
+): boolean {
+  const { result } = entry;
+  if (result.source !== "registry" || result.proxy == null) return false;
+  const row = db
+    .prepare("SELECT provider FROM provider_connections WHERE id = ?")
+    .get(connectionId) as { provider?: string } | undefined;
+  const provider = typeof row?.provider === "string" ? row.provider : null;
+  if (!requiresStableEgress(provider)) return true;
+  return (
+    Boolean(sessionKey) &&
+    result.rotationStrategy === "session" &&
+    isEgressBucketedLockScope(provider)
+  );
+}
+
+/** Resolve the connection's proxy and reject when an unavailable assignment blocks direct egress. */
+export async function resolveAssignedConnectionProxy(connectionId: string): Promise<ProxyValue> {
+  const { proxy } = await resolveProxyForConnection(connectionId);
+  if (!proxy && hasBlockingProxyAssignment(connectionId)) {
+    throw new Error("The assigned proxy is unavailable");
+  }
+  return proxy;
+}
+
 export async function resolveProxyForConnection(
   connectionId: string,
   apiKeyId?: string,
-  providerId?: string
+  providerId?: string,
+  options?: { sessionKey?: string | null }
 ) {
+  const sessionKey = options?.sessionKey ?? null;
   const cacheKey = providerId
     ? `${connectionId}:${apiKeyId || ""}:${providerId}`
     : apiKeyId
       ? `${connectionId}:${apiKeyId}`
       : connectionId;
-  const startGeneration = proxyConfigGeneration;
-  const startRegistryGeneration = getProxyRegistryGeneration();
+  const stamp: ProxyResolutionStamp = {
+    generation: proxyConfigGeneration,
+    registryGeneration: getProxyRegistryGeneration(),
+    refusalSeq: getProxyRefusalSeq(),
+  };
+  const db = getDbInstance();
+  syncRotatingEgressExemptions();
   const cached = proxyResolutionCache.get(cacheKey);
   if (
     cached &&
-    cached.generation === startGeneration &&
-    cached.registryGeneration === startRegistryGeneration
+    cached.generation === stamp.generation &&
+    cached.registryGeneration === stamp.registryGeneration &&
+    !isCachedPoolMemberSetAside(cached) &&
+    !isCachedPoolMemberDue(cached, db, connectionId, sessionKey)
   ) {
     return cached.result;
   }
-
-  const db = getDbInstance();
 
   // Step 1: Check global proxyEnabled setting
   // Read only the proxyEnabled key for performance instead of loading all settings.
@@ -516,7 +759,12 @@ export async function resolveProxyForConnection(
   }
 
   if (!globalProxyEnabled) {
-    const result: ProxyResolutionResult = { proxy: null, level: "direct", levelId: null };
+    const result: ProxyResolutionResult = {
+      proxy: null,
+      level: "direct",
+      levelId: null,
+      directBy: "global-disabled",
+    };
     // Do not cache the "direct" result when global toggle is off so that
     // toggling it back on takes effect immediately without a generation bump.
     return result;
@@ -544,8 +792,13 @@ export async function resolveProxyForConnection(
   // source for this connection, including account, provider, global, and automatic
   // fallback candidates from the proxy pool.
   if (connectionRecord && !connectionProxyEnabled) {
-    const result: ProxyResolutionResult = { proxy: null, level: "direct", levelId: null };
-    cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, result);
+    const result: ProxyResolutionResult = {
+      proxy: null,
+      level: "direct",
+      levelId: null,
+      directBy: "connection-disabled",
+    };
+    cacheProxyResolution(cacheKey, stamp, result);
     return result;
   }
 
@@ -606,7 +859,7 @@ export async function resolveProxyForConnection(
               levelId: apiKeyId,
               source: "api_key" as const,
             };
-            cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, result);
+            cacheProxyResolution(cacheKey, stamp, result);
             return result;
           }
         }
@@ -617,9 +870,11 @@ export async function resolveProxyForConnection(
   }
 
   // Step 3: Account-level registry
-  const registryAccount = await resolveProxyForScopeFromRegistry("account", connectionId);
+  const registryAccount = await resolveProxyForScopeFromRegistry("account", connectionId, {
+    sessionKey,
+  });
   if (registryAccount?.proxy) {
-    cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, registryAccount);
+    cacheProxyResolution(cacheKey, stamp, registryAccount);
     return registryAccount;
   }
 
@@ -630,7 +885,7 @@ export async function resolveProxyForConnection(
       level: "key",
       levelId: connectionId,
     };
-    cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, result);
+    cacheProxyResolution(cacheKey, stamp, result);
     return result;
   }
 
@@ -640,10 +895,11 @@ export async function resolveProxyForConnection(
     if (connectionProvider && connectionProxyEnabled) {
       const registryProvider = await resolveProxyForScopeFromRegistry(
         "provider",
-        connectionProvider
+        connectionProvider,
+        { sessionKey }
       );
       if (registryProvider?.proxy) {
-        cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, registryProvider);
+        cacheProxyResolution(cacheKey, stamp, registryProvider);
         return registryProvider;
       }
     }
@@ -671,9 +927,11 @@ export async function resolveProxyForConnection(
           );
           if (!usesProvider) continue;
 
-          const registryCombo = await resolveProxyForScopeFromRegistry("combo", comboId);
+          const registryCombo = await resolveProxyForScopeFromRegistry("combo", comboId, {
+            sessionKey,
+          });
           if (registryCombo?.proxy) {
-            cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, registryCombo);
+            cacheProxyResolution(cacheKey, stamp, registryCombo);
             return registryCombo;
           }
 
@@ -683,7 +941,7 @@ export async function resolveProxyForConnection(
               level: "combo",
               levelId: comboId,
             };
-            cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, result);
+            cacheProxyResolution(cacheKey, stamp, result);
             return result;
           }
         } catch {
@@ -699,12 +957,12 @@ export async function resolveProxyForConnection(
         level: "provider",
         levelId: connectionProvider,
       };
-      cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, result);
+      cacheProxyResolution(cacheKey, stamp, result);
       return result;
     }
   }
 
-  // Step 8.5: no-auth providers (mimocode, opencode, ...) share a single
+  // Step 8.5: no-auth providers share a single
   // synthetic connectionId that never matches a `provider_connections` row, so
   // `connectionRecord` above is null and Steps 5-8 (which require it) never run for
   // them — a provider-level proxy assigned to a no-auth provider was silently
@@ -712,22 +970,22 @@ export async function resolveProxyForConnection(
   if (!connectionRecord) {
     const noAuthFallback = await resolveNoAuthSharedProviderProxy(config.providers, providerId);
     if (noAuthFallback) {
-      cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, noAuthFallback);
+      cacheProxyResolution(cacheKey, stamp, noAuthFallback);
       return noAuthFallback;
     }
   }
 
   // Step 9: Global registry
-  const registryGlobal = await resolveProxyForScopeFromRegistry("global");
+  const registryGlobal = await resolveProxyForScopeFromRegistry("global", null, { sessionKey });
   if (registryGlobal?.proxy) {
-    cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, registryGlobal);
+    cacheProxyResolution(cacheKey, stamp, registryGlobal);
     return registryGlobal;
   }
 
   // Step 10: Legacy global
   if (config.global) {
     const result = { proxy: withFamilyDefault(config.global), level: "global", levelId: null };
-    cacheProxyResolution(cacheKey, startGeneration, startRegistryGeneration, result);
+    cacheProxyResolution(cacheKey, stamp, result);
     return result;
   }
 
@@ -743,12 +1001,7 @@ export async function resolveProxyForConnection(
         fallback.proxy && typeof fallback.proxy === "object"
           ? { ...fallback, proxy: withFamilyDefault(fallback.proxy as ProxyValue) }
           : fallback;
-      cacheProxyResolution(
-        cacheKey,
-        startGeneration,
-        startRegistryGeneration,
-        normalizedFallback as ProxyResolutionResult
-      );
+      cacheProxyResolution(cacheKey, stamp, normalizedFallback as ProxyResolutionResult);
       return normalizedFallback;
     }
   } catch (err) {
@@ -769,7 +1022,9 @@ export async function setProxyConfig(config: Record<string, unknown>) {
 
   const db = getDbInstance();
   const current = await getProxyConfig();
-  await backupDbFileAwaited("pre-write");
+  await backupDbFileAwaited("pre-write").catch((error: unknown) => {
+    console.error("[DB] Pre-write backup failed:", error instanceof Error ? error.message : error);
+  });
   const insert = db.prepare(
     "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('proxyConfig', ?, ?)"
   );
@@ -809,7 +1064,16 @@ export {
   resetAllPricing,
 } from "./settings/pricing";
 
-export { type LKGPRecord, getLKGP, setLKGP, clearAllLKGP } from "./settings/lkgp";
+export {
+  type LKGPRecord,
+  getLKGP,
+  setLKGP,
+  clearAllLKGP,
+  clearLKGP,
+  deleteLKGPByComboName,
+  deleteLKGPRowsByComboName,
+  deleteLKGPByConnectionIds,
+} from "./settings/lkgp";
 
 export {
   type CacheTrendPoint,
@@ -817,3 +1081,4 @@ export {
   getCacheTrend,
   resetCacheMetrics,
 } from "./settings/cacheMetrics";
+export { getCachedSettings } from "./readCache";

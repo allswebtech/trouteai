@@ -1,29 +1,25 @@
 "use client";
 
 /**
- * NotificationToast — FASE-07 UX & Microinteractions
+ * NotificationToast — bridges the notification store into the kit Toaster.
  *
- * Global toast notification component. Renders notifications from the
- * notificationStore as stacked toasts (top right on wide, above the bar on the phone).
+ * The store API (`success/error/warning/info/addNotification/removeNotification/
+ * clearAll`) is unchanged; every store entry is mirrored once into a kit toast
+ * (id `oi-<id>`) and dismissed when it leaves the store. Roles come from the kit:
+ * `role="alert"` (assertive) for errors, `role="status"` (polite) otherwise.
  *
- * Usage: Add <NotificationToast /> to your root layout.
+ * Usage: Add <NotificationToast /> to your root layout (DashboardLayout does).
  */
 
-import { useNotificationStore } from "@/store/notificationStore";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { useTranslations } from "next-intl";
-
-const ICONS = {
-  success: "check_circle",
-  error: "error",
-  warning: "warning",
-  info: "info",
-};
+import { Toaster, dismissToast, toast } from "@trouteai/ui-kit/toast";
+import { useNotificationStore } from "@/store/notificationStore";
 
 /**
  * Coerce a toast title/message to a string. `message`/`title` are typed as
  * `string`, but callers occasionally pass a raw API error body (an object) —
- * rendering that object directly throws React #31 ("Objects are not valid as a
+ * rendering that object directly throws React ("Objects are not valid as a
  * React child") and freezes the whole page. This keeps the toast resilient no
  * matter what a caller hands it.
  */
@@ -42,120 +38,91 @@ export function toToastText(value: unknown): string {
   return String(value);
 }
 
-// Each kind: icon colour, bar colour and the soft ground mixed into the surface.
-const COLORS = {
-  success: { icon: "text-success-text", bar: "bg-success", ground: "var(--color-success-soft)" },
-  error: { icon: "text-error-text", bar: "bg-error", ground: "var(--color-error-soft)" },
-  warning: { icon: "text-warning-text", bar: "bg-warning", ground: "var(--color-warning-soft)" },
-  info: { icon: "text-info-text", bar: "bg-info", ground: "var(--color-info-soft)" },
-};
+const VARIANT = {
+  success: "success",
+  error: "error",
+  warning: "warning",
+  info: "info",
+} as const;
 
-function Toast({ notification, onDismiss }) {
-  const t = useTranslations("common");
-  const [isExiting, setIsExiting] = useState(false);
-  const [paused, setPaused] = useState(false);
-  const remaining = useRef(notification.duration as number);
-  const startedAt = useRef(0);
+// While a modal is open, Radix hides everything outside it from assistive tech
+// (`aria-hidden`), sparing only elements that already carry `aria-live` when the dialog
+// opens. The kit Toaster root has none (pendência do kit: it should be a live region
+// itself), so a toast raised under a Modal would be hidden. Once the Toaster portals its
+// root (one render after mount, hence the observer), mark it as a polite live region, and
+// keep it out of `aria-hidden` when a dialog that opened in the same render already hid it.
+// Each toast keeps its own `role="alert"` / `role="status"`.
+const TOASTER_SELECTOR = '[data-slot="toaster"]';
 
-  const handleDismiss = useCallback(() => {
-    setIsExiting(true);
-    setTimeout(() => onDismiss(notification.id), 180);
-  }, [onDismiss, notification.id]);
-
-  // The toast runs its own timer so that hover and focus can pause it.
+function useToasterLiveRegion() {
   useEffect(() => {
-    if (!remaining.current || paused) return;
-    startedAt.current = Date.now();
-    const timer = setTimeout(handleDismiss, remaining.current);
-    return () => {
-      clearTimeout(timer);
-      remaining.current = Math.max(500, remaining.current - (Date.now() - startedAt.current));
+    let rootObserver: MutationObserver | null = null;
+    const expose = (root: Element) => {
+      if (root.getAttribute("aria-hidden") === "true") root.removeAttribute("aria-hidden");
     };
-  }, [paused, handleDismiss]);
-
-  const color = COLORS[notification.type] || COLORS.info;
-  const isError = notification.type === "error";
-  return (
-    <div
-      role={isError ? "alert" : "status"}
-      onClick={notification.onClick}
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
-      onBlur={() => setPaused(false)}
-      className={`relative flex w-full items-start gap-3 overflow-hidden rounded-[12px] py-[11px] pe-3.5 ps-[18px] text-text-main shadow-[var(--shadow-2)] ${
-        isExiting ? "anim-toast-out" : "anim-toast-in"
-      }`}
-      style={{
-        background: `color-mix(in srgb, var(--color-surface) 45%, ${color.ground})`,
-        cursor: notification.onClick ? "pointer" : "default",
-      }}
-    >
-      <span className={`absolute inset-y-0 start-0 w-1 ${color.bar}`} aria-hidden="true" />
-      <span
-        className={`material-symbols-outlined mt-px shrink-0 text-[18px] ${color.icon}`}
-        aria-hidden="true"
-      >
-        {ICONS[notification.type] || ICONS.info}
-      </span>
-      <div className="min-w-0 flex-1">
-        {notification.title && (
-          <div className="mb-0.5 text-[13px] font-semibold text-text-main">
-            {toToastText(notification.title)}
-          </div>
-        )}
-        <div className="break-words text-[13px] font-semibold leading-snug text-text-main">
-          {toToastText(notification.message)}
-        </div>
-      </div>
-      {notification.action && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            notification.action.run();
-            handleDismiss();
-          }}
-          className="shrink-0 cursor-pointer rounded-control px-2.5 py-1 text-xs font-semibold text-primary-text transition-colors hover:bg-primary-soft"
-        >
-          {notification.action.label}
-        </button>
-      )}
-      {notification.dismissible && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            handleDismiss();
-          }}
-          aria-label={t("dismissNotification")}
-          className="-me-1 -mt-0.5 flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-control text-text-muted transition-colors hover:bg-surface-2 hover:text-text-main"
-        >
-          <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-            close
-          </span>
-        </button>
-      )}
-    </div>
-  );
+    const mark = () => {
+      const root = document.querySelector(TOASTER_SELECTOR);
+      if (!root) return false;
+      if (!root.hasAttribute("aria-live")) root.setAttribute("aria-live", "polite");
+      expose(root);
+      rootObserver = new MutationObserver(() => expose(root));
+      rootObserver.observe(root, { attributes: true, attributeFilter: ["aria-hidden"] });
+      return true;
+    };
+    if (mark()) return () => rootObserver?.disconnect();
+    const bodyObserver = new MutationObserver(() => {
+      if (mark()) bodyObserver.disconnect();
+    });
+    bodyObserver.observe(document.body, { childList: true });
+    return () => {
+      bodyObserver.disconnect();
+      rootObserver?.disconnect();
+    };
+  }, []);
 }
 
-// Phone: above the bar, 12 px from each side. Wide: top right, 360 px.
+function NotificationBridge() {
+  const t = useTranslations("common");
+  const notifications = useNotificationStore((s) => s.notifications);
+  const shown = useRef(new Set<number>());
+  useToasterLiveRegion();
+
+  useEffect(() => {
+    const live = new Set(notifications.map((n) => n.id));
+    for (const n of notifications) {
+      if (shown.current.has(n.id)) continue;
+      shown.current.add(n.id);
+      const title = toToastText(n.title) || toToastText(n.message);
+      const description = n.title ? toToastText(n.message) : undefined;
+      toast(title, {
+        id: `oi-${n.id}`,
+        description,
+        variant: VARIANT[n.type] ?? "info",
+        duration: n.duration > 0 ? n.duration : Number.POSITIVE_INFINITY,
+        action: n.onClick ? { label: t("open"), onClick: n.onClick } : undefined,
+      });
+    }
+    for (const id of shown.current) {
+      if (!live.has(id)) {
+        dismissToast(`oi-${id}`);
+        shown.current.delete(id);
+      }
+    }
+  }, [notifications, t]);
+
+  return null;
+}
+
 export default function NotificationToast() {
-  const { notifications, removeNotification } = useNotificationStore();
-
-  if (notifications.length === 0) return null;
-
+  const t = useTranslations("common");
   return (
-    <div
-      aria-atomic="false"
-      className="pointer-events-none fixed z-[9999] flex flex-col gap-2 inset-x-3 bottom-[calc(84px+env(safe-area-inset-bottom))] wide:inset-x-auto wide:bottom-auto wide:end-5 wide:top-[72px] wide:w-[360px]"
-    >
-      {notifications.map((n) => (
-        <div key={n.id} className="pointer-events-auto">
-          <Toast notification={n} onDismiss={removeNotification} />
-        </div>
-      ))}
-    </div>
+    <>
+      <Toaster
+        position="top-right"
+        closeLabel={t("dismissNotification")}
+        announcementLabel={(message) => t("notificationAnnouncement", { message })}
+      />
+      <NotificationBridge />
+    </>
   );
 }

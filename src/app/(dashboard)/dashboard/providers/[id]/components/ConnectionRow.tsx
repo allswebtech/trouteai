@@ -1,105 +1,60 @@
 "use client";
 
+import Icon from "@/shared/components/Icon";
+
+import { buttonVariants } from "@trouteai/ui-kit/button";
+import {
+  ChatGptManageUsageButton,
+  ChatGptUsageLimitNotice,
+} from "@/shared/components/ChatGptPlanUi";
+import { hasChatGptUsageLimit } from "@/shared/utils/chatgptPlanUi";
+import ConnectionTestButton from "@/shared/components/ConnectionTestButton";
+
+// Phase 1d extraction
 // ConnectionRow (and its local helpers CooldownTimer, inferErrorType,
 // getStatusPresentation) moved out of ProviderDetailPageClient.tsx.
 
-import { useState, useEffect } from "react";
-import { useTranslations } from "next-intl";
+import { readCookieExpiresAt } from "@/shared/utils/webCookieExpiry";
+import { useState, useEffect, useRef } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { useDisplayTimeZone } from "@/shared/hooks/useDisplayTimeZone";
 import {
-  backInWords,
-  canAnswerNow,
-  isOutOfQuota,
-  quotaBackAt,
-} from "@/shared/utils/accountQuota";
-import { Badge } from "@/shared/components";
+  Badge,
+  Button,
+  Checkbox,
+  InlineCode,
+  ReorderControl,
+  Select,
+  Toggle,
+} from "@/shared/components";
 import { pickDisplayValue } from "@/shared/utils/maskEmail";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { isClaudeExtraUsageBlockEnabled } from "@/lib/providers/claudeExtraUsage";
-import { shouldShowConnectionLastError } from "./connectionRowHelpers";
+import { getCodexServiceTierBadge } from "./codexServiceTierBadge";
+import { shouldShowConnectionLastError, formatRelativeAge } from "./connectionRowHelpers";
+import { getGoogleVerificationAction } from "@trouteai/open-sse/services/antigravityVerification.ts";
+import type { ConnectionRowProps } from "./connectionRowTypes";
+import { getStatusPresentation } from "./connectionRowStatus";
+import { getCodexEffectiveServiceTier } from "@/lib/providers/codexFastTier";
+import { normalizeCodexLimitPolicy, providerText } from "../providerPageHelpers";
+import { formatCodexPlanLabel, getCodexAccountSummary, getCodexPlanLabel } from "../codexPlanLabel";
+import CodexAccountDetails from "./CodexAccountDetails";
+import ConnectionQuotaPanel from "./ConnectionQuotaPanel";
+import ConnectionQuotaRefreshButton from "./ConnectionQuotaRefreshButton";
+import ConnectionIdChip from "./ConnectionIdChip";
 import {
-  getCodexEffectiveServiceTier,
-  type CodexGlobalServiceMode,
-} from "@/lib/providers/codexFastTier";
-import { normalizeCodexLimitPolicy, providerText, ERROR_TYPE_LABELS } from "../providerPageHelpers";
-import { getCodexPlanLabel } from "../codexPlanLabel";
+  isProviderQuotaVisible,
+  supportsProviderQuota,
+} from "@/shared/utils/providerQuotaVisibility";
 import ProviderQuotaVisibilityToggle from "./ProviderQuotaVisibilityToggle";
+import CodexPingNowButton from "./CodexPingNowButton";
+import { formatApiKeyLast4 } from "@/shared/utils/apiKeyMask";
 
 // ---------------------------------------------------------------------------
 // Types (exported so the client can reference them without re-importing)
 // ---------------------------------------------------------------------------
 
-export interface ConnectionRowConnection {
-  id?: string;
-  provider?: string;
-  name?: string;
-  email?: string;
-  displayName?: string;
-  rateLimitedUntil?: string;
-  rateLimitProtection?: boolean;
-  testStatus?: string;
-  isActive?: boolean;
-  priority?: number;
-  lastError?: string;
-  lastErrorType?: string;
-  lastErrorSource?: string;
-  errorCode?: string | number;
-  globalPriority?: number;
-  providerSpecificData?: Record<string, unknown>;
-  expiresAt?: string;
-  tokenExpiresAt?: string;
-  maxConcurrent?: number | null;
-  authType?: string;
-  proxyEnabled?: boolean;
-  perKeyProxyEnabled?: boolean;
-  quotaVisible?: boolean;
-}
-
-export interface ConnectionRowProps {
-  connection: ConnectionRowConnection;
-  isOAuth: boolean;
-  isClaude?: boolean;
-  isCodex?: boolean;
-  codexGlobalServiceMode?: CodexGlobalServiceMode;
-  isFirst: boolean;
-  isLast: boolean;
-  isSelected?: boolean;
-  onToggleSelect?: () => void;
-  onMoveUp: () => void;
-  onMoveDown: () => void;
-  onToggleActive: (isActive?: boolean) => void | Promise<void>;
-  onToggleRateLimit: (enabled?: boolean) => void;
-  onToggleQuotaVisibility?: (visible: boolean) => void;
-  onToggleClaudeExtraUsage?: (enabled?: boolean) => void;
-  onToggleCodex5h?: (enabled?: boolean) => void;
-  onToggleCodexWeekly?: (enabled?: boolean) => void;
-  isCcCompatible?: boolean;
-  cliproxyapiEnabled?: boolean;
-  onToggleCliproxyapiMode?: (enabled?: boolean) => void;
-  onRetest: () => void;
-  isRetesting?: boolean;
-  onEdit: () => void;
-  onDelete: () => void;
-  onReauth?: () => void;
-  onProxy?: () => void;
-  hasProxy?: boolean;
-  proxySource?: string;
-  proxyHost?: string;
-  proxyName?: string | null;
-  proxyEnabled?: boolean;
-  perKeyProxyEnabled?: boolean;
-  onToggleProxyEnabled?: (enabled: boolean) => void;
-  onTogglePerKeyProxyEnabled?: (enabled: boolean) => void;
-  onRefreshToken?: () => void;
-  isRefreshing?: boolean;
-  onApplyCodexAuthLocal?: () => void;
-  isApplyingCodexAuthLocal?: boolean;
-  onExportCodexAuthFile?: () => void;
-  isExportingCodexAuthFile?: boolean;
-  onApplyClaudeAuthLocal?: () => void;
-  isApplyingClaudeAuthLocal?: boolean;
-  onExportClaudeAuthFile?: () => void;
-  isExportingClaudeAuthFile?: boolean;
-}
+export type { ConnectionRowConnection, ConnectionRowProps } from "./connectionRowTypes";
 
 // ---------------------------------------------------------------------------
 // CooldownTimerProps (local — only used below)
@@ -142,201 +97,44 @@ function CooldownTimer({ until }: CooldownTimerProps) {
 
   if (!remaining) return null;
 
-  return <span className="text-xs text-warning font-mono tabular-nums">⏱ {remaining}</span>;
+  return <span className="text-xs text-warning font-mono">⏱ {remaining}</span>;
 }
 
-// ---------------------------------------------------------------------------
-// inferErrorType
-// ---------------------------------------------------------------------------
-
-function inferErrorType(connection: ConnectionRowConnection, isCooldown: boolean): string | null {
-  if (isCooldown) return "upstream_rate_limited";
-  if (connection.testStatus === "banned") return "banned";
-  if (connection.testStatus === "credits_exhausted") return "credits_exhausted";
-  if (connection.lastErrorType) return connection.lastErrorType;
-
-  const code = Number(connection.errorCode);
-  if (code === 401 || code === 403) return "upstream_auth_error";
-  if (code === 429) return "upstream_rate_limited";
-  if (code >= 500) return "upstream_unavailable";
-
-  const msg = (connection.lastError || "").toLowerCase();
-  if (!msg) return null;
-  if (
-    msg.includes("runtime") ||
-    msg.includes("not runnable") ||
-    msg.includes("not installed") ||
-    msg.includes("healthcheck")
-  )
-    return "runtime_error";
-  if (msg.includes("refresh failed")) return "token_refresh_failed";
-  if (msg.includes("token expired") || msg.includes("expired")) return "token_expired";
-  if (
-    msg.includes("invalid api key") ||
-    msg.includes("token invalid") ||
-    msg.includes("revoked") ||
-    msg.includes("access denied") ||
-    msg.includes("unauthorized")
-  )
-    return "upstream_auth_error";
-  if (
-    msg.includes("rate limit") ||
-    msg.includes("quota") ||
-    msg.includes("too many requests") ||
-    msg.includes("429")
-  )
-    return "upstream_rate_limited";
-  if (
-    msg.includes("fetch failed") ||
-    msg.includes("network") ||
-    msg.includes("timeout") ||
-    msg.includes("econn") ||
-    msg.includes("enotfound")
-  )
-    return "network_error";
-  if (msg.includes("not supported")) return "unsupported";
-  return "upstream_error";
+function nativeShiftKey(event: { nativeEvent: Event }): boolean {
+  return (event.nativeEvent as { shiftKey?: boolean }).shiftKey === true;
 }
 
-// ---------------------------------------------------------------------------
-// getStatusPresentation
-// ---------------------------------------------------------------------------
-
-type TFn = (key: string, values?: Record<string, unknown>) => string;
-
-function getStatusPresentation(
-  connection: ConnectionRowConnection,
-  effectiveStatus: string | undefined,
-  isCooldown: boolean,
-  t: TFn
-) {
-  if (connection.isActive === false) {
-    return {
-      statusVariant: "default",
-      statusLabel: t("statusDisabled"),
-      errorType: null,
-      errorBadge: null,
-      errorTextClass: "text-text-muted",
-    };
-  }
-
-  // A new account nobody has tested yet is not a failure: the list above counts it as working.
-  if (
-    effectiveStatus === "active" ||
-    effectiveStatus === "success" ||
-    effectiveStatus === "unknown" ||
-    !effectiveStatus
-  ) {
-    return {
-      statusVariant: "success",
-      statusLabel: t("statusConnected"),
-      errorType: null,
-      errorBadge: null,
-      errorTextClass: "text-text-muted",
-    };
-  }
-
-  const errorType = inferErrorType(connection, isCooldown);
-  const errorBadge = errorType ? ERROR_TYPE_LABELS[errorType] || null : null;
-
-  if (errorType === "runtime_error") {
-    return {
-      statusVariant: "warning",
-      statusLabel: t("statusRuntimeIssue"),
-      errorType,
-      errorBadge,
-      errorTextClass: "text-warning",
-    };
-  }
-
-  if (errorType === "account_deactivated") {
-    return {
-      statusVariant: "error",
-      statusLabel: t("statusDeactivated", "Deactivated"),
-      errorType,
-      errorBadge,
-      errorTextClass: "text-error font-bold",
-    };
-  }
-
-  if (
-    errorType === "upstream_auth_error" ||
-    errorType === "auth_missing" ||
-    errorType === "token_refresh_failed" ||
-    errorType === "token_expired"
-  ) {
-    return {
-      statusVariant: "error",
-      statusLabel: t("statusAuthFailed"),
-      errorType,
-      errorBadge,
-      errorTextClass: "text-error",
-    };
-  }
-
-  if (errorType === "upstream_rate_limited") {
-    return {
-      statusVariant: "warning",
-      statusLabel: t("statusRateLimited"),
-      errorType,
-      errorBadge,
-      errorTextClass: "text-warning",
-    };
-  }
-
-  if (errorType === "network_error") {
-    return {
-      statusVariant: "warning",
-      statusLabel: t("statusNetworkIssue"),
-      errorType,
-      errorBadge,
-      errorTextClass: "text-warning",
-    };
-  }
-
-  if (errorType === "unsupported") {
-    return {
-      statusVariant: "default",
-      statusLabel: t("statusTestUnsupported"),
-      errorType,
-      errorBadge,
-      errorTextClass: "text-text-muted",
-    };
-  }
-
-  if (errorType === "banned") {
-    return {
-      statusVariant: "error",
-      statusLabel: t("statusBanned", "Banned (403)"),
-      errorType,
-      errorBadge,
-      errorTextClass: "text-error font-bold",
-    };
-  }
-
-  if (errorType === "credits_exhausted") {
-    return {
-      statusVariant: "warning",
-      statusLabel: t("statusCreditsExhausted", "Out of Credits"),
-      errorType,
-      errorBadge,
-      errorTextClass: "text-warning",
-    };
-  }
-
-  const fallbackStatusMap: Record<string, string> = {
-    unavailable: t("statusUnavailable"),
-    failed: t("statusFailed"),
-    error: t("statusError"),
-  };
-
-  return {
-    statusVariant: "error",
-    statusLabel: fallbackStatusMap[effectiveStatus ?? ""] || effectiveStatus || t("statusError"),
-    errorType,
-    errorBadge,
-    errorTextClass: "text-error",
-  };
+function ConnectionSelectBox({
+  checked,
+  onToggleSelect,
+}: {
+  checked?: boolean;
+  onToggleSelect: (action: { checked: boolean; shiftKey: boolean }) => void;
+}) {
+  const shiftKeyRef = useRef(false);
+  // The kit draws a bare Checkbox as a <label>, so the mouse lands on the label, not the
+  // input. A shift-click there would first extend the text selection across the rows,
+  // and Chromium then skips activating the label: the box would not toggle. Read the
+  // shift key here and keep the selection where it is.
+  return (
+    <span
+      className="inline-flex shrink-0"
+      onMouseDown={(event) => {
+        shiftKeyRef.current = event.shiftKey;
+        if (event.shiftKey) event.preventDefault();
+      }}
+    >
+      <Checkbox
+        checked={checked}
+        onChange={(event) =>
+          onToggleSelect({
+            checked: event.target.checked,
+            shiftKey: nativeShiftKey(event) || shiftKeyRef.current,
+          })
+        }
+      />
+    </span>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -350,7 +148,8 @@ export default function ConnectionRow({
   isCodex,
   codexGlobalServiceMode,
   isCcCompatible,
-  cliproxyapiEnabled,
+  upstreamProxyMode,
+  onSetUpstreamProxyMode,
   isFirst,
   isLast,
   isSelected,
@@ -361,9 +160,11 @@ export default function ConnectionRow({
   onToggleRateLimit,
   onToggleQuotaVisibility,
   onToggleClaudeExtraUsage,
+  onToggleCodexPaidCredits,
+  onToggleAutoSync,
+  onToggleHealthCheck,
   onToggleCodex5h,
   onToggleCodexWeekly,
-  onToggleCliproxyapiMode,
   onRetest,
   isRetesting,
   onEdit,
@@ -388,9 +189,16 @@ export default function ConnectionRow({
   onTogglePerKeyProxyEnabled,
   proxyEnabled,
   onToggleProxyEnabled,
+  quotaCache,
+  quotaRefreshing,
+  quotaRefreshState,
+  onRefreshQuota,
 }: ConnectionRowProps) {
   const t = useTranslations("providers");
-  const tc = useTranslations("common");
+  const isChatGpt = connection.provider === "chatgpt";
+  const chatGptRenewsAutomatically = isChatGpt && connection.testStatus === "active";
+  const locale = useLocale();
+  const timeZone = useDisplayTimeZone();
   const emailsVisible = useEmailPrivacyStore((s) => s.emailsVisible);
   const displayName = isOAuth
     ? pickDisplayValue(
@@ -399,38 +207,34 @@ export default function ConnectionRow({
         t("oauthAccount")
       )
     : connection.name;
-  const applyCodexAuthLabel =
-    typeof t.has === "function" && t.has("applyCodexAuthLocal")
-      ? t("applyCodexAuthLocal")
-      : "Apply auth";
-  const exportCodexAuthLabel =
-    typeof t.has === "function" && t.has("exportCodexAuthFile")
-      ? t("exportCodexAuthFile")
-      : "Export auth";
-  const applyClaudeAuthLabel =
-    typeof t.has === "function" && t.has("applyClaudeAuthLocal")
-      ? t("applyClaudeAuthLocal")
-      : "Apply auth";
-  const exportClaudeAuthLabel =
-    typeof t.has === "function" && t.has("exportClaudeAuthFile")
-      ? t("exportClaudeAuthFile")
-      : "Export auth";
+  const maskedApiKey = !isOAuth && connection.apiKey ? formatApiKeyLast4(connection.apiKey) : null;
+  const applyCodexAuthLabel = providerText(t, "applyCodexAuthLocal", "Apply auth");
+  const exportCodexAuthLabel = providerText(t, "exportCodexAuthFile", "Export auth");
+  const applyClaudeAuthLabel = providerText(t, "applyClaudeAuthLocal", "Apply auth");
+  const exportClaudeAuthLabel = providerText(t, "exportClaudeAuthFile", "Export auth");
   // Use useState + useEffect for impure Date.now() to avoid calling during render
-  const [menuOpen, setMenuOpen] = useState(false);
   const [isCooldown, setIsCooldown] = useState(false);
-  // Token expiry status — lazy init avoids calling Date.now() during render;
+  // T12: token expiry status — lazy init avoids calling Date.now() during render;
   // updates every 30s via interval only (no sync setState in effect body).
   // Prefer tokenExpiresAt (updated on each refresh) over expiresAt (original grant date).
-  const effectiveExpiresAt = connection.tokenExpiresAt || connection.expiresAt;
+  // cookie rows with a decodable JWT credential carry a persisted
+  // cookieExpiresAt — feed it into the same countdown badge OAuth rows use.
+  const cookieExpiresAt = readCookieExpiresAt(connection.providerSpecificData);
+  const verification = getGoogleVerificationAction(
+    connection.providerSpecificData,
+    connection.email
+  );
+  const effectiveExpiresAt = connection.tokenExpiresAt || connection.expiresAt || cookieExpiresAt;
+  const hasExpirySource = isOAuth || Boolean(cookieExpiresAt);
   const getTokenMinsLeft = () => {
-    if (!isOAuth || !effectiveExpiresAt) return null;
+    if (!hasExpirySource || !effectiveExpiresAt) return null;
     const expiresMs = new Date(effectiveExpiresAt).getTime();
     return Math.floor((expiresMs - Date.now()) / 60000);
   };
   const [tokenMinsLeft, setTokenMinsLeft] = useState<number | null>(getTokenMinsLeft);
 
   useEffect(() => {
-    if (!isOAuth || !effectiveExpiresAt) return;
+    if (!hasExpirySource || !effectiveExpiresAt) return;
     const update = () => {
       const expiresMs = new Date(effectiveExpiresAt).getTime();
       setTokenMinsLeft(Math.floor((expiresMs - Date.now()) / 60000));
@@ -438,7 +242,7 @@ export default function ConnectionRow({
     update();
     const iv = setInterval(update, 30000);
     return () => clearInterval(iv);
-  }, [isOAuth, effectiveExpiresAt]);
+  }, [hasExpirySource, effectiveExpiresAt]);
 
   useEffect(() => {
     const checkCooldown = () => {
@@ -463,6 +267,8 @@ export default function ConnectionRow({
 
   const statusPresentation = getStatusPresentation(connection, effectiveStatus, isCooldown, t);
   const rateLimitEnabled = !!connection.rateLimitProtection;
+  const rateLimitAutoProtected = connection.rateLimitAutoProtected === true;
+  const rateLimitShielded = rateLimitEnabled || rateLimitAutoProtected;
   const quotaVisible = connection.quotaVisible !== false;
   const codexPolicy =
     connection.providerSpecificData &&
@@ -482,334 +288,486 @@ export default function ConnectionRow({
     : "default";
   const codexServiceTierIsGlobal =
     isCodex && codexGlobalServiceMode !== undefined && codexGlobalServiceMode !== "none";
-  const codexServiceTierBadge =
-    codexServiceTier === "priority"
-      ? {
-          label: providerText(t, "codexTierFastLabel", "Fast"),
-          icon: "bolt",
-          className: "bg-info/15 text-info",
-          title: codexServiceTierIsGlobal
-            ? providerText(
-                t,
-                "providerDetailGlobalPriorityActive",
-                "Global Codex priority service tier is active"
-              )
-            : providerText(
-                t,
-                "providerDetailConnectionPriorityActive",
-                "Codex priority service tier is active for this connection"
-              ),
-        }
-      : codexServiceTier === "flex"
-        ? {
-            label: providerText(t, "codexTierFlexLabel", "Flex"),
-            icon: "speed",
-            className: "bg-info/10 text-info",
-            title: codexServiceTierIsGlobal
-              ? providerText(
-                  t,
-                  "providerDetailGlobalFlexActive",
-                  "Global Codex flex service tier is active"
-                )
-              : providerText(
-                  t,
-                  "providerDetailConnectionFlexActive",
-                  "Codex flex service tier is active for this connection"
-                ),
-          }
-        : null;
+  const codexServiceTierBadge = getCodexServiceTierBadge(
+    t,
+    codexServiceTier,
+    codexServiceTierIsGlobal
+  );
   const claudeBlockExtraUsageEnabled = isClaude
     ? isClaudeExtraUsageBlockEnabled("claude", connection.providerSpecificData)
     : false;
+  const codexPaidCreditsEnabled = connection.providerSpecificData?.allowPaidCredits === true;
   const codexPlanLabel = getCodexPlanLabel(!!isCodex, connection.providerSpecificData);
-  const cliproxyapiDeepMode = !!cliproxyapiEnabled;
-
-  const act =
-    "inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-border bg-bg-subtle px-3 text-xs font-medium text-text-main transition-colors hover:bg-surface-2 disabled:opacity-50";
-  const off = "bg-surface-2 text-text-muted hover:text-text-main hover:bg-border";
-  const chip = "inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors";
-  const isActive = connection.isActive ?? true;
+  const codexAccount = getCodexAccountSummary(!!isCodex, connection.providerSpecificData);
+  // Per-account quota strip — gated per connection (not per page) so family
+  // aliases and openai-compatible-* nodes with their own quotaEndpoint qualify.
+  const quotaPanelSupported =
+    supportsProviderQuota(String(connection.provider || ""), connection) &&
+    isProviderQuotaVisible(connection);
+  // Subscription/plan label from the usage cache (claude tier, antigravity
+  // tier, grok subscription, …). Codex keeps its dedicated badge above. The
+  // badge is quota-derived, so it disappears together with the quota strip
+  // when the connection opts out or the provider has no usage API.
+  const planLabel =
+    quotaPanelSupported &&
+    !codexPlanLabel &&
+    typeof quotaCache?.plan === "string" &&
+    quotaCache.plan.trim()
+      ? quotaCache.plan.trim()
+      : null;
+  // This control is a mode selector (native/CLIProxyAPI/fallback), not a
+  // binary toggle — cliproxyapiEnabled/
+  // onToggleCliproxyapiMode are kept on the props interface for any other
+  // consumer but are no longer read here.
+  const effectiveUpstreamProxyMode = upstreamProxyMode ?? "native";
+  const autoSyncEnabled = !!(connection.providerSpecificData as Record<string, unknown> | undefined)
+    ?.autoSync;
+  const healthCheckEnabled =
+    (connection.providerSpecificData as Record<string, unknown> | undefined)?.autoHealthCheck ===
+    true;
+  // One clock for the whole row: the age of the last catalog sync and the age
+  // of the last discovery outcome both read from it, so the two never
+  // disagree — and the row never calls Date.now() while rendering.
+  const [rowClock, setRowClock] = useState<number | null>(null);
+  useEffect(() => {
+    const update = () => setRowClock(Date.now());
+    update();
+    const timer = setInterval(update, 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  const lastSync = connection.syncedModelsAt ? Date.parse(connection.syncedModelsAt) : NaN;
+  const validSync = Number.isFinite(lastSync) && lastSync > 0;
+  const syncAgeLabel = rowClock === null ? null : formatRelativeAge(lastSync, rowClock, locale);
+  // The outcome of the last discovery of this connection. Only a failure is
+  // shown: the cause is a technical value next to the label, never a sentence,
+  // and the label says nothing about the model list the page displays.
+  const discoveryState = connection.discoveryState;
+  const discoveryFailed = discoveryState?.status === "degraded";
+  const discoveryAt = discoveryState?.at ? Date.parse(discoveryState.at) : NaN;
+  const discoveryAgeLabel =
+    rowClock === null ? null : formatRelativeAge(discoveryAt, rowClock, locale);
+  const discoveryCause = discoveryFailed && discoveryState?.cause ? discoveryState.cause : null;
+  const discoveryTitle = discoveryFailed
+    ? [
+        discoveryState?.at
+          ? new Date(discoveryState.at).toLocaleString(locale, { timeZone })
+          : null,
+        discoveryCause,
+      ]
+        .filter(Boolean)
+        .join(" — ")
+    : "";
 
   return (
     <div
-      className={`group flex flex-col gap-2 rounded-lg p-3 transition-colors hover:bg-surface-2 ${connection.isActive === false ? "opacity-60" : ""}`}
+      className={`group flex ${isCodex ? "flex-col items-stretch gap-3" : "flex-wrap items-center justify-between gap-x-3 gap-y-2"} p-3 rounded-lg hover:bg-bg-subtle transition-colors ${connection.isActive === false ? "opacity-60" : ""}`}
     >
-      <div className="flex items-center gap-3">
+      {/* basis-64 lets the action bar drop to its own line on narrow screens instead of
+          pushing the row past the viewport (the page clips x-overflow, so buttons vanished).
+          Codex rows stack vertically, where a 16rem basis would become a height. */}
+      <div
+        className={`flex items-center gap-2 sm:gap-3 flex-1 min-w-0 ${isCodex ? "" : "basis-64"}`}
+      >
         {onToggleSelect && (
-          <label className="flex shrink-0 cursor-pointer items-center justify-center [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11">
-            <input
-              type="checkbox"
-              checked={isSelected}
-              onChange={onToggleSelect}
-              aria-label={displayName}
-              className="size-5 shrink-0 cursor-pointer rounded border-border text-primary focus:ring-primary/30"
-            />
-          </label>
+          <ConnectionSelectBox checked={isSelected} onToggleSelect={onToggleSelect} />
         )}
-        <span className="material-symbols-outlined shrink-0 text-base text-text-muted">
-          {isOAuth ? "lock" : "key"}
-        </span>
-        <div className="min-w-0 flex-1">
-          <p className="break-normal text-sm font-medium [overflow-wrap:normal]" title={displayName}>
-            <span className="block truncate">{displayName}</span>
+        <ReorderControl
+          onMoveUp={onMoveUp}
+          onMoveDown={onMoveDown}
+          isFirst={isFirst}
+          isLast={isLast}
+        />
+        <Icon
+          name={isOAuth ? "lock" : "key"}
+          size={16}
+          className="hidden text-text-muted sm:inline-block"
+        />
+        <div className="flex-1 min-w-0">
+          <p className="text-sm font-medium break-words sm:truncate flex items-center gap-2 flex-wrap">
+            <span>{displayName}</span>
+            {maskedApiKey && (
+              <InlineCode
+                className="text-xs font-normal text-text-muted shrink-0 select-all"
+                title={maskedApiKey}
+              >
+                {maskedApiKey}
+              </InlineCode>
+            )}
+            {codexAccount && (
+              <span
+                className="font-normal text-text-muted"
+                title={
+                  codexAccount.role ? t("codexAccountRole", { role: codexAccount.role }) : undefined
+                }
+              >
+                {" · "}
+                {t(
+                  codexAccount.kind === "business" ? "codexAccountBusiness" : "codexAccountPersonal"
+                )}
+                {codexAccount.workspaceName ? ` · ${codexAccount.workspaceName}` : ""}
+              </span>
+            )}
           </p>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+          <div className="flex items-center gap-2 mt-1 flex-wrap">
             <Badge variant={statusPresentation.statusVariant as any} size="sm" dot>
               {statusPresentation.statusLabel}
             </Badge>
             {codexPlanLabel && (
-              <Badge variant="primary" size="sm" className="capitalize">
-                {codexPlanLabel}
-              </Badge>
+              <span title={codexPlanLabel}>
+                <Badge variant="primary" size="sm">
+                  {formatCodexPlanLabel(codexPlanLabel)}
+                </Badge>
+              </span>
             )}
-            {/* The red "Token Expired" badge is terminal-only: providers that refresh their own
-               token lapse every hour without being broken, so only testStatus "expired" paints red. */}
+            {planLabel && (
+              <span title={t("quotaPlanBadge")}>
+                <Badge variant="primary" size="sm" className="capitalize">
+                  {planLabel}
+                </Badge>
+              </span>
+            )}
+            {/* T12: Token expiry status indicator (state-driven, no Date.now in render) */}
+            {/* the red "Token Expired" badge is TERMINAL-only — for OAuth
+               refresh-capable providers (Antigravity/Gemini) the access token lapses
+               ~hourly but is auto-refreshed, so a lapsed token alone must not paint
+               red. Gate it on testStatus === "expired" (continuation). */}
             {tokenMinsLeft !== null &&
               (tokenMinsLeft < 0 ? (
                 connection.testStatus === "expired" ? (
-                  <span
-                    className="inline-flex items-center gap-0.5 rounded bg-error/15 px-1.5 py-0.5 text-xs font-medium text-error"
+                  <Badge
+                    variant="error"
+                    size="sm"
+                    icon={<Icon name="error" size={11} />}
                     title={t("tokenExpiredTitle", { date: effectiveExpiresAt })}
                   >
-                    <span className="material-symbols-outlined text-[11px]">error</span>
                     {t("tokenExpiredBadge")}
-                  </span>
+                  </Badge>
                 ) : null
               ) : tokenMinsLeft < 30 ? (
-                <span
-                  className="inline-flex items-center gap-0.5 rounded bg-warning/15 px-1.5 py-0.5 text-xs font-medium text-warning"
-                  title={t("tokenExpiresSoonTitle", { minutes: tokenMinsLeft })}
+                <Badge
+                  variant={chatGptRenewsAutomatically ? "info" : "warning"}
+                  size="sm"
+                  icon={
+                    <Icon name={chatGptRenewsAutomatically ? "autorenew" : "warning"} size={11} />
+                  }
+                  title={
+                    chatGptRenewsAutomatically
+                      ? t("chatgptTokenRenewsTitle", { minutes: tokenMinsLeft })
+                      : t("tokenExpiresSoonTitle", { minutes: tokenMinsLeft })
+                  }
                 >
-                  <span className="material-symbols-outlined text-[11px]">warning</span>
                   {`~${tokenMinsLeft}m`}
-                </span>
-              ) : null)}
-            {connection.isActive !== false &&
-              (isOutOfQuota(connection) ? (
-                <Badge variant="warning" size="sm">
-                  {t("quotaOutBack", {
-                    when: backInWords(quotaBackAt(connection)) ?? "",
-                  })}
                 </Badge>
-              ) : (
-                isCooldown && <CooldownTimer until={connection.rateLimitedUntil!} />
-              ))}
-            {connection.isActive !== false && canAnswerNow(connection) && (
-              <span className="text-xs text-text-muted">{t("quotaHas")}</span>
+              ) : null)}
+            {isCooldown && connection.isActive !== false && (
+              <CooldownTimer until={connection.rateLimitedUntil!} />
             )}
             {statusPresentation.errorBadge && connection.isActive !== false && (
               <Badge variant={statusPresentation.errorBadge.variant} size="sm">
                 {t(statusPresentation.errorBadge.labelKey)}
               </Badge>
             )}
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => setMenuOpen((open) => !open)}
-          aria-expanded={menuOpen}
-          aria-label={providerText(t, "accountMoreActions", "More actions")}
-          title={providerText(t, "accountMoreActions", "More actions")}
-          className="flex size-10 shrink-0 items-center justify-center rounded-lg text-text-muted transition-colors hover:bg-surface-2 hover:text-text-main"
-        >
-          <span className="material-symbols-outlined text-[22px]" aria-hidden="true">
-            more_horiz
-          </span>
-        </button>
-      </div>
-
-      {shouldShowConnectionLastError(connection) && (
-        <p
-          className={`line-clamp-2 text-xs ${statusPresentation.errorTextClass}`}
-          title={connection.lastError}
-        >
-          {connection.lastError}
-        </p>
-      )}
-
-      {menuOpen && (
-        <div className="flex flex-col gap-3 border-t border-border pt-3">
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              className={act}
-              disabled={connection.isActive === false || isRetesting}
-              onClick={onRetest}
-            >
-              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                {isRetesting ? "sync" : "play_arrow"}
+            {connection.prefixShadowed && connection.isActive !== false && (
+              <span
+                className="text-xs text-warning truncate max-w-[300px]"
+                title={connection.prefixShadowed.message}
+              >
+                {connection.prefixShadowed.code}: {connection.prefixShadowed.message}
               </span>
-              {providerText(t, "accountTest", "Test")}
-            </button>
-            <button type="button" className={act} onClick={onEdit}>
-              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                edit
+            )}
+            {shouldShowConnectionLastError(connection) && (
+              <span
+                className={`text-xs truncate max-w-[300px] ${statusPresentation.errorTextClass}`}
+                title={connection.lastError}
+              >
+                {connection.lastError}
               </span>
-              {t("edit")}
-            </button>
-            <button type="button" className={act} onClick={() => onToggleActive(!isActive)}>
-              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                {isActive ? "toggle_off" : "toggle_on"}
-              </span>
-              {isActive
-                ? providerText(t, "accountTurnOff", "Turn off")
-                : providerText(t, "accountTurnOn", "Turn on")}
-            </button>
-            <button
-              type="button"
-              className={`${act} !text-error hover:!bg-error/10`}
-              onClick={onDelete}
-            >
-              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                delete
-              </span>
-              {providerText(t, "accountRemove", "Remove")}
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
+            )}
             <span className="text-xs text-text-muted">#{connection.priority}</span>
+            <ConnectionIdChip connectionId={connection.id} />
             {connection.globalPriority && (
               <span className="text-xs text-text-muted">
                 {t("autoPriority", { priority: connection.globalPriority })}
               </span>
             )}
-            <button
-              type="button"
-              onClick={onMoveUp}
-              disabled={isFirst}
-              aria-label={tc("moveUp")}
-              title={tc("moveUp")}
-              className={`${chip} ${off} disabled:opacity-40`}
-            >
-              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                keyboard_arrow_up
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={onMoveDown}
-              disabled={isLast}
-              aria-label={tc("moveDown")}
-              title={tc("moveDown")}
-              className={`${chip} ${off} disabled:opacity-40`}
-            >
-              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                keyboard_arrow_down
-              </span>
-            </button>
+            {connection.maxConcurrent === -1 && (
+              <Badge variant="default" size="sm" icon={<Icon name="dynamic_feed" size={11} />}>
+                -1 (429 ↓ / 2xx ↑)
+              </Badge>
+            )}
             {connection.maxConcurrent != null && connection.maxConcurrent > 0 && (
-              <span
-                className="inline-flex items-center gap-0.5 rounded bg-surface-2 px-1.5 py-0.5 text-xs font-medium text-text-muted"
+              <Badge
+                variant="default"
+                size="sm"
+                icon={<Icon name="dynamic_feed" size={11} />}
                 title={t("accountConcurrencyCapLabel")}
               >
-                <span className="material-symbols-outlined text-[11px]">dynamic_feed</span>
                 {connection.maxConcurrent}
-              </span>
+              </Badge>
             )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
+            {/* Rate Limit Protection — inline toggle with label */}
+            <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
+            <Button
+              variant="ghost"
+              size="2xs"
+              icon="shield"
               onClick={() => onToggleRateLimit(!rateLimitEnabled)}
-              className={`${chip} ${rateLimitEnabled ? "bg-success/15 text-success hover:bg-success/25" : off}`}
+              className={
+                rateLimitShielded
+                  ? "bg-success/15 text-success hover:bg-success/25"
+                  : "bg-bg-subtle text-text-muted/50 hover:text-text-muted hover:bg-bg-subtle"
+              }
               title={
                 rateLimitEnabled ? t("disableRateLimitProtection") : t("enableRateLimitProtection")
               }
             >
-              <span className="material-symbols-outlined text-[13px]">shield</span>
-              {rateLimitEnabled ? t("rateLimitProtected") : t("rateLimitUnprotected")}
-            </button>
+              {rateLimitShielded ? t("rateLimitProtected") : t("rateLimitUnprotected")}
+            </Button>
             {onToggleQuotaVisibility && (
               <ProviderQuotaVisibilityToggle
                 visible={quotaVisible}
                 onToggle={onToggleQuotaVisibility}
               />
             )}
-            {isClaude && (
-              <button
-                type="button"
-                onClick={() => onToggleClaudeExtraUsage?.(!claudeBlockExtraUsageEnabled)}
-                className={`${chip} ${!claudeBlockExtraUsageEnabled ? "bg-warning/15 text-warning hover:bg-warning/25" : off}`}
-                title={t("claudeExtraUsageToggleTitle")}
-              >
-                <span className="material-symbols-outlined text-[13px]">payments</span>
-                {t("claudeExtraUsageShort")}{" "}
-                {!claudeBlockExtraUsageEnabled ? t("toggleOnShort") : t("toggleOffShort")}
-              </button>
+            {connection.provider === "codex" && onRefreshQuota && (
+              <ConnectionQuotaRefreshButton
+                refreshing={quotaRefreshing}
+                state={quotaRefreshState}
+                onRefresh={onRefreshQuota}
+              />
             )}
-            {isCcCompatible && (
-              <button
-                type="button"
-                onClick={() => onToggleCliproxyapiMode?.(!cliproxyapiDeepMode)}
-                className={`${chip} ${cliproxyapiDeepMode ? "bg-primary/15 text-primary-text hover:bg-primary/25" : off}`}
-                title={cliproxyapiDeepMode ? t("cpaModeEnabledTitle") : t("cpaModeDisabledTitle")}
+            {onToggleAutoSync && (
+              <>
+                <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
+                <Button
+                  variant="ghost"
+                  size="2xs"
+                  icon="sync"
+                  onClick={() => onToggleAutoSync?.(!autoSyncEnabled)}
+                  disabled={connection.isActive === false}
+                  className={`aria-disabled:opacity-40 ${
+                    autoSyncEnabled
+                      ? "bg-success/15 text-success hover:bg-success/25"
+                      : "bg-bg-subtle text-text-muted/50 hover:text-text-muted hover:bg-bg-subtle"
+                  }`}
+                  title={t("autoSyncTooltip")}
+                >
+                  {t("autoSyncShort")}
+                </Button>
+                <span
+                  className="text-xs text-text-muted"
+                  title={
+                    validSync
+                      ? new Date(lastSync).toLocaleString(locale, { timeZone })
+                      : t("autoSyncNeverSynced")
+                  }
+                  data-testid="connection-last-model-sync"
+                >
+                  {validSync && syncAgeLabel
+                    ? t("autoSyncLastSynced", { time: syncAgeLabel })
+                    : t("autoSyncNeverSynced")}
+                </span>
+              </>
+            )}
+            {onToggleHealthCheck && (
+              <Button
+                variant="ghost"
+                size="2xs"
+                icon="health_and_safety"
+                onClick={() => onToggleHealthCheck?.(!healthCheckEnabled)}
+                disabled={connection.isActive === false}
+                aria-pressed={healthCheckEnabled}
+                data-testid="connection-health-check-toggle"
+                className={`aria-disabled:opacity-40 ${
+                  healthCheckEnabled
+                    ? "bg-success/15 text-success hover:bg-success/25"
+                    : "bg-bg-subtle text-text-muted/50 hover:text-text-muted hover:bg-bg-subtle"
+                }`}
+                title={t("healthCheckTooltip")}
               >
-                <span className="material-symbols-outlined text-[13px]">swap_horiz</span>
-                CPA {cliproxyapiDeepMode ? t("toggleOnShort") : t("toggleOffShort")}
-              </button>
+                {t("healthCheckShort")}
+              </Button>
+            )}
+            {discoveryFailed && discoveryAgeLabel && (
+              <Badge
+                variant="warning"
+                size="sm"
+                icon={<Icon name="warning" size={11} />}
+                title={discoveryTitle}
+                data-testid="connection-discovery-state"
+              >
+                {t("discoveryDegradedStatus", { time: discoveryAgeLabel })}
+                {discoveryCause && (
+                  <span className="font-mono opacity-80" data-testid="connection-discovery-cause">
+                    {discoveryCause}
+                  </span>
+                )}
+              </Badge>
+            )}
+            {isClaude && (
+              <>
+                <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
+                <Button
+                  variant="ghost"
+                  size="2xs"
+                  icon="payments"
+                  onClick={() => onToggleClaudeExtraUsage?.(!claudeBlockExtraUsageEnabled)}
+                  className={
+                    !claudeBlockExtraUsageEnabled
+                      ? "bg-warning/15 text-warning hover:bg-warning/25"
+                      : "bg-bg-subtle text-text-muted/50 hover:text-text-muted hover:bg-bg-subtle"
+                  }
+                  title={t("claudeExtraUsageToggleTitle")}
+                >
+                  {t("claudeExtraUsageShort")}{" "}
+                  {!claudeBlockExtraUsageEnabled ? t("toggleOnShort") : t("toggleOffShort")}
+                </Button>
+              </>
+            )}
+            {isCodex && connection.provider === "codex" && onToggleCodexPaidCredits && (
+              <>
+                <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
+                <Button
+                  variant="ghost"
+                  size="2xs"
+                  icon="payments"
+                  onClick={() => onToggleCodexPaidCredits(!codexPaidCreditsEnabled)}
+                  className={
+                    codexPaidCreditsEnabled
+                      ? "bg-warning/15 text-warning hover:bg-warning/25"
+                      : "bg-bg-subtle text-text-muted/50 hover:text-text-muted hover:bg-bg-subtle"
+                  }
+                  title={t("codexPaidCreditsToggleTitle")}
+                  aria-pressed={codexPaidCreditsEnabled}
+                >
+                  {t("codexPaidCreditsShort")}{" "}
+                  {codexPaidCreditsEnabled ? t("toggleOnShort") : t("toggleOffShort")}
+                </Button>
+              </>
+            )}
+            {/* Upstream proxy routing selector. Gated on isClaude (the
+                real, built-in "claude" provider — the primary intended use
+                case for CLIProxyAPI failover) OR isCcCompatible (a
+                custom Claude-Code-protocol-compatible node). Previously this
+                only checked isCcCompatible, which never covered the built-in
+                Claude provider at all — the control was unreachable for the
+                one connection type it was actually built for. */}
+            {(isClaude || isCcCompatible) && (
+              <>
+                <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
+                <Select
+                  compact
+                  value={effectiveUpstreamProxyMode}
+                  onChange={(e) =>
+                    onSetUpstreamProxyMode?.(
+                      e.target.value as "native" | "cliproxyapi" | "fallback"
+                    )
+                  }
+                  className="w-auto"
+                  selectClassName="text-xs font-medium"
+                  title={t("claudeCodeRoutingTitle")}
+                >
+                  <option value="native">{t("routingNative")}</option>
+                  <option value="cliproxyapi">CLIProxyAPI</option>
+                  <option value="fallback">{t("routingFallback")}</option>
+                </Select>
+              </>
             )}
             {isCodex && (
               <>
+                <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
                 {codexServiceTierBadge && (
-                  <span
-                    className={`${chip} ${codexServiceTierBadge.className}`}
+                  <Badge
+                    variant="info"
+                    tone={codexServiceTierBadge.tone}
+                    size="sm"
+                    icon={<Icon name={codexServiceTierBadge.icon} size={12} />}
                     title={codexServiceTierBadge.title}
                   >
-                    <span className="material-symbols-outlined text-[13px]">
-                      {codexServiceTierBadge.icon}
-                    </span>
                     {codexServiceTierBadge.label}
-                  </span>
+                  </Badge>
                 )}
-                <button
-                  type="button"
+                <Button
+                  variant="ghost"
+                  size="2xs"
+                  icon="timer"
                   onClick={() => onToggleCodex5h?.(!codex5hEnabled)}
-                  className={`${chip} ${codex5hEnabled ? "bg-primary/15 text-primary-text hover:bg-primary/25" : off}`}
+                  className={
+                    codex5hEnabled
+                      ? "bg-info/15 text-info hover:bg-info/25"
+                      : "bg-bg-subtle text-text-muted/50 hover:text-text-muted hover:bg-bg-subtle"
+                  }
                   title={t("codex5hToggleTitle")}
                 >
-                  <span className="material-symbols-outlined text-[13px]">timer</span>
                   5h {codex5hEnabled ? t("toggleOnShort") : t("toggleOffShort")}
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="2xs"
+                  icon="date_range"
                   onClick={() => onToggleCodexWeekly?.(!codexWeeklyEnabled)}
-                  className={`${chip} ${codexWeeklyEnabled ? "bg-primary/15 text-primary-text hover:bg-primary/25" : off}`}
+                  className={
+                    codexWeeklyEnabled
+                      ? "bg-chart-3/15 text-chart-3-ink hover:bg-chart-3/25"
+                      : "bg-bg-subtle text-text-muted/50 hover:text-text-muted hover:bg-bg-subtle"
+                  }
                   title={t("codexWeeklyToggleTitle")}
                 >
-                  <span className="material-symbols-outlined text-[13px]">date_range</span>
                   {t("weeklyShort")} {codexWeeklyEnabled ? t("toggleOnShort") : t("toggleOffShort")}
-                </button>
+                </Button>
               </>
             )}
             {onToggleProxyEnabled && (
-              <button
-                type="button"
-                onClick={() => onToggleProxyEnabled(!proxyEnabled)}
-                aria-label={proxyEnabled ? t("proxyEnabledTitle") : t("proxyDisabledTitle")}
-                className={`${chip} ${proxyEnabled ? "bg-success/15 text-success hover:bg-success/25" : off}`}
-                title={proxyEnabled ? t("proxyEnabledTitle") : t("proxyDisabledTitle")}
-              >
-                <span className="material-symbols-outlined text-[13px]">vpn_lock</span>
-                {proxyEnabled ? t("proxyOn") : t("proxyOff")}
-              </button>
+              <>
+                <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
+                <Button
+                  variant="ghost"
+                  size="2xs"
+                  icon="vpn_lock"
+                  onClick={() => onToggleProxyEnabled(!proxyEnabled)}
+                  aria-label={proxyEnabled ? t("proxyEnabledTitle") : t("proxyDisabledTitle")}
+                  className={
+                    proxyEnabled
+                      ? "bg-success/15 text-success hover:bg-success/25"
+                      : "bg-bg-subtle text-text-muted/50 hover:text-text-muted hover:bg-bg-subtle"
+                  }
+                  title={proxyEnabled ? t("proxyEnabledTitle") : t("proxyDisabledTitle")}
+                >
+                  {proxyEnabled ? <span className="sr-only">{t("proxyOn")}</span> : t("proxyOff")}
+                </Button>
+              </>
             )}
             {onTogglePerKeyProxyEnabled && (
-              <button
-                type="button"
-                onClick={() => onTogglePerKeyProxyEnabled(!perKeyProxyEnabled)}
-                aria-label={
-                  perKeyProxyEnabled ? t("perKeyProxyEnabledTitle") : t("perKeyProxyDisabledTitle")
-                }
-                className={`${chip} ${perKeyProxyEnabled ? "bg-primary/15 text-primary-text hover:bg-primary/25" : off}`}
-                title={
-                  perKeyProxyEnabled ? t("perKeyProxyEnabledTitle") : t("perKeyProxyDisabledTitle")
-                }
-              >
-                <span className="material-symbols-outlined text-[13px]">key</span>
-                {t("perKeyProxyOn")} {perKeyProxyEnabled ? t("toggleOnShort") : t("toggleOffShort")}
-              </button>
+              <>
+                <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
+                <Button
+                  variant="ghost"
+                  size="2xs"
+                  icon="key"
+                  onClick={() => onTogglePerKeyProxyEnabled(!perKeyProxyEnabled)}
+                  aria-label={
+                    perKeyProxyEnabled
+                      ? t("perKeyProxyEnabledTitle")
+                      : t("perKeyProxyDisabledTitle")
+                  }
+                  className={
+                    perKeyProxyEnabled
+                      ? "bg-chart-3/15 text-chart-3-ink hover:bg-chart-3/25"
+                      : "bg-bg-subtle text-text-muted/50 hover:text-text-muted hover:bg-bg-subtle"
+                  }
+                  title={
+                    perKeyProxyEnabled
+                      ? t("perKeyProxyEnabledTitle")
+                      : t("perKeyProxyDisabledTitle")
+                  }
+                >
+                  {perKeyProxyEnabled ? (
+                    t("perKeyProxyOn")
+                  ) : (
+                    <span className="sr-only">{t("perKeyProxyOff")}</span>
+                  )}
+                </Button>
+              </>
             )}
             {hasProxy &&
               (() => {
@@ -818,7 +776,7 @@ export default function ConnectionRow({
                     ? "bg-success/15 text-success"
                     : proxySource === "provider"
                       ? "bg-warning/15 text-warning"
-                      : "bg-primary/15 text-primary-text";
+                      : "bg-info/15 text-info";
                 const label =
                   proxySource === "global"
                     ? t("proxySourceGlobal")
@@ -826,104 +784,223 @@ export default function ConnectionRow({
                       ? t("proxySourceProvider")
                       : t("proxySourceKey");
                 return (
-                  <span
-                    className={`${chip} ${colorClass}`}
-                    title={t("proxyConfiguredBySource", {
-                      source: label,
-                      host: proxyHost || t("configured"),
-                    })}
-                  >
-                    <span className="material-symbols-outlined text-[13px]">vpn_lock</span>
-                    {proxyName || proxyHost || t("proxy")}
-                  </span>
+                  <>
+                    <span className="hidden text-text-muted/30 select-none sm:inline">|</span>
+                    <Button
+                      variant="ghost"
+                      size="2xs"
+                      icon="vpn_lock"
+                      onClick={onProxy}
+                      disabled={!onProxy}
+                      className={colorClass}
+                      title={t("proxyConfiguredBySource", {
+                        source: label,
+                        host: proxyHost || t("configured"),
+                      })}
+                    >
+                      {proxyName || proxyHost || t("proxy")}
+                    </Button>
+                  </>
                 );
               })()}
           </div>
-
-          <div className="flex flex-wrap items-center gap-2">
+        </div>
+      </div>
+      <div className="basis-full min-w-0 xl:basis-auto">
+        <div className="flex w-full flex-wrap items-center justify-between gap-0.5 sm:gap-1 xl:justify-end [&>button]:grow-0">
+          <ConnectionTestButton
+            connectionId={connection.id}
+            disabled={connection.isActive === false}
+          />
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="refresh"
+            loading={isRetesting}
+            disabled={connection.isActive === false}
+            onClick={onRetest}
+            className="!size-7 !p-0 sm:!w-auto sm:!px-2 text-xs"
+            aria-label={t("retest")}
+            title={t("retestAuthentication")}
+          >
+            <span className="hidden sm:inline">{t("retest")}</span>
+          </Button>
+          {isChatGpt && <ChatGptManageUsageButton />}
+          {/* T12: Manual token refresh for OAuth accounts */}
+          {onRefreshToken && (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="token"
+              loading={isRefreshing}
+              disabled={connection.isActive === false || isRefreshing}
+              onClick={onRefreshToken}
+              className="!size-7 !p-0 sm:!w-auto sm:!px-2 text-xs text-warning hover:text-warning"
+              aria-label={isChatGpt ? t("chatgptRefreshToken") : t("tokenShort")}
+              title={isChatGpt ? t("chatgptRefreshTokenTitle") : t("refreshOauthTokenTitle")}
+            >
+              {isChatGpt ? (
+                <span className="hidden sm:inline">{t("chatgptRefreshToken")}</span>
+              ) : (
+                <span className="hidden sm:inline">{t("tokenShort")}</span>
+              )}
+            </Button>
+          )}
+          {isCodex && isOAuth && connection.provider === "codex" && (
+            <CodexPingNowButton
+              connectionId={connection.id}
+              disabled={connection.isActive === false}
+            />
+          )}
+          {isCodex && onApplyCodexAuthLocal && (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="download_done"
+              loading={isApplyingCodexAuthLocal}
+              disabled={isApplyingCodexAuthLocal}
+              onClick={onApplyCodexAuthLocal}
+              className="!size-7 !p-0 sm:!w-auto sm:!px-2 text-xs text-success hover:text-success"
+              aria-label={applyCodexAuthLabel}
+              title={applyCodexAuthLabel}
+            >
+              <span className="hidden sm:inline">{applyCodexAuthLabel}</span>
+            </Button>
+          )}
+          {isCodex && onExportCodexAuthFile && (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="download"
+              loading={isExportingCodexAuthFile}
+              disabled={isExportingCodexAuthFile}
+              onClick={onExportCodexAuthFile}
+              className="!size-7 !p-0 sm:!w-auto sm:!px-2 text-xs text-info hover:text-info"
+              aria-label={exportCodexAuthLabel}
+              title={exportCodexAuthLabel}
+            >
+              <span className="hidden sm:inline">{exportCodexAuthLabel}</span>
+            </Button>
+          )}
+          {isClaude && onApplyClaudeAuthLocal && (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="install_desktop"
+              loading={isApplyingClaudeAuthLocal}
+              disabled={isApplyingClaudeAuthLocal}
+              onClick={onApplyClaudeAuthLocal}
+              className="!size-7 !p-0 sm:!w-auto sm:!px-2 text-xs text-success hover:text-success"
+              aria-label={applyClaudeAuthLabel}
+              title={applyClaudeAuthLabel}
+            >
+              <span className="hidden sm:inline">{applyClaudeAuthLabel}</span>
+            </Button>
+          )}
+          {isClaude && onExportClaudeAuthFile && (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="download"
+              loading={isExportingClaudeAuthFile}
+              disabled={isExportingClaudeAuthFile}
+              onClick={onExportClaudeAuthFile}
+              className="!size-7 !p-0 sm:!w-auto sm:!px-2 text-xs text-info hover:text-info"
+              aria-label={exportClaudeAuthLabel}
+              title={exportClaudeAuthLabel}
+            >
+              <span className="hidden sm:inline">{exportClaudeAuthLabel}</span>
+            </Button>
+          )}
+          <Toggle
+            size="sm"
+            checked={connection.isActive ?? true}
+            onChange={onToggleActive}
+            title={(connection.isActive ?? true) ? t("disableConnection") : t("enableConnection")}
+          />
+          <div className="contents">
             {onReauth && (
-              <button type="button" className={`${act} !text-warning`} onClick={onReauth}>
-                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                  passkey
-                </span>
-                {t("reauthenticateConnection")}
-              </button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                icon="passkey"
+                onClick={onReauth}
+                aria-haspopup="dialog"
+                className="size-7 min-h-7 rounded hover:bg-warning/10 text-warning"
+                title={t("reauthenticateConnection")}
+                aria-label={t("reauthenticateConnection")}
+              />
             )}
-            <button type="button" className={act} onClick={onProxy}>
-              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                vpn_lock
-              </span>
-              {t("proxyConfig")}
-            </button>
-            {onRefreshToken && (
-              <button
-                type="button"
-                className={`${act} !text-warning`}
-                disabled={connection.isActive === false || isRefreshing}
-                onClick={onRefreshToken}
-                title={t("refreshOauthTokenTitle")}
+            {verification && (
+              <a
+                href={verification.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={buttonVariants({
+                  variant: "ghost",
+                  size: "icon-sm",
+                  className: "size-7 min-h-7 rounded hover:bg-warning/10 text-warning",
+                })}
+                title={t("verifyAccountHint")}
+                aria-label={t(verification.isAgeVerification ? "verifyGoogleAge" : "verifyAccount")}
+                data-testid="connection-verify-account"
               >
-                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                  token
-                </span>
-                {t("tokenShort")}
-              </button>
+                <Icon name="verified_user" size={18} />
+              </a>
             )}
-            {isCodex && onApplyCodexAuthLocal && (
-              <button
-                type="button"
-                className={`${act} !text-success`}
-                disabled={isApplyingCodexAuthLocal}
-                onClick={onApplyCodexAuthLocal}
-              >
-                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                  download_done
-                </span>
-                {applyCodexAuthLabel}
-              </button>
-            )}
-            {isCodex && onExportCodexAuthFile && (
-              <button
-                type="button"
-                className={`${act} !text-info`}
-                disabled={isExportingCodexAuthFile}
-                onClick={onExportCodexAuthFile}
-              >
-                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                  download
-                </span>
-                {exportCodexAuthLabel}
-              </button>
-            )}
-            {isClaude && onApplyClaudeAuthLocal && (
-              <button
-                type="button"
-                className={`${act} !text-success`}
-                disabled={isApplyingClaudeAuthLocal}
-                onClick={onApplyClaudeAuthLocal}
-              >
-                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                  install_desktop
-                </span>
-                {applyClaudeAuthLabel}
-              </button>
-            )}
-            {isClaude && onExportClaudeAuthFile && (
-              <button
-                type="button"
-                className={`${act} !text-info`}
-                disabled={isExportingClaudeAuthFile}
-                onClick={onExportClaudeAuthFile}
-              >
-                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                  download
-                </span>
-                {exportClaudeAuthLabel}
-              </button>
-            )}
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              tone="muted"
+              icon="edit"
+              onClick={onEdit}
+              className="size-7 min-h-7 rounded hover:bg-bg-subtle hover:text-primary"
+              title={t("edit")}
+              aria-label={t("edit")}
+            />
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              tone="muted"
+              icon="vpn_lock"
+              onClick={onProxy}
+              className="size-7 min-h-7 rounded hover:bg-bg-subtle hover:text-primary"
+              title={t("proxyConfig")}
+              aria-label={t("proxyConfig")}
+            />
+            <Button
+              variant="destructive-ghost"
+              size="icon-sm"
+              icon="delete"
+              onClick={onDelete}
+              className="size-7 min-h-7 rounded"
+              title={t("delete")}
+              aria-label={t("delete")}
+            />
           </div>
         </div>
+      </div>
+      {hasChatGptUsageLimit(connection) && (
+        <div className="w-full pt-3">
+          <ChatGptUsageLimitNotice />
+        </div>
       )}
+      {isCodex && connection.codexAccountPool ? (
+        <div className="basis-full min-w-0">
+          <CodexAccountDetails pool={connection.codexAccountPool} />
+        </div>
+      ) : null}
+      {quotaPanelSupported ? (
+        <div className="basis-full min-w-0">
+          <ConnectionQuotaPanel
+            providerId={String(connection.provider || "")}
+            connection={connection}
+            cache={quotaCache}
+            refreshing={quotaRefreshing}
+            onRefresh={connection.provider === "codex" ? undefined : onRefreshQuota}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }

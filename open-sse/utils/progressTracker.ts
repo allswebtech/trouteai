@@ -1,3 +1,4 @@
+import { transformStreamWithCancel } from "./cancelableTransformStream.ts";
 /**
  * Progress Tracker — Phase 9.3
  *
@@ -33,7 +34,7 @@ export function createProgressTransform({
   const encoder = new TextEncoder();
   // One decoder per stream, and the start of an unfinished line carried to the next chunk: a
   // `data: ` prefix cut between two chunks is still counted. Only the prefix decides, so no more
-  // than its length is kept.
+  // than its length is kept (a long line is never held in memory).
   const decoder = new TextDecoder();
   const PREFIX = "data: ";
   let pending = "";
@@ -43,7 +44,7 @@ export function createProgressTransform({
     tokenCount += lines.filter((l) => l.startsWith(PREFIX)).length;
   };
 
-  return new TransformStream(
+  return transformStreamWithCancel<Uint8Array, Uint8Array>(
     {
       start(controller) {
         writer = controller;
@@ -77,9 +78,10 @@ export function createProgressTransform({
       },
 
       transform(chunk, controller) {
-        // Count data lines (each is roughly one token event)
         countLines(
-          typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true }),
+          typeof chunk === "string"
+            ? decoder.decode() + chunk
+            : decoder.decode(chunk, { stream: true }),
           false
         );
         controller.enqueue(chunk);

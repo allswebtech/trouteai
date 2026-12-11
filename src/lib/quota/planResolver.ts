@@ -12,7 +12,7 @@
  * Part of: the Quota Sharing Engine.
  */
 
-import { getProviderPlan } from "@/lib/localDb";
+import { getPlan as getProviderPlan } from "@/lib/db/providerPlans";
 import { getKnownPlan } from "./planRegistry";
 import type { ProviderPlan } from "./dimensions";
 

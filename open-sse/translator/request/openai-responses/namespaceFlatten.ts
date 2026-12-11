@@ -14,11 +14,11 @@ import { createHash } from "node:crypto";
 // capped at 64 chars by OpenAI-family providers.
 const MAX_TOOL_NAME_LEN = 64;
 
-// The Responses API default namespace. Clients address its tools by bare name (Codex's `exec`,
-// `wait`), so they keep the bare leaf on Chat upstreams.
+// the Responses API default namespace. Its tools are the ones clients
+// address by bare name (Codex's `exec`, `wait`), so they keep the bare leaf.
 const DEFAULT_NAMESPACE = "functions";
 
-/** Names of the top-level (non-namespace) function and custom tools, for collision checks. */
+/** Names of top-level (non-namespace) function/custom tools, for collision checks. */
 export function collectFlatToolNames(tools: unknown[]): Set<string> {
   const names = new Set<string>();
   for (const value of tools) {
@@ -42,8 +42,9 @@ export function collectFlatToolNames(tools: unknown[]): Set<string> {
  *   verbatim (never double-prefixed).
  * - A container name already ending in `__` -> collapses onto the leaf
  *   without adding a second `__` separator.
- * - The default `functions` namespace -> the bare leaf, unless a top-level tool already uses
- *   that name (`flatNames`); then it stays `functions__<leaf>` so Chat names stay unique.
+ * - The default `functions` namespace -> the bare leaf, unless a flat
+ *   top-level tool already uses that name (`flatNames`), in which case it falls
+ *   back to the qualified `functions__<leaf>` to avoid duplicate Chat names.
  * - Otherwise -> `${nsName}__${leaf}`.
  * - Names over the 64-char Chat limit are hash-truncated deterministically
  *   (same scheme as open-sse/utils/kiroSanitizer.ts) so the same input always
@@ -65,9 +66,11 @@ export function flattenNamespaceToolName(
 }
 
 /**
- * Resolve a forced `tool_choice` (or an `allowed_tools` entry) that names a child of a
- * namespace tool to the wire name it was declared under. Falls back to the bare name when the
- * qualified one was not declared, so a client that already sends the wire name keeps working.
+ * Resolve the Chat wire name a Responses tool_choice (or allowed_tools entry)
+ * should target. A `{ name, namespace }` reference to a child of a flattened
+ * namespace tool is qualified with {@link flattenNamespaceToolName} so the forced
+ * name matches the declared Chat function exactly. When the reference carries no
+ * namespace, or the qualified name was not declared, the leaf is returned as-is.
  */
 export function resolveNamespacedToolChoiceName(
   namespace: unknown,

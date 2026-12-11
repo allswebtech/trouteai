@@ -10,29 +10,44 @@
  *
  * Schedule:
  *   - Initial delay: 30s after server boot (allows DB migrations to complete)
- *   - Interval: configurable via CREDENTIAL_HEALTH_CHECK_INTERVAL (default 5 min)
- *   - OAuth connections: tested less frequently (2x interval)
+ *   - Interval: configurable via CREDENTIAL_HEALTH_CHECK_INTERVAL (default 60 min)
+ *   - Per-connection override: provider_connections.healthCheckInterval (minutes,
+ *     0 = never test this connection) paces each connection individually
+ *   - OAuth connections without their own interval: tested less frequently (2x interval)
  *   - Backoff on failure: 10min -> 30min -> max 2h
  *   - Resets to default on success
- *   - Each connection has its own next-due time; the sweep ticks at the base interval
+ *   - While the server is idle the sweep waits for the next request
  */
 
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
+
 import { testSingleConnection } from "@/app/api/providers/[id]/test/route";
-import { getProviderConnections } from "@/lib/localDb";
+import { getProviderConnections } from "@/lib/db/providers";
+import { getCachedSettings } from "@/lib/db/readCache";
 import {
   setCredentialHealth,
-  removeCredentialHealth,
   initCredentialCache,
+  removeCredentialHealth,
 } from "@/lib/credentialHealth/cache";
+import { runAutoDisabledRevalidation } from "@/lib/credentialHealth/autoDisabledRevalidation";
+import { runDailyQuotaRevalidation } from "@/lib/credentialHealth/quotaDailyRevalidationRunner";
+import {
+  DEFAULT_SWEEP_INTERVAL_MS,
+  isCredentialProbeInconclusive,
+  resolveInconclusiveProbeRecheckDelayMs,
+} from "@/lib/credentialHealth/probePolicy";
+import { isInRefreshBackoff } from "@/lib/tokenRefreshCircuit";
 import { emit } from "@/lib/events/eventBus";
-import { isAutomatedTestProcess, isBuildProcess } from "@/shared/utils/testProcess";
+import { isBackgroundServicesDisabled } from "@/lib/env/backgroundServices";
+import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
 import { cancelPausedJob, runUnlessIdle } from "@/lib/idleState";
+import { SEARCH_VALIDATOR_CONFIGS } from "@/lib/providers/validation/searchProviders";
 
 // ── Config ────────────────────────────────────────────────────────────────
 
 const BACKOFF_SCHEDULE = [300_000, 600_000, 1_800_000, 7_200_000]; // index 0 unused: first failure already counts 1 -> 10min, 30min, 2h
 const INITIAL_DELAY_MS = 30_000; // Wait for server boot
-const OAUTH_INTERVAL_MULTIPLIER = 2; // OAuth tested 2x less frequently
+const OAUTH_INTERVAL_MULTIPLIER = 2; // OAuth tested 2x less frequently (without a per-connection interval)
 const DUE_SLACK_MS = 5_000; // Timer jitter tolerance when checking next-due times
 const CONCURRENCY_LIMIT = 5; // Max simultaneous connection tests
 const LOG_PREFIX = "[CredentialHealth]";
@@ -49,8 +64,12 @@ declare global {
         sweepInProgress: boolean;
         /** Track consecutive scheduler failures per connection for backoff */
         failureCounts: Map<string, number>;
-        /** Epoch ms when each connection is due for its next test */
-        nextDueAt: Map<string, number>;
+        /**
+         * Per-connection timing for time-based backoff retry.
+         * `nextAttemptAt` is the earliest timestamp (ms) at which the connection
+         * should be tested again. Absent entry = never tested or healthy = due now.
+         */
+        perConnTiming: Map<string, { lastAttemptAt: number; nextAttemptAt: number }>;
       }
     | undefined;
 }
@@ -62,31 +81,115 @@ function getSchedulerState() {
       sweepTimer: null,
       sweepInProgress: false,
       failureCounts: new Map(),
-      nextDueAt: new Map(),
+      perConnTiming: new Map(),
     };
-  }
-  // Older singleton from before nextDueAt existed (HMR)
-  if (!globalThis.__trouteaiCredentialHC.nextDueAt) {
-    globalThis.__trouteaiCredentialHC.nextDueAt = new Map();
   }
   return globalThis.__trouteaiCredentialHC;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
+function isBuildProcess(): boolean {
+  return typeof process !== "undefined" && process.env.NEXT_PHASE === "phase-production-build";
+}
+
 function isCredentialHealthCheckDisabled(): boolean {
   if (isBuildProcess() || isAutomatedTestProcess()) return true;
+  if (isBackgroundServicesDisabled()) return true;
   const val = process.env.TROUTEAI_DISABLE_CREDENTIAL_HEALTH_CHECK;
   return val ? TRUE_ENV_VALUES.has(val.trim().toLowerCase()) : false;
 }
 
+/**
+ * Resolve the effective global sweep cadence (ms) for connections WITHOUT a
+ * per-connection override. Operator settings win over the env var; the env var
+ * wins over the built-in default. Zero (settings) disables the sweep entirely.
+ *
+ * Returns the interval in ms, or 0 when the operator disabled the sweep.
+ */
+export function resolveCredentialHealthSweepInterval(
+  settings: Record<string, unknown> | null | undefined
+): number {
+  const record =
+    settings && typeof settings === "object" && !Array.isArray(settings)
+      ? (settings as Record<string, unknown>)
+      : null;
+  const resilienceRecord =
+    record &&
+    record.resilienceSettings &&
+    typeof record.resilienceSettings === "object" &&
+    !Array.isArray(record.resilienceSettings)
+      ? (record.resilienceSettings as Record<string, unknown>)
+      : null;
+  const healthRecord =
+    resilienceRecord &&
+    resilienceRecord.credentialHealthCheck &&
+    typeof resilienceRecord.credentialHealthCheck === "object" &&
+    !Array.isArray(resilienceRecord.credentialHealthCheck)
+      ? (resilienceRecord.credentialHealthCheck as Record<string, unknown>)
+      : null;
+
+  // Operator setting (DB) wins whenever the section exists — including an
+  // explicit 0, which disables the sweep entirely.
+  if (healthRecord && healthRecord.intervalMinutes !== undefined) {
+    const minutes = Number(healthRecord.intervalMinutes);
+    if (Number.isFinite(minutes)) {
+      if (minutes <= 0) return 0;
+      return Math.min(Math.trunc(minutes), 1440) * 60_000;
+    }
+  }
+
+  const envVal = process.env.CREDENTIAL_HEALTH_CHECK_INTERVAL;
+  if (envVal) {
+    const parsed = parseInt(envVal, 10);
+    if (!isNaN(parsed) && parsed >= 10_000) return parsed;
+  }
+  return DEFAULT_SWEEP_INTERVAL_MS;
+}
+
+/**
+ * Built-in env/default fallback used before the first operator settings read,
+ * and by the log line at scheduler start.
+ */
 function getSweepInterval(): number {
   const envVal = process.env.CREDENTIAL_HEALTH_CHECK_INTERVAL;
   if (envVal) {
     const parsed = parseInt(envVal, 10);
     if (!isNaN(parsed) && parsed >= 10_000) return parsed;
   }
-  return 300_000; // default 5 min
+  return DEFAULT_SWEEP_INTERVAL_MS;
+}
+
+/**
+ * Resolve the per-connection sweep interval (ms).
+ * - `healthCheckInterval > 0` → minutes × 60 000 (per-connection override)
+ * - `healthCheckInterval <= 0` → null (never test this connection — opt-out)
+ * - absent → global sweep cadence (operator resilience setting, else env, else default)
+ */
+export function getConnIntervalMs(
+  conn: { healthCheckInterval?: number | null },
+  globalIntervalMs = DEFAULT_SWEEP_INTERVAL_MS
+): number | null {
+  const minutes = conn.healthCheckInterval;
+  if (minutes === null || minutes === undefined) return globalIntervalMs;
+  if (minutes <= 0) return null;
+  return minutes * 60_000;
+}
+
+/**
+ * The pacing of one connection in the sweep: its own interval when it has one, else the global
+ * cadence, twice as long for OAuth connections (a probe of those can refresh a token).
+ */
+function sweepIntervalFor(
+  conn: { authType?: string; healthCheckInterval?: number | null },
+  globalIntervalMs: number
+): number | null {
+  const intervalMs = getConnIntervalMs(conn, globalIntervalMs);
+  if (intervalMs === null) return null;
+  const hasOwnInterval = conn.healthCheckInterval !== null && conn.healthCheckInterval !== undefined;
+  return !hasOwnInterval && conn.authType === "oauth"
+    ? intervalMs * OAUTH_INTERVAL_MULTIPLIER
+    : intervalMs;
 }
 
 function getNextBackoff(connectionId: string): number {
@@ -95,25 +198,18 @@ function getNextBackoff(connectionId: string): number {
   return BACKOFF_SCHEDULE[Math.min(failures, BACKOFF_SCHEDULE.length - 1)];
 }
 
-function markTested(connectionId: string, isOAuth: boolean, success: boolean): void {
-  const state = getSchedulerState();
-  const interval = getSweepInterval();
-  const delay = success
-    ? isOAuth
-      ? interval * OAUTH_INTERVAL_MULTIPLIER
-      : interval
-    : getNextBackoff(connectionId);
-  state.nextDueAt.set(connectionId, Date.now() + delay);
-}
-
 // ── Core Sweep Logic ─────────────────────────────────────────────────────
 
 async function testConnection(
   connectionId: string,
   provider: string,
-  isOAuth: boolean
+  intervalMs: number | null,
+  listedHealth: { testStatus?: unknown; isActive?: unknown }
 ): Promise<void> {
   const startTime = Date.now();
+
+  // Per-connection opt-out: healthCheckInterval <= 0 → never test.
+  if (intervalMs === null) return;
 
   let oldStatus: string | undefined;
   try {
@@ -122,15 +218,50 @@ async function testConnection(
     oldStatus = prev?.status;
   } catch {}
   try {
-    const result = await testSingleConnection(connectionId, undefined, { background: true });
+    // The test starts from the state the sweep listed: a ban or switch-off written since then stays.
+    const result = await testSingleConnection(connectionId, undefined, {
+      background: true,
+      healthAtStart: listedHealth,
+    });
+
+    // Deliberate skips never rewrite credential health or failure state.
+    // Unsupported validation capability is stable enough to honor the
+    // connection's configured interval; an exclusive-lease skip intentionally
+    // remains due on the next global sweep so recovery is not delayed.
+    if (result.skipped === true) {
+      const diagnosis = result.diagnosis as { code?: string } | undefined;
+      if (diagnosis?.code === "unsupported") {
+        getSchedulerState().perConnTiming.set(connectionId, {
+          lastAttemptAt: startTime,
+          nextAttemptAt: startTime + intervalMs,
+        });
+      }
+      return;
+    }
 
     const latencyMs = Date.now() - startTime;
     const state = getSchedulerState();
 
     if (result.valid) {
-      // Success — reset failure count, update cache
+      // Success resets failure state. Credential-inconclusive probes remain
+      // active but are checked less often because repeating an expensive probe
+      // does not add authentication evidence; an ordinary success is paced by
+      // the per-connection interval (absent → global sweep interval).
       state.failureCounts.delete(connectionId);
-      markTested(connectionId, isOAuth, true);
+
+      if (isCredentialProbeInconclusive(result)) {
+        const recheckDelayMs = resolveInconclusiveProbeRecheckDelayMs(getSweepInterval());
+        state.perConnTiming.set(connectionId, {
+          lastAttemptAt: startTime,
+          nextAttemptAt: Date.now() + recheckDelayMs,
+        });
+      } else {
+        state.perConnTiming.set(connectionId, {
+          lastAttemptAt: startTime,
+          nextAttemptAt: startTime + intervalMs,
+        });
+      }
+
       setCredentialHealth(
         connectionId,
         provider,
@@ -148,10 +279,14 @@ async function testConnection(
         timestamp: Date.now(),
       });
     } else {
-      // Failure — increment failure count, update cache with error
+      // Failure — increment failure count, update cache with error, set retry timing
       const currentFailures = (state.failureCounts.get(connectionId) ?? 0) + 1;
       state.failureCounts.set(connectionId, currentFailures);
-      markTested(connectionId, isOAuth, false);
+      const nextBackoff = getNextBackoff(connectionId);
+      state.perConnTiming.set(connectionId, {
+        lastAttemptAt: startTime,
+        nextAttemptAt: Date.now() + nextBackoff,
+      });
 
       const diagnosis = result.diagnosis as { type?: string; source?: string } | undefined;
 
@@ -189,7 +324,11 @@ async function testConnection(
 
     const currentFailures = (state.failureCounts.get(connectionId) ?? 0) + 1;
     state.failureCounts.set(connectionId, currentFailures);
-    markTested(connectionId, isOAuth, false);
+    const nextBackoff = getNextBackoff(connectionId);
+    state.perConnTiming.set(connectionId, {
+      lastAttemptAt: startTime,
+      nextAttemptAt: Date.now() + nextBackoff,
+    });
 
     setCredentialHealth(connectionId, provider, "error", message);
 
@@ -211,32 +350,99 @@ export async function sweep(): Promise<void> {
   state.sweepInProgress = true;
 
   try {
-    // Get all provider connections (API-key + OAuth)
+    // Operator-configured global cadence (resilienceSettings). 0 disables the
+    // sweep for every connection without a per-connection override.
+    let globalIntervalMs: number;
+    try {
+      const settings = (await getCachedSettings()) as Record<string, unknown> | null;
+      globalIntervalMs = resolveCredentialHealthSweepInterval(settings);
+    } catch {
+      globalIntervalMs = resolveCredentialHealthSweepInterval(null);
+    }
+
+    // a quota lock that outlives a day gets one probe a day (opt-in), so
+    // an early upstream reset — or a lock derived from a bad parse — stops parking
+    // the model until the announced window ends. Runs before the active pass so a
+    // recovered model is already unlocked when that pass builds its candidate list.
+    try {
+      const quotaRevalidation = await runDailyQuotaRevalidation({
+        sweepIntervalMs: globalIntervalMs,
+      });
+      if (quotaRevalidation.recovered > 0) {
+        console.log(
+          LOG_PREFIX,
+          `♻️ Quota revalidation cleared ${quotaRevalidation.recovered} lock(s) that recovered early`
+        );
+      }
+    } catch (error) {
+      // Never let this pass break the sweep: the locks simply stay as they were.
+      console.warn(
+        LOG_PREFIX,
+        `Quota revalidation skipped (non-fatal): ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    }
+
+    // connections the gateway switched off by itself get a slow, capped
+    // retest (operator-disabled ones never do); a passing one is back on, its
+    // pacing is seeded so the active pass below does not probe it twice, and the
+    // health cache shows it active right away.
+    const revalidation = await runAutoDisabledRevalidation({ sweepIntervalMs: globalIntervalMs });
+    for (const conn of revalidation.reactivated) {
+      const testedAt = Date.now();
+      const intervalMs = getConnIntervalMs(conn, globalIntervalMs) ?? globalIntervalMs;
+      state.perConnTiming.set(conn.id, {
+        lastAttemptAt: testedAt,
+        nextAttemptAt: testedAt + intervalMs,
+      });
+      setCredentialHealth(conn.id, String(conn.provider ?? ""), "active");
+    }
+
+    // Get active provider connections only (API-key + OAuth). Disabled
+    // connections are excluded from routing and must not consume health-check
+    // concurrency or delay the scheduler with avoidable upstream timeouts; the
+    // retest above is the only exception, capped per sweep.
     let connections: Array<{
       id: string;
       provider: string;
       authType?: string;
+      healthCheckInterval?: number | null;
+      providerSpecificData?: { refreshCircuit?: { until?: string } } | null;
+      testStatus?: unknown;
+      isActive?: unknown;
     }>;
 
     try {
-      const raw = await getProviderConnections({});
+      const raw = await getProviderConnections({ isActive: true });
       connections = (Array.isArray(raw) ? raw : []).filter(
-        (conn: any) => conn && conn.id && (conn.authType === "apikey" || conn.authType === "oauth")
+        (conn: any) =>
+          conn &&
+          conn.id &&
+          (conn.authType === "apikey" || conn.authType === "oauth") &&
+          // search-provider "validation" fires a REAL billed upstream
+          // query (e.g. POST api.tavily.com/search) — never sweep these.
+          !(conn.provider in SEARCH_VALIDATOR_CONFIGS)
       ) as Array<{
         id: string;
         provider: string;
         authType?: string;
+        healthCheckInterval?: number | null;
+        providerSpecificData?: { refreshCircuit?: { until?: string } } | null;
+        testStatus?: unknown;
+        isActive?: unknown;
       }>;
     } catch (err) {
       console.error(LOG_PREFIX, "Failed to load provider connections:", err);
       return;
     }
 
-    // Drop scheduler and cache state for connections that no longer exist
+    // Drop scheduler and cache state for connections the sweep no longer tests (deleted or
+    // switched off), so the maps do not grow with every connection ever made.
     const liveIds = new Set(connections.map((conn) => conn.id));
-    for (const id of state.nextDueAt.keys()) {
+    for (const id of state.perConnTiming.keys()) {
       if (!liveIds.has(id)) {
-        state.nextDueAt.delete(id);
+        state.perConnTiming.delete(id);
         state.failureCounts.delete(id);
         removeCredentialHealth(id);
       }
@@ -247,9 +453,35 @@ export async function sweep(): Promise<void> {
 
     if (connections.length === 0) return;
 
-    // Small slack so a connection due just after this tick is not pushed a full interval
-    const now = Date.now() + DUE_SLACK_MS;
-    const dueConnections = connections.filter((conn) => (state.nextDueAt.get(conn.id) ?? 0) <= now);
+    // Compute backoff per connection — skip connections that aren't due yet
+    const now = Date.now();
+
+    const dueConnections = connections.filter((conn) => {
+      const intervalMs = sweepIntervalFor(conn, globalIntervalMs);
+      // Per-connection opt-out: never tested.
+      if (intervalMs === null) return false;
+      const state_ = getSchedulerState();
+      // Honor the OAuth refresh circuit: probing a connection whose token
+      // refresh is already in backoff just re-reports the same failure every sweep
+      // and keeps the dashboard red until the window expires or the user re-auths.
+      // Park the next attempt on the circuit's own deadline instead.
+      if (isInRefreshBackoff(conn, now)) {
+        const untilMs = new Date(
+          String(conn.providerSpecificData?.refreshCircuit?.until)
+        ).getTime();
+        state_.perConnTiming.set(conn.id, {
+          lastAttemptAt: state_.perConnTiming.get(conn.id)?.lastAttemptAt ?? now,
+          nextAttemptAt: untilMs,
+        });
+        return false;
+      }
+      const timing = state_.perConnTiming.get(conn.id);
+      // No timing entry = never tested since boot → due now
+      if (!timing) return true;
+      // Time-based: due when the current time has passed the next attempt time. A small slack
+      // keeps a connection due just after this tick from waiting a whole interval.
+      return now + DUE_SLACK_MS >= timing.nextAttemptAt;
+    });
 
     if (dueConnections.length === 0) return;
 
@@ -265,14 +497,32 @@ export async function sweep(): Promise<void> {
     }
 
     for (const batch of batches) {
+      // Yield so GET /healthz and cached /api/monitoring/health can drain
+      // while this background sweep talks to providers.
+      await yieldToEventLoop();
       await Promise.allSettled(
-        batch.map((conn) => testConnection(conn.id, conn.provider, conn.authType === "oauth"))
+        batch.map((conn) =>
+          testConnection(conn.id, conn.provider, sweepIntervalFor(conn, globalIntervalMs), {
+            testStatus: conn.testStatus,
+            isActive: conn.isActive,
+          })
+        )
       );
     }
+    // Remember the cadence this cycle ran at so scheduleSweep can re-arm with
+    // the operator's configured interval instead of the built-in default.
+    lastGlobalIntervalMs = globalIntervalMs;
   } finally {
     state.sweepInProgress = false;
     scheduleSweep();
   }
+}
+
+let lastGlobalIntervalMs: number | null = null;
+
+/** Test-only: reset scheduler state derived from operator settings. */
+export function __test_resetCredentialHealthScheduler(): void {
+  lastGlobalIntervalMs = null;
 }
 
 function scheduleSweep(): void {
@@ -280,14 +530,20 @@ function scheduleSweep(): void {
   if (!state.initialized) return;
   if (state.sweepTimer) clearTimeout(state.sweepTimer);
 
-  // Fixed tick; per-connection nextDueAt decides who gets tested. While the server is idle the
-  // sweep waits for the next request (a request finds a bad credential itself).
+  // Use a stable sweep interval — per-connection retry timing is now managed
+  // independently via perConnTiming, so one failed connection should not delay
+  // the global sweep for all connections. Prefer the operator-configured
+  // cadence observed during the last sweep; fall back to env/default.
+  const interval = lastGlobalIntervalMs ?? getSweepInterval();
+
+  // While the server is idle the sweep waits for the next request (a request finds a bad
+  // credential itself).
   state.sweepTimer = setTimeout(() => {
     state.sweepTimer = null;
     runUnlessIdle(IDLE_JOB, () =>
       sweep().catch((err) => console.error(LOG_PREFIX, "Sweep failed:", err))
     );
-  }, getSweepInterval());
+  }, interval);
   state.sweepTimer.unref?.();
 }
 
@@ -295,10 +551,13 @@ function scheduleSweep(): void {
 
 /**
  * Start the credential health check scheduler (idempotent).
+ * Returns whether the sweep is armed. False when
+ * TROUTEAI_DISABLE_CREDENTIAL_HEALTH_CHECK is set.
  */
-export function initCredentialHealthCheck(): void {
+export function initCredentialHealthCheck(): boolean {
   const state = getSchedulerState();
-  if (state.initialized || isCredentialHealthCheckDisabled()) return;
+  if (isCredentialHealthCheckDisabled()) return false;
+  if (state.initialized) return true;
   state.initialized = true;
   initCredentialCache();
 
@@ -314,6 +573,7 @@ export function initCredentialHealthCheck(): void {
     );
   }, INITIAL_DELAY_MS);
   state.sweepTimer.unref?.();
+  return true;
 }
 
 /**

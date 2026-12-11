@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/errorSanitization.ts";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { getAuditRequestContext, logAuditEvent } from "@/lib/compliance/index";
 import { getProviderNodeById } from "@/models";
@@ -8,10 +9,14 @@ import {
   isAnthropicCompatibleProvider,
 } from "@/shared/constants/providers";
 import { validateProviderApiKey } from "@/lib/providers/validation";
-import { getProxyForLevel, resolveProxyForProvider } from "@/lib/localDb";
+import { getRequestPeerLocality } from "@/shared/utils/apiAuth";
+import { projectProviderValidationResultForPublicResponse } from "@/lib/providers/validation/transport";
+import { getProxyForLevel } from "@/lib/db/settings";
+import { resolveProxyForProvider } from "@/lib/db/proxies";
 import { validateProviderApiKeySchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { runWithProxyContextOrDirect } from "@trouteai/open-sse/utils/proxyFetch.ts";
+import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
 
 function sanitizeAuditUrl(url: string | null | undefined) {
   if (!url) return null;
@@ -53,13 +58,26 @@ export async function POST(request) {
       provider,
       apiKey,
       validationModelId,
+      endpointMode,
       customUserAgent,
       baseUrl: bodyBaseUrl,
       region,
+      projectId,
+      accessKeyId,
+      sessionToken,
       cx,
+      runtimeKey,
+      tunnelId,
+      connectorName,
+      zdrEnabled,
+      accountId,
     } = validation.data;
 
+    const retirementResponse = rejectRetiredCommonChatGptWebProvider(provider);
+    if (retirementResponse) return retirementResponse;
+
     let providerSpecificData: any = { validationModelId };
+    if (endpointMode) providerSpecificData.endpointMode = endpointMode;
     if (customUserAgent) {
       providerSpecificData.customUserAgent = customUserAgent;
     }
@@ -69,9 +87,21 @@ export async function POST(request) {
     if (region) {
       providerSpecificData.region = region;
     }
+    if (projectId) providerSpecificData.projectId = projectId;
+    if (accessKeyId) {
+      providerSpecificData.accessKeyId = accessKeyId;
+    }
+    if (sessionToken) {
+      providerSpecificData.sessionToken = sessionToken;
+    }
     if (cx) {
       providerSpecificData.cx = cx;
     }
+    if (runtimeKey) providerSpecificData.runtimeKey = runtimeKey;
+    if (tunnelId) providerSpecificData.tunnelId = tunnelId;
+    if (connectorName) providerSpecificData.connectorName = connectorName;
+    if (zdrEnabled === true) providerSpecificData.zdrEnabled = true;
+    if (accountId) providerSpecificData.accountId = accountId;
 
     if (isOpenAICompatibleProvider(provider) || isAnthropicCompatibleProvider(provider)) {
       const node: any = await getProviderNodeById(provider);
@@ -92,11 +122,15 @@ export async function POST(request) {
         apiType: node.apiType,
         chatPath: node.chatPath,
         modelsPath: node.modelsPath,
+        ...(node.customJsonConfig ? { customJson: node.customJsonConfig } : {}),
       };
     }
 
     const registryProxy = await resolveProxyForProvider(provider);
-    let proxyToUse = registryProxy;
+    // A level proxy may be a URL string or a record; the proxy context takes both.
+    let proxyToUse:
+      | Awaited<ReturnType<typeof resolveProxyForProvider>>
+      | Awaited<ReturnType<typeof getProxyForLevel>> = registryProxy;
 
     if (!proxyToUse) {
       const providerProxy = await getProxyForLevel("provider", provider);
@@ -104,12 +138,18 @@ export async function POST(request) {
       proxyToUse = providerProxy || globalProxy || null;
     }
 
-    const result = await runWithProxyContextOrDirect(proxyToUse || null, () =>
-      validateProviderApiKey({
-        provider,
-        apiKey,
-        providerSpecificData,
-      })
+    const result = projectProviderValidationResultForPublicResponse(
+      await runWithProxyContextOrDirect(proxyToUse || null, () =>
+        validateProviderApiKey({
+          provider,
+          apiKey,
+          providerSpecificData,
+          // S-01 (shape): the devin CLI-spawn fallback inside the
+          // dispatch may only run for loopback/LAN peers — the trusted
+          // peer-locality header, never a client-supplied value.
+          allowLocalSpawn: getRequestPeerLocality(request) !== "remote",
+        })
+      )
     );
 
     if (result.unsupported) {
@@ -151,9 +191,11 @@ export async function POST(request) {
       error: result.valid ? null : result.error || "Invalid API key",
       warning: result.warning || null,
       method: result.method || null,
+      capabilities: result.capabilities || null,
+      providerSpecificData: result.providerSpecificData || null,
     });
   } catch (error) {
-    console.log("Error validating API key:", error);
+    console.log("Error validating API key:", sanitizeErrorMessage(error) || "Validation failed");
     return NextResponse.json({ error: "Validation failed" }, { status: 500 });
   }
 }

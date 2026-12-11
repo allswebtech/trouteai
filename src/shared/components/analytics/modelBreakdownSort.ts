@@ -11,6 +11,7 @@ export type ModelBreakdownSortOrder = "asc" | "desc";
 
 export interface ModelBreakdownRow {
   model?: string | null;
+  provider?: string | null;
   requests?: number | null;
   promptTokens?: number | null;
   completionTokens?: number | null;
@@ -59,7 +60,7 @@ export function nextModelBreakdownSort(
   return { sortBy: field, sortOrder: "desc" };
 }
 
-/** Attach share % from summary totals when the API omitted `pct`. */
+/** Attach share % from summary totals when the API omitted `pct` (display). */
 export function withModelBreakdownShare(
   rows: readonly ModelBreakdownRow[] | null | undefined,
   totalTokens: number | null | undefined

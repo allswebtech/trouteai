@@ -12,6 +12,7 @@
  */
 
 import { createHash, type Hash } from "node:crypto";
+import { opaqueTokenFingerprint } from "../utils/opaqueTokenFingerprint.ts";
 
 import {
   clearAllReasoningCache,
@@ -23,7 +24,7 @@ import {
   setReasoningCache,
 } from "../../src/lib/db/reasoningCache.ts";
 import { setIdleAwareInterval } from "@/lib/idleState";
-import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
+import { isFeatureFlagEnabled } from "../../src/shared/utils/featureFlags.ts";
 import { isInternalReasoningPlaceholder } from "../utils/reasoningPlaceholder.ts";
 
 // ──────────────── Provider/Model Detection ────────────────
@@ -70,6 +71,8 @@ const REASONING_REPLAY_MODEL_PATTERNS = [
 
 // v4 and its point releases (v4.1, v4-2, ...): a single separator before the variant missed them.
 const DEEPSEEK_V4_MODEL_PATTERN = /deepseek[-/]v4(?:[-.]\d+)?[-.](flash|pro)/i;
+const K3_REASONING_REPLAY_MODEL_PATTERN = /(?:^|\/)(?:kimi-)?k3(?:$|[.-])/i;
+const NATIVE_K27_REASONING_REPLAY_MODEL_PATTERN = /(?:^|\/)kimi-k2\.7-code(?:$|-)/i;
 
 export function isDeepSeekReasoningModel(params: {
   provider: string;
@@ -99,6 +102,14 @@ export function requiresReasoningReplay(params: {
   // Explicit model signal from models.dev (preferred source of truth).
   if (normalizedInterleavedField === "reasoning_content") return true;
   if (normalizedInterleavedField === "reasoning_details") return false;
+
+  if (K3_REASONING_REPLAY_MODEL_PATTERN.test(normalizedModel)) return true;
+  if (
+    (normalizedProvider === "moonshot" || normalizedProvider === "kimi") &&
+    NATIVE_K27_REASONING_REPLAY_MODEL_PATTERN.test(normalizedModel)
+  ) {
+    return true;
+  }
 
   // DeepSeek legacy reasoner family has an inverse contract: do not replay.
   if (/deepseek-reasoner/i.test(normalizedModel) || /deepseek-r1/i.test(normalizedModel)) {
@@ -139,10 +150,6 @@ type AssistantMessageCacheContext = {
   scope?: string | null;
   /** The request's messages before this answer (OpenAI form), for a turn with no tool call. */
   historyMessages?: AssistantMessageLike[];
-  /** No longer used: a per-request id never repeats on the next turn, so it never matched. */
-  requestId?: string;
-  /** No longer used, see requestId. */
-  messageIndex?: number;
 };
 
 type ToolCallLike = {
@@ -274,13 +281,7 @@ export function buildToolCallCacheKey(
 ): string {
   const normalizedScope = typeof scope === "string" ? scope.trim() : "";
   if (!normalizedScope || !toolCallId) return toolCallId;
-  // A lookup key, not a password hash.
-  const digest = createHash("sha256")
-    .update(normalizedScope)
-    .update("\x1f")
-    .update(toolCallId)
-    .digest("hex");
-  return `tool-call:${digest}`;
+  return `tool-call:${opaqueTokenFingerprint(`${normalizedScope}\x1f${toolCallId}`)}`;
 }
 
 function stableCacheValue(value: unknown): unknown {
@@ -455,6 +456,10 @@ export function cacheReasoningFromAssistantMessage(
  */
 export function lookupReasoning(toolCallId: string): string | null {
   if (!isReasoningReplayEnabled()) return null;
+  return lookupStoredReasoning(toolCallId);
+}
+
+function lookupStoredReasoning(toolCallId: string): string | null {
   if (!toolCallId) {
     misses++;
     return null;
@@ -477,12 +482,8 @@ export function lookupReasoning(toolCallId: string): string | null {
   }
 
   // 2. Fallback to DB
-  let dbResult: {
-    reasoning: string;
-    provider: string;
-    model: string;
-    expiresAtMs?: number | null;
-  } | null = null;
+  let dbResult: { reasoning: string; provider: string; model: string; expiresAt: string } | null =
+    null;
   try {
     dbResult = getReasoningCache(toolCallId);
   } catch {
@@ -490,6 +491,11 @@ export function lookupReasoning(toolCallId: string): string | null {
   }
   if (dbResult && isInternalReasoningPlaceholder(dbResult.reasoning)) dbResult = null;
   if (dbResult) {
+    const persistedExpiresAt = Date.parse(dbResult.expiresAt);
+    if (!Number.isFinite(persistedExpiresAt) || persistedExpiresAt <= Date.now()) {
+      misses++;
+      return null;
+    }
     hits++;
     let promotedReasoning = dbResult.reasoning;
     if (promotedReasoning.length > MAX_ENTRY_BYTES) {
@@ -501,10 +507,7 @@ export function lookupReasoning(toolCallId: string): string | null {
       provider: dbResult.provider,
       model: dbResult.model,
       // The stored expiry, not a fresh TTL: a promoted entry must not outlive its row.
-      expiresAt:
-        typeof dbResult.expiresAtMs === "number" && Number.isFinite(dbResult.expiresAtMs)
-          ? Math.min(dbResult.expiresAtMs, Date.now() + TTL_MS)
-          : Date.now() + TTL_MS,
+      expiresAt: Math.min(persistedExpiresAt, Date.now() + TTL_MS),
       createdAt: Date.now(),
     });
     return promotedReasoning;
@@ -651,16 +654,14 @@ export function cleanupReasoningCache(): number {
 
 // ──────────────── Auto-start periodic cleanup ────────────────
 //
-// server-init.ts was supposed to start the cleanup job, but that module is
-// never imported anywhere (it is stranded/dead code).  As a result, the
-// reasoning_cache SQLite table accumulates expired entries indefinitely.
+// server-init.ts was supposed to start the cleanup job, but that module was
+// never imported anywhere (it was stranded dead code, since removed). As a
+// result, the reasoning_cache SQLite table accumulates expired entries
+// indefinitely.
 //
 // Fix: start the periodic cleanup directly from this module so it runs
 // regardless of how the server boots.  On first import we run one
 // immediate sweep, then schedule a 30-minute interval.
-//
-// See: src/lib/jobs/reasoningCacheCleanupJob.ts (the original job module,
-// which also remains valid if server-init.ts ever gets wired in).
 
 const DEFAULT_CLEANUP_INTERVAL_MS = 30 * 60 * 1000; // 30 min
 

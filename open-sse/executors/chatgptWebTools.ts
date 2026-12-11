@@ -1,6 +1,6 @@
 // Tool-call emulation helpers for web-cookie executors.
 //
-// Web-cookie providers (chatgpt-web, perplexity-web, ...) have no native
+// Web-cookie providers (Perplexity Web, Gemini Web, etc.) may have no native
 // function calling. When the OpenAI request carries `tools`, the prompt-side
 // shim (`prepareToolMessages` in ../translator/webTools.ts) injects a `<tool>`
 // contract; on the response side we parse `<tool>{...}</tool>` blocks back
@@ -8,7 +8,7 @@
 //
 // The whole tool-mode orchestration lives here — provider-agnostic — so each
 // (frozen) executor only gains an import + a single delegating call. Despite
-// the filename (kept for git-blame continuity with its first caller),
+// the filename (kept for git-blame continuity, the first caller),
 // this module is shared: `buildToolModeResponse()` accepts an `idSeed` so
 // every provider gets its own `tool_calls[].id` prefix.
 
@@ -113,8 +113,6 @@ export async function buildToolModeResponse(
   stream: boolean,
   meta: { cid: string; created: number; model: string; idSeed?: string }
 ): Promise<Response> {
-  // An upstream error stays an error with its status: replayed as a stream it became an
-  // empty answer with finish_reason "stop".
   if (!bufferedJson.ok) return bufferedJson;
   const jsonResponse = await applyToolCallsToJsonResponse(
     bufferedJson,

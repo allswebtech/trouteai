@@ -1,30 +1,51 @@
-import { randomUUID } from "node:crypto";
-import { FORMATS } from "../translator/formats.ts";
-import { declaredToolNames, restoreClaudeToolName } from "../translator/helpers/claudeToolName.ts";
 import {
   applyToolCallShimToBuffer,
   findToolCallSchema,
   hasToolCallShim,
 } from "../translator/helpers/toolCallShim.ts";
-import { caseInsensitiveToolNameLookup } from "../translator/helpers/toolCallHelper.ts";
+import { FORMATS } from "../translator/formats.ts";
+import { MalformedToolCallArgumentsError } from "./chatCore/malformedToolCallArguments.ts";
+import { cacheCreationFields } from "../utils/cacheWriteUsage.ts";
 import {
   buildGeminiThoughtSignatureKey,
   storeGeminiThoughtSignature,
 } from "../services/geminiThoughtSignatureStore.ts";
 import {
-  convertFinishReason,
+  isTopLevelCacheWriteOnly,
+  pickCacheCreationInPrompt,
+} from "../utils/pickCacheCreationTokens.ts";
+import {
   normalizeOpenAICompatibleFinishReasonString,
+  openAIFinishReasonToClaudeStopReason,
   toClaudeMessageId,
 } from "../utils/finishReason.ts";
+import { computeFinishReason } from "../translator/response/openai-responses/synthesizeCompletedToolCalls.ts";
 import { containsTextualToolCallMarker } from "../utils/textualToolCall.ts";
+import { stripObfuscationZeroWidth } from "../utils/zeroWidth.ts";
 import { getAnyReasoningValue } from "../utils/reasoningFields.ts";
+import {
+  caseInsensitiveToolNameLookup,
+  restoreOpenAIToolNames,
+} from "../translator/helpers/toolCallHelper.ts";
+import { restoreDeclaredToolName } from "../services/declaredToolCasing.ts";
+import { extractReplayableResponsesReasoningText } from "../services/reasoningInputPolicy.ts";
+import { sanitizeToolId } from "../translator/helpers/schemaCoercion.ts";
+import { stripGeminiPlaceholderArgs } from "../translator/helpers/geminiPlaceholderArgs.ts";
+import { stripEmptyOptionalToolArgs } from "../translator/response/openai-responses/pureHelpers.ts";
+import { toNumber as toFiniteNumber } from "../utils/numeric.ts";
+import {
+  geminiCandidatesTokenCount,
+  geminiExtraUsageCounts,
+} from "../translator/response/geminiUsageMetadata.ts";
+import {
+  extractThinkingFromContent,
+  shouldParseTextualReasoningTags,
+} from "./responseSanitizer/reasoning.ts";
+import { isTruncatedStreamBody } from "./sseParser/truncation.ts";
 import { newResponseId } from "../utils/responseId.ts";
 import { claudeCacheFields, readCacheFigures } from "../utils/cacheReport.ts";
-import { stripEmptyOptionalToolArgs } from "../translator/response/openai-responses/pureHelpers.ts";
 import { matchTextualToolCall } from "./sseParser/geminiResponse.ts";
-import { stripGeminiPlaceholderArgs } from "../translator/helpers/geminiPlaceholderArgs.ts";
 import { cacheCreationInPrompt } from "../translator/helpers/usageCacheWrite.ts";
-import { stripObfuscationZeroWidth } from "../utils/zeroWidth.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -47,19 +68,9 @@ function toString(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
 }
 
-function toNumber(value: unknown, fallback = 0): number {
-  const parsed =
-    typeof value === "number"
-      ? value
-      : typeof value === "string" && value.trim().length > 0
-        ? Number(value)
-        : Number.NaN;
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
 function firstPositiveNumber(...values: unknown[]): number {
   for (const value of values) {
-    const parsed = toNumber(value, 0);
+    const parsed = toFiniteNumber(value, 0);
     if (parsed > 0) {
       return parsed;
     }
@@ -75,6 +86,36 @@ function normalizeToolCallArgs(args: unknown): unknown {
     return JSON.parse(trimmed);
   } catch {
     return args;
+  }
+}
+
+/**
+ * a buffered Gemini/Antigravity SSE body (parseSSEToGeminiResponse,
+ * collectStreamToResponse) is already an OpenAI chat.completion, so the candidates
+ * mapping below never runs for it. Drop the synthetic `reason` from its tool calls here.
+ */
+function stripPlaceholderArgsFromChatCompletion(
+  body: unknown,
+  toolNameMap: Map<string, string> | null | undefined,
+  toolSchemas: Map<string, JsonRecord> | null | undefined
+): void {
+  const choices = toRecord(body).choices;
+  if (!Array.isArray(choices)) return;
+  for (const choice of choices) {
+    const toolCalls = toRecord(toRecord(choice).message).tool_calls;
+    if (!Array.isArray(toolCalls)) continue;
+    for (const call of toolCalls) {
+      const fn = toRecord(toRecord(call).function);
+      const name = toString(fn.name);
+      const args = normalizeToolCallArgs(fn.arguments);
+      const stripped = stripGeminiPlaceholderArgs(
+        caseInsensitiveToolNameLookup(name, toolNameMap) ?? name,
+        args,
+        toolSchemas,
+        name
+      );
+      if (stripped !== args) fn.arguments = JSON.stringify(stripped);
+    }
   }
 }
 
@@ -107,14 +148,15 @@ function parseTextualToolCall(text: unknown): { name: string; args: unknown } | 
   return null;
 }
 
-function extractMessageOutputText(item: JsonRecord): string {
+function extractMessageOutputText(item: JsonRecord, refusal = false): string {
   if (!Array.isArray(item.content)) return "";
   let text = "";
   for (const part of item.content) {
     if (!part || typeof part !== "object") continue;
     const partObj = toRecord(part);
-    if (partObj.type === "output_text" && typeof partObj.text === "string") {
-      text += partObj.text;
+    const value = refusal ? partObj.refusal : partObj.text;
+    if (partObj.type === (refusal ? "refusal" : "output_text") && typeof value === "string") {
+      text += value;
     }
   }
   return text;
@@ -135,7 +177,7 @@ function findBestMessageText(output: unknown[]): {
 
   for (let i = messageItems.length - 1; i >= 0; i -= 1) {
     const text = extractMessageOutputText(messageItems[i]);
-    if (text.trim().length > 0) {
+    if (text.trim().length > 0 || extractMessageOutputText(messageItems[i], true).length > 0) {
       return { text, selectedMessageIndex: i, messageItems };
     }
   }
@@ -152,32 +194,61 @@ function findBestMessageText(output: unknown[]): {
   return { text: "", selectedMessageIndex: -1, messageItems: [] };
 }
 
+/** Connection+family scoped namespace so stored Gemini signatures match the request-side lookup. */
+export interface TranslateNonStreamingOptions {
+  signatureNamespace?: string | null;
+}
+
 /**
  * Translate non-streaming response to OpenAI format
  * Handles different provider response formats (Gemini, Claude, etc.)
  *
  * @param toolNameMap - Optional Map<prefixedName, originalName> for Claude OAuth tool name stripping
- * @param toolSchemas - Optional Map<toolName, parameters schema> of the request's tools, so tool
- *   arguments a model sent as JSON in a string are decoded for a Claude client, and optional
- *   arguments are cleaned up as on the streamed answer
- * @param signatureNamespace - Where a Gemini thought signature of a tool call is stored: the
- *   connection scoped by model family, as the streamed answer stores it, so the next request's
- *   lookup finds it (null: the bare call id, which a namespaced lookup never reads)
+ * @param toolSchemas - Optional Map<toolName, parametersSchema> for schema-aware optional-arg cleanup
  */
+export function translateNonStreamingResponse(
+  responseBody: JsonRecord,
+  targetFormat: string,
+  sourceFormat: string,
+  toolNameMap?: Map<string, string> | null,
+  toolSchemas?: Map<string, JsonRecord> | null,
+  requestedThinking?: boolean,
+  clientTools?: unknown,
+  options?: TranslateNonStreamingOptions
+): JsonRecord;
 export function translateNonStreamingResponse(
   responseBody: unknown,
   targetFormat: string,
   sourceFormat: string,
   toolNameMap?: Map<string, string> | null,
   toolSchemas?: Map<string, JsonRecord> | null,
-  signatureNamespace: string | null = null
+  requestedThinking?: boolean,
+  clientTools?: unknown,
+  options?: TranslateNonStreamingOptions
+): unknown;
+export function translateNonStreamingResponse(
+  responseBody: unknown,
+  targetFormat: string,
+  sourceFormat: string,
+  toolNameMap?: Map<string, string> | null,
+  toolSchemas?: Map<string, JsonRecord> | null,
+  requestedThinking?: boolean,
+  clientTools?: unknown,
+  options?: TranslateNonStreamingOptions
 ): unknown {
   // If already in source format, return as-is
   if (targetFormat === sourceFormat) {
+    if (targetFormat === FORMATS.OPENAI) {
+      restoreOpenAIToolNames(responseBody, toolNameMap);
+    }
     return responseBody;
   }
 
   let intermediateOpenAI = responseBody;
+
+  if (targetFormat === FORMATS.OPENAI) {
+    restoreOpenAIToolNames(intermediateOpenAI, toolNameMap);
+  }
 
   // Handle OpenAI Responses API format
   if (targetFormat === FORMATS.OPENAI_RESPONSES) {
@@ -191,7 +262,8 @@ export function translateNonStreamingResponse(
 
     const messageSelection = findBestMessageText(output);
     let textContent = messageSelection.text;
-    let reasoningContent = "";
+    let replayableReasoningContent = "";
+    let reasoningSummary = "";
     const toolCalls: JsonRecord[] = [];
 
     for (const item of output) {
@@ -203,14 +275,24 @@ export function translateNonStreamingResponse(
           if (!part || typeof part !== "object") continue;
           const partObj = toRecord(part);
           if (partObj.type === "summary_text" && typeof partObj.text === "string") {
-            reasoningContent += partObj.text;
+            // reasoning summary parts are discrete segments; join with "\n\n"
+            // (matches extractThinkingFromContent convention) so they don't glue back-to-back.
+            reasoningSummary += reasoningSummary ? `\n\n${partObj.text}` : partObj.text;
           }
         }
-      } else if (itemObj.type === "reasoning" && Array.isArray(itemObj.summary)) {
-        for (const part of itemObj.summary) {
-          const partObj = toRecord(part);
-          if (partObj.type === "summary_text" && typeof partObj.text === "string") {
-            reasoningContent += partObj.text;
+      } else if (itemObj.type === "reasoning") {
+        const replayable = extractReplayableResponsesReasoningText(itemObj);
+        if (replayable) {
+          replayableReasoningContent += replayableReasoningContent
+            ? `\n\n${replayable}`
+            : replayable;
+        }
+        if (Array.isArray(itemObj.summary)) {
+          for (const part of itemObj.summary) {
+            const partObj = toRecord(part);
+            if (partObj.type === "summary_text" && typeof partObj.text === "string") {
+              reasoningSummary += reasoningSummary ? `\n\n${partObj.text}` : partObj.text;
+            }
           }
         }
       } else if (itemObj.type === "function_call") {
@@ -219,11 +301,10 @@ export function translateNonStreamingResponse(
           toString(itemObj.id) ||
           `call_${Date.now()}_${toolCalls.length}`;
         let argsToEmit = itemObj.arguments;
-        const toolSchema = toolSchemas?.get(toString(itemObj.name));
+        const rawName = toString(itemObj.name);
+        const toolSchema = toolSchemas?.get(rawName);
         if (toolSchema) {
-          // The same cleanup as the streamed answer: null "omit this" values, schema defaults
-          // and empty optional values are removed before the client sees them.
-          argsToEmit = stripEmptyOptionalToolArgs(argsToEmit, toString(itemObj.name), toolSchema);
+          argsToEmit = stripEmptyOptionalToolArgs(argsToEmit, rawName, toolSchema);
         }
         if (argsToEmit != null && typeof argsToEmit === "object" && !Array.isArray(argsToEmit)) {
           const cleaned: JsonRecord = { ...(argsToEmit as JsonRecord) };
@@ -235,7 +316,6 @@ export function translateNonStreamingResponse(
 
         const fnArgs =
           typeof argsToEmit === "string" ? argsToEmit : JSON.stringify(argsToEmit || {});
-        const rawName = toString(itemObj.name);
         // Strip Claude OAuth proxy_ prefix using toolNameMap
         const resolvedName = caseInsensitiveToolNameLookup(rawName, toolNameMap) ?? rawName;
         toolCalls.push({
@@ -250,16 +330,32 @@ export function translateNonStreamingResponse(
     }
 
     const message: JsonRecord = { role: "assistant" };
+    const refusal = extractMessageOutputText(
+      messageSelection.messageItems[messageSelection.selectedMessageIndex] ?? {},
+      true
+    );
+    if (refusal) message.refusal = refusal;
     if (textContent) {
       message.content = textContent;
     }
-    if (reasoningContent) {
-      message.reasoning_content = reasoningContent;
+    if (replayableReasoningContent) {
+      message.reasoning_content = replayableReasoningContent;
+    }
+    if (reasoningSummary) {
+      message.reasoning_summary = [{ type: "summary_text", text: reasoningSummary }];
     }
     if (toolCalls.length > 0) {
       message.tool_calls = toolCalls;
     }
-    if (message.content === undefined) {
+    if (
+      (!message.content ||
+        (typeof message.content === "string" && message.content.trim().length === 0)) &&
+      toolCalls.length === 0 &&
+      replayableReasoningContent &&
+      replayableReasoningContent.trim().length > 0
+    ) {
+      message.content = replayableReasoningContent;
+    } else if (message.content === undefined) {
       message.content = "";
     }
 
@@ -275,21 +371,19 @@ export function translateNonStreamingResponse(
       console.log(`  → Final text content length: ${textContent.length}`);
     }
 
-    const createdAt = toNumber(response.created_at, Math.floor(Date.now() / 1000));
+    const createdAt = toFiniteNumber(response.created_at, Math.floor(Date.now() / 1000));
     const model = toString(response.model || responseRoot.model, "openai-responses");
-    // An answer the upstream cut (`incomplete`: max_output_tokens or the content filter) ends
-    // "length" or "content_filter", never a clean "stop": a client would take half an answer
-    // for a whole one. Tool calls still win when the answer carries them.
-    const incompleteReason =
-      response.status === "incomplete" ? toRecord(response.incomplete_details).reason : undefined;
-    const finishReason =
-      toolCalls.length > 0
-        ? "tool_calls"
-        : response.status === "incomplete"
-          ? incompleteReason === "content_filter"
+    // Same rule as the streaming path: an incomplete response is a
+    // truncated or filtered turn, not a clean stop.
+    const finishReason = computeFinishReason({
+      toolCallIndex: toolCalls.length,
+      incompleteReason:
+        response.status !== "incomplete"
+          ? undefined
+          : toRecord(response.incomplete_details).reason === "content_filter"
             ? "content_filter"
-            : "length"
-          : "stop";
+            : "max_output_tokens",
+    });
 
     const result: JsonRecord = {
       id: `chatcmpl-${toString(response.id, String(Date.now()))}`,
@@ -306,8 +400,8 @@ export function translateNonStreamingResponse(
     };
 
     if (Object.keys(usage).length > 0) {
-      const inputTokens = toNumber(usage.input_tokens, 0);
-      const outputTokens = toNumber(usage.output_tokens, 0);
+      const inputTokens = toFiniteNumber(usage.input_tokens, 0);
+      const outputTokens = toFiniteNumber(usage.output_tokens, 0);
       const inputTokensDetails = toRecord(usage.input_tokens_details);
       const outputTokensDetails = toRecord(usage.output_tokens_details);
       const promptTokensDetails = toRecord(usage.prompt_tokens_details);
@@ -320,10 +414,15 @@ export function translateNonStreamingResponse(
         promptTokensDetails.cached_tokens,
         usage.cache_read_input_tokens
       );
+      // `cache_write_tokens` is the alias emitted by the codex-chatgpt-web bridge
+      // (input_tokens_details) and by OpenRouter/Devin Desktop (top level).
       const cacheCreationInputTokens = firstPositiveNumber(
         inputTokensDetails.cache_creation_tokens,
         promptTokensDetails.cache_creation_tokens,
-        usage.cache_creation_input_tokens
+        usage.cache_creation_input_tokens,
+        inputTokensDetails.cache_write_tokens,
+        promptTokensDetails.cache_write_tokens,
+        usage.cache_write_tokens
       );
       const reasoningTokens = firstPositiveNumber(
         outputTokensDetails.reasoning_tokens,
@@ -331,10 +430,18 @@ export function translateNonStreamingResponse(
         usage.reasoning_tokens
       );
 
+      const anthropicKeys = "cache_read_input_tokens" in usage;
+      const sourceWriteInPrompt = pickCacheCreationInPrompt(usage);
+      const promptTokens = anthropicKeys
+        ? inputTokens +
+          cachedInputTokens +
+          (sourceWriteInPrompt === true ? 0 : cacheCreationInputTokens)
+        : inputTokens;
+
       result.usage = {
-        prompt_tokens: inputTokens,
+        prompt_tokens: promptTokens,
         completion_tokens: outputTokens,
-        total_tokens: inputTokens + outputTokens,
+        total_tokens: promptTokens + outputTokens,
       };
 
       if (reasoningTokens > 0) {
@@ -354,6 +461,11 @@ export function translateNonStreamingResponse(
         }
         if (cacheCreationInputTokens > 0) {
           promptDetails.cache_creation_tokens = cacheCreationInputTokens;
+          const writeInPrompt = anthropicKeys
+            ? true
+            : (pickCacheCreationInPrompt(usage) ??
+              (isTopLevelCacheWriteOnly(usage) ? undefined : true));
+          if (writeInPrompt !== undefined) promptDetails.cache_creation_in_prompt = writeInPrompt;
         }
       }
     }
@@ -390,7 +502,9 @@ export function translateNonStreamingResponse(
                 for (const part of content.parts) {
                   const partObj = toRecord(part);
                   if (partObj.thought === true && typeof partObj.text === "string") {
-                    reasoningContent += partObj.text;
+                    // Gemini thinking parts are discrete segments; join with "\n\n"
+                    // (matches extractThinkingFromContent convention) so they don't glue back-to-back.
+                    reasoningContent += reasoningContent ? `\n\n${partObj.text}` : partObj.text;
                     continue;
                   }
 
@@ -450,7 +564,10 @@ export function translateNonStreamingResponse(
                     // captured from an earlier thinking-only part.
                     const sig = partThoughtSig || pendingThoughtSignature;
                     if (sig) {
-                      const sigKey = buildGeminiThoughtSignatureKey(signatureNamespace, toolCallId);
+                      const sigKey = buildGeminiThoughtSignatureKey(
+                        options?.signatureNamespace ?? null,
+                        toolCallId
+                      );
                       storeGeminiThoughtSignature(sigKey, sig);
                     }
 
@@ -521,28 +638,32 @@ export function translateNonStreamingResponse(
       };
 
       if (Object.keys(usage).length > 0) {
-        const promptTokens = toNumber(usage.promptTokenCount, 0);
-        const reasoningTokens = toNumber(usage.thoughtsTokenCount, 0);
-        const completionTokens = toNumber(usage.candidatesTokenCount, 0) + reasoningTokens;
+        const promptTokens = toFiniteNumber(usage.promptTokenCount, 0);
+        const reasoningTokens = toFiniteNumber(usage.thoughtsTokenCount, 0);
+        const completionTokens = toFiniteNumber(usage.candidatesTokenCount, 0) + reasoningTokens;
 
         result.usage = {
           prompt_tokens: promptTokens,
           completion_tokens: completionTokens,
-          total_tokens: toNumber(usage.totalTokenCount, 0),
+          // Gemini may omit totalTokenCount; derive it instead of reporting 0.
+          total_tokens: toFiniteNumber(usage.totalTokenCount, 0) || promptTokens + completionTokens,
         };
         if (reasoningTokens > 0) {
           (result.usage as JsonRecord).completion_tokens_details = {
             reasoning_tokens: reasoningTokens,
           };
         }
-        if (toNumber(usage.cachedContentTokenCount, 0) > 0) {
+        const cachedTokens = toFiniteNumber(usage.cachedContentTokenCount, -1);
+        if (cachedTokens >= 0 && cachedTokens <= promptTokens) {
           (result.usage as JsonRecord).prompt_tokens_details = {
-            cached_tokens: toNumber(usage.cachedContentTokenCount, 0),
+            cached_tokens: cachedTokens,
           };
         }
       }
 
       intermediateOpenAI = result;
+    } else {
+      stripPlaceholderArgsFromChatCompletion(intermediateOpenAI, toolNameMap, toolSchemas);
     }
   }
 
@@ -550,8 +671,8 @@ export function translateNonStreamingResponse(
   else if (targetFormat === FORMATS.CLAUDE) {
     const root = toRecord(responseBody);
     const contentBlocks = Array.isArray(root.content) ? root.content : [];
-    // An answer with no content blocks (a refusal, or one cut at max_tokens before any block)
-    // is still an answer: it gets translated so the client sees its finish reason.
+    // A truncated completion arrives as content:[] with stop_reason max_tokens (a refusal too):
+    // it is still an answer, translated so the client sees its finish reason.
     if (contentBlocks.length > 0 || (root.stop_reason != null && root.stop_reason !== "")) {
       let textContent = "";
       let thinkingContent = "";
@@ -577,6 +698,35 @@ export function translateNonStreamingResponse(
         }
       }
 
+      // MiniMax-M3's Anthropic-compatible endpoint puts its reasoning
+      // inline as <think>...</think> inside an ordinary "text" content block
+      // instead of a structured "thinking" block, so it never hit the
+      // thinkingContent accumulation above. Strip any such markup out of the
+      // accumulated text and merge it into thinkingContent, gated the same
+      // way the streaming/passthrough paths already are.
+      if (textContent && shouldParseTextualReasoningTags(undefined, root.model)) {
+        const extracted = extractThinkingFromContent(textContent);
+        textContent = extracted.content;
+        if (extracted.thinking) {
+          thinkingContent = thinkingContent
+            ? `${thinkingContent}\n\n${extracted.thinking}`
+            : extracted.thinking;
+        }
+      }
+
+      // a content-less-but-valid Claude body (thinking / redacted_thinking
+      // / tool_use-only, or a truncated extended-thinking-only stream) has blocks
+      // but no final text. Surfacing it here helps correlate a live VPS capture
+      // with detectMalformedNonStream's clause; the content itself is valid output
+      // (see detectMalformedNonStream), so this is observation, not a decision.
+      if (textContent.length === 0 && process.env.DEBUG_CLAUDE_NONSTREAM === "true") {
+        console.log(
+          `[ClaudeNonStream] ${contentBlocks.length} content block(s), empty textContent ` +
+            `(thinking=${thinkingContent.length}, toolCalls=${toolCalls.length}); ` +
+            `content-less-but-valid body preserved (not empty_choices)`
+        );
+      }
+
       const message: JsonRecord = { role: "assistant" };
       if (textContent) {
         message.content = textContent;
@@ -594,8 +744,13 @@ export function translateNonStreamingResponse(
       // The same mapping as the streamed Claude -> OpenAI path, so a client in another format
       // (Gemini: MAX_TOKENS, SAFETY) sees why the answer stopped instead of a raw Claude value;
       // a cut answer (max_tokens, model_context_window_exceeded) is "length" for Chat clients.
-      const finishReason =
-        CLAUDE_STOP_TO_OPENAI_FINISH[toString(root.stop_reason, "end_turn")] ?? "stop";
+      const hasRecoveredToolCalls =
+        (sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.OPENAI_RESPONSES) &&
+        toolCalls.length > 0 &&
+        isTruncatedStreamBody(root);
+      const finishReason = hasRecoveredToolCalls
+        ? "tool_calls"
+        : (CLAUDE_STOP_TO_OPENAI_FINISH[toString(root.stop_reason, "end_turn")] ?? "stop");
 
       const result: JsonRecord = {
         id: `chatcmpl-${toString(root.id, String(Date.now()))}`,
@@ -617,26 +772,34 @@ export function translateNonStreamingResponse(
         // cache_read folds into prompt_tokens (it is billed prompt input);
         // cache_creation stays out of prompt_tokens and is exposed via
         // prompt_tokens_details, alongside cached_tokens (OpenAI field name).
-        const cachedTokens = toNumber(usage.cache_read_input_tokens, 0);
-        const cacheCreationTokens = toNumber(usage.cache_creation_input_tokens, 0);
-        const promptTokens = toNumber(usage.input_tokens, 0) + cachedTokens;
-        const completionTokens = toNumber(usage.output_tokens, 0);
+        const cachedTokens = toFiniteNumber(usage.cache_read_input_tokens, 0);
+        const cacheCreationTokens = toFiniteNumber(usage.cache_creation_input_tokens, 0);
+        const promptTokens = toFiniteNumber(usage.input_tokens, 0) + cachedTokens;
+        const completionTokens = toFiniteNumber(usage.output_tokens, 0);
+        const reasoningTokens = firstPositiveNumber(
+          toRecord(usage.output_tokens_details).thinking_tokens,
+          toRecord(usage.completion_tokens_details).reasoning_tokens,
+          usage.reasoning_tokens
+        );
         const usageOut: JsonRecord = {
           prompt_tokens: promptTokens,
           completion_tokens: completionTokens,
           total_tokens: promptTokens + completionTokens,
         };
+        if (reasoningTokens > 0) {
+          usageOut.reasoning_tokens = reasoningTokens;
+          usageOut.completion_tokens_details = { reasoning_tokens: reasoningTokens };
+        }
         if (cachedTokens > 0 || cacheCreationTokens > 0) {
-          const details: JsonRecord = {};
+          const details: JsonRecord = { ...cacheCreationFields(usage) };
           if (cachedTokens > 0) details.cached_tokens = cachedTokens;
           if (cacheCreationTokens > 0) {
             details.cache_creation_tokens = cacheCreationTokens;
-            // prompt_tokens above leaves the write out; say so for a later step back to Claude.
             details.cache_creation_in_prompt = false;
           }
           usageOut.prompt_tokens_details = details;
         }
-        result.usage = usageOut;
+        result.usage = { ...usageOut, ...cacheCreationFields(usage) };
       }
 
       intermediateOpenAI = result;
@@ -645,7 +808,13 @@ export function translateNonStreamingResponse(
 
   // Phase 3: Translate from OpenAI back to Client Source format
   if (sourceFormat === FORMATS.CLAUDE && sourceFormat !== targetFormat) {
-    return convertOpenAINonStreamingToClaude(toRecord(intermediateOpenAI), toolSchemas);
+    return convertOpenAINonStreamingToClaude(
+      toRecord(intermediateOpenAI),
+      toolNameMap ?? null,
+      requestedThinking,
+      toolSchemas,
+      clientTools
+    );
   }
 
   // Gemini-family clients (Gemini, Antigravity): the streaming SSE path already
@@ -680,11 +849,65 @@ function resolveReasoningText(messageObj: JsonRecord): string {
 }
 
 /**
+ * Parse an OpenAI tool call's `arguments` into the object Claude's `tool_use.input` needs.
+ * Empty, missing or null arguments are a zero-argument call and yield `{}`. A malformed
+ * payload (unparseable non-empty string, or JSON that is not an object) used to throw a raw
+ * JSON.parse error (or let a non-object through) out of the translator, which the caller
+ * classified as a provider outage; it now fails with a typed, request-scoped error that
+ * keeps the original cause for the logs.
+ */
+function parseToolCallArguments(rawArguments: unknown): Record<string, unknown> {
+  if (!rawArguments) return {};
+  let parsed: unknown = rawArguments;
+  if (typeof rawArguments === "string") {
+    try {
+      parsed = JSON.parse(rawArguments);
+    } catch (cause) {
+      throw new MalformedToolCallArgumentsError({ cause });
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new MalformedToolCallArgumentsError();
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * Parse a tool call's arguments into `tool_use.input`. Malformed arguments fail typed
+ * before any shim runs; Read then keeps the client-declared path spelling.
+ */
+function parseToolUseInput(
+  name: string,
+  rawArguments: unknown,
+  schema: ReturnType<typeof findToolCallSchema>
+): Record<string, unknown> {
+  const parsed = parseToolCallArguments(rawArguments);
+  if (!schema || !hasToolCallShim(name, schema)) return parsed;
+  // The raw text when there is one: a whole-arguments JSON string is unwrapped by the repair.
+  const raw = typeof rawArguments === "string" ? rawArguments : JSON.stringify(parsed);
+  try {
+    return toRecord(JSON.parse(applyToolCallShimToBuffer(name, raw, schema)));
+  } catch {
+    return parsed;
+  }
+}
+
+/**
  * Helper to convert an OpenAI chat.completion JSON object to Claude format for non-streaming.
+ *
+ * `toolNameMap` carries request-side aliases; when it does not resolve a name,
+ * `restoreDeclaredToolName` falls back to the CLIENT's declared spelling
+ * (`clientTools`), then upgrades known Claude Code tools to their canonical
+ * PascalCase ("bash" → "Bash", "croncreate" → "CronCreate"). Without this, a
+ * non-streaming upstream JSON body (or a stream:true request the upstream
+ * answered with application/json) reaches Claude Code with lowercase tool_use
+ * names the CLI rejects as "No such tool available".
  */
 function convertOpenAINonStreamingToClaude(
   openaiResponse: JsonRecord,
-  toolSchemas?: Map<string, JsonRecord> | null
+  toolNameMap?: Map<string, string> | null,
+  requestedThinking?: boolean,
+  toolSchemas?: Map<string, JsonRecord> | null,
+  clientTools?: unknown
 ): JsonRecord {
   const choices = openaiResponse.choices as unknown[] | undefined;
   const isChoicesArray = Array.isArray(choices);
@@ -704,70 +927,105 @@ function convertOpenAINonStreamingToClaude(
     if (typeof data === "string" && data) content.push({ type: "redacted_thinking", data });
   }
   const reasoningText = resolveReasoningText(messageObj);
-  if (reasoningText) {
-    const signature =
-      typeof messageObj.reasoning_signature === "string" ? messageObj.reasoning_signature : "";
-    // Strict Claude clients expect a signature field on every thinking block; "" when the
-    // upstream gave none (a replay drops such a block, as it was never issued by Anthropic).
-    content.push({ type: "thinking", thinking: reasoningText, signature });
+  let hasTextOrReasoning = false;
+  // `requestedThinking === false` (client explicitly opted out): mirror the
+  // streaming translator's gate. When ordinary content is present, reasoning
+  // is suppressed entirely (no thinking leak). When the response is
+  // reasoning-ONLY (empty content — the GLM-5.2 autocompact pattern), relay
+  // reasoning as an ordinary text block so the response is not empty (no 502)
+  // and no thinking block leaks to a thinking-opt-out client.
+  // `requestedThinking === undefined` (legacy callers that do not pass it)
+  // keeps the original "always a thinking block" relay.
+  const suppressThinking = requestedThinking === false;
+  if (reasoningText && !suppressThinking) {
+    hasTextOrReasoning = true;
+    content.push({
+      type: "thinking",
+      thinking: reasoningText,
+      // Strict Claude clients expect a signature on every thinking block; "" when the upstream
+      // gave none (a replay drops such a block, as it was never issued by Anthropic).
+      signature:
+        typeof messageObj.reasoning_signature === "string" ? messageObj.reasoning_signature : "",
+    });
   }
 
   // Text block only when there is text; a placeholder only when nothing else is returned.
   const hasToolCalls = Array.isArray(messageObj.tool_calls) && messageObj.tool_calls.length > 0;
-  const resolvedText =
-    messageObj.content !== undefined && messageObj.content !== null
-      ? toString(messageObj.content)
-      : "";
-  // A refusal has no content in the Messages API; the placeholder is only for an empty answer.
-  const refused = choiceObj.finish_reason === "content_filter";
-  if (resolvedText) {
-    content.push({ type: "text", text: resolvedText });
-  } else if (!hasToolCalls && !reasoningText && !refused) {
-    content.push({ type: "text", text: "(empty response)" });
+
+  if (typeof messageObj.refusal === "string" && messageObj.refusal) {
+    hasTextOrReasoning = true;
+    if (typeof messageObj.content === "string" && messageObj.content) {
+      content.push({ type: "text", text: messageObj.content });
+    }
+    content.push({ type: "text", text: messageObj.refusal });
+  } else if (toString(messageObj.content) !== "") {
+    hasTextOrReasoning = true;
+    content.push({ type: "text", text: toString(messageObj.content) });
+  } else if (suppressThinking && reasoningText) {
+    // Reasoning-ONLY response with thinking opted out (requestedThinking===false):
+    // no ordinary content, reasoning suppressed above. Relay the reasoning text as
+    // an ordinary text block so the response is not empty (no 502) and no thinking
+    // block leaks — mirrors the streaming translator's finish-time fallback.
+    hasTextOrReasoning = true;
+    content.push({
+      type: "text",
+      text: reasoningText,
+    });
+  } else if (
+    !hasTextOrReasoning &&
+    !hasToolCalls &&
+    // A refusal has no content in the Messages API; the placeholder is only for an empty answer.
+    choiceObj.finish_reason !== "content_filter"
+  ) {
+    content.push({
+      type: "text",
+      text: "(empty response)",
+    });
   }
 
   if (Array.isArray(messageObj.tool_calls)) {
-    const declared = declaredToolNames(toolSchemas);
     for (const tool of messageObj.tool_calls) {
       const toolObj = toRecord(tool);
       const fn = toRecord(toolObj.function);
-      // The spelling the request declared ("bash" back as "Bash"), as on the streamed path.
-      const name = restoreClaudeToolName(toString(fn.name), declared);
+      // An id-less call gets a random id; a timestamp collides across calls.
+      const rawId = toString(toolObj.id) || undefined;
+      const name = restoreDeclaredToolName(toString(fn.name), toolNameMap ?? null, clientTools);
+      const schema = findToolCallSchema(name, toolSchemas);
       content.push({
         type: "tool_use",
-        // A call without an id gets a random one: a timestamp gives two calls the same id.
-        id: toString(toolObj.id) || `toolu_${randomUUID().replace(/-/g, "")}`,
+        id: sanitizeToolId(rawId),
         name,
-        input: parseToolUseInput(name, fn.arguments, findToolCallSchema(name, toolSchemas)),
+        input: parseToolUseInput(name, fn.arguments, schema),
       });
     }
   }
 
+  const mappedStopReason = openAIFinishReasonToClaudeStopReason(choiceObj.finish_reason);
+  // some OpenAI-compatible upstreams report finish_reason "stop" together
+  // with tool_calls. Claude requires stop_reason "tool_use" whenever tool_use
+  // blocks are present, otherwise the agent loop stops after a single turn.
   const stopReason =
-    choiceObj.finish_reason == null
-      ? hasToolCalls
-        ? "tool_use"
-        : "end_turn"
-      : convertFinishReason(toString(choiceObj.finish_reason));
+    hasToolCalls && mappedStopReason === "end_turn" ? "tool_use" : mappedStopReason;
 
   // OpenAI prompt_tokens includes cached tokens; Claude reports them separately.
   const usageSrc = toRecord(openaiResponse.usage);
-  const promptTokens = toNumber(usageSrc.prompt_tokens, 0);
+  const promptTokens = toFiniteNumber(usageSrc.prompt_tokens, 0);
   // The cache figures in whatever shape the upstream reported them; null when it reported none
   // (the Messages API's own form for "not known", never a 0 that reads as a fact).
   const cacheFields = claudeCacheFields(usageSrc);
   const cacheRead = cacheFields.cache_read_input_tokens ?? 0;
   const cacheCreate = cacheFields.cache_creation_input_tokens ?? 0;
   const claudeUsage: JsonRecord = {
+    ...cacheCreationFields(usageSrc),
     input_tokens: Math.max(
       0,
       promptTokens - cacheRead - (cacheCreationInPrompt(usageSrc) ? cacheCreate : 0)
     ),
-    output_tokens: toNumber(usageSrc.completion_tokens, 0),
+    output_tokens: toFiniteNumber(usageSrc.completion_tokens, 0),
     ...cacheFields,
   };
 
-  // A stop sequence that ended the answer (reported by the upstream step on the choice).
+  // A stop sequence that ended the answer.
   const stopSequence =
     typeof choiceObj.stop_sequence === "string" && stopReason === "end_turn"
       ? choiceObj.stop_sequence
@@ -779,7 +1037,6 @@ function convertOpenAINonStreamingToClaude(
         ? choiceObj.stop_details
         : { type: "refusal", category: null, explanation: null }
       : null;
-
   const claudeResponse: JsonRecord = {
     id: toClaudeMessageId(openaiResponse.id),
     type: "message",
@@ -814,26 +1071,6 @@ function parseFunctionCallArgs(args: unknown): Record<string, unknown> {
     return toRecord(JSON.parse(args || "{}"));
   } catch {
     return {};
-  }
-}
-
-/**
- * A Claude tool_use input: the parsed arguments, with the same repairs the streamed answer gets
- * (the tool's shim, and JSON-in-a-string values decoded where its schema says array or object).
- */
-function parseToolUseInput(
-  name: string,
-  rawArguments: unknown,
-  schema: JsonRecord | undefined
-): Record<string, unknown> {
-  const parsed = parseFunctionCallArgs(rawArguments);
-  if (!hasToolCallShim(name, schema)) return parsed;
-  // The raw text when there is one: a whole-arguments JSON string is unwrapped by the repair.
-  const raw = typeof rawArguments === "string" ? rawArguments : JSON.stringify(parsed);
-  try {
-    return toRecord(JSON.parse(applyToolCallShimToBuffer(name, raw, schema)));
-  } catch {
-    return parsed;
   }
 }
 
@@ -879,8 +1116,10 @@ function convertOpenAINonStreamingToGeminiFamily(openaiResponse: JsonRecord): Js
     OPENAI_TO_GEMINI_FINISH_REASON[toString(choice.finish_reason, "stop")] ?? "STOP";
 
   const usageSrc = toRecord(openaiResponse.usage);
-  const promptTokens = toNumber(usageSrc.prompt_tokens, 0);
-  const completionTokens = toNumber(usageSrc.completion_tokens, 0);
+  // Some OpenAI-compatible upstreams report the Responses names (input/output_tokens).
+  const promptTokens = toFiniteNumber(usageSrc.prompt_tokens ?? usageSrc.input_tokens, 0);
+  const completionTokens = toFiniteNumber(usageSrc.completion_tokens ?? usageSrc.output_tokens, 0);
+  const extraUsage = geminiExtraUsageCounts(usageSrc);
 
   const geminiResponse: JsonRecord = {
     response: {
@@ -893,8 +1132,12 @@ function convertOpenAINonStreamingToGeminiFamily(openaiResponse: JsonRecord): Js
       ],
       usageMetadata: {
         promptTokenCount: promptTokens,
-        candidatesTokenCount: completionTokens,
-        totalTokenCount: toNumber(usageSrc.total_tokens, promptTokens + completionTokens),
+        candidatesTokenCount: geminiCandidatesTokenCount(
+          completionTokens,
+          extraUsage.thoughtsTokenCount
+        ),
+        totalTokenCount: toFiniteNumber(usageSrc.total_tokens, promptTokens + completionTokens),
+        ...extraUsage,
       },
       modelVersion: toString(openaiResponse.model, "unknown"),
       responseId: toString(openaiResponse.id, newResponseId()),

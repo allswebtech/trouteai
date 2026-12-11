@@ -11,15 +11,14 @@ const MIN_RESPONSE_ROOM = 1024;
 function safeCapMaxOutputTokens(model: string, provider?: string | null): number | null {
   let cap: number | null = null;
   try {
-    // With the routed provider, a cap known only for that provider (its catalog entry or an
-    // operator override of max_output_tokens) is found too; the model-only lookup misses it.
-    const found = capMaxOutputTokens(provider ? { provider, model } : model);
-    cap = typeof found === "number" && found > 0 ? found : null;
+    const modelCap = capMaxOutputTokens(provider ? { provider, model } : model);
+    cap = typeof modelCap === "number" && modelCap > 0 ? modelCap : null;
   } catch {
     cap = null;
   }
-  // The request handler clamps max_tokens to the provider's API ceiling after translation, so
-  // the budget is sized against that ceiling as well; otherwise budget_tokens ends >= max_tokens.
+  // chatCore clamps max_tokens to the provider's API cap after translation, so the
+  // budget has to be sized against that ceiling too, or budget_tokens ends up >= max_tokens.
+  // Own keys only: a provider id such as "constructor" must not read Object.prototype.
   const providerCap =
     provider && Object.hasOwn(PROVIDER_MAX_TOKENS, provider) ? PROVIDER_MAX_TOKENS[provider] : 0;
   if (!(providerCap > 0)) return cap;
@@ -37,13 +36,15 @@ function safeCapMaxOutputTokens(model: string, provider?: string | null): number
  *   - Preserve caller's max_tokens as response room (floored to MIN_RESPONSE_ROOM)
  *   - Target max_tokens = responseRoom + requestedBudget, capped at modelCap
  *   - fittedBudget = max_tokens - responseRoom (the thinking budget actually used)
- *   - If the cap squeezes fittedBudget below the Anthropic minimum, keep the
- *     target (the caller's output allowance) and fit the requested budget with
- *     MIN_RESPONSE_ROOM reserved, so a capped model (e.g. Haiku) keeps room for
- *     the answer; if still below MIN, disable thinking entirely.
+ *   - If the cap squeezes fittedBudget below the Anthropic minimum, preserve
+ *     the target and fit the requested budget with MIN_RESPONSE_ROOM reserved;
+ *     if still below MIN, disable thinking entirely (cap too tight for reasoning).
  *
- * `provider` (the routed provider) scopes the cap lookup, so a cap that exists only for that
- * provider bounds max_tokens + thinking instead of the request going out with no cap at all.
+ * `provider` scopes the cap lookup to a provider-specific override (e.g. a
+ * dashboard-set `max_output_tokens` for `opencode-go/qwen3.7-plus`) when the
+ * model-only entry has no cap of its own. Without it, a model whose real
+ * ceiling is only known per-provider resolves to no cap at all and the
+ * synthesized `max_tokens` goes out unbounded.
  *
  * Worked example (real-world Opus 4.7 case that previously 400'd):
  *   caller max_tokens = 32000, reasoning_effort=high → budget = 131072,
@@ -80,17 +81,16 @@ export function fitThinkingToMaxTokens(
       : Math.min(responseRoom + requestedBudget, modelCap);
   let fittedBudget = target - responseRoom;
 
-  // If the cap squeezed thinking below Anthropic's floor, keep the target (the caller's
-  // output allowance) and recover budget while reserving MIN_RESPONSE_ROOM for the answer.
-  // Shrinking the target instead would drop a capped model's response room to the floor.
+  // If the cap squeezed thinking below Anthropic's floor, preserve the target
+  // and recover budget while reserving MIN_RESPONSE_ROOM for the response.
   if (fittedBudget < MIN_CLAUDE_THINKING_BUDGET && responseRoom > MIN_RESPONSE_ROOM) {
     fittedBudget = Math.min(requestedBudget, target - MIN_RESPONSE_ROOM);
   }
 
   // Cap too tight for any thinking — disable rather than send an invalid request.
   if (fittedBudget < MIN_CLAUDE_THINKING_BUDGET) {
-    // Keep the caller's own cap (same clamp as the no-thinking branch); only the model cap
-    // may lower it. Returning the bare model cap raised a small request to the full ceiling.
+    // Keep the caller's explicit cap (same clamp as the no-thinking branch above); only the model
+    // cap may lower it. Returning the bare model cap raised a 256-token request to 64000.
     return {
       maxTokens:
         modelCap === null

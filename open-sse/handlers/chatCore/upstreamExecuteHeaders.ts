@@ -1,5 +1,5 @@
 /**
- * chatCore per-model upstream extra-header builder (chatCore god-file
+ * chatCore per-model upstream extra-header builder (Quality Gate v2 / Fase 9 — chatCore god-file
  * decomposition).
  *
  * Pure builder extracted from handleChatCore: assembles the per-model upstream extra headers for an
@@ -15,6 +15,10 @@ import {
   CPA_FORCE_FAST_MODE_HEADER,
   shouldRequestClaudeFastMode,
 } from "@/lib/providers/claudeFastMode";
+import { isForbiddenCustomHeaderName } from "@/shared/constants/upstreamHeaders";
+import { mergeUpstreamExtraHeaders } from "../../executors/base/headers.ts";
+import { resolveConnectionUpstreamOverrides } from "./connectionUpstreamOverrides.ts";
+import { FORMATS } from "../../translator/formats.ts";
 
 export function buildUpstreamHeadersForExecute(opts: {
   modelToCall: string;
@@ -24,6 +28,7 @@ export function buildUpstreamHeadersForExecute(opts: {
   resolvedModel: string;
   sourceFormat: string;
   connectionCustomUserAgent: string;
+  connectionCustomHeaders?: Record<string, string>;
   settings: unknown;
 }): Record<string, string> {
   const {
@@ -34,6 +39,7 @@ export function buildUpstreamHeadersForExecute(opts: {
     resolvedModel,
     sourceFormat,
     connectionCustomUserAgent,
+    connectionCustomHeaders,
     settings,
   } = opts;
 
@@ -58,6 +64,21 @@ export function buildUpstreamHeadersForExecute(opts: {
     }
   }
 
+  // merge connection-level custom headers UNDER model-level so model-level wins on the
+  // same case-insensitive header name. Forbidden header names (hop-by-hop, auth) are silently
+  // skipped via isForbiddenCustomHeaderName().
+  if (connectionCustomHeaders) {
+    for (const [key, value] of Object.entries(connectionCustomHeaders)) {
+      const keyLower = key.trim().toLowerCase();
+      if (!keyLower) continue;
+      if (isForbiddenCustomHeaderName(key)) continue;
+      const existingKey = Object.keys(upstreamHeaders).find((k) => k.toLowerCase() === keyLower);
+      if (!existingKey) {
+        upstreamHeaders[key] = value;
+      }
+    }
+  }
+
   // Claude Fast Mode opt-in. When enabled in Settings > AI AND the target provider is the canonical
   // Anthropic `claude` provider (Claude Code-compatible CPA bridges are excluded since they select
   // their own entrypoint) AND the model id matches the configured list, signal to a paired
@@ -71,4 +92,39 @@ export function buildUpstreamHeadersForExecute(opts: {
   }
 
   return upstreamHeaders;
+}
+
+/**
+ * Codex Responses-WebSocket bridge: merge the same per-model upstream headers (resolved id and its
+ * alias, top-level plus the `openai-responses` protocol layer) and connection custom headers /
+ * custom User-Agent that the HTTP/SSE path sends, on top of the executor's own headers, so a
+ * per-model override (e.g. a Codex `Version` that unlocks a model) is not lost on the WS upgrade.
+ * Mutates and returns `executorHeaders`.
+ */
+export function applyResponsesWsUpstreamHeaders(
+  executorHeaders: Record<string, string>,
+  opts: {
+    provider: string;
+    model: string;
+    providerSpecificData?: { customUserAgent?: unknown; customHeaders?: unknown } | null;
+  }
+): Record<string, string> {
+  const { connectionCustomUserAgent, connectionCustomHeaders } = resolveConnectionUpstreamOverrides(
+    opts.providerSpecificData
+  );
+  mergeUpstreamExtraHeaders(
+    executorHeaders,
+    buildUpstreamHeadersForExecute({
+      modelToCall: opts.model,
+      effectiveModel: opts.model,
+      provider: opts.provider,
+      model: opts.model,
+      resolvedModel: resolveModelAlias(opts.model, opts.provider),
+      sourceFormat: FORMATS.OPENAI_RESPONSES,
+      connectionCustomUserAgent,
+      connectionCustomHeaders,
+      settings: undefined,
+    })
+  );
+  return executorHeaders;
 }

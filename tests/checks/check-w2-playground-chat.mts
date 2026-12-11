@@ -18,6 +18,7 @@ const DIR = "../../src/app/(dashboard)/dashboard/playground/components";
 const { default: ChatTab } = await import(`${DIR}/tabs/ChatTab.tsx`);
 const { default: MarkdownMessage } = await import(`${DIR}/MarkdownMessage.tsx`);
 const { default: TokenCostCounter } = await import(`${DIR}/TokenCostCounter.tsx`);
+const { default: Textarea } = await import("../../src/shared/components/Textarea.tsx");
 
 const event = (payload: unknown) => `data: ${JSON.stringify(payload)}\n\n`;
 const delta = (content: string) => event({ choices: [{ delta: { content } }] });
@@ -52,13 +53,15 @@ const tab = hookRunner(ChatTab, props);
 
 async function send(text: string) {
   let tree = elements(tab.render());
-  tree.find((e) => e.type === "textarea")!.props.onChange({ target: { value: text } });
+  tree.find((e) => e.type === Textarea)!.props.onChange({ target: { value: text } });
   tree = elements(tab.render());
-  tree.find((e) => e.type === "button" && textOf(e).includes("send"))!.props.onClick();
+  tree
+    .find((e) => typeof e.props.onClick === "function" && textOf(e).includes("send"))!
+    .props.onClick();
   for (let i = 0; i < 100; i++) {
     await settle();
     tree = elements(tab.render());
-    if (tree.find((e) => e.type === "textarea")?.props.disabled === false) break;
+    if (tree.find((e) => e.type === Textarea)?.props.disabled === false) break;
   }
   return tree;
 }

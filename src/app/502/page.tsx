@@ -1,18 +1,25 @@
 import ErrorPageScaffold from "@/shared/components/ErrorPageScaffold";
+import { useTranslations } from "next-intl";
 
 export default function BadGatewayPage() {
+  const t = useTranslations("publicSystem");
+
   return (
     <ErrorPageScaffold
       code="502"
       icon="hub"
-      title="Bad Gateway"
-      description="Upstream provider or gateway integration returned an invalid response."
+      title={t("statusPages.502.title")}
+      description={t("statusPages.502.description")}
       suggestions={[
-        "Retry with another provider or active combo route.",
-        "Check provider credentials and model availability.",
-        "Inspect the request logs for the upstream error details.",
+        t("statusPages.502.suggestion1"),
+        t("statusPages.502.suggestion2"),
+        t("statusPages.502.suggestion3"),
       ]}
-      primaryAction={{ href: "/home", label: "Try again" }}
+      primaryAction={{ href: "/dashboard/providers", label: t("statusPages.502.primaryAction") }}
+      secondaryAction={{
+        href: "/dashboard/translator",
+        label: t("statusPages.502.secondaryAction"),
+      }}
     />
   );
 }

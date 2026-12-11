@@ -32,7 +32,7 @@ export function anthropicErrorTypeForStatus(status: number): string {
 }
 
 /** A model id this router cannot route is "not found", as on the Messages API (404). */
-const UNKNOWN_MODEL_PATTERN = /Unable to determine provider for model/i;
+const UNKNOWN_MODEL_PATTERN = /not found: no provider serves it/i;
 
 export function toAnthropicErrorBody(
   status: number,

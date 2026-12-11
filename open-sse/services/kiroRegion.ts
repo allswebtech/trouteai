@@ -76,7 +76,11 @@ export function kiroRuntimeHost(region: string): string {
  * machine.
  */
 function kiroTestRuntimeHost(): string {
-  const raw = typeof process !== "undefined" ? process.env.TROUTEAI_KIRO_RUNTIME_URL : undefined;
+  return loopbackOrigin("TROUTEAI_KIRO_RUNTIME_URL");
+}
+
+function loopbackOrigin(name: string): string {
+  const raw = typeof process !== "undefined" ? process.env[name] : undefined;
   if (!raw) return "";
   try {
     const url = new URL(raw);
@@ -86,6 +90,18 @@ function kiroTestRuntimeHost(): string {
   } catch {
     return "";
   }
+}
+
+/**
+ * The URL a Kiro token refresh posts to: `url` itself, or, with `TROUTEAI_KIRO_AUTH_URL` set, the
+ * same path on a local mock (tests/smoke/kiro-refresh-e2e.mjs): AWS SSO OIDC under /oidc, Kiro's
+ * own sign-in service under /social. Loopback only, as for the runtime URL above.
+ */
+export function kiroAuthUrl(url: string): string {
+  const origin = loopbackOrigin("TROUTEAI_KIRO_AUTH_URL");
+  if (!origin) return url;
+  const { hostname, pathname } = new URL(url);
+  return `${origin}${hostname.startsWith("oidc.") ? "/oidc" : "/social"}${pathname}`;
 }
 
 /**

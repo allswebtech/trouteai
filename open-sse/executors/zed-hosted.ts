@@ -19,8 +19,9 @@
  * (the same ones used for the native claude/gemini/codex executors), never
  * a bespoke per-provider parser.
  *
- * Adapted to TypeScript + TRouteAI's BaseExecutor/translator conventions.
- * Like WindsurfExecutor, this overrides execute() entirely rather than
+ * Ported from upstream (open-sse/executors/zed.js),
+ * adapted to TypeScript + TRouteAI's BaseExecutor/translator conventions.
+ * Like DevinDesktopExecutor, this overrides execute() entirely rather than
  * using BaseExecutor's default Claude-Code-oriented pipeline, because the
  * Zed wire request/response shape (thread envelope, LLM-token exchange,
  * NDJSON status frames) doesn't fit the generic transformRequest/buildUrl
@@ -43,14 +44,26 @@ import {
   zedLlmFetch,
   type ZedCredentials,
 } from "../shared/zedAuth.ts";
+import { buildErrorBody, sanitizeErrorMessage } from "../utils/error.ts";
+import { hasUsefulStreamContent } from "../utils/streamReadiness.ts";
 import { resolveSuppressThinkClose, THINKING_MARKER_HEADER } from "../utils/thinkCloseMarker.ts";
-import { sanitizeErrorMessage } from "../utils/error.ts";
+import { getZedClientVersion } from "./zedClientVersion.ts";
 
+// Wire values for the `provider` field of POST /completions. These are NOT
+// display names: cloud.zed.dev matches them exactly, and an unrecognized value
+// fails the whole request with `500 {"message":"An internal server error
+// occurred."}` before the model is ever looked at — which is why every model id,
+// including invalid ones, produced an identical 500.
+//
+// The spellings come from Zed's own GET /models catalog, which reports
+// `anthropic`, `open_ai` and `google` (note the underscore); `x_ai` follows the
+// same convention. Feeding a catalog value back through normalizeZedProvider is
+// therefore identity, as it must be.
 const ZED_PROVIDER = {
-  anthropic: "Anthropic",
-  openai: "OpenAi",
-  google: "Google",
-  xai: "XAi",
+  anthropic: "anthropic",
+  openai: "open_ai",
+  google: "google",
+  xai: "x_ai",
 } as const;
 
 type ZedProviderName = (typeof ZED_PROVIDER)[keyof typeof ZED_PROVIDER];
@@ -69,6 +82,54 @@ function normalizeZedProvider(value: unknown, model: unknown): ZedProviderName {
   return ZED_PROVIDER.openai;
 }
 
+function asMutableRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
+
+// Zed's Google proxy enums are narrower than Google's own: the safety
+// threshold only accepts BLOCK_NONE (not "OFF"), and FunctionCallingMode is
+// lowercase auto/any/none (no VALIDATED). Its thinkingLevel Rust enum is also
+// uppercase-only (MINIMAL/LOW/MEDIUM/HIGH), unlike Google's lowercase.
+const ZED_FUNCTION_CALLING_MODES: Record<string, string> = {
+  VALIDATED: "auto",
+  AUTO: "auto",
+  ANY: "any",
+  NONE: "none",
+};
+
+function adaptGeminiRequestForZed(request: unknown): unknown {
+  const record = asMutableRecord(request);
+  if (!record) return request;
+  if (Array.isArray(record.safetySettings)) {
+    for (const entry of record.safetySettings) {
+      const setting = asMutableRecord(entry);
+      if (setting?.threshold === "OFF") setting.threshold = "BLOCK_NONE";
+    }
+  }
+  const callingConfig = asMutableRecord(asMutableRecord(record.toolConfig)?.functionCallingConfig);
+  const mappedMode = callingConfig
+    ? ZED_FUNCTION_CALLING_MODES[String(callingConfig.mode || "").toUpperCase()]
+    : undefined;
+  if (callingConfig && mappedMode) callingConfig.mode = mappedMode;
+  const thinkingConfig = asMutableRecord(asMutableRecord(record.generationConfig)?.thinkingConfig);
+  if (typeof thinkingConfig?.thinkingLevel === "string") {
+    thinkingConfig.thinkingLevel = thinkingConfig.thinkingLevel.toUpperCase();
+  }
+  return request;
+}
+
+// Zed's OpenAI proxy Role enum only has user/assistant/system/tool — no
+// "developer" — so developer-role input items go back to system.
+function adaptResponsesRequestForZed(request: unknown): unknown {
+  const input = asMutableRecord(request)?.input;
+  if (!Array.isArray(input)) return request;
+  for (const entry of input) {
+    const item = asMutableRecord(entry);
+    if (item?.role === "developer") item.role = "system";
+  }
+  return request;
+}
+
 function buildProviderRequest(
   provider: ZedProviderName,
   model: string,
@@ -80,10 +141,14 @@ function buildProviderRequest(
     return openaiToClaudeRequest(model, body, true);
   }
   if (provider === ZED_PROVIDER.google) {
-    return openaiToGeminiRequest(model, body as Record<string, unknown>, true, credentials);
+    return adaptGeminiRequestForZed(
+      openaiToGeminiRequest(model, body as Record<string, unknown>, true, credentials)
+    );
   }
   if (provider === ZED_PROVIDER.openai) {
-    return openaiToOpenAIResponsesRequest(model, body, true, credentials);
+    return adaptResponsesRequestForZed(
+      openaiToOpenAIResponsesRequest(model, body, true, credentials)
+    );
   }
   return {
     ...(body as Record<string, unknown>),
@@ -109,17 +174,21 @@ function takeZedToolNameMap(providerRequest: unknown): Map<string, string> | nul
 function initProviderState(
   provider: ZedProviderName,
   model: string,
-  toolNameMap?: Map<string, string> | null
+  options?: { toolNameMap?: Map<string, string> | null }
 ): Record<string, unknown> {
-  if (provider === ZED_PROVIDER.anthropic) {
-    const state: Record<string, unknown> = initState(FORMATS.CLAUDE);
-    if (toolNameMap) state.toolNameMap = toolNameMap;
-    return state;
+  let state: Record<string, unknown>;
+  if (provider === ZED_PROVIDER.anthropic) state = initState(FORMATS.CLAUDE);
+  else if (provider === ZED_PROVIDER.google) state = initState(FORMATS.GEMINI);
+  else if (provider === ZED_PROVIDER.openai) return initState(FORMATS.OPENAI_RESPONSES);
+  else {
+    state = initState(FORMATS.OPENAI);
+    state.model = model;
   }
-  if (provider === ZED_PROVIDER.google) return initState(FORMATS.GEMINI);
-  if (provider === ZED_PROVIDER.openai) return initState(FORMATS.OPENAI_RESPONSES);
-  const state = initState(FORMATS.OPENAI);
-  state.model = model;
+  // Only the names the request translator recorded are given back: a client tool that is itself
+  // called proxy_<x> (sent as proxy_proxy_<x>, or sent unprefixed to a non-Claude model) keeps
+  // its name.
+  const tm = options?.toolNameMap;
+  if (tm && tm.size > 0) state.toolNameMap = tm;
   return state;
 }
 
@@ -134,27 +203,72 @@ function convertProviderEvent(
   return event;
 }
 
+const MAX_ZED_FAILURE_MESSAGE_LENGTH = 512;
+const MAX_PENDING_ZED_OUTPUT_LENGTH = 64 * 1024;
+const ZED_STREAM_FAILURE_PUBLIC_MESSAGE = "Zed upstream stream failed";
+
+function boundedFailureText(value: unknown): string | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const text = String(value).trim();
+  return text ? text.slice(0, MAX_ZED_FAILURE_MESSAGE_LENGTH) : null;
+}
+
+function extractZedFailureMessage(failed: Record<string, unknown>): string {
+  const nestedError =
+    failed.error && typeof failed.error === "object" && !Array.isArray(failed.error)
+      ? (failed.error as Record<string, unknown>)
+      : null;
+  const candidates = [
+    failed.message,
+    nestedError?.message,
+    typeof failed.error === "object" ? undefined : failed.error,
+    failed.code,
+    nestedError?.code,
+  ];
+  for (const candidate of candidates) {
+    const text = boundedFailureText(candidate);
+    if (text) return text;
+  }
+  return "request failed";
+}
+
+function createErrorChunk(message: string): ReturnType<typeof buildErrorBody> {
+  return buildErrorBody(502, `Zed stream failed: ${message}`, undefined, {
+    type: "upstream_error",
+    code: "ZED_STREAM_FAILED",
+  });
+}
+
 /**
- * The single controller capability these SSE helpers use. They only ever enqueue —
- * never `close()`, never read `desiredSize` — so typing them by that one method lets
- * the same code serve both stream kinds. The wider
+ * The controller capabilities these SSE helpers use. Normal frames only enqueue;
+ * terminal failures also terminate so they do not depend on the upstream socket
+ * eventually reaching EOF. Narrow controller types keep the helpers honest. The wider
  * `ReadableStreamDefaultController` annotation rejected every call site, because the
  * helpers are driven from a TransformStream and `TransformStreamDefaultController`
  * has no `close()`.
  */
 type SseEnqueueTarget = Pick<ReadableStreamDefaultController<Uint8Array>, "enqueue">;
+type SseProcessTarget = Pick<TransformStreamDefaultController<Uint8Array>, "enqueue" | "terminate">;
+
+function serializeSseObject(chunk: unknown): string {
+  if (!chunk) return "";
+  let serialized = "";
+  const items = Array.isArray(chunk) ? chunk : [chunk];
+  for (const item of items) {
+    if (!item) continue;
+    serialized += `data: ${JSON.stringify(item)}\n\n`;
+  }
+  return serialized;
+}
 
 function enqueueSseObject(
   controller: SseEnqueueTarget,
   encoder: TextEncoder,
   chunk: unknown
 ): void {
-  if (!chunk) return;
-  const items = Array.isArray(chunk) ? chunk : [chunk];
-  for (const item of items) {
-    if (!item) continue;
-    controller.enqueue(encoder.encode(`data: ${JSON.stringify(item)}\n\n`));
-  }
+  const serialized = serializeSseObject(chunk);
+  if (!serialized) return;
+  controller.enqueue(encoder.encode(serialized));
 }
 
 type ZedLine = { done?: true; status?: unknown; event?: unknown } | null;
@@ -219,7 +333,7 @@ function wrapZedCompletionStream(
 
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  const state = initProviderState(provider, model, options?.toolNameMap);
+  const state = initProviderState(provider, model, options);
   if (options?.suppressThinkClose) {
     // Responses API clients (and UA/header-opted-out clients) must not see the
     // textual `</think>` close marker — same policy chatCore applies (incl. the
@@ -228,16 +342,47 @@ function wrapZedCompletionStream(
   }
   let buffer = "";
   let done = false;
+  let providerOutputForwarded = false;
+  let pendingProviderOutput = "";
+  let pendingFailure: (Error & { statusCode: number }) | null = null;
+
+  const forwardProviderOutput = (controller: SseEnqueueTarget, chunk: unknown) => {
+    const serialized = serializeSseObject(chunk);
+    if (!serialized) return;
+    if (providerOutputForwarded) {
+      controller.enqueue(encoder.encode(serialized));
+      return;
+    }
+
+    // A role/bootstrap-only chunk makes ensureStreamReadiness release the response before any
+    // model output exists. If the next chunk is status.failed, downstream read-ahead can discard
+    // the first real content while propagating the error. Hold structural frames until the first
+    // substantive text/reasoning/tool delta, then release them atomically with that output.
+    const outputWithBootstrap = pendingProviderOutput + serialized;
+    if (!hasUsefulStreamContent(outputWithBootstrap)) {
+      pendingProviderOutput =
+        outputWithBootstrap.length <= MAX_PENDING_ZED_OUTPUT_LENGTH
+          ? outputWithBootstrap
+          : serialized.length <= MAX_PENDING_ZED_OUTPUT_LENGTH
+            ? serialized
+            : "";
+      return;
+    }
+    controller.enqueue(encoder.encode(outputWithBootstrap));
+    pendingProviderOutput = "";
+    providerOutputForwarded = true;
+  };
 
   const finish = (controller: SseEnqueueTarget) => {
     if (done) return;
     const finalChunk = convertProviderEvent(provider, null, state);
-    enqueueSseObject(controller, encoder, finalChunk);
-    controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+    const finalOutput = `${pendingProviderOutput}${serializeSseObject(finalChunk)}data: [DONE]\n\n`;
+    pendingProviderOutput = "";
+    controller.enqueue(encoder.encode(finalOutput));
     done = true;
   };
 
-  const processLine = (line: string, controller: TransformStreamDefaultController<Uint8Array>) => {
+  const processLine = (line: string, controller: SseProcessTarget) => {
     if (done) return;
     const payload = unwrapZedLine(line);
     if (!payload) return;
@@ -248,19 +393,35 @@ function wrapZedCompletionStream(
     if (payload.status) {
       const status = normalizeStatus(payload.status);
       if (status?.type === "failed" || status?.failed) {
-        const failed = (status.failed as Record<string, unknown>) || status;
-        const message = String(failed.message || failed.error || failed.code || "request failed");
-        // An answer that fails inside the stream stays an error: as text with a stop finish,
-        // a coding agent would take half an answer as a whole one.
+        const failed =
+          status.failed && typeof status.failed === "object" && !Array.isArray(status.failed)
+            ? (status.failed as Record<string, unknown>)
+            : status;
+        if (providerOutputForwarded) {
+          // The reason (bounded, secrets masked) goes with the error, as before output.
+          pendingFailure = Object.assign(
+            new Error(
+              sanitizeErrorMessage(
+                `${ZED_STREAM_FAILURE_PUBLIC_MESSAGE}: ${extractZedFailureMessage(failed)}`
+              )
+            ),
+            { statusCode: 502 }
+          );
+          done = true;
+          controller.terminate();
+          return;
+        }
+        pendingProviderOutput = "";
+        enqueueSseObject(controller, encoder, createErrorChunk(extractZedFailureMessage(failed)));
         done = true;
-        controller.error(new Error(sanitizeErrorMessage(`Zed error: ${message}`)));
+        controller.terminate();
       } else if (status?.type === "stream_ended" || status === ("stream_ended" as unknown)) {
         finish(controller);
       }
       return;
     }
     const converted = convertProviderEvent(provider, payload.event, state);
-    enqueueSseObject(controller, encoder, converted);
+    forwardProviderOutput(controller, converted);
   };
 
   const transformed = response.body.pipeThrough(
@@ -285,7 +446,47 @@ function wrapZedCompletionStream(
     })
   );
 
-  return new Response(transformed, {
+  // `TransformStreamDefaultController.error()` discards already-enqueued output. A failed
+  // status can share one upstream network chunk with the last content delta, so erroring the
+  // transform immediately would erase that partial answer. Drain the transformed chunks through
+  // a backpressure-aware reader first, then reject the next read with the fixed public error.
+  // The normal chat pipeline turns that rejection into its client-format terminal frame and
+  // records the 502 through the existing failure finalizers.
+  const transformedReader = transformed.getReader();
+  let guardedStreamCancelled = false;
+  const cancelTransformedReader = (reason: unknown) => {
+    if (guardedStreamCancelled) return;
+    guardedStreamCancelled = true;
+    // Client cancellation must settle independently of an upstream body whose cancel hook hangs.
+    // Request cancellation once, but do not await provider cleanup on the client-facing boundary.
+    void transformedReader.cancel(reason).catch(() => {
+      console.debug("[ZED] upstream stream cancellation rejected");
+    });
+  };
+  const guardedStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await transformedReader.read();
+        if (guardedStreamCancelled) return;
+        if (!next.done) {
+          controller.enqueue(next.value);
+          return;
+        }
+        if (pendingFailure) {
+          controller.error(pendingFailure);
+          return;
+        }
+        controller.close();
+      } catch (error) {
+        if (!guardedStreamCancelled) controller.error(error);
+      }
+    },
+    cancel(reason) {
+      cancelTransformedReader(reason);
+    },
+  });
+
+  return new Response(guardedStream, {
     status: response.status,
     statusText: response.statusText,
     headers: {
@@ -346,7 +547,7 @@ export class ZedHostedExecutor extends BaseExecutor {
     const zedCredentials = credentials as ZedCredentials;
     const { provider } = await this.resolveModel(model, zedCredentials, signal, log);
     const providerRequest = buildProviderRequest(provider, model, body, stream, credentials);
-    const toolNameMap = takeZedToolNameMap(providerRequest);
+    const translatorToolNameMap = takeZedToolNameMap(providerRequest);
     const bodyRecord = (body ?? {}) as Record<string, unknown>;
     const payload = {
       thread_id: bodyRecord.thread_id || (credentials as Record<string, unknown>)?._clientSessionId,
@@ -366,7 +567,8 @@ export class ZedHostedExecutor extends BaseExecutor {
           Accept: "application/x-ndjson, text/event-stream, */*",
           "User-Agent": `TRouteAI/zed-hosted`,
           "x-zed-version":
-            (this.config as Record<string, unknown>)?.appVersion?.toString() || "0.200.0",
+            (this.config as Record<string, unknown>)?.appVersion?.toString() ||
+            getZedClientVersion(),
           [ZED_HEADERS.clientSupportsStatus]: "true",
           [ZED_HEADERS.clientSupportsStreamEnded]: "true",
         },
@@ -380,6 +582,26 @@ export class ZedHostedExecutor extends BaseExecutor {
     // headers (same policy as chatCore / GLM / the kimi-coding leak fix).
     const suppressThinkClose = resolveZedSuppressThinkClose(clientHeaders, clientResponseFormat);
 
+    const toolNameMap =
+      translatorToolNameMap ??
+      (() => {
+        const b = body as Record<string, unknown> | null;
+        if (b?.tools && Array.isArray(b.tools)) {
+          const m = new Map<string, string>();
+          for (const t of b.tools) {
+            const fn = (t as Record<string, unknown>)?.function
+              ? ((t as Record<string, unknown>).function as Record<string, unknown>)?.name
+              : (t as Record<string, unknown>)?.name;
+            if (typeof fn === "string" && fn) {
+              m.set("proxy_" + fn, fn);
+              m.set(fn, fn);
+            }
+          }
+          return m;
+        }
+        return null;
+      })();
+
     const wrapped = response.ok
       ? wrapZedCompletionStream(response, provider, model, { suppressThinkClose, toolNameMap })
       : response;
@@ -387,7 +609,7 @@ export class ZedHostedExecutor extends BaseExecutor {
       response: wrapped,
       url: `${(this.config as Record<string, unknown>)?.llmBaseUrl || "https://cloud.zed.dev"}/completions`,
       headers: { "Content-Type": "application/json", Authorization: "Bearer <zed-llm-token>" },
-      transformedBody: payload,
+      transformedBody: toolNameMap ? { ...payload, _toolNameMap: toolNameMap } : payload,
     };
   }
 
@@ -436,7 +658,9 @@ export class ZedHostedExecutor extends BaseExecutor {
 export default ZedHostedExecutor;
 
 export const __test__ = {
+  adaptGeminiRequestForZed,
   buildProviderRequest,
+  adaptResponsesRequestForZed,
   normalizeZedProvider,
   takeZedToolNameMap,
   unwrapZedLine,

@@ -1,14 +1,15 @@
 "use client";
 
 /**
- * RequestCountTable — pure presentational table for request counts by provider and date.
+ * RequestCountTable — pure presentational table.
  * Split out of RequestCountByProviderDateTable to keep that container under
  * the max-lines-per-function complexity gate.
  */
 
 import { PROVIDER_COLORS } from "./chartColors";
 import { fmtCompact as fmt, fmtFull } from "@/shared/utils/formatting";
-import { SortIndicator } from "./charts";
+import { SortableTableHead } from "@trouteai/ui-kit/data-table-shell";
+import { Table, TableBody, TableCell, TableHeader, TableRow } from "@trouteai/ui-kit/table";
 
 export interface ProviderDailyUsageRow {
   date: string;
@@ -26,10 +27,13 @@ interface RequestCountTableProps {
   sortBy: RequestCountSortField;
   sortOrder: "asc" | "desc";
   onToggleSort: (field: RequestCountSortField) => void;
+  /** Names the scroll container while the table overflows (kit `scrollLabel`). Defaults to `requestsLabel`. */
+  tableLabel?: string;
   dateLabel: string;
   providerLabel: string;
   requestsLabel: string;
   totalLabel: string;
+  displayMode?: "compact" | "exact";
 }
 
 export default function RequestCountTable({
@@ -37,68 +41,81 @@ export default function RequestCountTable({
   sortBy,
   sortOrder,
   onToggleSort,
+  tableLabel,
   dateLabel,
   providerLabel,
   requestsLabel,
   totalLabel,
+  displayMode = "compact",
 }: RequestCountTableProps) {
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-sm">
-        <thead className="text-xs font-medium text-text-muted bg-surface-2/60">
-          <tr>
-            <th
-              className="px-4 py-2.5 text-left cursor-pointer group"
-              onClick={() => onToggleSort("date")}
+    <Table
+      containerClassName="rounded-none border-0"
+      className="text-sm"
+      scrollbarLabel={requestsLabel}
+      scrollLabel={tableLabel ?? requestsLabel}
+    >
+      <TableHeader>
+        <TableRow>
+          <SortableTableHead
+            className="px-4 py-2.5"
+            direction={sortBy === "date" ? sortOrder : undefined}
+            onDirectionChange={() => onToggleSort("date")}
+          >
+            {dateLabel}
+          </SortableTableHead>
+          <SortableTableHead
+            className="px-4 py-2.5"
+            direction={sortBy === "provider" ? sortOrder : undefined}
+            onDirectionChange={() => onToggleSort("provider")}
+          >
+            {providerLabel}
+          </SortableTableHead>
+          <SortableTableHead
+            align="right"
+            className="px-4 py-2.5"
+            direction={sortBy === "requests" ? sortOrder : undefined}
+            onDirectionChange={() => onToggleSort("requests")}
+          >
+            {requestsLabel}
+          </SortableTableHead>
+          <SortableTableHead
+            align="right"
+            className="px-4 py-2.5"
+            direction={sortBy === "totalTokens" ? sortOrder : undefined}
+            onDirectionChange={() => onToggleSort("totalTokens")}
+          >
+            {totalLabel}
+          </SortableTableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rows.map((row, i) => (
+          <TableRow key={`${row.date}::${row.provider}`}>
+            <TableCell className="px-4 py-2.5 font-mono text-text-muted">{row.date}</TableCell>
+            <TableCell className="px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: PROVIDER_COLORS[i % PROVIDER_COLORS.length] }}
+                />
+                <span className="font-medium capitalize">{row.provider}</span>
+              </div>
+            </TableCell>
+            <TableCell className="px-4 py-2.5 text-right font-mono">
+              {fmtFull(row.requests)}
+            </TableCell>
+            <TableCell
+              className="px-4 py-2.5 text-right font-mono text-text-muted"
+              title={
+                displayMode === "exact" ? `~${fmt(row.totalTokens)}` : fmtFull(row.totalTokens)
+              }
             >
-              {dateLabel} <SortIndicator active={sortBy === "date"} sortOrder={sortOrder} />
-            </th>
-            <th
-              className="px-4 py-2.5 text-left cursor-pointer group"
-              onClick={() => onToggleSort("provider")}
-            >
-              {providerLabel} <SortIndicator active={sortBy === "provider"} sortOrder={sortOrder} />
-            </th>
-            <th
-              className="px-4 py-2.5 text-right cursor-pointer group"
-              onClick={() => onToggleSort("requests")}
-            >
-              {requestsLabel} <SortIndicator active={sortBy === "requests"} sortOrder={sortOrder} />
-            </th>
-            <th
-              className="px-4 py-2.5 text-right cursor-pointer group"
-              onClick={() => onToggleSort("totalTokens")}
-            >
-              {totalLabel} <SortIndicator active={sortBy === "totalTokens"} sortOrder={sortOrder} />
-            </th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border">
-          {rows.map((row, i) => (
-            <tr
-              key={`${row.date}::${row.provider}`}
-              className="hover:bg-surface-2/60 transition-colors"
-            >
-              <td className="px-4 py-2.5 font-mono tabular-nums text-text-muted">{row.date}</td>
-              <td className="px-4 py-2.5">
-                <div className="flex items-center gap-2">
-                  <span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: PROVIDER_COLORS[i % PROVIDER_COLORS.length] }}
-                  />
-                  <span className="font-medium capitalize">{row.provider}</span>
-                </div>
-              </td>
-              <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-text-main">
-                {fmtFull(row.requests)}
-              </td>
-              <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-muted">
-                {fmt(row.totalTokens)}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+              {displayMode === "exact" ? fmtFull(row.totalTokens) : fmt(row.totalTokens)}
+            </TableCell>
+          </TableRow>
+        ))}
+      </TableBody>
+    </Table>
   );
 }

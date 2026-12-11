@@ -28,6 +28,14 @@ interface TaskPattern {
   userPatterns?: string[]; // in user message content
 }
 
+/**
+ * Per-task-type replacement for the built-in detection patterns (same config surface as
+ * taskModelMap). A provided `patterns`/`userPatterns` array replaces the built-in list for
+ * that task type — no merge. Omitting a task type, or a field within it, falls back to
+ * TASK_PATTERNS.
+ */
+export type TaskPatternOverrides = Partial<Record<TaskType, Partial<TaskPattern>>>;
+
 export interface TaskRoutingConfig {
   enabled: boolean;
   /**
@@ -35,7 +43,18 @@ export interface TaskRoutingConfig {
    * Empty string = use whatever was requested (no override).
    */
   taskModelMap: Record<TaskType, string>;
+  /** Operator-configurable detection patterns — see TaskPatternOverrides. */
+  patternOverrides?: TaskPatternOverrides;
   detectionEnabled: boolean;
+  /**
+   * If specified, only intercept when originalModel is one of these IDs or one of their
+   * ":" variants / "/" children.
+   */
+  targetModels?: string[];
+  /**
+   * Models or combos that must never be overridden.
+   */
+  excludedModels?: string[];
   stats: { detected: number; routed: number };
 }
 
@@ -164,7 +183,7 @@ const TASK_PATTERNS: Record<TaskType, TaskPattern> = {
  *  - The list rotted. Those ids aged out by a generation or two, and every model
  *    release made them staler. Naming an intent instead removes the maintenance.
  *  - It bypassed the router. `applyTaskAwareRouting` overwrites `body.model`, so a
- *    literal target skipped auto-combo's 13-factor scoring (quota, circuit-breaker
+ *    literal target skipped auto-combo's 16-factor scoring (quota, circuit-breaker
  *    health, cost, latency, stability), connection cooldown and model lockout — and
  *    hard-failed for any operator who simply had no connection for that provider.
  *
@@ -224,6 +243,8 @@ export function getTaskRoutingConfig(): TaskRoutingConfig {
   return {
     ...current,
     taskModelMap: { ...current.taskModelMap },
+    ...(current.targetModels ? { targetModels: [...current.targetModels] } : {}),
+    ...(current.excludedModels ? { excludedModels: [...current.excludedModels] } : {}),
     stats: { ...current.stats },
   };
 }
@@ -272,6 +293,16 @@ export function hydrateTaskRoutingConfig(settings: unknown): boolean {
 
 export function getDefaultTaskModelMap(): Record<TaskType, string> {
   return { ...DEFAULT_TASK_MODEL_MAP };
+}
+
+/** Built-in detection patterns, before any operator patternOverrides — for the settings UI. */
+export function getDefaultTaskPatterns(): Record<TaskType, TaskPattern> {
+  return Object.fromEntries(
+    Object.entries(TASK_PATTERNS).map(([taskType, { patterns, userPatterns }]) => [
+      taskType,
+      { patterns: [...patterns], ...(userPatterns ? { userPatterns: [...userPatterns] } : {}) },
+    ])
+  ) as Record<TaskType, TaskPattern>;
 }
 
 // ── Detection ────────────────────────────────────────────────────────────────
@@ -342,8 +373,13 @@ export function detectTaskType(body: any): TaskType {
     "creative",
   ];
 
+  const overrides = getConfig().patternOverrides;
+
   for (const taskType of priorityOrder) {
-    const { patterns, userPatterns } = TASK_PATTERNS[taskType];
+    const defaults = TASK_PATTERNS[taskType];
+    const override = overrides?.[taskType];
+    const patterns = override?.patterns ?? defaults.patterns;
+    const userPatterns = override?.userPatterns ?? defaults.userPatterns;
 
     // Check system prompt
     if (patterns.some((p) => systemText.includes(p.toLowerCase()))) {
@@ -364,6 +400,23 @@ export function detectTaskType(body: any): TaskType {
   return "chat";
 }
 
+/** Characters that end a model id segment: a variant (":fast") or a path ("openai/"). */
+const MODEL_SCOPE_BOUNDARY = /[:/]/;
+
+/**
+ * A scoped entry covers the exact id and its variants or children ("auto/dev" ->
+ * "auto/dev:fast", "openai" -> "openai/gpt-4o"), but never a different model it
+ * merely prefixes ("openai/gpt-4o" must not cover "openai/gpt-4o-mini").
+ */
+function matchesModelScope(modelId: string, entry: string): boolean {
+  if (modelId === entry) return true;
+  if (!entry || !modelId.startsWith(entry)) return false;
+  return (
+    MODEL_SCOPE_BOUNDARY.test(entry.charAt(entry.length - 1)) ||
+    MODEL_SCOPE_BOUNDARY.test(modelId.charAt(entry.length))
+  );
+}
+
 /**
  * Apply task-aware model override.
  * Returns the original model if routing is disabled or no override found.
@@ -378,6 +431,26 @@ export function applyTaskAwareRouting(
 ): { model: string; taskType: TaskType; wasRouted: boolean } {
   const config = getConfig();
   if (!config.enabled || !config.detectionEnabled) {
+    return { model: originalModel, taskType: "chat", wasRouted: false };
+  }
+
+  const modelId = typeof originalModel === "string" ? originalModel : "";
+
+  // Target model filter: if specified, only intercept matching models
+  if (
+    config.targetModels &&
+    config.targetModels.length > 0 &&
+    !config.targetModels.some((m) => matchesModelScope(modelId, m))
+  ) {
+    return { model: originalModel, taskType: "chat", wasRouted: false };
+  }
+
+  // Excluded model filter: models or combos that must never be overridden
+  if (
+    config.excludedModels &&
+    config.excludedModels.length > 0 &&
+    config.excludedModels.some((m) => matchesModelScope(modelId, m))
+  ) {
     return { model: originalModel, taskType: "chat", wasRouted: false };
   }
 

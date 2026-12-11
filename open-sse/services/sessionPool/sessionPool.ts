@@ -27,7 +27,6 @@
  *   finally { session.release(); }
  */
 
-import { type EventEmitter } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -60,7 +59,11 @@ export class SessionPool {
   private startTime: number = Date.now();
   private lastLog = 0;
 
-  constructor(provider: string, config?: Partial<PoolConfig>, factory?: SessionFactory) {
+  constructor(
+    provider: string,
+    config?: Partial<PoolConfig>,
+    factory?: SessionFactory,
+  ) {
     this.provider = provider;
     this.poolId = `pool-${provider}-${Date.now().toString(36)}`;
     this.createdAt = Date.now();
@@ -128,12 +131,12 @@ export class SessionPool {
       }
     }
 
-    // A dead session never serves again; at the cap, drop the dead ones so their slots refill.
+    // No ready sessions. A dead session never serves again; at the cap, drop the dead ones no
+    // request still holds so their slots refill, then create one if under max.
     if (this.sessions.length >= this.config.maxSessions) {
-      this.sessions = this.sessions.filter((s) => s.status !== "dead");
+      this.sessions = this.sessions.filter((s) => !this.isReclaimableDead(s));
     }
 
-    // No ready sessions — try to create a new one if under max
     if (this.sessions.length < this.config.maxSessions) {
       const session = this.createSession();
       session.acquire();
@@ -233,10 +236,13 @@ export class SessionPool {
       totalRequests: s.totalRequests,
       successfulRequests: s.successfulRequests,
       successRate:
-        s.totalRequests > 0 ? ((s.successfulRequests / s.totalRequests) * 100).toFixed(1) : "100.0",
+        s.totalRequests > 0
+          ? ((s.successfulRequests / s.totalRequests) * 100).toFixed(1)
+          : "100.0",
       inflight: s.inflight,
-      cooldownRemaining:
-        s.cooldownRemaining > 0 ? `${(s.cooldownRemaining / 1000).toFixed(1)}s` : "0s",
+      cooldownRemaining: s.cooldownRemaining > 0
+        ? `${(s.cooldownRemaining / 1000).toFixed(1)}s`
+        : "0s",
       age: `${(s.age / 1000).toFixed(0)}s`,
     }));
   }
@@ -259,14 +265,14 @@ export class SessionPool {
     }
 
     throw new Error(
-      `[SessionPool:${this.provider}] No session available after ${timeoutMs}ms timeout`
+      `[SessionPool:${this.provider}] No session available after ${timeoutMs}ms timeout`,
     );
   }
 
   /** As acquireBlocking(), but accepts arbitrary function to wrap */
   async executeWithSession<T>(
     fn: (session: Session) => Promise<T>,
-    timeoutMs = 10_000
+    timeoutMs = 10_000,
   ): Promise<T> {
     const session = await this.acquireBlocking(timeoutMs);
     try {
@@ -286,6 +292,11 @@ export class SessionPool {
     return session;
   }
 
+  /** A dead session with no inflight requests can be reclaimed */
+  private isReclaimableDead(session: Session): boolean {
+    return session.status === "dead" && session.inflight === 0;
+  }
+
   /** Periodic log of pool health (every 5s) */
   private maybeLog(): void {
     const now = Date.now();
@@ -303,7 +314,7 @@ export class SessionPool {
     const now = Date.now();
     const before = this.sessions.length;
     this.sessions = this.sessions.filter((s) => {
-      if (s.status === "dead") return false;
+      if (s.status === "dead") return !this.isReclaimableDead(s);
       // Prune idle sessions older than maxIdleMs (default 5min)
       if (s.inflight === 0 && s.lastUsedAt > 0 && now - s.lastUsedAt > maxIdleMs) return false;
       return true;

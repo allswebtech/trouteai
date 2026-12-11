@@ -3,14 +3,18 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
+import { Progress } from "@trouteai/ui-kit/progress";
+import SegmentedControl from "@/shared/components/SegmentedControl";
+import Button from "@/shared/components/Button";
+import Icon from "@/shared/components/Icon";
 import { useProviderNodeMap, resolveProviderName } from "@/lib/display/useProviderNodeMap";
 import Card from "@/shared/components/Card";
-import { Stat, StatGrid, StatePill, Fold, GroupHead, Rows, Row } from "@/shared/components/easy";
 import Badge from "@/shared/components/Badge";
 import { Skeleton, Spinner } from "@/shared/components/Loading";
 import TimeRangeSelector from "@/shared/components/analytics/TimeRangeSelector";
 import type {
   ComboAutopilotCombo,
+  ComboAutopilotIssue,
   ComboAutopilotReport,
   ComboForecastHorizon,
   ComboForecastMetrics,
@@ -22,7 +26,6 @@ import type {
   ComboScoringInspectorResponse,
   UtilizationTimeRange,
 } from "@/shared/types/utilization";
-import { cn } from "@/shared/utils/cn";
 
 function formatPercent(value: number, digits = 0) {
   return `${value.toFixed(digits)}%`;
@@ -64,6 +67,12 @@ function getAutopilotVariant(state: ComboAutopilotCombo["state"]) {
   return "success" as const;
 }
 
+function getIssueVariant(severity: ComboAutopilotIssue["severity"]) {
+  if (severity === "critical") return "error" as const;
+  if (severity === "warning") return "warning" as const;
+  return "info" as const;
+}
+
 function getTrendMeta(trend: ComboHealthMetrics["quotaHealth"]["providers"][number]["trend"]) {
   if (trend === "improving") {
     return {
@@ -96,22 +105,30 @@ function MetricBlock({
   value: string;
   subValue?: string;
 }) {
-  return <Stat icon={icon} label={label} value={value} sub={subValue} />;
+  return (
+    <Card.Section>
+      <div className="ci-eyebrow flex items-center gap-2" data-weight="medium">
+        <Icon name={icon} size={16} />
+        <span className="min-w-0 break-words">{label}</span>
+      </div>
+      <div className="mt-2 text-2xl font-semibold text-text-main">{value}</div>
+      {subValue ? <div className="mt-1 break-words text-xs text-text-muted">{subValue}</div> : null}
+    </Card.Section>
+  );
 }
 
 function DistributionBar({ label, value, meta }: { label: string; value: number; meta: string }) {
-  const width = `${Math.max(value * 100, value > 0 ? 6 : 0)}%`;
+  // A share above zero keeps a visible sliver; the spoken value is the real one (`meta`).
+  const shown = Math.max(value * 100, value > 0 ? 6 : 0);
 
   return (
-    <div className="flex flex-col gap-2 rounded-card border border-border bg-surface-2/40 p-3">
+    <Card.Section className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-3 text-sm">
         <span className="truncate font-medium text-text-main">{label}</span>
         <span className="shrink-0 text-xs text-text-muted">{meta}</span>
       </div>
-      <div className="h-2 overflow-hidden rounded-full bg-surface-2">
-        <div className="h-full rounded-full bg-primary transition-all" style={{ width }} />
-      </div>
-    </div>
+      <Progress aria-label={label} aria-valuetext={meta} value={shown} animate={false} />
+    </Card.Section>
   );
 }
 
@@ -127,10 +144,13 @@ function ComboForecastPanel({ forecast }: { forecast: ComboForecastMetrics }) {
   );
 
   return (
-    <div>
+    <div className="border-t border-border px-6 py-5">
       <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
         <div>
-          <div className="text-sm text-text-muted">{t("comboHealthForecastDescription")}</div>
+          <div className="text-sm font-semibold text-text-main">
+            {t("comboHealthForecastTitle")}
+          </div>
+          <div className="mt-1 text-xs text-text-muted">{t("comboHealthForecastDescription")}</div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant={getRiskVariant(forecast.quotaRisk.level)} size="sm">
@@ -183,10 +203,7 @@ function ComboForecastPanel({ forecast }: { forecast: ComboForecastMetrics }) {
       {topTargets.length > 0 ? (
         <div className="mt-4 grid gap-3 lg:grid-cols-3">
           {topTargets.map((target) => (
-            <div
-              key={target.executionKey}
-              className="rounded-card border border-border bg-surface-2/40 p-4"
-            >
+            <Card.Section key={target.executionKey}>
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="truncate text-sm font-medium text-text-main">
@@ -223,15 +240,15 @@ function ComboForecastPanel({ forecast }: { forecast: ComboForecastMetrics }) {
                   </span>
                 </div>
               </div>
-            </div>
+            </Card.Section>
           ))}
         </div>
       ) : null}
 
       {forecast.dataQuality.notes.length > 0 ? (
-        <div className="mt-4 rounded-card border border-border bg-surface-2/40 p-3 text-xs text-text-muted">
+        <Card.Section className="mt-4 text-xs text-text-muted">
           {forecast.dataQuality.notes.slice(0, 2).join(" · ")}
-        </div>
+        </Card.Section>
       ) : null}
     </div>
   );
@@ -245,96 +262,105 @@ function ComboAutopilotPanel({ report }: { report: ComboAutopilotReport }) {
     [report.combos]
   );
 
-  const statusKind = report.status === "critical" ? "err" : report.status === "warning" ? "warn" : "ok";
-  const tone = (n: number, k: "err" | "warn") => (n > 0 ? k : "neutral");
   return (
-    <section>
-      <GroupHead
-        title={
-          <>
-            {t("comboHealthAutopilotTitle")}
-            <StatePill kind={statusKind} className="normal-case tracking-normal">
+    <Card className="overflow-hidden p-0">
+      {/* the tile layout follows the header's own width (container query), not the
+          viewport: the sidebar and translated labels both change how much room 4 tiles need.
+          The title block gives up spare width first (grow-999) and the tiles drop below it
+          when both do not fit on one line. */}
+      <div className="@container flex flex-wrap items-start justify-between gap-4 border-b border-border px-6 py-5">
+        <div className="min-w-0 grow-999 basis-72">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="ci-heading" data-size="md">
+              {t("comboHealthAutopilotTitle")}
+            </h3>
+            <Badge
+              variant={
+                report.status === "critical"
+                  ? "error"
+                  : report.status === "warning"
+                    ? "warning"
+                    : "success"
+              }
+              size="sm"
+            >
               {report.status}
-            </StatePill>
-          </>
-        }
-      />
-      <p className="mb-3 text-sm text-text-muted">{t("comboHealthAutopilotDescription")}</p>
-      <StatGrid>
-        <Stat
-          icon="monitor_heart"
-          label={t("comboHealthIssues")}
-          value={report.summary.issueCount.toLocaleString()}
-          sub={t("comboHealthActionable", { count: report.summary.actionableCount })}
-        />
-        <Stat
-          icon="error"
-          label={t("comboHealthDown")}
-          value={report.summary.downCount.toLocaleString()}
-          tone={tone(report.summary.downCount, "err")}
-        />
-        <Stat
-          icon="warning"
-          label={t("comboHealthDegraded")}
-          value={report.summary.degradedCount.toLocaleString()}
-          tone={tone(report.summary.degradedCount, "warn")}
-        />
-        <Stat
-          icon="task_alt"
-          label={t("comboHealthHealthy")}
-          value={report.summary.healthyCount.toLocaleString()}
-        />
-      </StatGrid>
+            </Badge>
+          </div>
+          <p className="mt-1 text-sm text-text-muted">{t("comboHealthAutopilotDescription")}</p>
+        </div>
+        <div className="grid grow grid-cols-2 gap-2 @3xl:grid-cols-4">
+          <MetricBlock
+            icon="monitor_heart"
+            label={t("comboHealthIssues")}
+            value={report.summary.issueCount.toLocaleString()}
+            subValue={t("comboHealthActionable", {
+              count: report.summary.suggestionCount ?? report.summary.actionableCount ?? 0,
+            })}
+          />
+          <MetricBlock
+            icon="error"
+            label={t("comboHealthDown")}
+            value={report.summary.downCount.toLocaleString()}
+          />
+          <MetricBlock
+            icon="warning"
+            label={t("comboHealthDegraded")}
+            value={report.summary.degradedCount.toLocaleString()}
+          />
+          <MetricBlock
+            icon="task_alt"
+            label={t("comboHealthHealthy")}
+            value={report.summary.healthyCount.toLocaleString()}
+          />
+        </div>
+      </div>
 
-      <div className="mt-3">
+      <div className="px-6 py-5">
         {topIssues.length > 0 ? (
-          <Rows>
+          <div className="grid gap-3 lg:grid-cols-2">
             {topIssues.map(({ combo, issue }) => (
-              <div key={issue.id} className="px-4 py-3">
+              <Card.Section key={issue.id}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-sm font-semibold text-text-main">{issue.title}</div>
-                    <div className="mt-0.5 text-xs text-text-muted">
+                    <div className="truncate text-sm font-semibold text-text-main">
+                      {issue.title}
+                    </div>
+                    <div className="mt-1 text-xs text-text-muted">
                       {combo.comboName} · score {combo.score}
                     </div>
                   </div>
-                  <StatePill
-                    kind={
-                      issue.severity === "critical" ? "err" : issue.severity === "warning" ? "warn" : "acc"
-                    }
-                  >
+                  <Badge variant={getIssueVariant(issue.severity)} size="sm">
                     {issue.severity}
-                  </StatePill>
+                  </Badge>
                 </div>
-                <p className="mt-2 text-sm text-text-muted">{issue.recommendation}</p>
+                <p className="mt-3 text-sm text-text-muted">{issue.recommendation}</p>
                 {issue.actions.length > 0 ? (
-                  <div className="mt-3 flex flex-wrap gap-2">
+                  <div className="mt-4 flex flex-wrap gap-2">
                     {issue.actions.slice(0, 3).map((action) =>
                       action.href ? (
                         <Link
                           key={`${issue.id}-${action.type}`}
                           href={action.href}
-                          className="inline-flex min-h-[var(--tap)] items-center gap-1.5 rounded-control border border-border-strong bg-surface px-3.5 text-xs font-semibold text-text-main transition-colors hover:bg-surface-2"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-text-main transition-colors hover:bg-surface-2"
                         >
-                          <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
-                            arrow_forward
-                          </span>
+                          <Icon name="arrow_forward" size={14} />
                           {action.label}
                         </Link>
                       ) : null
                     )}
                   </div>
                 ) : null}
-              </div>
+              </Card.Section>
             ))}
-          </Rows>
+          </div>
         ) : (
-          <Rows>
-            <div className="px-4 py-3 text-sm text-success">{t("comboHealthNoActiveIssues")}</div>
-          </Rows>
+          <div className="rounded-lg border border-success/20 bg-success/5 p-4 text-sm text-success">
+            {t("comboHealthNoActiveIssues")}
+          </div>
         )}
       </div>
-    </section>
+    </Card>
   );
 }
 
@@ -344,15 +370,18 @@ function ComboScoringInspectorPanel({ inspector }: { inspector: ComboScoringInsp
   const topTargets = inspector.targets.slice(0, 3);
 
   return (
-    <div>
+    <div className="border-t border-border px-6 py-5">
       <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2">
+            <div className="text-sm font-semibold text-text-main">
+              {t("comboHealthScoringInspector")}
+            </div>
             <Badge variant="info" size="sm">
               {t("comboHealthReadOnlyRecompute")}
             </Badge>
           </div>
-          <div className="mt-1 text-sm text-text-muted">{t("comboHealthScoringDescription")}</div>
+          <div className="mt-1 text-xs text-text-muted">{t("comboHealthScoringDescription")}</div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="primary" size="sm">
@@ -367,7 +396,7 @@ function ComboScoringInspectorPanel({ inspector }: { inspector: ComboScoringInsp
       </div>
 
       {inspector.warnings.length > 0 ? (
-        <div className="mt-4 rounded-card border border-warning/20 bg-warning/5 p-3 text-xs text-warning">
+        <div className="mt-4 rounded-lg border border-warning/20 bg-warning/5 p-3 text-xs text-warning">
           {inspector.warnings.slice(0, 2).join(" · ")}
         </div>
       ) : null}
@@ -377,10 +406,7 @@ function ComboScoringInspectorPanel({ inspector }: { inspector: ComboScoringInsp
           {topTargets.map((target) => {
             const topFactors = target.factors.slice(0, 4);
             return (
-              <div
-                key={target.executionKey}
-                className="rounded-card border border-border bg-surface-2/40 p-4"
-              >
+              <Card.Section key={target.executionKey}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="truncate text-sm font-semibold text-text-main">
@@ -405,17 +431,18 @@ function ComboScoringInspectorPanel({ inspector }: { inspector: ComboScoringInsp
                           +{factor.contribution.toFixed(3)}
                         </span>
                       </div>
-                      <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-surface-2">
-                        <div
-                          className="h-full rounded-full bg-primary"
-                          style={{ width: `${Math.max(0, Math.min(100, factor.value * 100))}%` }}
-                        />
-                      </div>
+                      <Progress
+                        value={factor.value * 100}
+                        size="sm"
+                        animate={false}
+                        aria-label={t(`comboHealthFactor.${factor.key}`)}
+                        className="mt-1"
+                      />
                     </div>
                   ))}
                 </div>
 
-                <div className="mt-3 flex flex-wrap gap-2 text-[11px] text-text-muted">
+                <div className="mt-3 flex flex-wrap gap-2 text-2xs text-text-muted">
                   <span>
                     {t("comboHealthQuotaValue", {
                       value: formatPercentOrDash(target.signals.quotaRemainingPct),
@@ -432,14 +459,14 @@ function ComboScoringInspectorPanel({ inspector }: { inspector: ComboScoringInsp
                     })}
                   </span>
                 </div>
-              </div>
+              </Card.Section>
             );
           })}
         </div>
       ) : (
-        <div className="mt-4 rounded-card border border-border bg-surface-2/40 p-4 text-sm text-text-muted">
+        <Card.Section className="mt-4 text-sm text-text-muted">
           {t("comboHealthNoInspectableTargets")}
-        </div>
+        </Card.Section>
       )}
     </div>
   );
@@ -469,144 +496,202 @@ function ComboHealthCard({
   const targetHealth = combo.targetHealth || [];
 
   return (
-    <section>
-      <div className="flex flex-wrap items-center gap-2">
-        <h3 className="text-[17px] font-[650] text-text-main">{combo.comboName}</h3>
-        <Badge variant="primary" size="sm">
-          {combo.strategy}
-        </Badge>
-        {autopilot ? (
-          <Badge variant={getAutopilotVariant(autopilot.state)} size="sm">
-            {t(`comboHealthAutopilotState.${autopilot.state}`)} · {autopilot.score}
-          </Badge>
-        ) : null}
-      </div>
-      <p className="mt-1 text-[12.5px] text-text-muted">
-        {t("comboHealthModelProviderCount", {
-          models: combo.models.length,
-          providers: combo.quotaHealth.providers.length,
-        })}
-      </p>
-      <StatGrid wideCols={3} className="mt-3">
-        <MetricBlock
-          icon="battery_status_good"
-          label={t("comboHealthWorstQuotaLeft")}
-          value={formatPercent(combo.quotaHealth.worstRemainingPct)}
-        />
-        <MetricBlock
-          icon="balance"
-          label={t("comboHealthUsageSkew")}
-          value={combo.usageSkew.giniCoefficient.toFixed(2)}
-          subValue={t("comboHealthGiniCoefficient")}
-        />
-        <MetricBlock
-          icon="bolt"
-          label={t("comboHealthSuccessRate")}
-          value={formatPercent(combo.performance.successRate * 100, 1)}
-          subValue={t("comboHealthRequestCount", {
-            count: combo.performance.totalRequests.toLocaleString(),
-          })}
-        />
-      </StatGrid>
-
-      <GroupHead title={t("comboHealthQuotaHealth")} />
-      <Rows>
-        {combo.quotaHealth.providers.map((provider) => {
-          const trendMeta = getTrendMeta(provider.trend);
-          const width = `${Math.max(provider.remainingPct, provider.remainingPct > 0 ? 6 : 0)}%`;
-          return (
-            <div key={provider.provider}>
-              <Row
-                icon="dns"
-                title={resolveProviderName(provider.provider, nodeMap)}
-                sub={t("comboHealthRemainingQuota", {
-                  value: formatPercent(provider.remainingPct, 1),
-                })}
-                pill={
-                  provider.isExhausted
-                    ? { kind: "err", label: t("statusExhausted") }
-                    : { kind: trendMeta.variant === "warning" ? "warn" : trendMeta.variant === "success" ? "ok" : "off", label: t(`comboHealthTrend.${provider.trend}`) }
-                }
-              />
-              <div className="px-4 pb-3">
-                <div className="h-2 overflow-hidden rounded-full bg-surface-2">
-                  <div className="h-full rounded-full bg-primary transition-all" style={{ width }} />
-                </div>
-              </div>
+    <Card className="overflow-hidden p-0">
+      <div className="border-b border-border px-6 py-5">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="ci-heading" data-size="lg">
+                {combo.comboName}
+              </h3>
+              <Badge variant="primary" size="sm">
+                {combo.strategy}
+              </Badge>
+              {autopilot ? (
+                <Badge variant={getAutopilotVariant(autopilot.state)} size="sm">
+                  {t(`comboHealthAutopilotState.${autopilot.state}`)} · {autopilot.score}
+                </Badge>
+              ) : null}
             </div>
-          );
-        })}
-      </Rows>
-
-      <Fold title={t("comboHealthUsageSkew")}>
-        <p className="mb-3 text-xs text-text-muted">{t("comboHealthUsageSkewDescription")}</p>
-        <div className="flex flex-col gap-3">
-          {sortedDistribution.map((entry) => (
-            <div key={entry.model} className="rounded-card border border-border bg-surface-2/40 p-3">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="break-words text-sm font-medium text-text-main">{entry.model}</div>
-                  <div className="mt-1 text-xs text-text-muted">
-                    {t("comboHealthShareSummary", {
-                      requests: formatShare(entry.requestShare),
-                      tokens: formatShare(entry.tokenShare),
-                    })}
-                  </div>
-                </div>
-              </div>
-              <div className="mt-2 grid gap-2">
-                <DistributionBar
-                  label={t("comboHealthRequests")}
-                  value={entry.requestShare}
-                  meta={formatShare(entry.requestShare)}
-                />
-                <DistributionBar
-                  label={t("comboHealthTokens")}
-                  value={entry.tokenShare}
-                  meta={formatShare(entry.tokenShare)}
-                />
-              </div>
-            </div>
-          ))}
+            <p className="mt-2 text-sm text-text-muted">
+              {t("comboHealthModelProviderCount", {
+                models: combo.models.length,
+                providers: combo.quotaHealth.providers.length,
+              })}
+            </p>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:min-w-105">
+            <MetricBlock
+              icon="battery_status_good"
+              label={t("comboHealthWorstQuotaLeft")}
+              value={formatPercentOrDash(combo.quotaHealth.worstRemainingPct)}
+            />
+            <MetricBlock
+              icon="balance"
+              label={t("comboHealthUsageSkew")}
+              value={combo.usageSkew.giniCoefficient.toFixed(2)}
+              subValue={t("comboHealthGiniCoefficient")}
+            />
+            <MetricBlock
+              icon="bolt"
+              label={t("comboHealthSuccessRate")}
+              value={formatPercent(combo.performance.successRate * 100, 1)}
+              subValue={t("comboHealthRequestCount", {
+                count: combo.performance.totalRequests.toLocaleString(),
+              })}
+            />
+          </div>
         </div>
-      </Fold>
+      </div>
 
-      <Fold title={t("comboHealthPerformance")}>
-        <p className="mb-3 text-xs text-text-muted">{t("comboHealthPerformanceDescription")}</p>
-        <StatGrid wideCols={3}>
-          <MetricBlock
-            icon="timer"
-            label={t("comboHealthAvgLatency")}
-            value={formatLatency(combo.performance.avgLatencyMs)}
-          />
-          <MetricBlock
-            icon="task_alt"
-            label={t("comboHealthSuccessRate")}
-            value={formatPercent(combo.performance.successRate * 100, 1)}
-          />
-          <MetricBlock
-            icon="stacked_line_chart"
-            label={t("comboHealthTotalRequests")}
-            value={combo.performance.totalRequests.toLocaleString()}
-          />
-        </StatGrid>
-      </Fold>
+      <div className="grid gap-6 px-6 py-5 xl:grid-cols-[1.1fr_1fr_0.95fr]">
+        <section className="flex flex-col gap-4">
+          <div>
+            <div className="text-sm font-semibold text-text-main">
+              {t("comboHealthQuotaHealth")}
+            </div>
+            <div className="mt-1 text-xs text-text-muted">
+              {t("comboHealthQuotaHealthDescription")}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3">
+            {combo.quotaHealth.providers.map((provider) => {
+              const trendMeta = getTrendMeta(provider.trend);
+              const pct = provider.remainingPct;
+              // A remaining share above zero keeps a visible sliver; the spoken value is the real one.
+              const shown = pct === null ? 0 : Math.max(pct, pct > 0 ? 6 : 0);
+              const providerName = resolveProviderName(provider.provider, nodeMap);
+              const remainingText = t("comboHealthRemainingQuota", {
+                value: formatPercentOrDash(provider.remainingPct, 1),
+              });
+
+              return (
+                <Card.Section key={provider.provider}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-medium text-text-main">{providerName}</div>
+                      <div className="mt-1 text-xs text-text-muted">{remainingText}</div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Badge variant={trendMeta.variant} size="sm" icon={trendMeta.icon}>
+                        {t(`comboHealthTrend.${provider.trend}`)}
+                      </Badge>
+                      {provider.isExhausted ? (
+                        <Badge variant="error" size="sm">
+                          {t("statusExhausted")}
+                        </Badge>
+                      ) : null}
+                    </div>
+                  </div>
+                  <Progress
+                    className="mt-3"
+                    aria-label={providerName}
+                    aria-valuetext={remainingText}
+                    value={shown}
+                    animate={false}
+                  />
+                </Card.Section>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="flex flex-col gap-4">
+          <div>
+            <div className="text-sm font-semibold text-text-main">{t("comboHealthUsageSkew")}</div>
+            <div className="mt-1 text-xs text-text-muted">
+              {t("comboHealthUsageSkewDescription")}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3">
+            {sortedDistribution.map((entry) => (
+              <Card.Section key={entry.model}>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-medium text-text-main">{entry.model}</div>
+                    <div className="mt-1 text-xs text-text-muted">
+                      {t("comboHealthShareSummary", {
+                        requests: formatShare(entry.requestShare),
+                        tokens: formatShare(entry.tokenShare),
+                      })}
+                    </div>
+                  </div>
+                  <Badge size="sm">{formatShare(entry.requestShare)}</Badge>
+                </div>
+
+                <div className="mt-3 grid gap-2">
+                  <DistributionBar
+                    label={t("comboHealthRequests")}
+                    value={entry.requestShare}
+                    meta={formatShare(entry.requestShare)}
+                  />
+                  <DistributionBar
+                    label={t("comboHealthTokens")}
+                    value={entry.tokenShare}
+                    meta={formatShare(entry.tokenShare)}
+                  />
+                </div>
+              </Card.Section>
+            ))}
+          </div>
+        </section>
+
+        <section className="flex flex-col gap-4">
+          <div>
+            <div className="text-sm font-semibold text-text-main">
+              {t("comboHealthPerformance")}
+            </div>
+            <div className="mt-1 text-xs text-text-muted">
+              {t("comboHealthPerformanceDescription")}
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3 xl:grid-cols-1">
+            <MetricBlock
+              icon="timer"
+              label={t("comboHealthAvgLatency")}
+              value={formatLatency(combo.performance.avgLatencyMs)}
+            />
+            <MetricBlock
+              icon="task_alt"
+              label={t("comboHealthSuccessRate")}
+              value={formatPercent(combo.performance.successRate * 100, 1)}
+            />
+            <MetricBlock
+              icon="stacked_line_chart"
+              label={t("comboHealthTotalRequests")}
+              value={combo.performance.totalRequests.toLocaleString()}
+            />
+          </div>
+        </section>
+      </div>
 
       {targetHealth.length > 0 ? (
-        <Fold title={t("comboHealthExecutionTargets")} count={targetHealth.length}>
-          <p className="mb-3 text-xs text-text-muted">{t("comboHealthExecutionTargetsDescription")}</p>
-          <div className="grid gap-3 wide:grid-cols-2">
+        <div className="border-t border-border px-6 py-5">
+          <div>
+            <div className="text-sm font-semibold text-text-main">
+              {t("comboHealthExecutionTargets")}
+            </div>
+            <div className="mt-1 text-xs text-text-muted">
+              {t("comboHealthExecutionTargetsDescription")}
+            </div>
+          </div>
+
+          <div className="mt-4 grid gap-3 lg:grid-cols-2">
             {targetHealth.map((target) => (
-              <div
-                key={target.executionKey}
-                className="rounded-card border border-border bg-surface-2/40 p-3"
-              >
+              <Card.Section key={target.executionKey}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="break-words text-sm font-medium text-text-main">
+                    <div className="truncate text-sm font-medium text-text-main">
                       {target.label || target.model}
                     </div>
-                    <div className="mt-1 text-xs text-text-muted">{target.provider}</div>
+                    <div className="mt-1 text-xs text-text-muted">
+                      {target.provider}
+                      {target.connectionId ? ` · ${target.connectionId.slice(0, 8)}` : ""}
+                    </div>
+                    <div className="mt-1 text-2xs text-text-muted">{target.stepId}</div>
                   </div>
                   <div className="flex items-center gap-2">
                     {target.lastStatus ? (
@@ -619,7 +704,8 @@ function ComboHealthCard({
                     </Badge>
                   </div>
                 </div>
-                <div className="mt-3 grid gap-2 wide:grid-cols-3">
+
+                <div className="mt-3 grid gap-2 sm:grid-cols-3">
                   <DistributionBar
                     label={t("comboHealthSuccess")}
                     value={Math.max(target.successRate, 0) / 100}
@@ -636,31 +722,24 @@ function ComboHealthCard({
                     meta={formatPercentOrDash(target.quotaRemainingPct)}
                   />
                 </div>
-                <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-text-muted">
+
+                <div className="mt-3 flex flex-wrap items-center gap-2 text-2xs text-text-muted">
                   <span>{t("comboHealthQuotaScope", { scope: target.quotaScope })}</span>
                   {target.quotaTrend ? (
                     <span>{t("comboHealthTrendValue", { trend: target.quotaTrend })}</span>
                   ) : null}
                   {target.quotaIsExhausted ? <span>{t("statusExhausted")}</span> : null}
                 </div>
-              </div>
+              </Card.Section>
             ))}
           </div>
-        </Fold>
+        </div>
       ) : null}
 
-      {scoringInspector ? (
-        <Fold title={t("comboHealthScoringInspector")}>
-          <ComboScoringInspectorPanel inspector={scoringInspector} />
-        </Fold>
-      ) : null}
+      {scoringInspector ? <ComboScoringInspectorPanel inspector={scoringInspector} /> : null}
 
-      {forecast ? (
-        <Fold title={t("comboHealthForecastTitle")}>
-          <ComboForecastPanel forecast={forecast} />
-        </Fold>
-      ) : null}
-    </section>
+      {forecast ? <ComboForecastPanel forecast={forecast} /> : null}
+    </Card>
   );
 }
 
@@ -763,7 +842,9 @@ export default function ComboHealthTab() {
 
   useEffect(() => {
     const controller = new AbortController();
-    fetchData(controller, false);
+    void (async () => {
+      await fetchData(controller, false);
+    })();
     return () => controller.abort();
   }, [fetchData]);
 
@@ -787,44 +868,35 @@ export default function ComboHealthTab() {
   }, [fetchData]);
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex flex-col gap-3 wide:flex-row wide:items-center wide:justify-between">
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-col gap-4 rounded-xl border border-border bg-surface p-5 shadow-sm md:flex-row md:items-center md:justify-between">
         <div>
-          <p className="text-sm text-text-muted">{t("comboHealthIntro")}</p>
+          <h2 className="ci-heading" data-size="lg">
+            {t("comboHealthTitle")}
+          </h2>
+          <p className="mt-1 text-sm text-text-muted">{t("comboHealthIntro")}</p>
         </div>
-        <div className="flex flex-col gap-2.5 wide:items-end">
+        <div className="flex flex-col gap-3 sm:items-end">
           <TimeRangeSelector value={range} onChange={setRange} />
-          <div className="flex flex-wrap items-center gap-2 self-start wide:self-auto">
-            <span id="combo-horizon" className="text-xs font-semibold text-text-muted">
-              {t("comboHealthForecastFor")}
-            </span>
-            <div role="radiogroup" aria-labelledby="combo-horizon" className="flex flex-wrap gap-2">
-              {(["24h", "7d", "30d"] as ComboForecastHorizon[]).map((value) => (
-                <button
-                  key={value}
-                  type="button"
-                  role="radio"
-                  aria-checked={horizon === value}
-                  onClick={() => setHorizon(value)}
-                  className={cn(
-                    "inline-flex min-h-[var(--tap)] cursor-pointer items-center rounded-full border px-4 text-[13px] font-semibold whitespace-nowrap transition-colors",
-                    horizon === value
-                      ? "border-primary bg-primary-soft text-primary-text"
-                      : "border-border-strong bg-surface text-text-muted hover:text-text-main"
-                  )}
-                >
-                  {t("comboHealthForecastHorizon", { value })}
-                </button>
-              ))}
-            </div>
-          </div>
+          <SegmentedControl
+            semantics="radio"
+            size="sm"
+            aria-label={t("comboHealthForecastHorizon", { value: horizon })}
+            value={horizon}
+            onChange={(next) => setHorizon(next as ComboForecastHorizon)}
+            options={(["24h", "7d", "30d"] as ComboForecastHorizon[]).map((value) => ({
+              value,
+              label: t("comboHealthForecastHorizon", { value }),
+            }))}
+            className="w-auto"
+          />
         </div>
       </div>
 
       {!loading && forecastError ? (
         <Card className="border-warning/20 bg-warning/5 p-4">
           <div className="flex items-center gap-2 text-sm text-warning">
-            <span className="material-symbols-outlined text-[18px]">warning</span>
+            <Icon name="warning" size={18} />
             {forecastError}
           </div>
         </Card>
@@ -833,7 +905,7 @@ export default function ComboHealthTab() {
       {!loading && autopilotError ? (
         <Card className="border-warning/20 bg-warning/5 p-4">
           <div className="flex items-center gap-2 text-sm text-warning">
-            <span className="material-symbols-outlined text-[18px]">warning</span>
+            <Icon name="warning" size={18} />
             {autopilotError}
           </div>
         </Card>
@@ -842,7 +914,7 @@ export default function ComboHealthTab() {
       {!loading && scoringError ? (
         <Card className="border-warning/20 bg-warning/5 p-4">
           <div className="flex items-center gap-2 text-sm text-warning">
-            <span className="material-symbols-outlined text-[18px]">warning</span>
+            <Icon name="warning" size={18} />
             {scoringError}
           </div>
         </Card>
@@ -853,31 +925,14 @@ export default function ComboHealthTab() {
       {!loading && error ? (
         <Card className="p-8">
           <div className="flex flex-col items-center justify-center gap-4 text-center">
-            <span className="material-symbols-outlined text-[40px] text-error">sync_problem</span>
+            <Icon name="sync_problem" size={40} className="text-error" />
             <div className="flex flex-col gap-1">
               <div className="font-medium text-text-main">{t("comboHealthUnableToLoad")}</div>
               <div className="text-sm text-text-muted">{error}</div>
             </div>
-            <button
-              type="button"
-              onClick={handleRetry}
-              disabled={retrying}
-              className="inline-flex items-center gap-2 rounded-control bg-primary px-4 py-2 text-sm font-medium text-on-primary hover:bg-primary-hover disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {retrying ? (
-                <>
-                  <span className="material-symbols-outlined animate-spin text-[18px]">
-                    progress_activity
-                  </span>
-                  {t("retrying")}
-                </>
-              ) : (
-                <>
-                  <span className="material-symbols-outlined text-[18px]">refresh</span>
-                  {t("retry")}
-                </>
-              )}
-            </button>
+            <Button onClick={handleRetry} loading={retrying} icon="refresh">
+              {retrying ? t("retrying") : t("retry")}
+            </Button>
           </div>
         </Card>
       ) : null}
@@ -885,20 +940,16 @@ export default function ComboHealthTab() {
       {!loading && !error && combos.length === 0 ? (
         <Card className="p-10">
           <div className="flex flex-col items-center justify-center gap-4 text-center">
-            <span className="material-symbols-outlined text-[40px] text-text-muted">
-              monitor_heart
-            </span>
+            <Icon name="monitor_heart" size={40} className="text-text-muted/70" />
             <div className="text-base font-medium text-text-main">{t("comboHealthNoData")}</div>
             <div className="max-w-md text-sm text-text-muted">
               {t("comboHealthNoDataDescription")}
             </div>
-            <div className="rounded-card border border-border bg-surface-2/40 p-4">
+            <Card.Section>
               <p className="text-xs font-medium text-text-main">{t("comboHealthGettingStarted")}</p>
               <ul className="mt-2 text-left text-xs text-text-muted">
                 <li className="flex items-start gap-2">
-                  <span className="material-symbols-outlined text-[14px] text-primary">
-                    check_circle
-                  </span>
+                  <Icon name="check_circle" size={14} className="text-primary" />
                   <span>
                     {t.rich("comboHealthStepCreate", {
                       strong: (chunks) => <strong>{chunks}</strong>,
@@ -906,19 +957,15 @@ export default function ComboHealthTab() {
                   </span>
                 </li>
                 <li className="mt-1 flex items-start gap-2">
-                  <span className="material-symbols-outlined text-[14px] text-primary">
-                    check_circle
-                  </span>
+                  <Icon name="check_circle" size={14} className="text-primary" />
                   <span>{t("comboHealthStepSend")}</span>
                 </li>
                 <li className="mt-1 flex items-start gap-2">
-                  <span className="material-symbols-outlined text-[14px] text-primary">
-                    check_circle
-                  </span>
+                  <Icon name="check_circle" size={14} className="text-primary" />
                   <span>{t("comboHealthStepAutomatic")}</span>
                 </li>
               </ul>
-            </div>
+            </Card.Section>
           </div>
         </Card>
       ) : null}
@@ -927,10 +974,7 @@ export default function ComboHealthTab() {
         <div className="flex flex-col gap-4">
           {autopilotData ? <ComboAutopilotPanel report={autopilotData} /> : null}
           <div className="flex items-center gap-2 text-sm text-text-muted">
-            <Spinner
-              size="sm"
-              className={cn("text-primary", "[&_.material-symbols-outlined]:text-[16px]")}
-            />
+            <Spinner size="sm" />
             {t("comboHealthTracking", { count: combos.length, range })}
           </div>
           {combos.map((combo) => (

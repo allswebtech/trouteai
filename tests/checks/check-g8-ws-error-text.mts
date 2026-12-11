@@ -90,7 +90,7 @@ const v1 = createTrouteaiWsBridge({
   baseUrl: "http://127.0.0.1:20999",
   fetchImpl: async (_input: unknown, init: { method?: string } = {}) => {
     if (init.method === "POST") throw new Error(DETAIL);
-    return Response.json({ ok: true, path: "/v1/ws" });
+    return Response.json({ ok: true, originChecked: true, path: "/v1/ws" });
   },
 });
 await v1.handleUpgrade(upgradeReq("/v1/ws") as never, socket as never, Buffer.alloc(0));

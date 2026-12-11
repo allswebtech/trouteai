@@ -1,15 +1,18 @@
 import type { SqliteAdapter, PreparedStatement, RunResult } from "./types";
+import { instrumentSqliteAdapter } from "./slowDiagnostics";
 
-// Compiling an SQL text costs more than running it, and the request path runs the same few dozen
-// texts for every request (settings, feature flags, model limits, pricing, usage). The compiled
-// statements are kept per database, the least recently used one leaves first, like the node:sqlite
-// adapter does. A statement that sqlite finds stale after a schema change is compiled again by sqlite.
+// Same bound as the node:sqlite adapter (nodeSqliteShared.ts).
 const MAX_STMT_CACHE_SIZE = 200;
 
 export function createBetterSqliteAdapter(db: import("better-sqlite3").Database): SqliteAdapter {
+  // Hot request paths prepare the same SQL on every call (call_logs INSERT, usage_history
+  // statements), and SQLite was ~8% of main-thread busy time in a production profile, so
+  // statements are cached by SQL text, least recently used first out.
+  // Reuse is safe: the adapter only exposes synchronous run/get/all, never iterate()
+  // or bind(), and SQLite recompiles a cached statement itself after a schema change.
   const stmtCache = new Map<string, import("better-sqlite3").Statement>();
 
-  function getCached(sql: string): import("better-sqlite3").Statement {
+  function getCached(sql: string) {
     let stmt = stmtCache.get(sql);
     if (stmt) {
       stmtCache.delete(sql);
@@ -18,14 +21,14 @@ export function createBetterSqliteAdapter(db: import("better-sqlite3").Database)
     }
     stmt = db.prepare(sql);
     if (stmtCache.size >= MAX_STMT_CACHE_SIZE) {
-      const oldest = stmtCache.keys().next().value;
-      if (oldest !== undefined) stmtCache.delete(oldest);
+      const oldestKey = stmtCache.keys().next().value;
+      if (oldestKey !== undefined) stmtCache.delete(oldestKey);
     }
     stmtCache.set(sql, stmt);
     return stmt;
   }
 
-  return {
+  const adapter: SqliteAdapter = {
     driver: "better-sqlite3",
 
     get open() {
@@ -36,12 +39,16 @@ export function createBetterSqliteAdapter(db: import("better-sqlite3").Database)
       return db.name;
     },
 
-    prepare(sql: string): PreparedStatement {
+    get inTransaction() {
+      return db.inTransaction;
+    },
+
+    prepare<Row = unknown>(sql: string): PreparedStatement<Row> {
       const stmt = getCached(sql);
       return {
         run: (...params: unknown[]): RunResult => stmt.run(...params) as unknown as RunResult,
-        get: (...params: unknown[]): unknown => stmt.get(...params),
-        all: (...params: unknown[]): unknown[] => stmt.all(...params),
+        get: (...params: unknown[]) => stmt.get(...params) as Row | undefined,
+        all: (...params: unknown[]) => stmt.all(...params) as Row[],
       };
     },
 
@@ -80,4 +87,5 @@ export function createBetterSqliteAdapter(db: import("better-sqlite3").Database)
       return db;
     },
   };
+  return instrumentSqliteAdapter(adapter);
 }

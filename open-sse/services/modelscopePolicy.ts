@@ -1,3 +1,5 @@
+import { isCustomJsonProviderData } from "../utils/customJson.ts";
+
 type ModelScopeRateLimitSnapshot = {
   modelRemaining: number | null;
   modelLimit: number | null;
@@ -44,6 +46,8 @@ export function isModelScopeProvider(
       .toLowerCase() === "modelscope"
   )
     return true;
+  // A custom JSON business endpoint keeps its never-replayed contract on any host.
+  if (isCustomJsonProviderData(providerSpecificData)) return false;
   const baseUrl = getProviderBaseUrl(providerSpecificData);
   return MODELSCOPE_HOST_MARKERS.some((marker) => baseUrl.includes(marker));
 }
@@ -60,6 +64,11 @@ export function parseModelScopeRateLimitHeaders(
     totalLimit: parseHeaderInteger(headers["modelscope-ratelimit-requests-limit"] ?? null),
   };
 }
+
+// The in-place retry holds the client's request while it waits, and the provider's Retry-After
+// sets the wait: keep it at most one minute (also inside the timer limit, past which a timer
+// fires at once). Comparisons, not Math.min, so the upper bound is visible to CodeQL.
+const MAX_RETRY_DELAY_MS = 60_000;
 
 export function classifyModelScope429(
   errorText: string,
@@ -82,11 +91,6 @@ export function classifyModelScope429(
 
   return { kind: "rate_limited", retryable: true, snapshot };
 }
-
-// The in-place retry holds the client's request while it waits, and the provider's Retry-After
-// sets the wait: keep it at most one minute (also inside the timer limit, past which a timer
-// fires at once). Comparisons, not Math.min, so the upper bound is visible to CodeQL.
-const MAX_RETRY_DELAY_MS = 60_000;
 
 export function getModelScopeRetryDelayMs(
   headers: Record<string, string>,

@@ -123,6 +123,8 @@ async function downloadGeneratedImage(
   // so the limit is above the 20 MB default.
   try {
     const image = await fetchRemoteImage(imageUrl, {
+      guard: "public-only",
+      pinDns: true,
       maxBytes: 50 * 1024 * 1024,
       timeoutMs: 60_000,
     });

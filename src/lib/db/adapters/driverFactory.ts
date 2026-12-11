@@ -1,5 +1,7 @@
-import { createRequire } from "node:module";
+import { runtimeRequire as _require } from "./runtimeRequire";
+import { isNextBuildPhase } from "../../buildPhase";
 import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createBetterSqliteAdapter } from "./betterSqliteAdapter";
 import { createBunSqliteAdapter, type BunSqliteDatabaseLike } from "./bunSqliteAdapter";
 import {
@@ -8,22 +10,139 @@ import {
 } from "./nodeSqliteShared";
 import type { SqliteAdapter } from "./types";
 
-const _require = createRequire(import.meta.url);
-
 type DriverLoader = (moduleName: string) => unknown;
+type DriverOpenErrorHandler = (driver: SqliteAdapter["driver"], error: unknown) => void;
 
-type NodeSqliteOptions = {
-  readOnly?: boolean;
-};
+type SpawnSyncLike = (
+  command: string,
+  args: string[],
+  options: { timeout: number; stdio: "ignore"; cwd: string; windowsHide: boolean }
+) => { status: number | null };
 
-function toNodeSqliteOptions(options?: Record<string, unknown>): NodeSqliteOptions | undefined {
-  if (options?.readonly !== true) return undefined;
-  return { readOnly: true };
+/** Returns whether better-sqlite3 may be loaded in this process. */
+export type DriverProbe = () => boolean;
+
+/**
+ * Windows driver-hang guard.
+ *
+ * The sync cascade's try/catch only covers drivers that THROW on load
+ * (ERR_DLOPEN_FAILED, "Module did not self-register", ...). On Windows, a
+ * mismatched-ABI native addon can HANG inside DllMain (loader lock) instead of
+ * throwing — a hang never reaches the catch, so the fallback to node:sqlite /
+ * sql.js never runs and the first DB touch in a runtime stalls forever at ~0%
+ * CPU (the exact symptom: every request hangs, 0 bytes, no logs).
+ *
+ * The probe answers "can better-sqlite3 load AND open a database?" by loading
+ * it in a CHILD PROCESS with a bounded timeout, so a hang becomes a timed-out
+ * probe (verdict "bad") instead of a process-level deadlock. The verdict is
+ * cached per process — the child spawn happens at most once.
+ *
+ * On POSIX this is a no-op returning true: broken addons throw there, which
+ * the existing cascade already handles, and we don't want to pay a subprocess
+ * spawn on every Linux/CI boot.
+ */
+export function createBetterSqliteProbe(options: {
+  platform?: string;
+  execPath?: string;
+  spawn?: SpawnSyncLike;
+  timeoutMs?: number;
+}): DriverProbe {
+  const {
+    platform = process.platform,
+    execPath = process.execPath,
+    spawn = spawnSync as unknown as SpawnSyncLike,
+    timeoutMs = 5_000,
+  } = options;
+
+  let verdict: boolean | null = null;
+  return () => {
+    if (verdict !== null) return verdict;
+    if (platform !== "win32") {
+      verdict = true;
+      return verdict;
+    }
+    try {
+      const result = spawn(execPath, ["-e", "require('better-sqlite3')(':memory:')"], {
+        timeout: timeoutMs,
+        stdio: "ignore",
+        cwd: process.cwd(),
+        windowsHide: true,
+      });
+      // status === null means the child was killed by the timeout — a hang.
+      verdict = result.status === 0;
+    } catch {
+      verdict = false;
+    }
+    return verdict;
+  };
 }
 
 /**
- * Logs the underlying cause of a swallowed sync-driver failure.
- * tryOpenSync() used to swallow both driver errors in
+ * The production loader for the sync driver cascade.
+ *
+ * WHY A SWITCH INSTEAD OF PASSING `_require` DIRECTLY
+ * ---------------------------------------------------
+ * `createSyncDriverFactory(load)` takes the loader as a parameter so the driver
+ * branches stay testable. But webpack (the Next.js server build) only recognizes a
+ * require when it can read the module id as a literal at the call site:
+ *
+ *   _require("better-sqlite3")   →  a real external: `module.exports = require("better-sqlite3")`
+ *   load("better-sqlite3")       →  unanalyzable, so the loader ITSELF is replaced
+ *
+ * In the second case webpack cannot see what `load` is, so the value passed in is
+ * replaced by its "missing module" stub — a function whose only behavior is
+ * `throw Error("Cannot find module '" + id + "'")` with `code = "MODULE_NOT_FOUND"`.
+ * Every driver in the cascade then reports itself as not installed even though the
+ * addon is present on disk, the whole cascade falls through to the sql.js WASM last
+ * resort, and startup dies there instead — pointing the blame at sql.js rather than at
+ * the bundling. Observed in the packaged v3.8.49 server build, where the driver chunk
+ * contains that stub and NO `require("better-sqlite3")` external, while the previous
+ * release's chunk (before the loader became injectable) contains the external and no
+ * stub. Not reproducible from source: `tsx`/`node --test` resolve the injected
+ * `_require` normally, so the existing unit tests pass either way.
+ *
+ * Naming each module in a direct `_require("<literal>")` call restores the externals
+ * webpack emitted before the loader became injectable, while keeping the seam intact.
+ * Keep the literals literal: hoisting them into a constant or a map keyed by variable
+ * re-breaks the analysis.
+ */
+function requireSqliteDriver(moduleName: string): unknown {
+  switch (moduleName) {
+    case "bun:sqlite":
+      return _require("bun:sqlite");
+    case "better-sqlite3":
+      return _require("better-sqlite3");
+    case "node:sqlite":
+      return _require("node:sqlite");
+    default:
+      throw new Error(`Unsupported SQLite driver module: ${moduleName}`);
+  }
+}
+
+type NodeSqliteOptions = {
+  readOnly?: boolean;
+  timeout?: number;
+};
+
+// Forwards `readOnly` and, independently, `timeout` — the latter is node:sqlite's
+// busy-timeout equivalent to better-sqlite3's `timeout`, natively supported by
+// `DatabaseSync` since Node v24.0.0. Previously this dropped `timeout` entirely,
+// so a caller's busy-timeout was only honored on the better-sqlite3 driver, not
+// on the node:sqlite fallback (see src/lib/cursor/tokenExtractor.ts::tryIdeAuth).
+function toNodeSqliteOptions(options?: Record<string, unknown>): NodeSqliteOptions | undefined {
+  const nodeOptions: NodeSqliteOptions = {};
+  if (options?.readonly === true) {
+    nodeOptions.readOnly = true;
+  }
+  if (typeof options?.timeout === "number") {
+    nodeOptions.timeout = options.timeout;
+  }
+  return Object.keys(nodeOptions).length > 0 ? nodeOptions : undefined;
+}
+
+/**
+ * Logs the underlying cause of a swallowed sync-driver failure
+ * (secondary finding). tryOpenSync() used to swallow both driver errors in
  * empty catch {} blocks, so an ABI mismatch or permission error never
  * reached the logs — only the generic "(falhou)"/"(indisponível)" strings
  * in core.ts's thrown message survived, making the failure undiagnosable.
@@ -65,11 +184,11 @@ export function getSqlJsPreInitError(filePath: string): string | undefined {
 }
 
 /**
- * Cache of IN-FLIGHT initialization promises (not resolved yet), per filePath.
- * Separate from getSqlJsCache() (which only holds the resolved adapter) so that
- * concurrent callers (BATCH/STARTUP/HealthCheck/ProviderLimitsSync at boot)
- * share ONE read+decode of the file instead of each calling
- * fs.readFileSync + WASM decode on its own (thundering herd).
+ * Cache das Promises de inicialização EM VOO (não resolvidas ainda), por filePath.
+ * Separado de getSqlJsCache() (que só guarda o adapter já resolvido) para que
+ * chamadores concorrentes (BATCH/STARTUP/HealthCheck/ProviderLimitsSync no boot)
+ * compartilhem UMA única leitura+decode do arquivo em vez de cada um chamar
+ * fs.readFileSync + WASM decode independentemente (thundering herd).
  */
 function getSqlJsPendingCache(): Map<string, Promise<SqliteAdapter>> {
   if (!globalThis.__trouteaiSqlJsInitPromises) {
@@ -79,18 +198,44 @@ function getSqlJsPendingCache(): Map<string, Promise<SqliteAdapter>> {
 }
 
 /**
+ * better-sqlite3 13 picks its prebuild with `process.report.getReport()` (isLinuxMusl) the
+ * first time a Database is constructed. That report includes a network section that
+ * reverse-resolves every open TCP handle, so once the process holds sockets (a listening
+ * server, an upstream keep-alive) the first DB open blocked the event loop for ~6s on hosts
+ * with slow reverse DNS. Only `header.glibcVersionRuntime` is read, so drop the
+ * network section for the construction and restore the caller's setting afterwards.
+ */
+function withReportNetworkExcluded<T>(fn: () => T): T {
+  const report = process.report as
+    (NodeJS.ProcessReport & { excludeNetwork?: boolean }) | undefined;
+  if (!report || typeof report.excludeNetwork !== "boolean") return fn();
+  const previous = report.excludeNetwork;
+  report.excludeNetwork = true;
+  try {
+    return fn();
+  } finally {
+    report.excludeNetwork = previous;
+  }
+}
+
+/**
  * @internal
  *
  * Builds the synchronous driver cascade. Keeping the loader injectable makes
  * the real node:sqlite branch testable without changing the public adapter API.
  */
-export function createSyncDriverFactory(load: DriverLoader) {
+export function createSyncDriverFactory(load: DriverLoader, betterSqliteProbe?: DriverProbe) {
+  // when a probe is supplied, the better-sqlite3 branch is gated on it
+  // so a Windows DllMain hang (which never throws, so never hits the catch)
+  // cannot stall the request path. Default: no probe — existing callers/tests
+  // keep the historical throw-only behavior.
+  const mayLoadBetterSqlite = betterSqliteProbe ?? (() => true);
   return function tryOpenSync(
     filePath: string,
-    options?: Record<string, unknown>
+    options?: Record<string, unknown>,
+    onOpenError: DriverOpenErrorHandler = logSwallowedDriverError
   ): SqliteAdapter | null {
-    // Bun ships a supported SQLite implementation. Prefer it over the native
-    // Node addon, which Bun intentionally skips because its ABI is incompatible.
+    // 1. Bun native sqlite driver: preferred built-in driver when running under Bun
     if (process.versions.bun) {
       try {
         const { Database } = load("bun:sqlite") as {
@@ -99,28 +244,38 @@ export function createSyncDriverFactory(load: DriverLoader) {
         if (options?.fileMustExist === true && filePath !== ":memory:" && !existsSync(filePath)) {
           throw new Error(`SQLite file does not exist: ${filePath}`);
         }
-        const db = new Database(filePath, {
-          ...(options?.readonly === true
-            ? { readonly: true }
-            : { readwrite: true, create: options?.fileMustExist !== true }),
-        });
+        const bunOptions: Record<string, unknown> = {};
+        if (options?.readonly === true) bunOptions.readonly = true;
+        if (options?.create === false && filePath !== ":memory:") bunOptions.create = false;
+        const db =
+          Object.keys(bunOptions).length > 0
+            ? new Database(filePath, bunOptions)
+            : new Database(filePath);
         return createBunSqliteAdapter(db, filePath);
       } catch (err) {
-        logSwallowedDriverError("bun:sqlite", err);
+        onOpenError("bun:sqlite", err);
       }
     }
 
-    // better-sqlite3: fast, native — skipped on Bun
-    if (!process.versions.bun) {
+    // 2. better-sqlite3: preferred native driver on Node.js. Skipped on Bun and
+    // during the Next.js production build. Build workers sometimes lose
+    // NEXT_PHASE from process.env, so TROUTEAI_BUILDING=1 (set by
+    // build-next-isolated.mjs and inherited by the build workers) is the primary
+    // build signal. Deliberately does NOT check isMainThread: at runtime many
+    // worker threads (pino thread-stream, compression workers) legitimately use
+    // better-sqlite3, and skipping it there would silently degrade to
+    // node:sqlite / sql.js in production. During the build the native addon
+    // cannot load: the Statement destructor aborts with SIGABRT on worker
+    // teardown (node::RemoveEnvironmentCleanupHook).
+    if (!process.versions.bun && !isNextBuildPhase() && mayLoadBetterSqlite()) {
       try {
         const BetterSqlite = load("better-sqlite3") as {
           new (p: string, o?: object): import("better-sqlite3").Database;
         };
-        const db = new BetterSqlite(filePath, options);
+        const db = withReportNetworkExcluded(() => new BetterSqlite(filePath, options));
         return createBetterSqliteAdapter(db);
       } catch (err) {
-        // continue with the next driver
-        logSwallowedDriverError("better-sqlite3", err);
+        onOpenError("better-sqlite3", err);
       }
     }
 
@@ -142,7 +297,7 @@ export function createSyncDriverFactory(load: DriverLoader) {
           return createNodeSqliteAdapterFromDatabase(db, filePath);
         } catch (err) {
           // continua
-          logSwallowedDriverError("node:sqlite", err);
+          onOpenError("node:sqlite", err);
         }
       }
     }
@@ -151,13 +306,34 @@ export function createSyncDriverFactory(load: DriverLoader) {
   };
 }
 
-/** Tries to open with better-sqlite3 and node:sqlite synchronously. Returns null if both fail. */
-export const tryOpenSync = createSyncDriverFactory(_require);
+// Production wiring: the real probe (child-process, timed, cached) guards the
+// better-sqlite3 branch so a hang on Windows degrades to a failover instead of
+// a request-path deadlock.
+const openSyncDriver = createSyncDriverFactory(requireSqliteDriver, createBetterSqliteProbe({}));
 
 /**
- * Pre-initializes sql.js for a filePath.
- * Stores it on globalThis for later access via getSqlJsAdapter().
- * Idempotent — safe to call several times.
+ * The installed-tarball smoke uses this paired marker to exercise the sql.js tier
+ * even on runners where better-sqlite3 or node:sqlite is available. Requiring both
+ * pack-boot-specific flags keeps this from becoming a general operator override.
+ */
+export function isPackBootForcedSqlJsSmoke(env: NodeJS.ProcessEnv): boolean {
+  return env.TROUTEAI_PACK_BOOT_SMOKE === "1" && env.TROUTEAI_PACK_BOOT_FORCE_SQLJS === "1";
+}
+
+/** Open using the synchronous driver cascade. Supply onOpenError to control diagnostics. */
+export function tryOpenSync(
+  filePath: string,
+  options?: Record<string, unknown>,
+  onOpenError?: DriverOpenErrorHandler
+): SqliteAdapter | null {
+  if (isPackBootForcedSqlJsSmoke(process.env)) return null;
+  return openSyncDriver(filePath, options, onOpenError);
+}
+
+/**
+ * Pré-inicializa sql.js para um filePath.
+ * Armazena em globalThis para acesso posterior via getSqlJsAdapter().
+ * Idempotente — seguro chamar múltiplas vezes.
  */
 export async function preInitSqlJs(filePath: string): Promise<SqliteAdapter> {
   const cache = getSqlJsCache();
@@ -173,7 +349,7 @@ export async function preInitSqlJs(filePath: string): Promise<SqliteAdapter> {
     cache.delete(filePath);
   }
 
-  // Share one in-flight load across concurrent callers for the same filePath:
+  // Share one in-flight load across concurrent callers for the same filePath
   // without this, each of BATCH/STARTUP/HealthCheck/ProviderLimitsSync
   // independently fs.readFileSync + WASM-decode the same (possibly 300+MB) file
   // at boot, multiplying peak memory pressure by the number of racing callers.
@@ -200,14 +376,14 @@ export async function preInitSqlJs(filePath: string): Promise<SqliteAdapter> {
   }
 }
 
-/** Returns the pre-initialized sql.js adapter, or null if it is not initialized yet. */
+/** Retorna adapter sql.js pré-inicializado ou null se ainda não inicializado. */
 export function getSqlJsAdapter(filePath: string): SqliteAdapter | null {
   return getSqlJsCache().get(filePath) ?? null;
 }
 
 /**
- * Full async factory: tries every driver in turn.
- * Order: bun:sqlite → better-sqlite3 → node:sqlite → sql.js
+ * Factory assíncrona completa: tenta todos os drivers em cascata.
+ * Ordem: bun:sqlite → better-sqlite3 → node:sqlite → sql.js
  */
 export async function openDatabaseAsync(
   filePath: string,

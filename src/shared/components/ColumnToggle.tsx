@@ -1,10 +1,8 @@
 "use client";
 
 /**
- * ColumnToggle — Shared UI primitive (T-29)
- *
- * Dropdown menu for toggling table column visibility.
- * Used by RequestLoggerV2, ProxyLogger, etc.
+ * ColumnToggle — table column visibility menu over the kit `DataTableColumnsMenu`.
+ * Used by RequestLoggerV2, ProxyLogger, etc., which keep the visibility and persist it.
  *
  * Usage:
  *   <ColumnToggle
@@ -14,85 +12,35 @@
  *   />
  */
 
-import { useEffect, useId, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
+import {
+  DataTableColumnsMenu,
+  type DataTableColumnsMenuProps,
+} from "@trouteai/ui-kit/data-table-shell";
 
-export default function ColumnToggle({ columns = [], visible = {}, onToggle }) {
+interface ColumnToggleProps {
+  columns?: { key: string; label: string }[];
+  visible?: Record<string, boolean>;
+  onToggle?: (key: string) => void;
+  size?: DataTableColumnsMenuProps["size"];
+}
+
+export default function ColumnToggle({
+  columns = [],
+  visible = {},
+  onToggle,
+  size,
+}: ColumnToggleProps) {
   const t = useTranslations("common");
-  const [open, setOpen] = useState(false);
-  const ref = useRef(null);
-  const panelId = useId();
-
-  // Close on outside click
-  useEffect(() => {
-    if (!open) return;
-    const handler = (e) => {
-      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
-    };
-    const onKey = (e) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", handler);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", handler);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  // Number of hidden columns, shown as a badge so users know the table is trimmed.
-  const hiddenCount = columns.filter((col) => visible[col.key] === false).length;
-
   return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        title={t("toggleColumns")}
-        aria-expanded={open}
-        aria-controls={open ? panelId : undefined}
-        className={`inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-control border px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 ${
-          open || hiddenCount > 0
-            ? "border-primary/30 bg-primary/10 text-primary-text"
-            : "border-border bg-surface text-text-main hover:bg-surface-2"
-        }`}
-      >
-        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-          view_column
-        </span>
-        {t("columns")}
-        {hiddenCount > 0 && (
-          <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold tabular-nums text-on-primary">
-            {hiddenCount}
-          </span>
-        )}
-      </button>
-
-      {open && (
-        <div
-          id={panelId}
-          className="absolute end-0 top-full z-50 mt-1 max-h-[60vh] min-w-[180px] overflow-y-auto rounded-control border border-border bg-surface p-1 shadow-elevated"
-        >
-          {columns.map((col) => (
-            <label
-              key={col.key}
-              className={`flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-surface-2 ${
-                (visible[col.key] ?? true) ? "text-text-main" : "text-text-muted"
-              }`}
-            >
-              <input
-                type="checkbox"
-                checked={visible[col.key] ?? true}
-                onChange={() => onToggle(col.key)}
-                className="size-3.5 accent-[var(--color-primary)]"
-              />
-              <span className="truncate" title={col.label}>
-                {col.label}
-              </span>
-            </label>
-          ))}
-        </div>
-      )}
-    </div>
+    <DataTableColumnsMenu
+      columns={columns}
+      visible={visible}
+      onVisibilityChange={(key) => onToggle?.(key)}
+      labels={{ trigger: t("columns") }}
+      size={size}
+      aria-label={t("toggleColumns")}
+      title={t("toggleColumns")}
+    />
   );
 }

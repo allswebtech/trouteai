@@ -589,7 +589,7 @@ export class KiroService {
 
   /**
    * The Q profile region where a long-lived API key works, found by asking each candidate
-   * region's model list in turn (by default us-east-1, then eu-central-1). Throws when no
+   * region's model list in turn. Throws when no
    * candidate accepts the key: "Invalid Kiro API key" when one answered 401/403, else
    * "Kiro unavailable".
    */

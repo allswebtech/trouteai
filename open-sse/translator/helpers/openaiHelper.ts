@@ -16,17 +16,32 @@ export const VALID_OPENAI_CONTENT_TYPES = [
   "input_audio",
   "audio_url",
 ];
+export const VALID_OPENAI_MESSAGE_TYPES = [
+  "text",
+  "image_url",
+  "image",
+  "file_url",
+  "file",
+  "document",
+  "image",
+  "input_audio",
+  "audio_url",
+  "tool_calls",
+  "tool_result",
+];
 
 /**
- * The standard fields of each content-part type, beyond `type`. A known-type part is rebuilt
- * from this list, so client metadata riding on it (a compaction `message_id` on a text part)
- * never reaches strict validators that reject unknown properties. The lists include the other
- * payload shapes the file/document conversion below reads; an `image` part keeps a Claude-style
- * `source` so a hybrid request does not lose its picture. `cache_control` is handled apart.
+ * the standard field per content-part type, beyond `type` itself. A
+ * block is rebuilt from this allowlist so unknown client metadata can never
+ * reach the wire on a known-typed part. `cache_control` is handled separately
+ * by the preservation contract; carriers within each list include the
+ * alternative payload shapes `filterToOpenAIFormat`'s own file/document
+ * conversion branches read.
  */
 export const OPENAI_CONTENT_PART_FIELDS: Record<string, readonly string[]> = {
   text: ["text"],
   image_url: ["image_url"],
+  // A Claude-style `source` stays, so a hybrid request does not lose its picture.
   image: ["image", "image_url", "source"],
   file_url: ["file_url"],
   file: ["file", "file_url", "name", "content", "text"],
@@ -34,6 +49,7 @@ export const OPENAI_CONTENT_PART_FIELDS: Record<string, readonly string[]> = {
   input_audio: ["input_audio"],
   audio_url: ["audio_url"],
   video_url: ["video_url"],
+  fallback: [],
 };
 const CLAUDE_TOOL_CHOICE_REQUIRED = "an" + "y";
 
@@ -43,20 +59,21 @@ const CLAUDE_TOOL_CHOICE_REQUIRED = "an" + "y";
 export interface FilterToOpenAIFormatOptions {
   /** Keep `cache_control` on content blocks (providers that honor OpenAI-format breakpoints). */
   preserveCacheControl?: boolean;
+  /** Keep OpenAI's explicit prompt-caching `prompt_cache_breakpoint` on content parts (GPT-5.6+). */
+  preservePromptCacheBreakpoint?: boolean;
   /** Keep Moonshot's non-standard `video_url` content block. */
   preserveVideoUrl?: boolean;
   /** Keep `reasoning_content` on tool-call assistant turns (reasoning-replay providers). */
   preserveReasoningContent?: boolean;
   /** Keep the `developer` role (targets that accept it); otherwise it is lowered to `system`. */
   preserveDeveloperRole?: boolean;
-  /** Keep OpenAI's explicit prompt-caching `prompt_cache_breakpoint` on content parts. */
-  preservePromptCacheBreakpoint?: boolean;
 }
 
 function hasToolCalls(msg: { tool_calls?: unknown }): boolean {
   return Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
 }
 
+/** Normalize cross-provider history while preserving supported OpenAI media parts. */
 export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {}) {
   // When the routed provider honors OpenAI-format cache_control
   // breakpoints (DashScope/alibaba, Xiaomi MiMo, etc.) and preservation was
@@ -67,30 +84,36 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
   // Keep that extension opt-in so generic OpenAI-compatible providers still
   // receive only the standard allowlist below.
   const preserveVideoUrl = opts?.preserveVideoUrl === true;
-  // The OpenAI-format filter strips reasoning_content from tool-call assistant turns to stop O(n^2)
+  // OpenAI explicit prompt caching marks prefix ends with `prompt_cache_breakpoint`
+  // on content parts. With `prompt_cache_options: { mode: "explicit" }` and no
+  // breakpoint the upstream caches nothing, so keep it for providers that accept it.
+  const preservePromptCacheBreakpoint = opts?.preservePromptCacheBreakpoint === true;
+  // strips reasoning_content from tool-call assistant turns to stop O(n^2)
   // context growth — but reasoning-replay providers (DeepSeek V4, Kimi K2, etc.)
   // REQUIRE the client's reasoning_content to be passed back, so keep it for them
   // (the caller sets this when the routed model needs reasoning replay).
   const preserveReasoningContent = opts?.preserveReasoningContent === true;
   const preserveDeveloperRole = opts?.preserveDeveloperRole === true;
-  // OpenAI's explicit prompt caching marks prefix ends with `prompt_cache_breakpoint` on content
-  // parts. Only providers that take the field get it; strict ones refuse unknown part fields.
-  const preservePromptCacheBreakpoint = opts?.preservePromptCacheBreakpoint === true;
   if (!body.messages || !Array.isArray(body.messages)) return body;
 
   body.messages = body.messages.map((msg) => {
     // Normalize OpenAI Responses-style `developer` role to `system` — many
-    // OpenAI-compatible providers reject `developer`.
-    // Skipped when the role normalizer decided the target accepts `developer`.
+    // OpenAI-compatible providers reject `developer` (ported from
+    // ). Skipped when the role normalizer decided the
+    // target accepts `developer` (provider allowlist / per-model compat toggle).
     if (msg.role === "developer" && !preserveDeveloperRole) msg = { ...msg, role: "system" };
 
-    // Keep tool messages as they are, except for `cache_control` on their content blocks. A
-    // role:"tool" message becomes a Claude `tool_result` whose content is the message's, so a
-    // marker left on a block lands inside `tool_result.content`, which Anthropic refuses
-    // ("place it directly on tool_result"). A gateway in front of Anthropic never runs our
-    // Claude preparation, so move the marker onto the tool message itself (the openai -> claude
-    // step puts it on the tool_result block); for providers that take no OpenAI-format
-    // breakpoints it is dropped, as on other blocks.
+    // Keep tool messages as-is (OpenAI format) — except for `cache_control`
+    // markers sitting on their content blocks. A `role:"tool"` message becomes a
+    // Claude `tool_result` block whose `content[]` is the message's content, so a
+    // marker left on a content block lands at `tool_result.content[i].cache_control`,
+    // which Anthropic hard-rejects: "cache_control may not be specified within
+    // `tool_result.content`. Instead, place it directly on `tool_result`". The
+    // prepareClaudeRequest hoist cannot save this path: it only runs for
+    // targetFormat === "claude", while an openai-compatible upstream that itself
+    // re-translates to Anthropic (gateway-in-front-of-Anthropic) never reaches it.
+    // Hoist the marker onto the tool MESSAGE instead, so the downstream
+    // openai→claude conversion emits it on the `tool_result` block itself.
     if (msg.role === "tool") {
       if (!Array.isArray(msg.content)) return msg;
       let hoisted: unknown;
@@ -104,21 +127,26 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
       });
       if (!found) return msg;
       const next = { ...msg, content };
-      if (preserveCacheControl && next.cache_control === undefined) next.cache_control = hoisted;
+      // Only carry the marker up for providers that honor explicit OpenAI-format
+      // breakpoints; otherwise drop it, matching how non-tool blocks are stripped.
+      if (preserveCacheControl && next.cache_control === undefined) {
+        next.cache_control = hoisted;
+      }
       return next;
+    }
+
+    // An empty `tool_calls: []` carries no tool calls: drop the key (several providers
+    // 400 on an empty array) and let the turn go through the normal content
+    // normalization below instead of being passed through untouched.
+    if (msg.role === "assistant" && Array.isArray(msg.tool_calls) && !hasToolCalls(msg)) {
+      const { tool_calls: _emptyToolCalls, ...withoutToolCalls } = msg;
+      msg = withoutToolCalls;
     }
 
     // Keep assistant messages with tool_calls, but strip reasoning_content —
     // reasoning blobs inflate context on every subsequent agentic turn (O(n^2)).
     // Exception: reasoning-replay providers must keep client-provided
     // reasoning_content (they 400 without it), so preserve it when requested.
-    // An empty `tool_calls: []` carries no tool calls: the key is dropped (several providers
-    // answer 400 on an empty array) and the turn goes through the content normalization below.
-    if (msg.role === "assistant" && Array.isArray(msg.tool_calls) && !hasToolCalls(msg)) {
-      const { tool_calls: _emptyToolCalls, ...withoutToolCalls } = msg;
-      msg = withoutToolCalls;
-    }
-
     if (msg.role === "assistant" && hasToolCalls(msg)) {
       if (!preserveReasoningContent && msg.reasoning_content !== undefined) {
         const { reasoning_content, ...cleanMsg } = msg;
@@ -139,6 +167,15 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
         if (block == null) {
           throw invalidRequestError("Invalid request: a message's content holds a null entry.");
         }
+        if (preserveVideoUrl && block.type === "input_video") {
+          const raw = block.video_url ?? block.input_video ?? block.url;
+          const url = typeof raw === "string" ? raw : raw?.url;
+          filteredContent.push({
+            type: "video_url",
+            video_url: { url: typeof url === "string" ? url : "" },
+          });
+          continue;
+        }
         // Extract thinking blocks as reasoning_content (OpenAI extended thinking)
         if (block.type === "thinking") {
           thinkingText = block.thinking || block.text || "";
@@ -152,16 +189,27 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
           VALID_OPENAI_CONTENT_TYPES.includes(block.type) ||
           (preserveVideoUrl && block.type === "video_url")
         ) {
-          // Rebuild the part from its field list: unknown fields and `signature` are dropped;
-          // `cache_control` stays only when the provider honors OpenAI-format cache
-          // breakpoints and preservation was requested.
-          const allowedFields = OPENAI_CONTENT_PART_FIELDS[block.type] ?? [];
+          // rebuild each known-type block from a per-type field
+          // allowlist instead of spreading `...rest`. The allowlist below
+          // covers the block TYPES; without the field rebuild, client
+          // metadata riding on a known-type block (e.g. a compaction
+          // `message_id` on a text part) reached strict validators (Cerebras
+          // `400 property … is unsupported`, Mistral `422 extra_forbidden`,
+          // Groq) and burned the whole request — one level deeper than
+          // top-level fields. The per-type carriers are the
+          // payload shapes the conversion branches below read. `signature`
+          // stays stripped; `cache_control` survives only the
+          // preservation contract.
+          const allowedFields =
+            OPENAI_CONTENT_PART_FIELDS[block.type] ?? OPENAI_CONTENT_PART_FIELDS.fallback;
+          const cache_control = block.cache_control;
           const cleanBlock: Record<string, unknown> = { type: block.type };
           for (const field of allowedFields) {
             if (block[field] !== undefined) cleanBlock[field] = block[field];
           }
-          if (preserveCacheControl && block.cache_control !== undefined) {
-            cleanBlock.cache_control = block.cache_control;
+          // The markers go last, as the client sent them, so preserved bytes stay the same.
+          if (preserveCacheControl && cache_control !== undefined) {
+            cleanBlock.cache_control = cache_control;
           }
           if (preservePromptCacheBreakpoint && block.prompt_cache_breakpoint !== undefined) {
             cleanBlock.prompt_cache_breakpoint = block.prompt_cache_breakpoint;
@@ -257,9 +305,9 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
   // Codex clients send a top-level `client_metadata` object; OpenAI rejects it
   // with 400 "Unknown parameter: 'client_metadata'".
   delete body.client_metadata;
-  // The canonical top-level `effort` is folded onto `reasoning_effort` / `reasoning.effort`
-  // before translation (normalizeReasoningRequest); Chat Completions rejects the key itself
-  // with 400 "Unknown parameter: 'effort'".
+  // TRouteAI's canonical top-level `effort` is already folded onto
+  // `reasoning_effort` / `reasoning.effort` by normalizeReasoningRequest; OpenAI
+  // Chat Completions rejects the original key with 400 "Unknown parameter: 'effort'"
   delete body.effort;
 
   // Map max_output_tokens (from Vercel AI SDK) to max_tokens logic
@@ -292,7 +340,7 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
           };
         }
 
-        // Gemini format: {functionDeclarations: [{name, description, parameters}]}
+        // Gemini format: {functionDeclarations: [{name, description, parameters | parametersJsonSchema}]}
         if (tool.functionDeclarations && Array.isArray(tool.functionDeclarations)) {
           return tool.functionDeclarations.map((fn) => ({
             type: "function",

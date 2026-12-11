@@ -8,10 +8,9 @@
  */
 
 import { useState, useEffect } from "react";
-import { Button } from "@/shared/components";
-import { Rows, GroupHead, StatePill } from "@/shared/components/easy";
-import { confirmDialog } from "@/shared/components/ConfirmDialog";
+import { Card, Button, Skeleton } from "@/shared/components";
 import { useTranslations } from "next-intl";
+import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
 
 interface SessionInfo {
   authenticated: boolean;
@@ -25,6 +24,7 @@ export default function SessionInfoCard() {
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const t = useTranslations("settings");
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
 
   useEffect(() => {
     let cancelled = false;
@@ -68,11 +68,13 @@ export default function SessionInfoCard() {
       setLoading(false);
     }
 
-    loadSession();
+    void (async () => {
+      await loadSession();
+    })();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [t]);
 
   const handleLogout = async () => {
     try {
@@ -85,7 +87,7 @@ export default function SessionInfoCard() {
   };
 
   const handleClearStorage = async () => {
-    if (await confirmDialog({ message: t("clearLocalDataConfirm") })) {
+    if (await requestConfirm(t("clearLocalDataConfirm"))) {
       localStorage.clear();
       sessionStorage.clear();
       window.location.reload();
@@ -94,50 +96,55 @@ export default function SessionInfoCard() {
 
   if (loading) {
     return (
-      <section>
-        <GroupHead title={t("session")} />
-        <Rows>
-          <div className="h-32 animate-pulse bg-surface-2" />
-        </Rows>
-      </section>
+      <Card>
+        <Skeleton className="h-32 w-full" />
+      </Card>
     );
   }
 
-  const info = (label: string, value: React.ReactNode, mono = false) => (
-    <div data-easy="row" className="flex min-h-12 items-center justify-between gap-3 px-4 py-2">
-      <span className="text-[13.5px] font-[550] text-text-main">{label}</span>
-      <span
-        className={`min-w-0 break-words text-end text-[12.5px] text-text-muted ${mono ? "font-mono" : ""}`}
-      >
-        {value}
-      </span>
-    </div>
-  );
-
   return (
-    <section>
-      <GroupHead title={t("session")} />
-      <Rows>
-        {info(
-          t("status"),
-          <StatePill kind={session?.authenticated ? "ok" : "warn"}>
+    <Card title={t("session")} icon="person">
+      <div className="flex flex-col gap-3" role="list" aria-label={t("sessionDetailsAria")}>
+        <div className="flex justify-between items-center text-sm" role="listitem">
+          <span className="text-text-muted">{t("status")}</span>
+          <span className="flex items-center gap-1.5">
+            <span
+              className={`w-2 h-2 rounded-full ${session?.authenticated ? "bg-success" : "bg-warning"}`}
+              aria-hidden="true"
+            />
             {session?.authenticated ? t("authenticated") : t("guest")}
-          </StatePill>
-        )}
-        {session?.loginTime && info(t("loginTime"), session.loginTime, true)}
-        {info(t("sessionAge"), session?.sessionAge, true)}
-        {info(t("browser"), session?.userAgent, true)}
-        <div data-easy="row" className="flex flex-wrap gap-3 px-4 py-3">
-          <Button variant="secondary" onClick={handleClearStorage}>
-            {t("clearLocalData")}
-          </Button>
-          {session?.authenticated && (
-            <Button variant="danger" onClick={handleLogout}>
-              {t("logout")}
-            </Button>
-          )}
+          </span>
         </div>
-      </Rows>
-    </section>
+
+        {session?.loginTime && (
+          <div className="flex justify-between items-center text-sm" role="listitem">
+            <span className="text-text-muted">{t("loginTime")}</span>
+            <span className="font-mono text-xs">{session.loginTime}</span>
+          </div>
+        )}
+
+        <div className="flex justify-between items-center text-sm" role="listitem">
+          <span className="text-text-muted">{t("sessionAge")}</span>
+          <span className="font-mono text-xs">{session?.sessionAge}</span>
+        </div>
+
+        <div className="flex justify-between items-center text-sm" role="listitem">
+          <span className="text-text-muted">{t("browser")}</span>
+          <span className="font-mono text-xs truncate max-w-[200px]">{session?.userAgent}</span>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-3 mt-4 pt-4 border-t border-border">
+        <Button variant="secondary" onClick={handleClearStorage}>
+          {t("clearLocalData")}
+        </Button>
+        {session?.authenticated && (
+          <Button variant="danger" onClick={handleLogout}>
+            {t("logout")}
+          </Button>
+        )}
+      </div>
+      {confirmDialog}
+    </Card>
   );
 }

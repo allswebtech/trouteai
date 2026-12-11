@@ -1,9 +1,10 @@
 "use client";
 
 import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { useTranslations } from "next-intl";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { StatusDot } from "@/shared/components/flow/StatusDot";
-import { FLOW_EDGE_COLORS } from "@/shared/components/flow/edgeStyles";
+import { FLOW_EDGE_COLORS, flowColorAlpha } from "@/shared/components/flow/edgeStyles";
 import type { TargetState, FailKind, CbState } from "../comboFlowModel";
 
 // ── State → visual mapping ────────────────────────────────────────────────
@@ -26,11 +27,11 @@ function getStateBorderColor(state: TargetState): string {
 function getStateGlow(state: TargetState): string {
   switch (state) {
     case "attempting":
-      return "none";
+      return `0 0 12px ${flowColorAlpha(FLOW_EDGE_COLORS.last, 25)}`;
     case "failed":
-      return "none";
+      return `0 0 12px ${flowColorAlpha(FLOW_EDGE_COLORS.error, 25)}`;
     case "succeeded":
-      return "none";
+      return `0 0 12px ${flowColorAlpha(FLOW_EDGE_COLORS.active, 25)}`;
     default:
       return "none";
   }
@@ -43,7 +44,7 @@ const FAIL_KIND_LABELS: Record<FailKind, string> = {
   other: "error",
 };
 
-// Non-healthy circuit-breaker states → badge colour. OPEN is the hard
+// Non-healthy circuit-breaker states → badge colour (U1b). OPEN is the hard
 // stop (red); HALF_OPEN/DEGRADED are recovering/partial (amber).
 const CB_BADGE_COLORS: Partial<Record<CbState, string>> = {
   OPEN: FLOW_EDGE_COLORS.error,
@@ -51,7 +52,7 @@ const CB_BADGE_COLORS: Partial<Record<CbState, string>> = {
   DEGRADED: FLOW_EDGE_COLORS.last,
 };
 
-/** Connection-cooldown badge colour — amber: a partial/recovering state. */
+/** Connection-cooldown badge colour (U1b Slice 2) — amber: a partial/recovering state. */
 const COOLDOWN_BADGE_COLOR = FLOW_EDGE_COLORS.last;
 
 /** Format a relative duration as "28s" or "1m05s"; "" when unknown/elapsed. */
@@ -87,13 +88,14 @@ export interface ProviderCascadeNodeData {
   error?: string;
   failKind?: FailKind;
   targetIndex: number;
-  /** Real circuit-breaker state for this provider; only set when non-healthy. */
+  /** Real circuit-breaker state for this provider (U1b); only set when non-healthy. */
   cbState?: CbState;
   cbRetryAfterMs?: number;
-  /** Connection-cooldown summary for this provider; set when ≥1 cooling. */
+  /** Connection-cooldown summary for this provider (U1b Slice 2); set when ≥1 cooling. */
   cooldownCount?: number;
   cooldownTotal?: number;
   cooldownRetryAfterMs?: number;
+  connectionId?: string | null;
   [key: string]: unknown;
 }
 
@@ -110,6 +112,21 @@ export interface ProviderCascadeNodeData {
  *
  * Has Left (target) and Right (source) Handles for the cascade flow.
  */
+/** Which account served this target. Connection ids are UUIDs, so the node shows a short prefix. */
+function ConnectionLabel({ connectionId }: { connectionId: string }) {
+  const t = useTranslations("combos");
+  const shortId = connectionId.length > 8 ? `${connectionId.slice(0, 8)}...` : connectionId;
+  return (
+    <span
+      className="text-3xs text-text-muted font-mono truncate"
+      title={t("liveAccountTooltip", { id: connectionId })}
+      data-testid="connection-id"
+    >
+      {t("liveAccountLabel", { id: shortId })}
+    </span>
+  );
+}
+
 export function ProviderCascadeNode({ data }: NodeProps) {
   const {
     provider,
@@ -123,6 +140,7 @@ export function ProviderCascadeNode({ data }: NodeProps) {
     cooldownCount,
     cooldownTotal,
     cooldownRetryAfterMs,
+    connectionId,
   } = data as ProviderCascadeNodeData;
 
   const borderColor = getStateBorderColor(state as TargetState);
@@ -133,7 +151,7 @@ export function ProviderCascadeNode({ data }: NodeProps) {
 
   return (
     <div
-      className="flex flex-col rounded-card border-2 bg-surface transition-all duration-300 min-w-[150px] max-w-[190px]"
+      className="flex flex-col rounded-lg border-2 bg-bg transition-all duration-300 min-w-[150px] max-w-[190px]"
       style={{ borderColor, boxShadow: glow }}
       data-testid={`provider-cascade-node-${targetIndex}`}
     >
@@ -164,23 +182,24 @@ export function ProviderCascadeNode({ data }: NodeProps) {
         {isAttempting && <StatusDot color={FLOW_EDGE_COLORS.last} sizeClass="size-1.5" />}
         {isFailed && <StatusDot color={FLOW_EDGE_COLORS.error} error sizeClass="size-1.5" />}
         {isSucceeded && (
-          <span className="text-[10px] font-bold" style={{ color: FLOW_EDGE_COLORS.active }}>
+          <span className="text-3xs font-semibold" style={{ color: FLOW_EDGE_COLORS.active }}>
             ✓
           </span>
         )}
       </div>
 
-      {/* Body: model + latency */}
+      {/* Body: model + latency + account */}
       <div className="px-2.5 py-1.5 flex flex-col gap-0.5">
         <span
-          className="text-[10px] text-text-muted font-mono truncate"
+          className="text-3xs text-text-muted font-mono truncate"
           title={model as string}
           data-testid="model-name"
         >
           {model as string}
         </span>
+        {connectionId && <ConnectionLabel connectionId={connectionId as string} />}
         {latencyMs != null && (
-          <span className="text-[10px] text-text-muted">{(latencyMs as number).toFixed(0)}ms</span>
+          <span className="text-3xs text-text-muted">{(latencyMs as number).toFixed(0)}ms</span>
         )}
       </div>
 
@@ -188,9 +207,9 @@ export function ProviderCascadeNode({ data }: NodeProps) {
       {isFailed && failKind && (
         <div className="px-2.5 pb-2">
           <span
-            className="text-[10px] font-semibold px-1.5 py-0.5 rounded"
+            className="text-3xs font-semibold px-1.5 py-0.5 rounded"
             style={{
-              backgroundColor: `${FLOW_EDGE_COLORS.error}20`,
+              backgroundColor: flowColorAlpha(FLOW_EDGE_COLORS.error, 13),
               color: FLOW_EDGE_COLORS.error,
             }}
             data-testid="fail-kind-badge"
@@ -200,14 +219,14 @@ export function ProviderCascadeNode({ data }: NodeProps) {
         </div>
       )}
 
-      {/* Footer: real circuit-breaker state — independent of target state,
+      {/* Footer: real circuit-breaker state (U1b) — independent of target state,
           since a provider's breaker can be OPEN while this target is skipped. */}
       {cbState && CB_BADGE_COLORS[cbState] && (
         <div className="px-2.5 pb-2">
           <span
-            className="text-[10px] font-semibold px-1.5 py-0.5 rounded"
+            className="text-3xs font-semibold px-1.5 py-0.5 rounded"
             style={{
-              backgroundColor: `${CB_BADGE_COLORS[cbState]}20`,
+              backgroundColor: flowColorAlpha(CB_BADGE_COLORS[cbState], 13),
               color: CB_BADGE_COLORS[cbState],
             }}
             data-testid="cb-state-badge"
@@ -217,15 +236,15 @@ export function ProviderCascadeNode({ data }: NodeProps) {
         </div>
       )}
 
-      {/* Footer: real connection-cooldown state — N of M connections
+      {/* Footer: real connection-cooldown state (U1b Slice 2) — N of M connections
           for this provider are in cooldown. Independent of target state and of the
           provider breaker (a key can be cooling while the provider breaker is closed). */}
       {typeof cooldownCount === "number" && cooldownCount > 0 && (
         <div className="px-2.5 pb-2">
           <span
-            className="text-[10px] font-semibold px-1.5 py-0.5 rounded"
+            className="text-3xs font-semibold px-1.5 py-0.5 rounded"
             style={{
-              backgroundColor: `${COOLDOWN_BADGE_COLOR}20`,
+              backgroundColor: flowColorAlpha(COOLDOWN_BADGE_COLOR, 13),
               color: COOLDOWN_BADGE_COLOR,
             }}
             data-testid="cooldown-badge"

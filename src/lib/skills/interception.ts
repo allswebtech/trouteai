@@ -1,9 +1,24 @@
 import { builtinSkills } from "./builtins";
 import { TROUTEAI_WEB_SEARCH_FALLBACK_TOOL_NAME } from "@trouteai/open-sse/services/webSearchFallback.ts";
 import { TROUTEAI_WEB_FETCH_FALLBACK_TOOL_NAME } from "@trouteai/open-sse/services/webFetchInterception.ts";
+import {
+  toClaudeWebSearchResults,
+  type ClaudeWebSearchResult,
+} from "@trouteai/open-sse/translator/helpers/claudeServerWebSearch.ts";
+import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/errorSanitization.ts";
 import { logger } from "../../../open-sse/utils/logger.ts";
 
 const log = logger("SKILLS_INTERCEPTION");
+
+// A provider error can carry a key-bearing URL: the model, the client and the log get it sanitized.
+function toSafeSkillErrorMessage(value: unknown): string {
+  try {
+    const raw = value instanceof Error ? value.message : value;
+    return sanitizeErrorMessage(raw) || "Skill execution failed";
+  } catch {
+    return "Skill execution failed";
+  }
+}
 
 interface ToolCall {
   id: string;
@@ -131,14 +146,15 @@ export async function interceptToolCalls(
           result: { error: `Unknown tool: ${call.name}` },
         };
       } catch (err) {
+        const safeError = toSafeSkillErrorMessage(err);
         log.error("skills.interception.execution_failed", {
           toolName: call.name,
           callId: call.id,
-          err: err instanceof Error ? err.message : String(err),
+          err: safeError,
         });
         return {
           id: call.id,
-          result: { error: err instanceof Error ? err.message : String(err) },
+          result: { error: safeError },
         };
       }
     })
@@ -211,6 +227,115 @@ function parseArguments(args: string | Record<string, unknown>): Record<string, 
   }
 }
 
+/**
+ * Build a native Responses API `web_search_call` output item from an executed
+ * web-search fallback call. OpenAI Responses clients (Codex CLI, pi-web-access,
+ * …) send the built-in `web_search` tool and expect the response to carry a
+ * `web_search_call` item with `action.sources`; without it they only receive the
+ * internal `function_call`/`function_call_output` round-trip and cannot consume
+ * the search results. Returns null when the call was not the web-search
+ * fallback, or when the search failed / returned no usable result payload.
+ */
+export function buildWebSearchCallItem(
+  call: ToolCall,
+  result: unknown
+): Record<string, unknown> | null {
+  if (call.name !== TROUTEAI_WEB_SEARCH_FALLBACK_TOOL_NAME) return null;
+  const record = result && typeof result === "object" ? (result as Record<string, unknown>) : null;
+  if (!record || record.success !== true) return null;
+
+  const results = Array.isArray(record.results) ? record.results : [];
+  const sources = results
+    .map((entry) => {
+      if (!entry || typeof entry !== "object") return null;
+      const source = entry as Record<string, unknown>;
+      const url = typeof source.url === "string" ? source.url : "";
+      if (!url) return null;
+      const title = typeof source.title === "string" ? source.title : url;
+      const caption =
+        typeof source.snippet === "string" && source.snippet
+          ? source.snippet
+          : typeof source.display_url === "string"
+            ? source.display_url
+            : "";
+      return { title, url, caption };
+    })
+    .filter((source): source is { title: string; url: string; caption: string } => source !== null);
+
+  return {
+    id: `ws_${call.id}`,
+    type: "web_search_call",
+    status: "completed",
+    action: {
+      type: "web_search",
+      query: typeof record.query === "string" ? record.query : "",
+      sources,
+    },
+  };
+}
+
+/**
+ * Build the Anthropic `server_tool_use` + `web_search_tool_result` block pair
+ * for one handled `trouteai_web_search` result. Claude Code's built-in
+ * WebSearch only parses these blocks — a text block carrying the JSON reads as
+ * an empty search. Mirrors the Gemini/Antigravity lanes, which already emit
+ * this pair via the shared helper. Returns null when the result is not a
+ * successful search payload.
+ */
+function buildAnthropicWebSearchBlocks(
+  call: ToolCall,
+  result: unknown
+): Record<string, unknown>[] | null {
+  if (call.name !== TROUTEAI_WEB_SEARCH_FALLBACK_TOOL_NAME) return null;
+  const record = result && typeof result === "object" ? (result as Record<string, unknown>) : null;
+  if (!record || record.success !== true) return null;
+
+  const query = typeof record.query === "string" ? record.query : "";
+  const rawItems = Array.isArray(record.results) ? record.results : [];
+  const webResults: ClaudeWebSearchResult[] = toClaudeWebSearchResults(
+    rawItems as Array<{ url?: unknown; title?: unknown }>
+  );
+  const id = `srvtoolu_${call.id}`;
+
+  return [
+    {
+      type: "server_tool_use",
+      id,
+      name: "web_search",
+      input: { query },
+    },
+    {
+      type: "web_search_tool_result",
+      tool_use_id: id,
+      content: webResults,
+    },
+  ];
+}
+
+/**
+ * Render handled tool results as assistant content blocks. Claude Code's WebSearch
+ * only reads server_tool_use + web_search_tool_result blocks, so handled
+ * trouteai_web_search results get that structured pair; every other result, and
+ * a failed search, keeps the text shape.
+ */
+function buildAnthropicResultBlocks(
+  toolCalls: ToolCall[],
+  results: { id: string; result: unknown }[]
+): Record<string, unknown>[] {
+  const callById = new Map(toolCalls.map((call) => [call.id, call]));
+  return results.flatMap((r) => {
+    const call = callById.get(r.id);
+    const searchBlocks = call ? buildAnthropicWebSearchBlocks(call, r.result) : null;
+    if (searchBlocks) return searchBlocks;
+    return [
+      {
+        type: "text",
+        text: `[Skill result: ${call?.name || r.id}]\n${JSON.stringify(r.result)}`,
+      },
+    ];
+  });
+}
+
 export async function handleToolCallExecution(
   response: any,
   modelId: string,
@@ -244,10 +369,19 @@ export async function handleToolCallExecution(
           output: JSON.stringify(result.result),
         }));
 
+        // OpenAI Responses clients that declared the native `web_search` tool get
+        // a spec-shaped `web_search_call` item alongside the preserved internal
+        // function-call round-trip, so their own web-search handling can consume
+        // the executed results.
+        const resultById = new Map(results.map((r) => [r.id, r.result]));
+        const webSearchCalls = toolCalls
+          .map((call) => buildWebSearchCallItem(call, resultById.get(call.id)))
+          .filter((item): item is Record<string, unknown> => item !== null);
+
         if (responsesOutput.root === responsesOutput.responseRoot) {
           return {
             ...response,
-            output: [...responsesOutput.output, ...functionOutputs],
+            output: [...responsesOutput.output, ...functionOutputs, ...webSearchCalls],
           };
         }
 
@@ -255,7 +389,7 @@ export async function handleToolCallExecution(
           ...response,
           response: {
             ...responsesOutput.responseRoot,
-            output: [...responsesOutput.output, ...functionOutputs],
+            output: [...responsesOutput.output, ...functionOutputs, ...webSearchCalls],
           },
         };
       }
@@ -275,7 +409,9 @@ export async function handleToolCallExecution(
       // server-side skill result as tool_result here. Keep client-native tool_use
       // blocks untouched, remove the TRouteAI-handled tool_use blocks, and expose
       // their results as plain assistant text instead of corrupting history with
-      // assistant-side tool_result blocks.
+      // assistant-side tool_result blocks. The one exception is
+      // trouteai_web_search, which becomes a server_tool_use +
+      // web_search_tool_result pair (both valid in assistant content).
       //
       // When no client-native tool_use blocks remain (all were handled here), the
       // upstream stop_reason "tool_use" is stale and would make clients wait for
@@ -283,14 +419,10 @@ export async function handleToolCallExecution(
       // (with stop_sequence cleared). The mixed-tool branch keeps the original
       // stop_reason because real native tool_use blocks still need the client.
       const handledToolCallIds = new Set(results.map((r) => r.id));
-      const toolNamesById = new Map(toolCalls.map((call) => [call.id, call.name]));
       const remainingContent = (Array.isArray(response.content) ? response.content : []).filter(
         (block: any) => !(block?.type === "tool_use" && handledToolCallIds.has(block.id))
       );
-      const resultTextBlocks = results.map((r) => ({
-        type: "text",
-        text: `[Skill result: ${toolNamesById.get(r.id) || r.id}]\n${JSON.stringify(r.result)}`,
-      }));
+      const resultBlocks = buildAnthropicResultBlocks(toolCalls, results);
       const firstRemainingToolUseIndex = remainingContent.findIndex(
         (block: any) => block?.type === "tool_use"
       );
@@ -298,7 +430,7 @@ export async function handleToolCallExecution(
       if (firstRemainingToolUseIndex === -1) {
         return {
           ...response,
-          content: [...remainingContent, ...resultTextBlocks],
+          content: [...remainingContent, ...resultBlocks],
           stop_reason: "end_turn",
           stop_sequence: null,
         };
@@ -308,7 +440,7 @@ export async function handleToolCallExecution(
         ...response,
         content: [
           ...remainingContent.slice(0, firstRemainingToolUseIndex),
-          ...resultTextBlocks,
+          ...resultBlocks,
           ...remainingContent.slice(firstRemainingToolUseIndex),
         ],
       };

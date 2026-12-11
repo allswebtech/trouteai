@@ -19,7 +19,9 @@
     "paths": {
       "@/*": ["./src/*"],
       "@trouteai/open-sse": ["./open-sse"],
-      "@trouteai/open-sse/*": ["./open-sse/*"]
+      "@trouteai/open-sse/*": ["./open-sse/*"],
+      "@trouteai/ui-kit": ["./packages/ui-kit/src"],
+      "@trouteai/ui-kit/*": ["./packages/ui-kit/src/*"]
     },
     "plugins": [
       {

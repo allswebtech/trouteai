@@ -1,5 +1,5 @@
 /**
- * Session stickiness for prompt-cache integrity
+ * Session stickiness for prompt-cache integrity — Fase 3 #5
  *
  * Problem: multi-turn conversations routed to different connections on each
  * request lose the provider's prompt-cache, inflating token cost 5-10× (known
@@ -8,7 +8,9 @@
  *
  * Design
  * ──────
- * • Hash key: SHA-256 of the FIRST user message → first 16 hex chars.
+ * • Hash key: SHA-256 of the FIRST user message (or the client's own session key) →
+ *   first 16 hex chars. The combo dispatchers do not scope it by combo: a conversation
+ *   keeps one account wherever it is routed.
  *   Using only the first message gives a stable key that does not change as
  *   the conversation grows, yet still identifies the conversation reliably.
  * • Headroom gate: before reusing the sticky connection we re-check that its
@@ -47,7 +49,7 @@
  *
  * No barrel import — consistent with the other combo/* helpers.
  *
- * Part of: the Quota Sharing Engine.
+ * Part of: Group B — Quota Sharing Engine (Fase 3, point #5).
  */
 
 import { createHash } from "node:crypto";
@@ -64,7 +66,10 @@ import type { ResolvedComboTarget } from "./types.ts";
  */
 export const STICKINESS_HEADROOM_THRESHOLD = 0.15;
 
-/** TTL aligned with sessionManager.ts SESSION_TTL_MS (15 min). */
+/**
+ * TTL matching the sessionManager.ts SESSION_TTL_MS default (15 min). Fixed here:
+ * TROUTEAI_SESSION_TTL_MIN only changes the sessionManager map, not combo bindings.
+ */
 const TTL_MS = 15 * 60 * 1000;
 
 /** Cap to prevent unbounded memory growth. */
@@ -74,8 +79,11 @@ const MAX_ENTRIES = 500;
 
 interface StickyEntry {
   connectionId: string;
+  modelStr?: string;
   createdAt: number;
   lastUsedAt: number;
+  /** Combo identity that owns this binding (matches `scopeMessageHash` namespace). */
+  namespace?: string;
 }
 
 /**
@@ -141,11 +149,11 @@ async function resolveConnectionHealth(
   if (_connectionFetcherOverride) return _connectionFetcherOverride(connectionId, provider);
 
   try {
-    const mod = await import("../../../src/lib/db/readCache");
-    const getCachedProviderConnections = mod.getCachedProviderConnections as (
+    const mod = await import("../providerConnectionPool.ts");
+    const getCachedProviderPoolConnections = mod.getCachedProviderPoolConnections as (
       filter: Record<string, unknown>
     ) => Promise<StickyConnectionHealth[]>;
-    const connections = (await getCachedProviderConnections({
+    const connections = (await getCachedProviderPoolConnections({
       provider,
       isActive: true,
     })) as Array<StickyConnectionHealth & { id?: string }>;
@@ -341,6 +349,23 @@ export function conversationKeyFromHeaders(headers: unknown): string | null {
   return `cc-${createHash("sha256").update(`${sessionId}\u0000${agentId}`).digest("hex").slice(0, 16)}`;
 }
 
+/**
+ * Keep one conversation's prompt-cache affinity local to the Combo that learned
+ * it. Without this namespace, two different Combos receiving the same first
+ * user message share a binding and can silently reorder each other's targets.
+ * The combo dispatchers use the unscoped form (one account per conversation); a
+ * caller that wants a binding per combo passes its Combo name.
+ */
+function scopeMessageHash(messageHash: string, namespace?: string): string {
+  if (!namespace) return messageHash;
+  return createHash("sha256")
+    .update(namespace)
+    .update("\0")
+    .update(messageHash)
+    .digest("hex")
+    .slice(0, 16);
+}
+
 /** Evict expired entries and enforce the hard cap. */
 function evict(): void {
   const now = Date.now();
@@ -362,38 +387,74 @@ function evict(): void {
   }
 }
 
-/** Record (or refresh) a sticky binding after a successful request. */
 // The account a conversation's pin pointed at when it was dropped because that account could
 // not answer (used up, cooling, switched off): read once when the conversation is pinned anew.
 const droppedPins = new Map<string, string>();
 
 /**
- * Pin a conversation to an account. Returns the account it was pinned to before when that was
- * another one (the conversation moved), else null.
+ * Record (or refresh) a sticky binding after a successful request. Returns the account the
+ * conversation was pinned to before when that was another one (the conversation moved), else null.
  */
-export function recordStickyBinding(messageHash: string, connectionId: string): string | null {
+export function recordStickyBinding(
+  messageHash: string,
+  connectionId: string,
+  namespace?: string,
+  modelStr?: string
+): string | null {
   const existing = stickyMap.get(messageHash);
   const dropped = droppedPins.get(messageHash) ?? null;
   droppedPins.delete(messageHash);
   if (existing) {
     const before = existing.connectionId;
     existing.connectionId = connectionId;
+    existing.modelStr = modelStr;
     existing.lastUsedAt = Date.now();
+    if (namespace) existing.namespace = namespace;
     return before !== connectionId ? before : null;
   } else {
     evict();
     stickyMap.set(messageHash, {
       connectionId,
+      ...(modelStr ? { modelStr } : {}),
       createdAt: Date.now(),
       lastUsedAt: Date.now(),
+      ...(namespace ? { namespace } : {}),
     });
   }
   return dropped && dropped !== connectionId ? dropped : null;
 }
 
+/** Record the successful attempt's sticky binding: the declared target connection. */
+export function recordSuccessfulComboStickyBinding(
+  context: { sticky: { messageHash: string | null } },
+  declaredConnectionId: string | null | undefined
+): void {
+  const { messageHash } = context.sticky;
+  if (!messageHash || !declaredConnectionId) return;
+  recordStickyBinding(messageHash, declaredConnectionId);
+}
+
 /** Remove a binding (e.g. after the connection is confirmed unhealthy). */
 export function clearStickyBinding(messageHash: string): void {
   stickyMap.delete(messageHash);
+}
+
+/**
+ * Evict every in-memory sticky binding owned by a combo.
+ *
+ * Stale pins survive combo edits: `updateCombo` clears the persisted
+ * `session_model_history` rows, but the process-global sticky map is only
+ * bounded by TTL (15 min) — a binding recorded before the operator disabled
+ * stickiness or reordered models keeps promoting the old connection to
+ * position 0 for the remainder of the TTL window, silently defeating the
+ * combo's declared priority order (#XXXX). Combo writes call this so a
+ * config/model change takes effect immediately instead of after TTL expiry.
+ */
+export function clearStickyBindingsForCombo(namespace: string): void {
+  if (!namespace) return;
+  for (const [key, entry] of stickyMap) {
+    if (entry.namespace === namespace) stickyMap.delete(key);
+  }
 }
 
 /**
@@ -407,6 +468,28 @@ export function peekStickyConnectionId(messageHash: string): string | null {
   return stickyMap.get(messageHash)?.connectionId ?? null;
 }
 
+/**
+ * Read the request's combo-scoped sticky binding without refreshing its TTL or
+ * clearing a live binding whose target has not been expanded into the current
+ * pool. An expired entry is evicted on read so peek-heavy callers (the Jev
+ * preview paths) keep the store self-cleaning even when no writer runs.
+ */
+export function peekSessionStickinessBinding(
+  messages: Array<{ role?: string; content?: unknown }> | null | undefined,
+  namespace?: string
+): { messageHash: string | null; connectionId: string | null; modelStr: string | null } {
+  const rawMessageHash = deriveMessageHash(messages);
+  if (!rawMessageHash) return { messageHash: null, connectionId: null, modelStr: null };
+  const messageHash = scopeMessageHash(rawMessageHash, namespace);
+  const entry = stickyMap.get(messageHash);
+  if (!entry) return { messageHash, connectionId: null, modelStr: null };
+  if (Date.now() - entry.lastUsedAt > TTL_MS) {
+    stickyMap.delete(messageHash);
+    return { messageHash, connectionId: null, modelStr: null };
+  }
+  return { messageHash, connectionId: entry.connectionId, modelStr: entry.modelStr ?? null };
+}
+
 /** Reset the entire store (for testing). */
 export function clearAllStickyBindings(): void {
   stickyMap.clear();
@@ -414,7 +497,7 @@ export function clearAllStickyBindings(): void {
 }
 
 /**
- * Resolve the session-stickiness opt-out for a combo request.
+ * resolve the session-stickiness opt-out for a combo request.
  *
  * Precedence (mirrors the `stickyRoundRobinLimit` resolution in combo.ts):
  *   per-combo `config.disableSessionStickiness` (boolean) →
@@ -445,6 +528,21 @@ export interface ApplyStickinessResult {
 }
 
 /**
+ * when the caller needs to preserve the combo's declared first target,
+ * a sticky binding pointing at a mid-list connection must not silently become
+ * runtime try-slot #1. The binding's hygiene gates below still run; only the
+ * promotion is barred.
+ */
+export interface ApplyStickinessOptions {
+  respectDeclaredOrder?: boolean;
+  /**
+   * A key that names the conversation outright (a Responses turn's previous answer, or the
+   * session the client names in its headers); it replaces the hash of the first user message.
+   */
+  sessionKey?: string | null;
+}
+
+/**
  * Attempt to promote the sticky connection to the front of `orderedTargets`.
  *
  * Algorithm:
@@ -462,25 +560,32 @@ export interface ApplyStickinessResult {
  *
  * @param orderedTargets  Targets already ordered by the combo strategy.
  * @param messages        Request body.messages.
+ * @param namespace       Combo identity that owns this sticky binding.
+ * @param options — `respectDeclaredOrder` bars a mid-list promotion
+ *                        for strategies whose first target is operator-declared.
  * @returns               Result with (possibly reordered) targets.
  */
 export async function applySessionStickiness(
   orderedTargets: ResolvedComboTarget[],
   messages: Array<{ role?: string; content?: unknown }> | null | undefined,
-  // A key that names the conversation outright (a Responses turn's previous answer); it
-  // replaces the hash of the first user message.
-  sessionKey: string | null = null
+  namespace?: string,
+  options?: ApplyStickinessOptions
 ): Promise<ApplyStickinessResult> {
   const noOp: ApplyStickinessResult = { targets: orderedTargets, messageHash: null, stuck: false };
 
   try {
     if (orderedTargets.length <= 1) return noOp;
 
-    const messageHash = sessionKey || deriveMessageHash(messages);
-    if (!messageHash) return noOp;
+    const rawMessageHash = options?.sessionKey || deriveMessageHash(messages);
+    if (!rawMessageHash) return noOp;
+    const messageHash = scopeMessageHash(rawMessageHash, namespace);
 
     const existing = stickyMap.get(messageHash);
     if (!existing) return { targets: orderedTargets, messageHash, stuck: false };
+
+    // Backfill the owning namespace so combo-scoped eviction (combo edit /
+    // stickiness disable) can find bindings recorded before this field existed.
+    if (namespace && existing.namespace !== namespace) existing.namespace = namespace;
 
     // Check TTL
     if (Date.now() - existing.lastUsedAt > TTL_MS) {
@@ -491,7 +596,11 @@ export async function applySessionStickiness(
     const { connectionId } = existing;
 
     // Find the target that matches the sticky connection
-    const stickyIdx = orderedTargets.findIndex((t) => t.connectionId === connectionId);
+    const stickyIdx = orderedTargets.findIndex(
+      (target) =>
+        target.connectionId === connectionId &&
+        (!existing.modelStr || target.modelStr === existing.modelStr)
+    );
     if (stickyIdx === -1) {
       // Connection gone from pool — clear binding, fall through
       clearStickyBinding(messageHash);
@@ -519,6 +628,12 @@ export async function applySessionStickiness(
       clearStickyBinding(messageHash);
       droppedPins.set(messageHash, connectionId);
       if (droppedPins.size > 1000) droppedPins.delete(droppedPins.keys().next().value as string);
+      return { targets: orderedTargets, messageHash, stuck: false };
+    }
+
+    // a caller preserving an operator-declared head keeps its order —
+    // a mid-list sticky connection stays mid-list.
+    if (options?.respectDeclaredOrder && stickyIdx > 0) {
       return { targets: orderedTargets, messageHash, stuck: false };
     }
 

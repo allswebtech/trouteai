@@ -24,7 +24,7 @@ for (const name of BUILT_IN_NAMES) {
 
 // Real names keep their answers.
 const k3 = resolveKimiWebModelConfig("k3");
-check(k3?.scenario === "SCENARIO_OK_COMPUTER", "kimi-web k3 keeps its scenario");
+check(k3?.scenario === "SCENARIO_K2D5", "kimi-web k3 keeps its scenario");
 check(resolveKimiWebModelConfig("k2d6")?.scenario === "SCENARIO_K2D5", "kimi-web k2d6 keeps its scenario");
 check(resolveKimiWebModelConfig("k4") === null, "kimi-web unknown real-looking name is unknown");
 check(

@@ -4,7 +4,7 @@
  *
  * Flow:
  *   1. Flatten the OpenAI-shaped `messages[]` into a single prompt string.
- *   2. Spawn `auggie --print --quiet --model <model>` and pipe the prompt on stdin.
+ *   2. Spawn `auggie --print --model <model>` and pipe the prompt on stdin.
  *   3. Relay stdout chunks as OpenAI-compatible SSE deltas (stream=true) or
  *      buffer them into a single chat.completion JSON body (stream=false).
  *   4. Kill the subprocess on abort / stream close.
@@ -23,14 +23,14 @@
  *   5. ~/.auggie/bin/auggie                  (alternate installer layout)
  */
 
-import { spawn } from "node:child_process";
+import { spawn, type StdioOptions } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
-import { runtimePlatform } from "@/shared/utils/runtimePlatform";
 import fs from "node:fs";
 import { BaseExecutor, type ExecuteInput, type ProviderCredentials } from "./base.ts";
 import { buildErrorBody, errorResponse, sanitizeErrorMessage } from "../utils/error.ts";
 import { auggieProvider } from "../config/providers/registry/auggie/index.ts";
+import { runtimePlatform } from "@/shared/utils/runtimePlatform";
 
 const AUGGIE_URL = "auggie://cli/stdio";
 
@@ -72,65 +72,72 @@ const AUGGIE_MODEL_ALIASES: ReadonlyMap<string, string> = new Map([
  */
 let liveModelSet: Set<string> | null = null;
 
+let discovery: Promise<void> | null = null;
+let discoveryGeneration = 0;
+
 /**
  * Spawn `auggie model list`, parse `[model-id]` entries, and merge them into
  * the live allowlist so the executor accepts models auggie recognises even
  * when the static registry has not been updated yet.
  *
- * Safe to call repeatedly: only the first call spawns the process; subsequent
- * calls are a no-op (including after a failed fetch — `liveModelSet` is set to
- * an empty set so we don't retry every request).
+ * Safe to call repeatedly: one shared discovery runs at a time, and once it
+ * settles later calls are a no-op (including after a failed fetch —
+ * `liveModelSet` is set to an empty set so we don't retry every request).
+ * A caller's `signal` only stops that caller from waiting; it never cancels
+ * the shared discovery or caches an empty result.
  */
 export async function initAuggieModels(
   signal?: AbortSignal | null,
   timeoutMs = 8000
 ): Promise<void> {
   if (liveModelSet !== null) return;
+  if (!discovery) {
+    const run: Promise<void> = discoverAuggieModels(timeoutMs, discoveryGeneration).finally(() => {
+      if (discovery === run) discovery = null;
+    });
+    discovery = run;
+  }
+  if (!signal) return discovery;
+  if (signal.aborted) return;
+  let onAbort: () => void = () => {};
+  const left = new Promise<void>((resolve) => {
+    onAbort = resolve;
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    await Promise.race([discovery, left]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function discoverAuggieModels(timeoutMs: number, generation: number): Promise<void> {
+  let settled = false;
+  const settle = (result: Set<string>) => {
+    if (settled || generation !== discoveryGeneration) return;
+    settled = true;
+    liveModelSet = result;
+  };
   let bin: string;
   try {
     bin = resolveAuggieBin();
   } catch {
-    liveModelSet = new Set();
+    settle(new Set());
     return;
   }
-  const child = spawn(bin, ["model", "list"], {
-    env: process.env,
-    stdio: ["ignore", "pipe", "pipe"],
-    shell: false,
-    windowsHide: true,
-  });
+  const child = spawn(bin, ["model", "list"], buildAuggieSpawnOptions(["ignore", "pipe", "pipe"]));
   const fragments: string[] = [];
   child.stdout.on("data", (d: Buffer) => fragments.push(d.toString("utf8")));
-  let settled = false;
-  const settle = (result: Set<string>) => {
-    if (settled) return;
-    settled = true;
-    liveModelSet = result;
-  };
   const timer = setTimeout(() => {
     if (!child.killed) child.kill("SIGKILL");
     settle(new Set());
   }, timeoutMs);
-  const onAbort = () => {
-    if (!child.killed) child.kill("SIGKILL");
-    clearTimeout(timer);
-    settle(new Set());
-  };
-  if (signal) {
-    if (signal.aborted) {
-      clearTimeout(timer);
-      settle(new Set());
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-  }
   try {
     const code = await new Promise<number | null>((resolve, reject) => {
       child.on("close", resolve);
       child.on("error", (e: Error) => reject(e));
     });
     clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
     if (code !== 0) {
       settle(new Set());
       return;
@@ -144,7 +151,6 @@ export async function initAuggieModels(
   } catch {
     clearTimeout(timer);
     settle(new Set());
-    signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -201,8 +207,8 @@ export function resolveAuggieModel(model: unknown): AuggieModelResolution {
  * resolveAuggieModel(). The trailing `--` marks the end of options so no
  * later positional value can be reinterpreted as a flag.
  */
-function buildAuggieArgs(model: string): string[] {
-  return ["--print", "--quiet", "--model", model, "--"];
+export function buildAuggieArgs(model: string): string[] {
+  return ["--print", "--model", model, "--"];
 }
 
 /**
@@ -219,15 +225,23 @@ function buildAuggieArgs(model: string): string[] {
  * elements to the shell, it does not concatenate them into a single
  * command line.
  */
-export function buildAuggieSpawnOptions(stdio: ["pipe", "pipe", "pipe"]): {
+// `S extends readonly string[]` does not satisfy any `spawn()` overload
+// (TS2769), and once the overload fails the returned ChildProcess is inferred
+// without its stdio streams, which is where the TS18047 "possibly null" pile came
+// from. Constraining to StdioOptions keeps the literal tuple AND matches spawn().
+export function buildAuggieSpawnOptions<S extends StdioOptions>(
+  stdio: S
+): {
   env: NodeJS.ProcessEnv;
-  stdio: ["pipe", "pipe", "pipe"];
+  stdio: S;
   shell: boolean;
+  windowsHide: true;
 } {
   return {
     env: process.env,
     stdio,
     shell: runtimePlatform() === "win32",
+    windowsHide: true,
   };
 }
 
@@ -295,6 +309,71 @@ function isEnoentLike(message: string): boolean {
   return message.includes("ENOENT") || message.includes("not found");
 }
 
+// ─── In-band quota-exhausted detection ───────────────────────────────
+// When a user's Augment/Auggie quota is exhausted, the real `auggie` CLI does NOT
+// exit non-zero — it prints a human-readable warning to stdout and exits 0 (a
+// clean exit). Left unchecked, that text is wrapped verbatim as a normal, 200
+// assistant reply, so combo/fallback routing (which only fails over on a non-2xx
+// status, or a top-level `error` SSE envelope for streaming) never sees a failure
+// and keeps sending requests to the same exhausted connection. Anchored tightly to
+// Auggie's actual fixed wording (not generic words like "quota"/"usage" alone) so
+// a legitimate reply that merely discusses usage/quota in passing is not
+// misclassified — see the "no false positive" case in
+// tests/unit/issue-12949-auggie-quota-exhausted-200.test.ts.
+const AUGGIE_QUOTA_EXHAUSTED_PATTERNS = [
+  /you have run out of usage/i,
+  /run out of usage for/i,
+  /usage limit exceeded/i,
+];
+
+export function isAuggieQuotaExhaustedText(text: string): boolean {
+  return AUGGIE_QUOTA_EXHAUSTED_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+const AUGGIE_QUOTA_EXHAUSTED_CODE = "AUGGIE_QUOTA_EXHAUSTED";
+
+/**
+ * Build the 429 error Response for a detected in-band quota-exhausted message
+ * (non-streaming path). Mirrors the shape `blackbox-web.ts` uses for its own
+ * in-band, HTTP-200 error text (upgrade/login-required/rate-limit) — see
+ * open-sse/executors/blackbox-web.ts:590-647 — a direct JSON error body rather
+ * than buildErrorBody(), whose `code`/`type` fields are projected onto a bounded
+ * public-identifier vocabulary that does not (yet) include this provider-specific
+ * code.
+ */
+function buildAuggieQuotaErrorResponse(message: string): Response {
+  const body = {
+    error: {
+      message: sanitizeErrorMessage(message),
+      type: "upstream_error",
+      code: AUGGIE_QUOTA_EXHAUSTED_CODE,
+    },
+  };
+  return new Response(JSON.stringify(body), {
+    status: 429,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+// Windows cmd.exe and POSIX shells never raise a Node `spawn` 'error' event for a
+// missing binary when `shell: true` is used (see buildAuggieSpawnOptions) — they
+// report it as a normal non-zero exit with the "not found" text on stderr instead.
+// Recognize that shape too so the `close` handlers give the same actionable
+// cliNotFoundMessage() as the `error` handlers already do.
+const CLI_NOT_FOUND_STDERR_PATTERNS = [
+  /is not recognized as an internal or external command/i,
+  /reconhecido como um comando interno/i,
+  /command not found/i,
+  // dash/POSIX `sh` shells report a missing executable as `<name>: not found`
+  // (no literal "command"), e.g. "sh: 1: auggie: not found".
+  /:\s*not found\s*$/im,
+  /No such file or directory/i,
+];
+
+function isCliNotFoundText(stderrTail: string): boolean {
+  return CLI_NOT_FOUND_STDERR_PATTERNS.some((pattern) => pattern.test(stderrTail));
+}
+
 export type AuggieCliVersionCheck = { ok: boolean; version?: string; error?: string };
 
 /**
@@ -314,11 +393,7 @@ export function checkAuggieCliVersion(timeoutMs = 5000): Promise<AuggieCliVersio
 
     let child: ReturnType<typeof spawn>;
     try {
-      // No `shell` option — fixed argv, no cmd.exe interpretation.
-      child = spawn(bin, ["--version"], {
-        env: process.env,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      child = spawn(bin, ["--version"], buildAuggieSpawnOptions(["ignore", "pipe", "pipe"]));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       settle({ ok: false, error: isEnoentLike(message) ? cliNotFoundMessage(bin) : message });
@@ -396,6 +471,15 @@ export class AuggieExecutor extends BaseExecutor {
     // On first execution, try to discover model IDs the local auggie recognises.
     // Best-effort: missing/inactive CLI falls through to the static list.
     await initAuggieModels(signal);
+    // The client may have left while discovery ran: do not start a CLI turn for nobody.
+    if (signal?.aborted) {
+      return {
+        response: buildAuggieErrorResponse(sanitizeErrorMessage("Auggie CLI request aborted")),
+        url: AUGGIE_URL,
+        headers: {},
+        transformedBody: { error: true },
+      };
+    }
     // Argument-injection defense: never forward an unvalidated model into the argv.
     const modelResolution = resolveAuggieModel(model);
     if (isAuggieModelFailure(modelResolution)) {
@@ -457,19 +541,15 @@ export class AuggieExecutor extends BaseExecutor {
     const responseId = `chatcmpl-auggie-${Date.now()}`;
     const created = Math.floor(Date.now() / 1000);
 
-    let stopOnCancel: (() => void) | null = null;
+    // Set by start() once the CLI runs: cancel() has no access to the child or the stream state.
+    let stopOnCancel = () => {};
     const sseStream = new ReadableStream<Uint8Array>({
       start(controller) {
         const enc = new TextEncoder();
+        const emit = (data: string) => controller.enqueue(enc.encode(data));
         let closed = false;
         let roleEmitted = false;
         let finished = false;
-        // The CLI can still print after an abort or a cancelled stream; that output is
-        // dropped (writing into the closed stream threw inside the child's output handler).
-        const emit = (data: string) => {
-          if (finished) return;
-          controller.enqueue(enc.encode(data));
-        };
 
         const finish = () => {
           if (finished) return;
@@ -511,8 +591,8 @@ export class AuggieExecutor extends BaseExecutor {
           );
         };
 
-        const emitError = (message: string) => {
-          emit(`data: ${JSON.stringify(buildErrorBody(502, message))}\n\n`);
+        const emitError = (message: string, statusCode = 502) => {
+          emit(`data: ${JSON.stringify(buildErrorBody(statusCode, message))}\n\n`);
           emit("data: [DONE]\n\n");
           finish();
         };
@@ -549,6 +629,14 @@ export class AuggieExecutor extends BaseExecutor {
           return;
         }
 
+        // The consumer cancelled (stall timeout, client gone): stop the CLI and mark the stream
+        // finished, or the stdout handler enqueues on a closed controller and throws.
+        stopOnCancel = () => {
+          finished = true;
+          closed = true;
+          if (!child.killed) child.kill("SIGTERM");
+        };
+
         // Async EPIPE lands as an 'error' event on stdin, not a sync throw (see
         // spawnAuggie) — handle it so a fast-exiting CLI can't crash the stream.
         child.stdin.on("error", () => {});
@@ -558,11 +646,6 @@ export class AuggieExecutor extends BaseExecutor {
         } catch {
           /* ignore — error/close handlers below surface failures */
         }
-
-        stopOnCancel = () => {
-          if (!child.killed) child.kill("SIGTERM");
-          finish();
-        };
 
         if (signal) {
           signal.addEventListener("abort", () => {
@@ -579,10 +662,43 @@ export class AuggieExecutor extends BaseExecutor {
         });
 
         let stderrTail = "";
-        // A character whose bytes arrive in two pieces stays whole.
+
+        // a quota-exhausted response is always short and delivered on the
+        // very first stdout chunk(s), so we buffer only the START of the stream
+        // (bounded — well over the quota message's length) and run the detector
+        // against it before forwarding anything as a normal delta. Once the buffer
+        // window is flushed (budget hit, or the process closes first) every later
+        // chunk is relayed live as before — no added latency for the overwhelming
+        // majority of successful, longer responses.
+        const QUOTA_DETECTION_BUFFER_BYTES = 2048;
+        let pendingBuffer = "";
+        let bufferFlushed = false;
+        let quotaDetected = false;
+
+        const flushPendingBuffer = () => {
+          if (bufferFlushed) return;
+          bufferFlushed = true;
+          if (isAuggieQuotaExhaustedText(pendingBuffer)) {
+            quotaDetected = true;
+            emitError(sanitizeErrorMessage(pendingBuffer.trim()), 429);
+            return;
+          }
+          if (pendingBuffer) emitDelta(pendingBuffer);
+          pendingBuffer = "";
+        };
+
+        // One decoder for the whole output: a character whose bytes arrive in two chunks stays whole.
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
-          emitDelta(chunk);
+          if (quotaDetected || finished) return;
+          if (bufferFlushed) {
+            emitDelta(chunk);
+            return;
+          }
+          pendingBuffer += chunk;
+          if (pendingBuffer.length >= QUOTA_DETECTION_BUFFER_BYTES) {
+            flushPendingBuffer();
+          }
         });
 
         child.stderr?.on("data", (chunk: Buffer) => {
@@ -594,18 +710,21 @@ export class AuggieExecutor extends BaseExecutor {
           if (finished) return;
           if (code !== 0) {
             emitError(
-              sanitizeErrorMessage(
-                `Auggie CLI exited with code ${code}${stderrTail ? `: ${stderrTail}` : ""}`
-              )
+              isCliNotFoundText(stderrTail)
+                ? cliNotFoundMessage(auggieBin)
+                : sanitizeErrorMessage(
+                    `Auggie CLI exited with code ${code}${stderrTail ? `: ${stderrTail}` : ""}`
+                  )
             );
             return;
           }
+          flushPendingBuffer();
+          if (quotaDetected || finished) return;
           emitStop();
         });
       },
       cancel() {
-        // Stream cancelled by the consumer: stop the CLI, as on an abort.
-        stopOnCancel?.();
+        stopOnCancel();
       },
     });
 
@@ -657,7 +776,6 @@ export class AuggieExecutor extends BaseExecutor {
         });
       }
 
-      // A character whose bytes arrive in two pieces stays whole.
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
         stdout += chunk;
@@ -680,11 +798,19 @@ export class AuggieExecutor extends BaseExecutor {
         if (code !== 0) {
           settle(
             buildAuggieErrorResponse(
-              sanitizeErrorMessage(
-                `Auggie CLI exited with code ${code}${stderrTail ? `: ${stderrTail}` : ""}`
-              )
+              isCliNotFoundText(stderrTail)
+                ? cliNotFoundMessage(auggieBin)
+                : sanitizeErrorMessage(
+                    `Auggie CLI exited with code ${code}${stderrTail ? `: ${stderrTail}` : ""}`
+                  )
             )
           );
+          return;
+        }
+        // a clean exit (code 0) can still carry an in-band quota-exhausted
+        // warning on stdout — detect it before wrapping the text as a completion.
+        if (isAuggieQuotaExhaustedText(stdout)) {
+          settle(buildAuggieQuotaErrorResponse(stdout.trim()));
           return;
         }
         settle(buildChatCompletionResponse(model, promptText, stdout));
@@ -755,5 +881,7 @@ function buildAuggieSseError(message: string): Response {
  * Not exported from the package index.
  */
 export function __resetAuggieModels(): void {
+  discoveryGeneration++;
   liveModelSet = null;
+  discovery = null;
 }

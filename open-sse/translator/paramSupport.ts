@@ -4,30 +4,58 @@
 //
 // Rule semantics:
 //   - `provider` (optional) limits the rule to a single provider id.
-//   - `match` is a RegExp tested against the model id OR a predicate (model -> boolean).
+//   - `match` is a RegExp tested against the model id or a predicate on the model and body.
 //   - `drop` is the list of param keys to remove when the rule fires.
+//   - `dropIfNull` removes a key only when its value is literally `null`, leaving
+//     real values untouched. For upstreams that reject `null` on an optional
+//     param instead of treating it as "unset" — the OpenAI SDKs serialise an
+//     unset optional as `null`, so such a param arrives on ordinary requests.
 //   - `clampToModelMaxOutput` clamps max_tokens/max_completion_tokens/max_output_tokens
 //     down to the model's catalog `maxOutputTokens` ceiling, when one is set.
 //   - `maxOutputCap` clamps the same keys down to a fixed endpoint-imposed ceiling
 //     (independent of the model's own advertised ceiling). When both are present on
 //     the same rule, the lower of the two wins.
+//   - `dropOutputConfigFields` removes keys nested under `output_config`, keeping the
+//     rest of the object and dropping `output_config` only when it ends up empty.
 //
 // A param is removed only when it is present (!== undefined). The helper never
 // introduces new keys and never throws on null/undefined bodies — call sites
 // can chain it without extra guards.
 
+import { hasOpenRouterRoutingConstraint } from "../config/openRouterRouting.ts";
 import { getParamFilterConfig, ModelParamFilter, ProviderParamFilter } from "@/lib/db/paramFilters";
 import { getProviderModel } from "../config/providerModels.ts";
 
 type StripRule = {
   provider?: string;
-  match: RegExp | ((model: string) => boolean);
+  match: RegExp | ((model: string, body: Record<string, unknown>) => boolean);
   drop?: string[];
+  dropIfNull?: string[];
   clampToModelMaxOutput?: boolean;
   maxOutputCap?: number;
+  // Remap `thinking.type` from one value to another instead of dropping the
+  // whole field, preserving any other keys already on `thinking` (e.g.
+  // budget_tokens). Only applies when `thinking` is an object whose current
+  // `type` matches the key.
+  mapThinkingType?: Record<string, string>;
+  dropOutputConfigFields?: string[];
 };
 
 const MAX_OUTPUT_TOKEN_KEYS = ["max_tokens", "max_completion_tokens", "max_output_tokens"] as const;
+
+// GitHub Copilot rejects `temperature` (HTTP 400 "Unsupported parameter:
+// 'temperature' is not supported with this model") for GPT-5.4 and newer GPT-5.x
+// (gpt-5.5, gpt-5.6-sol/terra/luna, gpt-5.10, ...) and for GPT-6.x — including
+// ids without a minor version such as gpt-6-astra. Anchored so gpt-5, gpt-5.3-codex
+// and malformed ids like gpt-5.4invalid keep their temperature. A leading
+// `provider/` prefix is ignored. Shared with GithubExecutor.transformRequest.
+const GITHUB_NO_TEMPERATURE_MODEL = /^gpt-(?:5\.(?:[4-9]|[1-9]\d+)|6(?:\.\d+)?)(?:-|$)/i;
+
+export function isGithubTemperatureUnsupportedModel(model: string | null | undefined): boolean {
+  if (typeof model !== "string" || !model) return false;
+  const bare = model.slice(model.lastIndexOf("/") + 1);
+  return GITHUB_NO_TEMPERATURE_MODEL.test(bare);
+}
 
 const STRIP_RULES: StripRule[] = [
   // Every Claude model: newer Claude Code clients send a top-level `diagnostics` telemetry
@@ -36,8 +64,35 @@ const STRIP_RULES: StripRule[] = [
   { match: /claude/i, drop: ["diagnostics"] },
   // claude-opus-4 series: temperature is deprecated (Anthropic returns 400).
   { match: /claude-opus-4/i, drop: ["temperature"] },
-  // GitHub Copilot gpt-5.4: temperature unsupported.
-  { provider: "github", match: /gpt-5\.4/i, drop: ["temperature"] },
+  // All Claude models: newer Claude Code clients send a top-level `diagnostics`
+  // telemetry object gated behind a beta TRouteAI does not advertise, so
+  // Anthropic 400s with "diagnostics: Extra inputs are not permitted".
+  { match: /claude/i, drop: ["diagnostics"] },
+  // GitHub Copilot GPT-5.4+ and GPT-6.x: temperature unsupported.
+  { provider: "github", match: isGithubTemperatureUnsupportedModel, drop: ["temperature"] },
+  { provider: "ghe-copilot", match: isGithubTemperatureUnsupportedModel, drop: ["temperature"] },
+  // OpenAI GPT-5.0 family (gpt-5, gpt-5-mini, gpt-5-nano, dated snapshots) always
+  // reasons and rejects sampling params with HTTP 400 "Unsupported parameter:
+  // 'temperature' is not supported with this model" (same for top_p). Agent
+  // clients (Hermes, OpenClaw, ...) send a temperature on every turn, so each
+  // first attempt burned a round trip before the combo fell back.
+  // Versioned GPT-5.1+ ids (gpt-5.1, gpt-5.4, gpt-5.6-luna, ...) are NOT listed:
+  // they default to reasoning_effort "none", where sampling IS accepted, so a
+  // static strip would drop a legitimate temperature. The reasoning-aware
+  // stripGpt5SamplingWhenReasoning (services/gpt5SamplingGuard.ts) strips them
+  // only when an active effort is present. `gpt-5-chat*` accepts sampling.
+  {
+    provider: "openai",
+    match: (m: string) => /^gpt-5(?:-|$)/i.test(m) && !/chat/i.test(m),
+    drop: ["temperature", "top_p"],
+  },
+  // Codex /responses (chatgpt.com backend-api) rejects sampling params with
+  // FastAPI 400 `{"detail":"Unsupported parameter: temperature"}`. Native
+  // Codex passthrough returns before the Responses allowlist, so this rule
+  // must run from CodexExecutor.transformRequest via
+  // stripCodexPassthroughRejectedParams. Live: combo codex-review
+  // gpt-5.6-sol-xhigh / gpt-5.6-luna-max.
+  { provider: "codex", match: /.*/, drop: ["temperature", "top_p"] },
   // GitHub Copilot Claude (except opus/sonnet 4.6): thinking + reasoning_effort rejected.
   {
     provider: "github",
@@ -53,11 +108,15 @@ const STRIP_RULES: StripRule[] = [
   // (format:"openai") does not accept the Claude-style `thinking` body field
   // and returns 400 "Unsupported parameter(s): thinking".
   { provider: "nvidia", match: /minimax-m2\.7/i, drop: ["thinking"] },
+  // Mistral GLM 5.2 rejects Claude-style thinking payloads.
+  { provider: "mistral", match: /(?:^|\/)zai-glm-5(?:[.-])2\b/i, drop: ["thinking", "reasoning"] },
   // NVIDIA NIM: OpenAI-compatible wrapper 400s on `prompt_cache_key` (Codex CLI
   // injects it natively for its own prompt caching). NIM has no documented
   // support for this field (providerSupportsCaching already treats nvidia as
   // non-cache-capable) — safe to drop provider-wide, not model-specific.
   { provider: "nvidia", match: /.*/, drop: ["prompt_cache_key"] },
+  // NVIDIA Chat Completions takes `messages` and rejects a top-level `text` field.
+  { provider: "nvidia", match: (_model, body) => Array.isArray(body.messages), drop: ["text"] },
   // VolcEngine Ark caps the Kimi coding-plan endpoint at max_tokens <= 32768
   // server-side ("integer above maximum value, expected a value <= 32768"),
   // independent of the model's own catalog ceiling. Confirmed against two
@@ -83,10 +142,84 @@ const STRIP_RULES: StripRule[] = [
   // glmProvider.ts, maxOutputTokens: 32768, so clampToModelMaxOutput suffices).
   { provider: "zai", match: /^glm-4\.6v$/i, maxOutputCap: 32768 },
   { provider: "glm", match: /^glm-4\.6v$/i, clampToModelMaxOutput: true },
+  // Azure gpt-4o-mini deployments cap completion tokens at 16384 and 400 on
+  // anything larger: "max_tokens is too large: 32000. This model supports at
+  // most 16384 completion tokens". The 32000 used to come from TRouteAI's own
+  // tool-calling floor (DEFAULT_MIN_TOKENS, applied by adjustMaxTokens); every
+  // translator now honors an explicit client cap, but agentic clients still send
+  // 32000+ themselves on their first turn. PROVIDER_MAX_TOKENS is not the right
+  // lever here: it is provider-wide, and the same Azure resource also serves
+  // GPT-5 deployments whose ceiling is far higher. Azure deployment names are
+  // operator-chosen, hence a prefix match rather than an exact id, and the
+  // models are passthrough (no catalog maxOutputTokens for clampToModelMaxOutput
+  // to read), hence the fixed cap.
+  { provider: "azure-openai", match: /^gpt-4o-mini/i, maxOutputCap: 16384 },
+  { provider: "azure-ai", match: /^gpt-4o-mini/i, maxOutputCap: 16384 },
+  // AI/ML API validates optional fields with a strict schema that rejects a
+  // literal `null` ("Expected number, received null") instead of reading null as
+  // "unset". The OpenAI SDKs serialise an unset optional as `null`, so an SDK
+  // client that never touches temperature still puts `temperature: null` on the
+  // wire — and TRouteAI relays the caller's body verbatim, so the request 400s.
+  //
+  // Field-by-field sweep against POST /v1/chat/completions, 2026-09-03:
+  //   400 on null, every model:  seed, tools, tool_choice, response_format,
+  //                              stream, stream_options, parallel_tool_calls,
+  //                              max_tokens, max_completion_tokens,
+  //                              reasoning_effort
+  //   400 on null, model-dependent: temperature, top_p (400 on
+  //                              claude-sonnet-4.6 and deepseek-chat, 200 on
+  //                              gpt-5 — so an integration smoke-tested only
+  //                              against gpt-5 looks healthy)
+  //   200 on null (left alone):  stop, presence_penalty, frequency_penalty, n,
+  //                              user, logprobs, logit_bias, top_logprobs,
+  //                              metadata
+  //
+  // Provider-wide, and only for the null value: an explicit `temperature: 0` or
+  // `stream: false` is forwarded untouched. Dropping is the correct reading —
+  // every field here means "unset" when the caller sends null.
+  //
+  // The 400 body's top-level `message` is generic; `details[].path` / `.reason`
+  // name the offending field, which is what this list was built from.
+  {
+    provider: "aimlapi",
+    match: /.*/,
+    dropIfNull: [
+      "temperature",
+      "top_p",
+      "seed",
+      "tools",
+      "tool_choice",
+      "response_format",
+      "stream",
+      "stream_options",
+      "parallel_tool_calls",
+      "max_tokens",
+      "max_completion_tokens",
+      "reasoning_effort",
+    ],
+  },
+  // AgentRouter routes GLM models through the generic DefaultExecutor (no
+  // GLM-specific handling), so a Claude-style `thinking.type: "adaptive"`
+  // (the default a Claude-format client like Claude Code sends) reaches
+  // AgentRouter's upstream GLM endpoint verbatim and 400s: `thinking.type
+  // "adaptive" is not supported by glm models; must be one of enabled,
+  // disabled`. The native GLM/ZAI executor already remaps adaptive->enabled
+  // for its own provider (glm.ts); AgentRouter needs the same mapping since
+  // it never reaches that code path. Scoped to the whole glm-* family, not a
+  // single model id, since AgentRouter's static catalog carries no glm-*
+  // entries (passthroughModels: true lets arbitrary GLM ids through).
+  { provider: "agentrouter", match: /glm-/i, mapThinkingType: { adaptive: "enabled" } },
+  // OpenCode Go's Claude lane (/v1/messages) is a strict Anthropic proxy that rejects
+  // `output_config.task_budget` with 400 "Extra inputs are not permitted" even when the
+  // task-budgets beta travels with it. `output_config.effort` stays: the adaptive-thinking
+  // Claude models there need it. Non-Claude opencode-go ids accept the field.
+  { provider: "opencode-go", match: /claude/i, dropOutputConfigFields: ["task_budget"] },
+  // OpenCode Go's GPT models reject temperature on /responses but accept top_p.
+  { provider: "opencode-go", match: /(?:^|\/)gpt-[^/]+$/i, drop: ["temperature"] },
 ];
 
-function matches(rule: StripRule, model: string): boolean {
-  return typeof rule.match === "function" ? rule.match(model) : rule.match.test(model);
+function matches(rule: StripRule, model: string, body: Record<string, unknown>): boolean {
+  return typeof rule.match === "function" ? rule.match(model, body) : rule.match.test(model);
 }
 
 /**
@@ -125,6 +258,41 @@ function applyMaxOutputClamp(
 }
 
 /**
+ * When a rule requests it, remap `body.thinking.type` from one value to
+ * another (e.g. "adaptive" -> "enabled"), preserving every other key already
+ * present on `thinking`. No-op when `thinking` is absent, not an object, or
+ * its current `type` has no entry in the rule's map.
+ */
+function applyThinkingTypeMap(rule: StripRule, body: Record<string, unknown>): void {
+  if (!rule.mapThinkingType) return;
+  const thinking = body.thinking;
+  if (!thinking || typeof thinking !== "object" || Array.isArray(thinking)) return;
+  const thinkingRecord = thinking as Record<string, unknown>;
+  const currentType = thinkingRecord.type;
+  if (typeof currentType !== "string") return;
+  const mapped = rule.mapThinkingType[currentType];
+  if (mapped === undefined || mapped === currentType) return;
+  body.thinking = { ...thinkingRecord, type: mapped };
+}
+
+/**
+ * When a rule requests it, drop keys nested under `body.output_config`. The object is
+ * replaced rather than mutated (the caller's original stays intact), and removed
+ * altogether only when nothing is left in it.
+ */
+function applyOutputConfigFieldDrops(rule: StripRule, body: Record<string, unknown>): void {
+  if (!rule.dropOutputConfigFields?.length) return;
+  const outputConfig = body.output_config;
+  if (!outputConfig || typeof outputConfig !== "object" || Array.isArray(outputConfig)) return;
+  const fields = rule.dropOutputConfigFields;
+  const record = outputConfig as Record<string, unknown>;
+  if (!fields.some((key) => record[key] !== undefined)) return;
+  const kept = Object.fromEntries(Object.entries(record).filter(([key]) => !fields.includes(key)));
+  if (Object.keys(kept).length > 0) body.output_config = kept;
+  else delete body.output_config;
+}
+
+/**
  * Remove unsupported params from `body` in place. Returns the same reference
  * (or `body` unchanged when it is not a plain object / model is empty).
  */
@@ -142,11 +310,16 @@ export function stripUnsupportedParams<T>(
   // Phase 1: Hardcoded rules (unchanged)
   for (const rule of STRIP_RULES) {
     if (rule.provider && rule.provider !== provider) continue;
-    if (!matches(rule, model)) continue;
+    if (!matches(rule, model, rec)) continue;
     for (const key of rule.drop ?? []) {
       if (rec[key] !== undefined) delete rec[key];
     }
+    for (const key of rule.dropIfNull ?? []) {
+      if (rec[key] === null) delete rec[key];
+    }
     applyMaxOutputClamp(rule, provider, model, rec);
+    applyThinkingTypeMap(rule, rec);
+    applyOutputConfigFieldDrops(rule, rec);
   }
 
   // Phase 2: Config-driven rules from DB
@@ -235,6 +408,9 @@ export function applyConfigFilters(
 
   const modelCfg = config.models?.[model ?? ""];
   applyModelLevelFilters(body, snapshot, modelCfg);
+  if (provider === "openrouter" && hasOpenRouterRoutingConstraint(snapshot.provider)) {
+    body.provider = snapshot.provider;
+  }
 }
 
 // Exported for unit tests only — do not import from production code.

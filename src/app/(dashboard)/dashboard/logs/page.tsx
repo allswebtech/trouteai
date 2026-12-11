@@ -1,10 +1,26 @@
 "use client";
 
-import { useState, useRef, useEffect, Suspense } from "react";
+import { useState, useRef, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { ConfirmModal, RequestLoggerV2 } from "@/shared/components";
 import { useTranslations } from "next-intl";
-import { PagePrimary } from "@/shared/components/layouts/PageHeadContext";
+import { Alert } from "@trouteai/ui-kit/alert";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@trouteai/ui-kit/dropdown-menu";
+import { PageHeader } from "@trouteai/ui-kit/page-header";
+import Button from "@/shared/components/Button";
+import Icon from "@/shared/components/Icon";
+import {
+  buildLogExportUrl,
+  readLogExportTruncation,
+  readLogExportEmittedCount,
+} from "@/shared/utils/logExport";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 const TIME_RANGES = [
@@ -30,40 +46,39 @@ function logsText(
 
 function LogsPageContent() {
   const searchParams = useSearchParams();
-  // Read ONCE: freezing this value fixed the detail modal reopening on first close by freezing this
-  // value, and a page rewrite regressed it by reading the live searchParams on
+  // Read ONCE: fixed the detail modal reopening on first close by freezing this
+  // value, and the page rewrite regressed it by reading the live searchParams on
   // every render — the prop flips mid-session and re-fires the child's deep-link effect
-  // exactly when the modal closes.
+  // exactly when the modal closes. Same freeze applies to ?correlationId=: a same-page
+  // navigation to a new correlation link needs a full remount (key change) to take
+  // effect — mirrored from initialId on purpose.
   const [initialId] = useState(() => searchParams.get("id"));
+  const [initialCorrelationId] = useState(() => searchParams.get("correlationId"));
 
   const [showExport, setShowExport] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [showCleanHistory, setShowCleanHistory] = useState(false);
   const [cleaningHistory, setCleaningHistory] = useState(false);
   const [cleanHistoryStatus, setCleanHistoryStatus] = useState<string | null>(null);
   const [requestLogKey, setRequestLogKey] = useState(0);
-  const dropdownRef = useRef<HTMLDivElement>(null);
   const requestLoggerRef = useRef<any>(null);
   const t = useTranslations("logs") as LogsTranslator;
-
-  useEffect(() => {
-    function handleClickOutside(e: MouseEvent) {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setShowExport(false);
-      }
-    }
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
 
   async function handleExport(hours: number) {
     setExporting(true);
     setShowExport(false);
+    setExportStatus(null);
     try {
       const logType = "request-logs";
-      const res = await fetch(`/api/logs/export?hours=${hours}&type=${logType}`);
+      // ask for the server's maximum row cap instead of silently getting the 10k default.
+      const res = await fetch(buildLogExportUrl(hours, logType));
       if (!res.ok) throw new Error(t("exportFailed"));
       const blob = await res.blob();
+      const truncation = readLogExportTruncation(
+        res.headers,
+        await readLogExportEmittedCount(blob)
+      );
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -72,6 +87,11 @@ function LogsPageContent() {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
+      if (truncation) {
+        const { exported, total } = truncation;
+        const fallback = `Export truncated: only ${exported} of ${total} log entries were included. Pick a shorter time range to export the rest.`;
+        setExportStatus(logsText(t, "exportTruncated", fallback, { exported, total }));
+      }
     } catch (err) {
       console.error(t("exportFailed"), err);
     } finally {
@@ -128,88 +148,76 @@ function LogsPageContent() {
 
   return (
     <div className="flex flex-col gap-6">
-      <PagePrimary>
-        <div className="relative" ref={dropdownRef}>
-          <button
-            id="export-logs-btn"
-            onClick={() => setShowExport(!showExport)}
-            disabled={exporting}
-            className="inline-flex items-center gap-2 h-8 px-3 text-sm font-medium rounded-control bg-surface border border-border text-text-main hover:bg-surface-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
+      <PageHeader
+        compact
+        title={t("requestLogs")}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              id="clean-log-history-btn"
+              variant="outline"
+              icon="delete_sweep"
+              onClick={() => setShowCleanHistory(true)}
+              disabled={cleaningHistory}
+              className="border-error/30 text-error hover:bg-error/10"
             >
-              <path
-                d="M8 2v8m0 0l-3-3m3 3l3-3M3 12h10"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            {exporting ? t("exporting") : t("export")}
-          </button>
+              {logsText(t, "cleanHistoryButton", "Clean history")}
+            </Button>
 
-          {showExport && (
-            <div className="absolute right-0 top-full mt-1 z-50 min-w-[160px] rounded-control bg-surface border border-border p-1 shadow-elevated overflow-hidden animate-in fade-in">
-              <div className="px-2 py-1.5 text-xs text-text-muted font-medium">
-                {t("timeRange")}
-              </div>
-              {TIME_RANGES.map((range) => (
-                <button
-                  key={range.hours}
-                  id={`export-${range.hours}h-btn`}
-                  onClick={() => handleExport(range.hours)}
-                  className="w-full h-8 px-2 rounded-md text-sm text-left hover:bg-surface-2 text-text-main transition-colors flex items-center justify-between gap-3"
-                >
-                  <span>{t("lastNHours", { hours: range.label })}</span>
-                  <span className="text-xs text-text-muted">
-                    {range.hours === 24 ? t("defaultRange") : ""}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      </PagePrimary>
+            {/* Kit DropdownMenu (Radix): outside click, Escape and focus return are its own. */}
+            <DropdownMenu open={showExport} onOpenChange={setShowExport}>
+              <DropdownMenuTrigger asChild>
+                <Button id="export-logs-btn" variant="outline" icon="download" disabled={exporting}>
+                  {exporting ? t("exporting") : t("export")}
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-[160px]">
+                <DropdownMenuLabel>{t("timeRange")}</DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                {TIME_RANGES.map((range) => (
+                  <DropdownMenuItem
+                    key={range.hours}
+                    id={`export-${range.hours}h-btn`}
+                    onSelect={() => handleExport(range.hours)}
+                    shortcut={range.hours === 24 ? t("defaultRange") : undefined}
+                  >
+                    {t("lastNHours", { hours: range.label })}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        }
+      />
 
-      <div className="flex justify-end">
-        <button
-          id="clean-log-history-btn"
-          onClick={() => setShowCleanHistory(true)}
-          disabled={cleaningHistory}
-          className="inline-flex items-center gap-2 h-8 px-3 text-sm font-medium rounded-control border border-error/30 bg-surface text-error hover:bg-error/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-error/30 disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          <svg
-            width="16"
-            height="16"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.5"
-          >
-            <path
-              d="M6 2h4m-5 2h6m-7 0h8m-1 0-.5 9a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1L5 4m2 3v4m2-4v4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-          {logsText(t, "cleanHistoryButton", "Clean history")}
-        </button>
-
-      </div>
+      {exportStatus && (
+        <Alert
+          id="export-logs-status"
+          variant="warning"
+          icon={<Icon name="warning" size={16} />}
+          dismissLabel={t("close")}
+          onDismiss={() => setExportStatus(null)}
+          description={exportStatus}
+        />
+      )}
 
       {cleanHistoryStatus && (
-        <div className="flex-shrink-0 rounded-card border border-border bg-surface px-4 py-3 text-sm text-text-muted">
-          {cleanHistoryStatus}
-        </div>
+        <Alert
+          variant="default"
+          icon={<Icon name="info" size={16} />}
+          dismissLabel={t("close")}
+          onDismiss={() => setCleanHistoryStatus(null)}
+          description={cleanHistoryStatus}
+        />
       )}
 
       <div className="min-h-0">
-        <RequestLoggerV2 key={requestLogKey} ref={requestLoggerRef} initialSelectedId={initialId} />
+        <RequestLoggerV2
+          key={requestLogKey}
+          ref={requestLoggerRef}
+          initialSelectedId={initialId}
+          initialCorrelationId={initialCorrelationId}
+        />
       </div>
 
       <ConfirmModal
@@ -231,11 +239,12 @@ function LogsPageContent() {
 }
 
 export default function LogsPage() {
+  const t = useTranslations("logs");
   return (
     <Suspense
       fallback={
         <div className="flex items-center justify-center py-12 text-text-muted text-sm">
-          Loading logs...
+          {t("loading")}
         </div>
       }
     >

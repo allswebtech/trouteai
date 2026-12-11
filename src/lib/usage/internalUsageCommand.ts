@@ -4,16 +4,24 @@ import {
   type ApiKeyUsageLimitStatus,
 } from "@/lib/usage/apiKeyUsageLimits";
 import { buildErrorBody } from "@trouteai/open-sse/utils/error";
+import { hasManageScope } from "@/shared/constants/managementScopes";
+import { hasSelfAccountQuotaScope } from "@/shared/constants/selfServiceScopes";
+import {
+  requiredApiKeyUnavailable,
+  resolveRequiredApiKey,
+} from "@/shared/utils/requiredApiKeyContext";
 
 export const INTERNAL_USAGE_COMMAND = "@@om-usage";
 export const USAGE_COMMAND_DISABLED_MESSAGE = "Usage command is disabled for this API key.";
 const USAGE_COMMAND_AUTH_REQUIRED_MESSAGE = "Usage command requires an authenticated API key.";
+const NO_PERSONAL_QUOTA_TEXT =
+  "Personal quota\nNo personal usage limits configured for this API key.";
 const LOCAL_USAGE_MODEL = "trouteai/local-usage";
 const TEXT_PLAIN_HEADERS = { "Content-Type": "text/plain; charset=utf-8" } as const;
 
 type JsonRecord = Record<string, unknown>;
 
-interface UsageCommandApiKeyMetadata {
+export interface UsageCommandApiKeyMetadata {
   id: string;
   name?: string;
   allowedConnections?: string[] | null;
@@ -22,6 +30,22 @@ interface UsageCommandApiKeyMetadata {
   usageLimitEnabled?: boolean;
   dailyUsageLimitUsd?: number | null;
   weeklyUsageLimitUsd?: number | null;
+  fiveHourUsageLimitUsd?: number | null;
+  scopes?: string[] | null;
+}
+
+/**
+ * The shared provider accounts behind a key (plan, raw quota windows, reset
+ * times, connection ids) are operator data, not the key holder's. Only a key
+ * explicitly granted `self:account-quota` (the same scope that gates
+ * `accountQuotas` on /v1/me/status) or a management key may read them; any other
+ * key gets its own personal quota and nothing else. Missing scopes fail closed.
+ */
+export function canReadSharedAccountQuota(scopes: readonly string[] | null | undefined): boolean {
+  const list = Array.isArray(scopes)
+    ? scopes.filter((s): s is string => typeof s === "string")
+    : [];
+  return hasSelfAccountQuotaScope(list) || hasManageScope(list);
 }
 
 interface ProviderConnectionLike {
@@ -31,7 +55,7 @@ interface ProviderConnectionLike {
   quotaWindowThresholds?: Record<string, number> | null;
 }
 
-interface UsageSnapshot {
+export interface UsageSnapshot {
   connectionId: string;
   provider: string;
   plan: unknown;
@@ -39,7 +63,7 @@ interface UsageSnapshot {
   quotaWindowThresholds?: Record<string, number> | null;
 }
 
-interface UsageCommandSelection {
+export interface UsageCommandSelection {
   preferredProvider?: string | null;
   preferredConnectionId?: string | null;
 }
@@ -99,7 +123,7 @@ async function normalizeDeps(deps: InternalUsageCommandDeps = {}): Promise<Requi
 
 async function getDefaultUsageCommandQuotaPolicy(): Promise<UsageCommandQuotaPolicy> {
   const [{ getCachedSettings }, { resolveResilienceSettings }] = await Promise.all([
-    import("@/lib/localDb"),
+    import("@/lib/db/readCache"),
     import("@/lib/resilience/settings"),
   ]);
   const resilience = resolveResilienceSettings(await getCachedSettings());
@@ -258,7 +282,7 @@ function snapshotFromConnection(
   };
 }
 
-async function collectUsageSnapshots(
+export async function collectUsageSnapshots(
   metadata: UsageCommandApiKeyMetadata,
   deps: RequiredDeps
 ): Promise<UsageSnapshot[]> {
@@ -475,6 +499,18 @@ function resolveQuotaCutoffPercent(
   return policy.defaultThresholdPercent;
 }
 
+/**
+ * Computes the cutoff-adjusted effective remaining quota percentage.
+ *
+ * Scales the remaining quota so that the configured cutoff threshold
+ * (the protected reserve floor) reads as 0% left:
+ * - If remaining <= cutoff: returns 0%.
+ * - Otherwise: ((remaining - cutoff) / (100 - cutoff)) * 100.
+ *
+ * Used by {@link appendQuotaBlock} for terminal/text output (`NN% left`).
+ * In contrast, {@link buildUsageCommandJson} returns raw upstream snapshots
+ * in `provider.quotas` alongside `quotaWindowThresholds`.
+ */
 function effectiveRemainingPercent(
   realRemaining: number | null,
   cutoffPercent: number
@@ -525,6 +561,70 @@ function appendQuotaBlock(
   lines.push(`⏱ reset in ${formatResetIn(getResetAt(match?.quota ?? null), now)}`);
 }
 
+/**
+ * Structured form of the usage command — what {@link buildUsageCommandText}
+ * renders as text, exposed as data for API consumers (the OmniCopilot panel
+ * asks for it via `?format=json`). Text and JSON share the exact same
+ * collectors, so the two can never disagree about a number.
+ *
+ * NOTE on percentage semantics:
+ * - JSON `provider.quotas` and `providers[].quotas` expose raw upstream
+ *   snapshots (unadjusted usage and remaining numbers/percentages), alongside
+ *   connection-level `quotaWindowThresholds` — ONLY to keys allowed to read the
+ *   shared accounts ({@link canReadSharedAccountQuota}). Every other key gets
+ *   `provider: null` and `providers: []`.
+ * - In contrast, text output (`buildUsageCommandText` / terminal `@@om-usage`)
+ *   follows the same access rule (personal quota only for other keys) and
+ *   renders cutoff-adjusted remaining percentages (`NN% left`) via
+ *   {@link effectiveRemainingPercent}, where the configured cutoff reserve
+ *   reads as 0% left.
+ *
+ * The key design constraint is the 403 case: a key without `allowUsageCommand`
+ * must reach the client as a *structured* reason, not a bare text error — a
+ * caller rendering a usage panel has to be able to tell "the server does not
+ * know your limits yet" apart from "this key may not ask".
+ */
+/** Discriminated so the caller never reads a data field off a refusal:
+ * `allowed:false` carries only `error`; `allowed:true` carries the data. */
+export type UsageCommandJson =
+  | { allowed: false; error: { message: string } }
+  | {
+      allowed: true;
+      /** Present only when the key opted into per-key usage limits. */
+      personal: unknown | null;
+      /** The selected provider snapshot, or null when nothing is cached. */
+      provider: UsageSnapshot | null;
+      /** Every connection's snapshot, so a panel can render Codex / Claude /
+       * OpenCode side by side instead of only the selected one. The
+       * single-pick in `provider` is a presentation choice for a terminal; the
+       * collector already gathered all of them. */
+      providers: UsageSnapshot[];
+    };
+
+export async function buildUsageCommandJson(
+  metadata: UsageCommandApiKeyMetadata,
+  deps: InternalUsageCommandDeps = {},
+  selection: UsageCommandSelection = {}
+): Promise<UsageCommandJson> {
+  const resolvedDeps = await normalizeDeps(deps);
+  const personal =
+    metadata.usageLimitEnabled === true
+      ? await resolvedDeps.getApiKeyUsageLimitStatus(
+          {
+            ...metadata,
+            preferredProvider: selection.preferredProvider ?? metadata.preferredProvider ?? null,
+          },
+          { now: resolvedDeps.now }
+        )
+      : null;
+  if (!canReadSharedAccountQuota(metadata.scopes)) {
+    return { allowed: true, personal, provider: null, providers: [] };
+  }
+  const snapshots = await collectUsageSnapshots(metadata, resolvedDeps);
+  const provider = selectUsageSnapshot(snapshots, selection);
+  return { allowed: true, personal, provider, providers: snapshots };
+}
+
 export async function buildUsageCommandText(
   metadata: UsageCommandApiKeyMetadata,
   deps: InternalUsageCommandDeps = {},
@@ -542,6 +642,12 @@ export async function buildUsageCommandText(
     });
     const now = resolvedDeps.now();
     sections.push(["Personal quota", buildApiKeyUsageLimitPercentText(status, now)].join("\n"));
+  }
+
+  // Same rule as the JSON form: the shared provider accounts are not read for a
+  // key that may not see them, so the text carries the personal quota only.
+  if (!canReadSharedAccountQuota(metadata.scopes)) {
+    return sections.length > 0 ? sections.join("\n\n") : NO_PERSONAL_QUOTA_TEXT;
   }
 
   const snapshot = selectUsageSnapshot(
@@ -585,6 +691,17 @@ function inferHttpUsageCommandSelection(request: Request): UsageCommandSelection
       preferredConnectionId: readHeader(request, "x-trouteai-connection")?.trim() || null,
       preferredProvider: null,
     };
+  }
+}
+
+/** `?format=json` (or `?format=JSON`) — anything else falls back to the text
+ * form, which is the historical contract of this endpoint. */
+function wantsUsageCommandJson(request: Request): boolean {
+  try {
+    const format = new URL(request.url, "http://localhost").searchParams.get("format");
+    return format !== null && format.trim().toLowerCase() === "json";
+  } catch {
+    return false;
   }
 }
 
@@ -728,6 +845,12 @@ export function createLocalTextResponse(request: Request, body: unknown, text: s
   return stream ? createOpenAIStreamResponse(text, body) : createOpenAITextResponse(text, body);
 }
 
+async function resolveUsageCommandMetadata(request: Request, deps: RequiredDeps) {
+  const apiKey = extractUsageCommandApiKey(request);
+  if (!apiKey || !(await deps.isValidApiKey(apiKey))) return null;
+  return deps.getApiKeyMetadata(apiKey);
+}
+
 export async function handleInternalUsageCommand(
   request: Request,
   body: unknown,
@@ -736,13 +859,13 @@ export async function handleInternalUsageCommand(
   const lastUserText = extractLastUserText(body);
   if (!isInternalUsageCommand(lastUserText)) return null;
 
-  const resolvedDeps = await normalizeDeps(deps);
-  const apiKey = extractUsageCommandApiKey(request);
-  if (!apiKey || !(await resolvedDeps.isValidApiKey(apiKey))) {
-    return createLocalTextResponse(request, body, USAGE_COMMAND_AUTH_REQUIRED_MESSAGE);
-  }
+  const requiredKey = resolveRequiredApiKey();
+  const resolved = await requiredKey;
+  if (requiredKey && !resolved) return requiredApiKeyUnavailable();
 
-  const metadata = await resolvedDeps.getApiKeyMetadata(apiKey);
+  const resolvedDeps = await normalizeDeps(deps);
+  const metadata =
+    resolved?.apiKeyInfo ?? (await resolveUsageCommandMetadata(request, resolvedDeps));
   if (!metadata?.id) {
     return createLocalTextResponse(request, body, USAGE_COMMAND_AUTH_REQUIRED_MESSAGE);
   }
@@ -764,22 +887,54 @@ export async function handleInternalUsageCommandHttpRequest(
 ): Promise<Response> {
   try {
     const resolvedDeps = await normalizeDeps(deps);
+    const json = wantsUsageCommandJson(request);
     const apiKey = extractUsageCommandApiKey(request);
     if (!apiKey || !(await resolvedDeps.isValidApiKey(apiKey))) {
+      if (json) {
+        return Response.json(
+          {
+            allowed: false,
+            error: { message: USAGE_COMMAND_AUTH_REQUIRED_MESSAGE },
+          } satisfies UsageCommandJson,
+          { status: 401 }
+        );
+      }
       return createPlainUsageCommandResponse(USAGE_COMMAND_AUTH_REQUIRED_MESSAGE, 401);
     }
 
     const metadata = await resolvedDeps.getApiKeyMetadata(apiKey);
     if (!metadata?.id) {
+      if (json) {
+        return Response.json(
+          {
+            allowed: false,
+            error: { message: USAGE_COMMAND_AUTH_REQUIRED_MESSAGE },
+          } satisfies UsageCommandJson,
+          { status: 401 }
+        );
+      }
       return createPlainUsageCommandResponse(USAGE_COMMAND_AUTH_REQUIRED_MESSAGE, 401);
     }
 
     if (metadata.allowUsageCommand !== true) {
+      if (json) {
+        return Response.json(
+          {
+            allowed: false,
+            error: { message: USAGE_COMMAND_DISABLED_MESSAGE },
+          } satisfies UsageCommandJson,
+          { status: 403 }
+        );
+      }
       return createPlainUsageCommandResponse(USAGE_COMMAND_DISABLED_MESSAGE, 403);
     }
 
+    const selection = inferHttpUsageCommandSelection(request);
+    if (json) {
+      return Response.json(await buildUsageCommandJson(metadata, resolvedDeps, selection));
+    }
     return createPlainUsageCommandResponse(
-      await buildUsageCommandText(metadata, resolvedDeps, inferHttpUsageCommandSelection(request))
+      await buildUsageCommandText(metadata, resolvedDeps, selection)
     );
   } catch (err) {
     const body = buildErrorBody(500, err instanceof Error ? err.message : String(err));

@@ -1,44 +1,87 @@
-/** The ten items of the menu, in order. Only these can be hidden or ordered on the Menu page. */
 export const HIDEABLE_SIDEBAR_ITEM_IDS = [
+  // Home
   "home",
-  "providers",
-  "combos",
+  // OmniProxy — flat
   "api-manager",
-  "analytics",
-  "logs",
-  "quota",
-  "costs",
-  "health",
-  "settings",
-] as const;
-
-/** Every other page: a tab, a row, a button or a link on the first screen of the page of its host. */
-export const SIDEBAR_PAGE_ITEM_IDS = [
   "endpoints",
+  "providers",
+  "model-catalog",
+  "combos",
   "combos-live",
-  "combos-playground",
-  "playground",
+  "quota",
+  // OmniProxy > Compression Context (Settings → Combos → engines → Studio)
+  "context-settings",
+  "context-combos",
+  "context-caveman",
+  "context-rtk",
+  "context-headroom",
+  "context-session-dedup",
+  "context-ccr",
+  "context-lite",
+  "context-aggressive",
+  "context-ultra",
+  "compression-studio",
+  "compression-exclusions",
+  // OmniProxy > Tools
+  "cli-code",
+  "cli-agents",
+  "discovery",
+  // OmniProxy > Integrations
+  "api-endpoints",
+  "log-export",
+  // OmniProxy — proxy tools
+  "1proxy",
+  // Analytics
+  "analytics",
   "analytics-combo-health",
+  "analytics-utilization",
+  "costs",
   "cache",
+  "analytics-compression",
+  "analytics-search",
   "provider-stats",
+  // Monitoring — flat
+  "activity",
+  "logs",
   "logs-proxy",
   "logs-console",
   "logs-timeline",
-  "activity",
-  "audit",
-  "analytics-utilization",
-  "costs-quota-share",
+  "conversations",
+  "logs-activity",
+  "health",
+  "runtime",
+  "resilience-connections",
+  "resilience-cooldowns",
+  // Costs section
   "costs-pricing",
   "costs-budget",
-  "runtime",
-  "proxy",
+  "costs-free-tiers",
+  "costs-quota-share",
+  "costs-teams",
+  "free-provider-rankings",
+  // Monitoring > Audit
+  "audit",
+  // Dev Tools
+  "translator",
+  "playground",
+  "search-tools",
+  // Agentic Features
+  "chaos-config",
+  // Other Features — flat
+  "media",
+  // Other Features > Batch
+  "batch",
+  "batch-files",
+  // Configuration
   "settings-general",
   "settings-appearance",
   "settings-ai",
+  "settings-modality-bridge",
   "settings-routing",
   "settings-resilience",
   "settings-advanced",
   "settings-security",
+  "settings-access-tokens",
   "settings-feature-flags",
   "settings-cache",
   "settings-sidebar",
@@ -46,11 +89,22 @@ export const SIDEBAR_PAGE_ITEM_IDS = [
 
 export type HideableSidebarItemId = (typeof HIDEABLE_SIDEBAR_ITEM_IDS)[number];
 
-export type SidebarPageItemId = (typeof SIDEBAR_PAGE_ITEM_IDS)[number];
+/** Sidebar entries that are intentionally always available and cannot be hidden by presets. */
+export type AlwaysVisibleSidebarItemId = "proxy";
 
-export type SidebarItemId = HideableSidebarItemId | SidebarPageItemId;
+export type SidebarItemId = HideableSidebarItemId | AlwaysVisibleSidebarItemId;
 
-export type SidebarSectionId = "home" | "setup" | "watch" | "settings" | "pages";
+export type SidebarSectionId =
+  | "home"
+  | "pinned"
+  | "omni-proxy"
+  | "analytics"
+  | "costs"
+  | "monitoring"
+  | "devtools"
+  | "agentic-features"
+  | "other-features"
+  | "configuration";
 
 export interface SidebarItemDefinition {
   id: SidebarItemId;
@@ -64,14 +118,6 @@ export interface SidebarItemDefinition {
   icon: string;
   exact?: boolean;
   external?: boolean;
-  /** A page that has no menu item of its own: the item it belongs to (back arrow, active mark). */
-  parent?: SidebarItemId;
-  /** The page is a tab in the tab bar of its parent's page: no back arrow, the parent's title. */
-  tab?: boolean;
-  /** The page answers and is found by quick search but has no menu item (the settings list). */
-  offMenu?: boolean;
-  /** Other names of the page (the words of older versions) that quick search also finds. */
-  aliases?: readonly string[];
 }
 
 export interface SidebarItemGroup {
@@ -90,10 +136,16 @@ export interface SidebarSectionDefinition {
   titleFallback: string;
   children: readonly SidebarSectionChild[];
   showTitle?: boolean;
-  /** The heading is a link to this address (a plain label otherwise). */
-  headingHref?: string;
   visibility?: "always" | "debug";
   defaultPinned?: boolean;
+}
+
+export type SidebarPresetId = "all" | "essentials" | "minimal" | "developer" | "admin";
+
+export interface SidebarPresetDefinition {
+  id: SidebarPresetId;
+  icon: string;
+  hiddenItems: HideableSidebarItemId[];
 }
 
 export type SidebarItemOrder = Partial<Record<SidebarSectionId, string[]>>;

@@ -1,7 +1,7 @@
 // Cursor: a turn that sends tool results on the stream that waited for them (an inline resume)
 // reports the previous segment's prompt as cached prompt tokens, never more than this turn's
 // prompt. A fresh or cold-resumed turn reports no cached tokens. The waiting session keeps the
-// previous segment's prompt estimate until it is resumed or closed.
+// previous segments' reported usage (with the last segment's prompt) until it is resumed or closed.
 // Run from the repository root:
 //   sh tests/checks/run.sh check-cache-cursor-resumed.mts
 for (const level of ["log", "info", "debug", "warn"] as const) console[level] = () => {};
@@ -38,12 +38,19 @@ check(
 );
 check(
   "usage remembers this segment's prompt estimate",
-  fresh.promptTokens > 0 && fresh.promptTokens <= freshUsage.prompt_tokens
+  (fresh.reportedUsage?.prompt ?? 0) > 0 &&
+    (fresh.reportedUsage?.prompt ?? 0) <= freshUsage.prompt_tokens
 );
+const prior = (lastPrompt: number) => ({
+  prompt: lastPrompt,
+  completion: 1,
+  cached: 0,
+  lastPrompt,
+});
 
 const resumed = newStreamCtx("m", () => {});
 resumed.totalText = "fixed";
-resumed.priorSegmentPromptTokens = 120;
+resumed.priorReportedUsage = prior(120);
 const resumedUsage = buildCursorUsage(resumed, body) as Usage;
 check(
   "a resumed turn counts the previous prompt as cached",
@@ -52,16 +59,16 @@ check(
 );
 
 const capped = newStreamCtx("m", () => {});
-capped.priorSegmentPromptTokens = 10_000_000;
+capped.priorReportedUsage = prior(10_000_000);
 const cappedUsage = buildCursorUsage(capped, body) as Usage;
 check(
   "cached tokens never exceed the prompt",
-  cappedUsage.prompt_tokens_details?.cached_tokens === capped.promptTokens,
+  cappedUsage.prompt_tokens_details?.cached_tokens === capped.reportedUsage?.prompt,
   JSON.stringify(cappedUsage)
 );
 for (const bad of [Number.NaN, -5, Number.POSITIVE_INFINITY]) {
   const ctx = newStreamCtx("m", () => {});
-  ctx.priorSegmentPromptTokens = bad;
+  ctx.priorReportedUsage = prior(bad);
   const u = buildCursorUsage(ctx, body) as Usage;
   check(
     `a bad prior value (${bad}) adds nothing`,
@@ -70,17 +77,20 @@ for (const bad of [Number.NaN, -5, Number.POSITIVE_INFINITY]) {
   );
 }
 
-// The session keeps the estimate between segments.
+// The session keeps the reported usage between segments.
 const manager = new CursorSessionManager({ idleTtlMs: 60_000 });
 const fakeStream = { on: () => {}, once: () => {}, close: () => {}, write: () => true } as never;
 const session = manager.open("conv-1", fakeStream, fakeStream, new Map());
-session.lastPromptTokens = 321;
+session.reportedUsage = prior(321);
 manager.release(session, "awaiting_tool_result");
 const again = manager.acquire("conv-1");
-check("the waiting session is resumed with its prompt estimate", again?.lastPromptTokens === 321);
+check(
+  "the waiting session is resumed with its reported usage",
+  again?.reportedUsage?.lastPrompt === 321
+);
 if (again) manager.close(again);
 const cold = manager.open("conv-1", fakeStream, fakeStream, new Map());
-check("a new stream for the conversation starts without one", cold.lastPromptTokens === undefined);
+check("a new stream for the conversation starts without one", cold.reportedUsage === undefined);
 manager.close(cold);
 
 process.stdout.write(

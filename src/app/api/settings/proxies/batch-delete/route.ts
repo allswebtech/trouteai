@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { deleteProxyById } from "@/lib/localDb";
+import { deleteProxyById } from "@/lib/db/proxies";
 import { createErrorResponse, createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { clearDispatcherCache } from "@trouteai/open-sse/utils/proxyDispatcher";

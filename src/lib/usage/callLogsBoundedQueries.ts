@@ -9,26 +9,23 @@ import { getDbInstance } from "../db/core";
 const CALL_LOG_QUERY_PAGE = 5000;
 
 /**
- * Collect every non-null `artifact_relpath` referenced by call_logs, using keyset
- * paging on rowid so a huge table never loads into memory in one `.all()`.
+ * Collect every non-null `artifact_relpath` referenced by call_logs, paging with
+ * LIMIT/OFFSET so a huge table never loads into memory in one `.all()`.
  */
 export function collectReferencedArtifacts(): Set<string> {
   const db = getDbInstance();
   const referenced = new Set<string>();
   const stmt = db.prepare(
-    "SELECT rowid AS rid, artifact_relpath FROM call_logs WHERE artifact_relpath IS NOT NULL AND rowid > ? ORDER BY rowid LIMIT ?"
+    "SELECT artifact_relpath FROM call_logs WHERE artifact_relpath IS NOT NULL LIMIT ? OFFSET ?"
   );
-  let lastRid = 0;
-  for (;;) {
-    const rows = stmt.all(lastRid, CALL_LOG_QUERY_PAGE) as Array<{
-      rid: number;
+  for (let offset = 0; ; offset += CALL_LOG_QUERY_PAGE) {
+    const rows = stmt.all(CALL_LOG_QUERY_PAGE, offset) as Array<{
       artifact_relpath: string | null;
     }>;
     for (const row of rows) {
       if (typeof row.artifact_relpath === "string") referenced.add(row.artifact_relpath);
     }
     if (rows.length < CALL_LOG_QUERY_PAGE) break;
-    lastRid = Number(rows[rows.length - 1].rid);
   }
   return referenced;
 }
@@ -44,4 +41,58 @@ export function selectCallLogIdsBefore(cutoff: string, limit = CALL_LOG_QUERY_PA
     .prepare("SELECT id FROM call_logs WHERE timestamp < ? ORDER BY timestamp ASC LIMIT ?")
     .all(cutoff, limit) as Array<{ id: string }>;
   return rows.map((row) => String(row.id));
+}
+
+export function selectOverflowArtifactPaths(maxEntries: number, limit: number): string[] {
+  const db = getDbInstance();
+  const rows = db
+    .prepare(
+      `SELECT artifact_relpath
+       FROM call_logs
+       WHERE artifact_relpath IS NOT NULL
+       ORDER BY timestamp DESC, id DESC
+       LIMIT ? OFFSET ?`
+    )
+    .all(limit, maxEntries) as Array<{ artifact_relpath: string }>;
+  return rows.map((row) => row.artifact_relpath);
+}
+
+/**
+ * One bounded page of artifact paths past the total-size budget: newest first, every
+ * artifact after the running size of the newer ones passes `maxTotalBytes`.
+ */
+export function selectOverBudgetArtifactPaths(maxTotalBytes: number, limit: number): string[] {
+  const db = getDbInstance();
+  const rows = db
+    .prepare(
+      `SELECT artifact_relpath
+       FROM (
+         SELECT artifact_relpath,
+                SUM(COALESCE(artifact_size_bytes, 0)) OVER (
+                  ORDER BY timestamp DESC, id DESC ROWS UNBOUNDED PRECEDING
+                ) AS running_bytes
+         FROM call_logs
+         WHERE artifact_relpath IS NOT NULL
+       )
+       WHERE running_bytes > ?
+       LIMIT ?`
+    )
+    .all(maxTotalBytes, limit) as Array<{ artifact_relpath: string }>;
+  return rows.map((row) => row.artifact_relpath);
+}
+
+export function findReferencedArtifacts(relativePaths: string[]): Set<string> {
+  if (relativePaths.length === 0) return new Set();
+
+  const db = getDbInstance();
+  const placeholders = relativePaths.map(() => "?").join(", ");
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT artifact_relpath
+       FROM call_logs
+       WHERE artifact_relpath IN (${placeholders})
+       LIMIT ?`
+    )
+    .all(...relativePaths, relativePaths.length) as Array<{ artifact_relpath: string }>;
+  return new Set(rows.map((row) => row.artifact_relpath));
 }

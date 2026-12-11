@@ -1,19 +1,21 @@
 import { NextResponse } from "next/server";
-import { getProviderConnections } from "@/lib/localDb";
-import { isApiKeyRevealEnabled, maskStoredApiKey } from "@/lib/apiKeyExposure";
+import { getProviderConnections } from "@/lib/db/providers";
+import { maskStoredApiKey } from "@/lib/apiKeyExposure";
 import { sanitizeProviderSpecificDataForResponse } from "@/lib/providers/requestDefaults";
 
-// GET /api/providers/client - List all connections for the dashboard's account lists. The pages
-// read names, providers, status and plan fields, never a credential, so secrets are masked the
-// same way as in GET /api/providers.
+// GET /api/providers/client - List connections for the dashboard widgets.
+// No consumer needs credentials, and this route is reachable anonymously when
+// requireLogin is off, so secrets are masked exactly like GET /api/providers
+// (GHSA-qxg2-rm3h-4cxp).
 export async function GET() {
   try {
     const connections = await getProviderConnections();
-    const revealKeys = isApiKeyRevealEnabled();
 
+    const runtimeObservedAt = new Date().toISOString();
     const clientConnections = connections.map((c) => ({
       ...c,
-      apiKey: revealKeys ? c.apiKey : c.apiKey ? maskStoredApiKey(c.apiKey) : undefined,
+      runtimeObservedAt,
+      apiKey: c.apiKey ? maskStoredApiKey(c.apiKey) : undefined,
       accessToken: undefined,
       refreshToken: undefined,
       idToken: undefined,

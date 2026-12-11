@@ -55,7 +55,16 @@ function buildReasoningDelta(message: JsonRecord): JsonRecord | null {
     delta.reasoning_details = message.reasoning_details;
   }
 
-  if (!addReadableReasoning(message, delta)) {
+  // Always emit the readable field (reasoning_content, else the reasoning
+  // alias) WITHOUT short-circuiting the unsupported-alias mirror below.
+  addReadableReasoning(message, delta);
+
+  // Mirror unsupported reasoning aliases (reasoning_text / thinking / thought /
+  // reasoning_details[].text) into reasoning_content unless reasoning_content
+  // itself is present — same gate as copyOpenAICompatibleReasoningFields
+  // A populated `reasoning` string must NOT skip this: OpenRouter
+  // thinking models send BOTH `reasoning` and `reasoning_details[].text`.
+  if (!nonEmptyString(message.reasoning_content)) {
     addUnsupportedReasoning(message, delta);
   }
 
@@ -70,6 +79,8 @@ function isToolCallIndex(value: unknown): value is number {
  * Streamed tool calls are merged by `index`, so each call needs its own. A non-streamed reply
  * has none: keep the first valid, unused index a call brings, and give the others (missing,
  * invalid or repeated) the lowest free slot. Without this, two or more calls became one call.
+ * Decided by position, so one object listed twice still gets two slots. Non-object entries pass
+ * through.
  */
 export function withToolCallIndexes(toolCalls: unknown[]): unknown[] {
   const used = new Set<number>();

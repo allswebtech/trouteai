@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { SwitchRow } from "@/shared/components/easy";
+import { Card, Toggle } from "@/shared/components";
 import { useTranslations } from "next-intl";
 
 export default function LogToolSourcesCard() {
@@ -50,12 +50,20 @@ export default function LogToolSourcesCard() {
   };
 
   return (
-    <SwitchRow
+    // Header-only card: the toggle sits in the header action slot (no body below it).
+    <Card
+      icon="troubleshoot"
       title={t("logToolSourcesToggle")}
-      sub={t("logToolSourcesDescription")}
-      checked={logToolSources}
-      onChange={updateLogToolSources}
-      disabled={loading}
+      subtitle={t("logToolSourcesDescription")}
+      className="[&>[data-slot=card-header]]:mb-0"
+      action={
+        <Toggle
+          ariaLabel={t("logToolSourcesToggle")}
+          checked={logToolSources}
+          onChange={updateLogToolSources}
+          disabled={loading}
+        />
+      }
     />
   );
 }

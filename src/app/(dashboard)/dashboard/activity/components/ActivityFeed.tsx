@@ -17,8 +17,13 @@ export default function ActivityFeed({ entries, referenceNowMs }: ActivityFeedPr
 
   if (!entries.length) {
     return (
-      <div role="status" aria-live="polite">
-        <EmptyState icon="timeline" title={t("emptyTitle")} description={t("emptyDescription")} />
+      <div role="status" aria-live="polite" data-testid="activity-empty-state">
+        <EmptyState
+          icon="timeline"
+          title={t("emptyTitle")}
+          description={t("emptyDescription")}
+          className="border-0"
+        />
       </div>
     );
   }
@@ -26,7 +31,7 @@ export default function ActivityFeed({ entries, referenceNowMs }: ActivityFeedPr
   const groups = groupByDay(entries, referenceNowMs);
 
   return (
-    <div className="divide-y divide-border">
+    <div className="divide-y divide-border" data-testid="activity-feed">
       {groups.map((group) => (
         <section key={group.dayKey} aria-label={group.label}>
           <DayHeader label={group.label} dayKey={group.dayKey} />

@@ -11,9 +11,9 @@
  *     New-Api-User: {userId}
  *   -> { "data": { "quota": <int> } }  (raw New-API credit units)
  *
- * `quota_per_unit` (units per $1) is a New-API-wide constant. It
+ * `quota_per_unit` (units per $1) is a New-API-wide constant. The issue reporter notes it
  * can be hardcoded to 500000 without an extra call — we do that here to avoid a second
- * upstream round-trip per fetch.
+ * upstream round-trip per fetch (open questions).
  *
  * Credentials: the System Access Token + New-Api-User id are read from
  * `connection.providerSpecificData.consoleApiKey` (reusing the existing generic field,
@@ -25,9 +25,14 @@
  * Registration: call registerAgentrouterQuotaFetcher() once at server startup.
  */
 
-import { registerQuotaFetcher, type QuotaInfo } from "./quotaPreflight.ts";
+import {
+  registerQuotaCacheInvalidator,
+  registerQuotaFetcher,
+  type QuotaInfo,
+} from "./quotaPreflight.ts";
 import { registerMonitorFetcher } from "./quotaMonitor.ts";
 import { throttleQuotaFetch } from "./quotaFetchThrottle.ts";
+import { fetchWithConnectionProxy } from "./connectionProxyFetch.ts";
 import { setIdleAwareInterval } from "@/lib/idleState";
 
 const AGENTROUTER_CONFIG = {
@@ -35,7 +40,7 @@ const AGENTROUTER_CONFIG = {
   selfPath: "/api/user/self",
 };
 
-// New-API-wide constant: units per $1. Confirmed that this can be
+// New-API-wide constant: units per $1. — reporter confirms this can be
 // hardcoded rather than fetched from /api/status on every call.
 const QUOTA_PER_UNIT = 500_000;
 
@@ -155,7 +160,7 @@ export async function fetchAgentrouterQuota(
   try {
     await throttleQuotaFetch();
 
-    const response = await fetch(url, {
+    const response = await fetchWithConnectionProxy(connectionId, url, {
       method: "GET",
       headers: {
         Authorization: `Bearer ${systemAccessToken}`,
@@ -165,6 +170,7 @@ export async function fetchAgentrouterQuota(
       },
       signal: AbortSignal.timeout(8_000),
     });
+    if (!response) return null;
 
     if (response.status === 401 || response.status === 403) {
       quotaCache.delete(connectionId);
@@ -200,5 +206,6 @@ export function invalidateAgentrouterQuotaCache(connectionId: string): void {
  */
 export function registerAgentrouterQuotaFetcher(): void {
   registerQuotaFetcher("agentrouter", fetchAgentrouterQuota);
+  registerQuotaCacheInvalidator("agentrouter", invalidateAgentrouterQuotaCache);
   registerMonitorFetcher("agentrouter", fetchAgentrouterQuota);
 }

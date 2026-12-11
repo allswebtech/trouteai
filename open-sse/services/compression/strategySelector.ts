@@ -7,7 +7,12 @@ import type {
 import { applyHardBudget } from "./hardBudget.ts";
 import { type FidelityGateConfig } from "./fidelityGate.ts";
 import { gateAdvance } from "./fidelityGateStep.ts";
-import type { CompressionEngineApplyOptions } from "./engines/types.ts";
+import type {
+  CompressionEngineApplyOptions,
+  CompressionStage,
+  CompressionWireFormat,
+  ImageTransportFidelity,
+} from "./engines/types.ts";
 import { applyLiteCompression } from "./lite.ts";
 import { cavemanCompress } from "./caveman.ts";
 import { compressAggressive } from "./aggressive.ts";
@@ -30,6 +35,7 @@ import {
 } from "./stackedStepCore.ts";
 import { resolveStepDetailConfig } from "./stepDetailConfig.ts";
 import { registerBuiltinCompressionEngines } from "./engines/index.ts";
+import { applyCcrProtocolInstruction } from "./engines/ccr/protocolInstruction.ts";
 import { getCompressionEngine, getEngineEntry } from "./engines/registry.ts";
 import { codexResponsesEngine } from "./engines/codexResponses/index.ts";
 import { applyOmniglyphSingleMode } from "./engines/omniglyphSingleMode.ts";
@@ -59,7 +65,18 @@ import {
   withCompressionEntrypointGuardsAsync,
 } from "./entrypointWrap.ts";
 import { makeMemoKey, memoLookup, memoStore, isDeterministicMode } from "./resultMemo.ts";
+import { rtkRenderersMayRun, withRtkStructuralFlag } from "./engines/rtk/structuralFlag.ts";
+import { applyLossyRequestPolicy } from "./lossyRequestPolicy.ts";
+import { projectGeminiToolOutputs } from "./geminiToolOutputs.ts";
 export { resolveCacheAwareConfig } from "./cacheAwareConfig.ts";
+
+// The rate-limited fail-open notifier lives in its own module so the worker pool
+// and the llmlingua worker can import it without an import cycle (strategySelector
+// statically pulls the engines; the pool must stay importable from underneath it).
+export {
+  notifyCompressionFailOpen,
+  __resetCompressionFailOpenNotifierForTests,
+} from "./failOpenNotifier.ts";
 
 // Re-export so existing importers (resolver test + chatCore dynamic import) keep resolving.
 export {
@@ -104,7 +121,7 @@ export function shouldAutoTrigger(config: CompressionConfig, estimatedTokens: nu
  * `combos` defaults to `{}` so Phase-1 callers are unchanged; when supplied, chatCore passes
  * its DB-loaded named-combo map so the active profile can resolve here purely (no DB import).
  */
-/** True when the adaptive resolver owns automatic-by-size escalation. */
+/** True when the adaptive resolver owns automatic-by-size escalation (D-C4). */
 function adaptiveEnabled(config: CompressionConfig): boolean {
   const mode = config.contextBudget?.mode;
   return mode === "floor" || mode === "replace-autotrigger";
@@ -121,40 +138,42 @@ function resolveBasePlan(
 
   // Phase 3: an explicit, recognized header wins over every operator layer (Decision B).
   // The master switch above is the hard kill: a header cannot turn compression on.
+  let plan: DerivedPlan;
   if (header) {
     const fromHeader = planFromHeader(config, header, combos);
-    if (fromHeader) return fromHeader; // already tagged "request-header"
+    if (fromHeader) {
+      plan = fromHeader; // already tagged "request-header"
+      return applyLossyRequestPolicy(plan, header, config.stackedPipeline);
+    }
   }
 
   const comboMode = checkComboOverride(config, comboId);
   if (comboMode) {
     // A routing-combo "stacked" override still wants the configured stacked pipeline,
     // so route it through the resolver (which reads config.stackedPipeline for stacked).
-    return withSource(resolveCompressionPlan(config, { comboId, combos }), "routing-override");
-  }
-
-  // Active profile: an EXPLICIT operator choice. Resolves regardless of enginesExplicit and
-  // above auto-trigger (manual choice beats automatic escalation), but below a routing-combo
-  // override (route-scoped is more specific).
-  if (config.activeComboId && combos[config.activeComboId]) {
-    return withSource(
+    plan = withSource(resolveCompressionPlan(config, { comboId, combos }), "routing-override");
+  } else if (config.activeComboId && combos[config.activeComboId]) {
+    // Active profile: an EXPLICIT operator choice. Resolves regardless of enginesExplicit and
+    // above auto-trigger (manual choice beats automatic escalation), but below a routing-combo
+    // override (route-scoped is more specific).
+    plan = withSource(
       { mode: "stacked", stackedPipeline: combos[config.activeComboId] },
       "active-profile"
     );
-  }
-
-  if (!adaptiveEnabled(config) && shouldAutoTrigger(config, estimatedTokens)) {
+  } else if (!adaptiveEnabled(config) && shouldAutoTrigger(config, estimatedTokens)) {
     const mode = config.autoTriggerMode ?? "lite";
-    return withSource(
+    plan = withSource(
       mode === "stacked"
         ? { mode, stackedPipeline: config.stackedPipeline ?? [] }
         : { mode, stackedPipeline: [] },
       "auto-trigger"
     );
+  } else {
+    const derived = deriveDefaultPlanFromConfig(config, comboId, combos);
+    plan = withSource(derived, derived.mode === "off" ? "off" : "default");
   }
 
-  const plan = deriveDefaultPlanFromConfig(config, comboId, combos);
-  return withSource(plan, plan.mode === "off" ? "off" : "default");
+  return applyLossyRequestPolicy(plan, header, config.stackedPipeline);
 }
 
 /**
@@ -196,7 +215,7 @@ export function getEffectiveMode(
  * The caching-aware mode adjustment is applied to `mode` exactly as in
  * {@link selectCompressionStrategy}.
  */
-/** Adaptive inputs + telemetry sink for selectCompressionPlan. */
+/** Adaptive (Sub-project C) inputs + telemetry sink for selectCompressionPlan. */
 export interface AdaptiveSelectOptions {
   modelContextLimit?: number | null;
   requestMaxTokens?: number | null;
@@ -215,7 +234,11 @@ export function selectCompressionPlan(
 ): DerivedPlan {
   let plan = resolveBasePlan(config, comboId, estimatedTokens, combos, header);
 
-  // Adaptive context-budget floor/escalation: after the base plan, replacing the
+  // The master switch is a hard kill. In particular, adaptive context-budget planning must
+  // never turn compression back on after resolveBasePlan() has selected the disabled plan.
+  if (!config.enabled) return plan;
+
+  // Adaptive context-budget floor/escalation (D-C4): after the base plan, replacing the
   // (now-bypassed) auto-trigger branch. Pure resolver; chatCore supplies the model limit.
   if (adaptiveEnabled(config) && config.contextBudget) {
     const { plan: adaptivePlan, telemetry } = resolveAdaptivePlan({
@@ -252,14 +275,37 @@ export function selectCompressionStrategy(
     .mode as CompressionMode;
 }
 
+/**
+ * Capture the structural-renderer flag at the entry point, ahead of memoization, the worker job
+ * and engine dispatch. Only RTK-bearing modes get a decision, and the flag is looked up only
+ * when an RTK step has `enableRenderers` on (see rtkRenderersMayRun); every other mode keeps
+ * its options as is.
+ */
+function withStructuralDecision<
+  T extends { rtkStructuralRenderersEnabled?: boolean; config?: CompressionConfig },
+>(mode: CompressionMode, options: T | undefined): T | undefined {
+  if (mode !== "rtk" && mode !== "stacked") return options;
+  const steps =
+    mode === "rtk"
+      ? [{ engine: "rtk" }]
+      : resolveStackSteps(options?.config?.stackedPipeline, options?.config);
+  return withRtkStructuralFlag(options, rtkRenderersMayRun(options?.config?.rtkConfig, steps));
+}
+
 export function applyCompression(
   body: Record<string, unknown>,
   mode: CompressionMode,
   options?: {
     model?: string;
     supportsVision?: boolean | null;
+    imageTransportFidelity?: ImageTransportFidelity;
+    sourceFormat?: CompressionWireFormat;
+    targetFormat?: CompressionWireFormat;
+    compressionStage?: CompressionStage;
     config?: CompressionConfig;
     principalId?: string;
+    /** Structural-renderer decision, resolved once at the entry point (see engines/rtk/structuralFlag.ts). */
+    rtkStructuralRenderersEnabled?: boolean;
     /**
      * Opt into the TV1 stacked bail-out (skip-on-throw + min-gain). Default off keeps the
      * legacy behavior. The combo proactive-fallback path enables it so a throwing engine is
@@ -272,7 +318,17 @@ export function applyCompression(
     cachingContext?: CachingDetectionContext;
   }
 ): CompressionResult {
-  return withCompressionEntrypointGuards(body, options, (b) => runCompression(b, mode, options));
+  const resolved = withStructuralDecision(mode, options);
+  const projected = projectGeminiToolOutputs(body);
+  if (!projected.adapted) {
+    return withCompressionEntrypointGuards(body, resolved, (b) =>
+      runCompression(b, mode, resolved)
+    );
+  }
+  const result = withCompressionEntrypointGuards(projected.body, resolved, (b) =>
+    runCompression(b, mode, resolved)
+  );
+  return { ...result, body: projected.restore(result.body) };
 }
 
 function runCompression(
@@ -281,8 +337,14 @@ function runCompression(
   options?: {
     model?: string;
     supportsVision?: boolean | null;
+    imageTransportFidelity?: ImageTransportFidelity;
+    sourceFormat?: CompressionWireFormat;
+    targetFormat?: CompressionWireFormat;
+    compressionStage?: CompressionStage;
     config?: CompressionConfig;
     principalId?: string;
+    /** Structural-renderer decision, resolved once at the entry point (see engines/rtk/structuralFlag.ts). */
+    rtkStructuralRenderersEnabled?: boolean;
     bailout?: BailoutConfig;
     riskGate?: RiskGateConfig;
     cachingContext?: CachingDetectionContext;
@@ -306,7 +368,8 @@ function runCompression(
       options.config,
       options.principalId,
       options.model,
-      options.supportsVision
+      options.supportsVision,
+      options.rtkStructuralRenderersEnabled
     );
     const hit = memoLookup(key);
     if (hit) return hit;
@@ -314,14 +377,19 @@ function runCompression(
       ...options,
       config: { ...options.config, memoizeCompressionResults: false },
     });
+    // memoStore clones internally, so the cache entry stays isolated from the caller's
+    // live object. Return the caller's own `result` (upstream semantics): handing
+    // back the stored clone would let the caller's later mutations corrupt the cache —
+    // the exact bug the result-memo mutation-isolation test guards.
     memoStore(key, result);
-    return memoLookup(key)!;
+    return result;
   }
   if (mode === "rtk") {
     return applyRtkCompression(body, {
       // Selecting the "rtk" mode IS the enable signal — run it even if the per-engine
       // rtkConfig.enabled flag is off (that flag gates stacked steps). (B-MODE-ENGINE-DECOUPLE)
       config: { ...(options?.config?.rtkConfig ?? {}), enabled: true },
+      rtkStructuralRenderersEnabled: options?.rtkStructuralRenderersEnabled,
     });
   }
   if (mode === "codex-responses") {
@@ -349,6 +417,7 @@ function runCompression(
     const result = applyLiteCompression(compressionBody, {
       ...options,
       preserveSystemPrompt: options?.config?.preserveSystemPrompt !== false,
+      ...options?.config?.lite,
     });
     return adapter.adapted ? { ...result, body: adapter.restore(result.body) } : result;
   }
@@ -464,15 +533,31 @@ export async function applyCompressionAsync(
     supportsVision?: boolean | null;
     /** Direct-to-provider vs. aggregator transport (gates transport-sensitive engines like omniglyph). */
     providerTransport?: "direct" | "aggregator";
+    /** Provider resolvido — a contabilidade do omniglyph depende dele. */
+    provider?: string;
+    imageTransportFidelity?: ImageTransportFidelity;
+    sourceFormat?: CompressionWireFormat;
+    targetFormat?: CompressionWireFormat;
+    compressionStage?: CompressionStage;
     config?: CompressionConfig;
     principalId?: string;
+    /** Structural-renderer decision, resolved once at the entry point (see engines/rtk/structuralFlag.ts). */
+    rtkStructuralRenderersEnabled?: boolean;
     onEngineStep?: (step: StackedCompressionStep) => void;
     cachingContext?: CachingDetectionContext;
   }
 ): Promise<CompressionResult> {
-  return withCompressionEntrypointGuardsAsync(body, options, (b) =>
-    runCompressionAsync(b, mode, options)
+  const resolved = withStructuralDecision(mode, options);
+  const projected = projectGeminiToolOutputs(body);
+  if (!projected.adapted) {
+    return withCompressionEntrypointGuardsAsync(body, resolved, (b) =>
+      runCompressionAsync(b, mode, resolved)
+    );
+  }
+  const result = await withCompressionEntrypointGuardsAsync(projected.body, resolved, (b) =>
+    runCompressionAsync(b, mode, resolved)
   );
+  return { ...result, body: projected.restore(result.body) };
 }
 
 async function runCompressionAsync(
@@ -483,12 +568,61 @@ async function runCompressionAsync(
     supportsVision?: boolean | null;
     /** Direct-to-provider vs. aggregator transport (gates transport-sensitive engines like omniglyph). */
     providerTransport?: "direct" | "aggregator";
+    /** Provider resolvido — a contabilidade do omniglyph depende dele. */
+    provider?: string;
+    imageTransportFidelity?: ImageTransportFidelity;
+    sourceFormat?: CompressionWireFormat;
+    targetFormat?: CompressionWireFormat;
+    compressionStage?: CompressionStage;
     config?: CompressionConfig;
     principalId?: string;
+    /** Structural-renderer decision, resolved once at the entry point (see engines/rtk/structuralFlag.ts). */
+    rtkStructuralRenderersEnabled?: boolean;
     onEngineStep?: (step: StackedCompressionStep) => void;
     cachingContext?: CachingDetectionContext;
   }
 ): Promise<CompressionResult> {
+  const workerOptions = options
+    ? {
+        model: options.model,
+        supportsVision: options.supportsVision,
+        providerTransport: options.providerTransport,
+        provider: options.provider,
+        imageTransportFidelity: options.imageTransportFidelity,
+        sourceFormat: options.sourceFormat,
+        targetFormat: options.targetFormat,
+        compressionStage: options.compressionStage,
+        config: options.config,
+        ...(options.rtkStructuralRenderersEnabled === undefined
+          ? {}
+          : { rtkStructuralRenderersEnabled: options.rtkStructuralRenderersEnabled }),
+      }
+    : undefined;
+  const { isCompressionWorkerEligible } = await import("./compressionWorkerProtocol.ts");
+  if (isCompressionWorkerEligible(body, mode, workerOptions)) {
+    try {
+      const { runCompressionInWorker } = await import("./compressionWorkerPool.ts");
+      return await runCompressionInWorker(body, mode, workerOptions, options?.onEngineStep);
+    } catch (workerError) {
+      // a worker failure must NOT silently disable compression. Returning the
+      // uncompressed body here made every eligible request bypass the pipeline while the
+      // response header still announced the selected plan ("stacked"), and
+      // compression_analytics stayed empty because nothing ever reported a compressed
+      // result — the failure was invisible at every log level.
+      //
+      // How far to recover depends on WHY the worker failed. A thread error, an exit or an
+      // engine throw fails fast without doing the work, so the in-process path costs the
+      // same as the worker would have and restores compression. A dispatch timeout is the
+      // opposite: the worker already burned its full budget on this body, so re-running the
+      // same CPU-bound pipeline on the main event loop would stall every other in-flight
+      // request. Those keep the old degrade-to-uncompressed behaviour — but are now
+      // reported instead of swallowed, which was the actual defect.
+      const { shouldRetryCompressionInProcess } = await import("./workerFailureRecovery.ts");
+      if (!shouldRetryCompressionInProcess(workerError)) {
+        return { body, compressed: false, stats: null };
+      }
+    }
+  }
   if (
     options?.config?.memoizeCompressionResults === true &&
     // Only memoize for an explicit principal — a missing principalId would collapse
@@ -504,7 +638,8 @@ async function runCompressionAsync(
       options.config,
       options.principalId,
       options.model,
-      options.supportsVision
+      options.supportsVision,
+      options.rtkStructuralRenderersEnabled
     );
     const hit = memoLookup(key);
     if (hit) return hit;
@@ -512,16 +647,23 @@ async function runCompressionAsync(
       ...options,
       config: { ...options.config, memoizeCompressionResults: false },
     });
+    // Same contract as the sync path: store the internal clone; return the caller's own
+    // object so later caller mutations cannot corrupt the cache (semantics).
     memoStore(key, result);
-    return memoLookup(key)!;
+    return result;
   }
   // Single-mode omniglyph (async-only) — resolution lives in engines/omniglyphSingleMode.ts.
   if (mode === "omniglyph") return applyOmniglyphSingleMode(body, options);
   if (mode === "stacked") {
-    const adapter = adaptBodyForCompression(
-      body,
-      options?.config?.codexResponsesConfig?.preserveToolNames
-    );
+    // Post-translation format-sensitive engines (currently OmniGlyph) must see
+    // the native provider wire shape. The generic adapter would turn Responses
+    // `input[]` into Chat `messages[]` before the engine gets a chance to use its
+    // native Responses transformer. Pre-translation callers retain the legacy
+    // adapter path for the text engines.
+    const adapter =
+      options?.compressionStage === "post-translation"
+        ? { body, adapted: false, restore: (next: Record<string, unknown>) => next }
+        : adaptBodyForCompression(body, options?.config?.codexResponsesConfig?.preserveToolNames);
     const result = await applyStackedCompressionAsync(
       adapter.body,
       options?.config?.stackedPipeline,
@@ -652,7 +794,7 @@ function normalizePipelineStep(step: CompressionPipelineStep | string): Compress
   return { engine: "caveman" };
 }
 
-/** Per-engine progress emitted mid-pipeline by the stacked loops (live streaming). */
+/** Per-engine progress emitted mid-pipeline by the stacked loops (F3.3 live streaming). */
 export interface StackedCompressionStep {
   stepIndex: number;
   totalSteps: number;
@@ -669,11 +811,17 @@ interface StackOptions {
   supportsVision?: boolean | null;
   /** Direct-to-provider vs. aggregator transport (gates transport-sensitive engines like omniglyph). */
   providerTransport?: "direct" | "aggregator";
+  /** Provider resolvido — a contabilidade do omniglyph depende dele. */
+  provider?: string;
+  imageTransportFidelity?: ImageTransportFidelity;
+  sourceFormat?: CompressionWireFormat;
+  targetFormat?: CompressionWireFormat;
+  compressionStage?: CompressionStage;
   config?: CompressionConfig;
   compressionComboId?: string | null;
   /** TV1 bail-out discipline (opt-in, default disabled). */
   bailout?: BailoutConfig;
-  /** Per-engine circuit-breaker (opt-in, default disabled). Falls back to config + env. */
+  /** T02 per-engine circuit-breaker (opt-in, default disabled). Falls back to config + env. */
   circuitBreaker?: Partial<PipelineCircuitBreakerConfig>;
   /** Opt-in per-step fidelity gate (default disabled). */
   fidelityGate?: FidelityGateConfig;
@@ -681,7 +829,9 @@ interface StackOptions {
   riskGate?: RiskGateConfig;
   /** Authenticated principal id — threaded through to CCR engine for store scoping. */
   principalId?: string;
-  /** Called once per engine as it completes (live per-engine streaming). */
+  /** Structural-renderer decision, resolved once at the entry point (see engines/rtk/structuralFlag.ts). */
+  rtkStructuralRenderersEnabled?: boolean;
+  /** F3.3: called once per engine as it completes (live per-engine streaming). */
   onEngineStep?: (step: StackedCompressionStep) => void;
 }
 
@@ -763,6 +913,24 @@ function buildStepOptions(
   };
 }
 
+/**
+ * Engines that were not authored for the provider-shaped post-translation body
+ * stay in the legacy pre-translation lane. Format-sensitive engines opt into
+ * both lanes explicitly and perform their own wire-format gate.
+ */
+function canRunAtCompressionStage(
+  engine: NonNullable<ReturnType<typeof getCompressionEngine>>,
+  stage: CompressionStage | undefined
+): boolean {
+  const effectiveStage = stage ?? "pre-translation";
+  // `assertValidEngine` não exige `metadata`, então uma engine registrada sem
+  // esse campo é legal — e sem a guarda derrubava o pipeline inteiro com
+  // TypeError em vez de falhar aberto. Metadata ausente é o mesmo caso de "não
+  // declarou estágio" e cai no mesmo fallback: só pre-translation.
+  const stages = engine.metadata?.executionStages;
+  return stages ? stages.includes(effectiveStage) : effectiveStage === "pre-translation";
+}
+
 function finalizeStackedResult(
   originalBody: Record<string, unknown>,
   currentBody: Record<string, unknown>,
@@ -800,10 +968,29 @@ function finalizeStackedResult(
     });
   }
 
-  // Honest aggregate inflation guard, gated on the loop-level `compressed`
+  // T02 / H1: honest aggregate inflation guard, gated on the loop-level `compressed`
   // flag so a pipeline where nothing ever advanced isn't mislabeled as a reverted fallback.
   // See `applyStackedInflationGuard` in `pipelineGuards.ts` for the full rationale.
-  return applyStackedInflationGuard(originalBody, currentBody, compressed, stats);
+  // The marker-protocol note is added only AFTER the guard (see withMarkerProtocolNote).
+  return withMarkerProtocolNote(
+    applyStackedInflationGuard(originalBody, currentBody, compressed, stats)
+  );
+}
+
+/**
+ * Marker-protocol post-pass, applied by `finalizeStackedResult` for the sync +
+ * async stacked runners: after every engine, the hard budget and the inflation guard,
+ * one leading system note explains any `[CCR retrieve hash=...]` / `[dedup:ref sha=...]`
+ * marker left in the final body (idempotent: a replayed prior note carrying the sentinel
+ * suppresses a second). The note is a protocol explanation, not a compression, so it runs
+ * AFTER the guard: its fixed size must never count against the inflation guard (on a
+ * small body the guard would otherwise revert the very compression the note explains),
+ * and the hard budget can never drop it. Stats describe the compression alone. When the
+ * guard reverted, only markers already in the original body are explained.
+ */
+function withMarkerProtocolNote(result: CompressionResult): CompressionResult {
+  const applied = applyCcrProtocolInstruction(result.body);
+  return applied.injected ? { ...result, body: applied.body } : result;
 }
 
 // ── Shared per-step helpers (used by the sync + async stacked loops; keep them in lockstep) ──
@@ -852,13 +1039,22 @@ function commitStepResult(
   return { body: currentBody, advanced: false };
 }
 
+function withStackStructuralDecision(
+  pipeline: Array<CompressionPipelineStep | string> | undefined,
+  options: StackOptions | undefined
+): StackOptions {
+  const steps = resolveStackSteps(pipeline, options?.config);
+  return withRtkStructuralFlag(options, rtkRenderersMayRun(options?.config?.rtkConfig, steps));
+}
+
 export function applyStackedCompression(
   body: Record<string, unknown>,
   pipeline?: Array<CompressionPipelineStep | string>,
   options?: StackOptions
 ): CompressionResult {
-  return withRiskGate(body, resolveRiskGate(options), (b) =>
-    runStackedCompression(b, pipeline, options)
+  const resolved = withStackStructuralDecision(pipeline, options);
+  return withRiskGate(body, resolveRiskGate(resolved), (b) =>
+    runStackedCompression(b, pipeline, resolved)
   );
 }
 
@@ -891,19 +1087,25 @@ function runStackedCompression(
       acc.validationErrors.add(`Unknown compression engine: "${step.engine}"`);
       continue;
     }
+    if (!canRunAtCompressionStage(engine, options?.compressionStage)) {
+      acc.validationWarnings.add(
+        `${step.engine}: skipped (stage ${options?.compressionStage ?? "pre-translation"})`
+      );
+      continue;
+    }
     // Respect the registry enabled flag: a step naming a disabled engine is skipped, so an
     // operator can turn an engine off (setEngineEnabled) without editing every pipeline.
     if (getEngineEntry(step.engine)?.enabled === false) {
       acc.validationWarnings.add(`${step.engine}: skipped (engine disabled in registry)`);
       continue;
     }
-    // When the per-engine breaker is OPEN, skip this step (verbatim body kept — fail-open).
+    // T02: when the per-engine breaker is OPEN, skip this step (verbatim body kept — fail-open).
     if (breakerOn && !canRunEngine(step.engine, breaker)) {
       acc.validationWarnings.add(`${step.engine}: skipped (pipeline circuit-breaker open)`);
       continue;
     }
 
-    // The bail-out (per-request) OR the engine breaker (cross-request) wrap the call so a throwing engine
+    // TV1 bail-out (per-request) OR T02 breaker (cross-request) wrap the call so a throwing engine
     // is caught + recorded; when neither is on, a throw propagates (byte-identical to legacy).
     const ctx = { bailout, breakerOn, breaker, fidelityGate };
     let result: CompressionResult;
@@ -936,7 +1138,7 @@ function runStackedCompression(
       compressed = true;
     } else {
       // No unit could be dropped (e.g. every unit is preserve-guarded): surface the
-      // unreachable-budget validationWarnings instead of dropping them silently.
+      // unreachable-budget validationWarnings instead of dropping them silently (fix #3).
       // mergeStackStep is gated on `compressed`, so propagate the warnings here directly.
       hbResult.stats?.validationWarnings?.forEach((w) => acc.validationWarnings.add(w));
     }
@@ -963,8 +1165,9 @@ export async function applyStackedCompressionAsync(
   pipeline?: Array<CompressionPipelineStep | string>,
   options?: StackOptions
 ): Promise<CompressionResult> {
-  return withRiskGateAsync(body, resolveRiskGate(options), (b) =>
-    runStackedCompressionAsync(b, pipeline, options)
+  const resolved = withStackStructuralDecision(pipeline, options);
+  return withRiskGateAsync(body, resolveRiskGate(resolved), (b) =>
+    runStackedCompressionAsync(b, pipeline, resolved)
   );
 }
 
@@ -997,19 +1200,25 @@ async function runStackedCompressionAsync(
       acc.validationErrors.add(`Unknown compression engine: "${step.engine}"`);
       continue;
     }
+    if (!canRunAtCompressionStage(engine, options?.compressionStage)) {
+      acc.validationWarnings.add(
+        `${step.engine}: skipped (stage ${options?.compressionStage ?? "pre-translation"})`
+      );
+      continue;
+    }
     // Respect the registry enabled flag (same as the sync loop) — keep both in lockstep.
     if (getEngineEntry(step.engine)?.enabled === false) {
       acc.validationWarnings.add(`${step.engine}: skipped (engine disabled in registry)`);
       continue;
     }
-    // Skip an engine whose breaker is OPEN (verbatim body kept — fail-open). Lockstep w/ sync.
+    // T02: skip an engine whose breaker is OPEN (verbatim body kept — fail-open). Lockstep w/ sync.
     if (breakerOn && !canRunEngine(step.engine, breaker)) {
       acc.validationWarnings.add(`${step.engine}: skipped (pipeline circuit-breaker open)`);
       continue;
     }
     const stepOptions = buildStepOptions(step, options);
 
-    // The bail-out (per-request) OR the engine breaker (cross-request) wrap the call (lockstep w/ sync).
+    // TV1 bail-out (per-request) OR T02 breaker (cross-request) wrap the call (lockstep w/ sync).
     const ctx = { bailout, breakerOn, breaker, fidelityGate };
     let result: CompressionResult;
     if (bailout?.enabled || breakerOn) {
@@ -1044,7 +1253,7 @@ async function runStackedCompressionAsync(
       compressed = true;
     } else {
       // No unit could be dropped (e.g. every unit is preserve-guarded): surface the
-      // unreachable-budget validationWarnings instead of dropping them silently.
+      // unreachable-budget validationWarnings instead of dropping them silently (fix #3).
       // mergeStackStep is gated on `compressed`, so propagate the warnings here directly.
       hbResult.stats?.validationWarnings?.forEach((w) => acc.validationWarnings.add(w));
     }

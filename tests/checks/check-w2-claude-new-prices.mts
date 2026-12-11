@@ -35,14 +35,25 @@ for (const provider of ["claude", "anthropic"]) {
   for (const [model, list] of Object.entries(NEW)) {
     const row = (await getPricingForModel(provider, model)) as Record<string, number> | null;
     check(`${provider}/${model} has a price`, !!row);
-    const cost = await calculateCost(provider, model, { input: 1_000_000, output: 1_000_000 });
+    // A 100K prompt stays at the base rate: Haiku 5.5 has a long-context tier above it.
+    const cost = await calculateCost(provider, model, { input: 100_000, output: 1_000_000 });
+    const expected = list.input / 10 + list.output;
     check(
-      `${provider}/${model}: a million input and a million output tokens cost $${list.input + list.output}`,
-      near(cost, list.input + list.output),
+      `${provider}/${model}: a 100K prompt and a million output tokens cost $${expected}`,
+      near(cost, expected),
       `$${cost}`
     );
     check(`${provider}/${model}: cache reads at $${list.cached}`, row?.cached === list.cached, String(row?.cached));
   }
+}
+
+// Above 100K prompt tokens Haiku 5.5 is billed at its long-context rates ($0.5 / $2.5).
+for (const provider of ["claude", "anthropic"]) {
+  const cost = await calculateCost(provider, "claude-haiku-5-5", {
+    input: 1_000_000,
+    output: 1_000_000,
+  });
+  check(`${provider}/claude-haiku-5-5: a million-token prompt uses the long-context rates`, near(cost, 3), `$${cost}`);
 }
 
 // The API key provider names these two with a dot; the dated ids were priced, the plain ones not.

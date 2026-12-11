@@ -2,34 +2,28 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Card, Button } from "@/shared/components";
-import { matchesSearch } from "@/shared/utils/turkishText";
+import { EmptyState } from "@trouteai/ui-kit/empty-state";
+import { Badge, Card, Button, Input, Select } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import Notice from "@/shared/components/Notice";
+import { useResetTimeout } from "@/shared/hooks/useResetTimeout";
+import {
+  filterModelOverrideTargets,
+  toModelOverrideTargets,
+  type PricingCatalogProvider,
+} from "@/lib/modelCapabilityOverrideTargets";
 
-type ModelOverrideKey = "max_token";
+type ModelOverrideKey =
+  "context_length" | "max_input_tokens" | "max_output_tokens" | "reasoning_efforts";
+type ModelOverrideValue = number | string[];
 type StatusTone = "success" | "error" | "info";
 
-type ModelOverrideTarget = {
-  target: string;
-  provider: string;
-  modelId: string;
-  label: string;
-};
-
-interface PricingCatalogModel {
-  id: string;
-  name: string;
-}
-
-interface PricingCatalogProvider {
-  id: string;
-  alias: string;
-  models: PricingCatalogModel[];
-}
+type ModelOverrideTarget = import("@/lib/modelCapabilityOverrideTargets").ModelOverrideTarget;
 
 interface ModelCapabilityOverride {
   target: string;
   key: ModelOverrideKey;
-  value: number;
+  value: ModelOverrideValue;
 }
 
 interface StatusMessage {
@@ -37,10 +31,25 @@ interface StatusMessage {
   message: string;
 }
 
-function statusClassName(tone: StatusTone) {
-  if (tone === "success") return "bg-success/10 border-success/20 text-success";
-  if (tone === "error") return "bg-error/10 border-error/20 text-error";
-  return "bg-primary/10 border-primary/20 text-primary-text";
+function statusVariant(tone: StatusTone) {
+  if (tone === "success") return "success";
+  if (tone === "error") return "critical";
+  return "info";
+}
+
+function useTimedStatusMessage() {
+  const [statusMessage, setStatusMessage] = useState<StatusMessage | null>(null);
+  const { schedule } = useResetTimeout();
+
+  const showStatus = useCallback(
+    (tone: StatusTone, message: string) => {
+      setStatusMessage({ tone, message });
+      schedule(() => setStatusMessage(null), 4000);
+    },
+    [schedule]
+  );
+
+  return { statusMessage, showStatus };
 }
 
 function useModelCapabilityOverridesData() {
@@ -48,36 +57,10 @@ function useModelCapabilityOverridesData() {
   const [catalog, setCatalog] = useState<Record<string, PricingCatalogProvider>>({});
   const [overrides, setOverrides] = useState<ModelCapabilityOverride[]>([]);
   const [loading, setLoading] = useState(true);
-  const [statusMessage, setStatusMessage] = useState<StatusMessage | null>(null);
-
-  const showStatus = useCallback((tone: StatusTone, message: string) => {
-    setStatusMessage({ tone, message });
-    window.setTimeout(() => setStatusMessage(null), 4000);
-  }, []);
-
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [catalogRes, overridesRes] = await Promise.all([
-        fetch("/api/pricing/models"),
-        fetch("/api/model-capability-overrides"),
-      ]);
-      if (catalogRes.ok)
-        setCatalog((await catalogRes.json()) as Record<string, PricingCatalogProvider>);
-      if (overridesRes.ok) {
-        const payload = (await overridesRes.json()) as { overrides?: ModelCapabilityOverride[] };
-        setOverrides(payload.overrides || []);
-      }
-    } catch (error) {
-      console.error("Failed to load model capability overrides:", error);
-      showStatus("error", t("modelOverrideLoadFailed"));
-    } finally {
-      setLoading(false);
-    }
-  }, [showStatus, t]);
+  const { statusMessage, showStatus } = useTimedStatusMessage();
 
   const saveOverride = useCallback(
-    async (target: string, key: ModelOverrideKey, value: number) => {
+    async (target: string, key: ModelOverrideKey, value: number | string) => {
       try {
         const response = await fetch("/api/model-capability-overrides", {
           method: "PATCH",
@@ -114,28 +97,44 @@ function useModelCapabilityOverridesData() {
   );
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [catalogRes, overridesRes] = await Promise.all([
+          fetch("/api/pricing/models"),
+          fetch("/api/model-capability-overrides"),
+        ]);
+        if (catalogRes.ok) {
+          const catalogPayload = (await catalogRes.json()) as Record<
+            string,
+            PricingCatalogProvider
+          >;
+          if (!cancelled) setCatalog(catalogPayload);
+        }
+        if (overridesRes.ok) {
+          const payload = (await overridesRes.json()) as { overrides?: ModelCapabilityOverride[] };
+          if (!cancelled) setOverrides(payload.overrides || []);
+        }
+      } catch (error) {
+        console.error("Failed to load model capability overrides:", error);
+        if (!cancelled) showStatus("error", t("modelOverrideLoadFailed"));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showStatus, t]);
 
   return { catalog, overrides, loading, statusMessage, saveOverride, removeOverride };
-}
-
-function toTargets(catalog: Record<string, PricingCatalogProvider>): ModelOverrideTarget[] {
-  return Object.values(catalog).flatMap((provider) =>
-    provider.models.map((model) => ({
-      target: `${provider.id}/${model.id}`,
-      provider: provider.id,
-      modelId: model.id,
-      label: `${provider.id}/${model.id}`,
-    }))
-  );
 }
 
 export default function ModelCapabilityOverridesTab() {
   const t = useTranslations("settings");
   const { catalog, overrides, loading, statusMessage, saveOverride, removeOverride } =
     useModelCapabilityOverridesData();
-  const targets = useMemo(() => toTargets(catalog), [catalog]);
+  const targets = useMemo(() => toModelOverrideTargets(catalog), [catalog]);
 
   if (loading) return <div className="text-sm text-text-muted animate-pulse">{t("loading")}</div>;
 
@@ -153,11 +152,7 @@ export default function ModelCapabilityOverridesTab() {
 }
 
 function StatusMessageBanner({ status }: { status: StatusMessage }) {
-  return (
-    <div className={`px-3 py-2 rounded-lg border text-sm ${statusClassName(status.tone)}`}>
-      {status.message}
-    </div>
-  );
+  return <Notice variant={statusVariant(status.tone)}>{status.message}</Notice>;
 }
 
 function ModelCapabilityOverridesPanel({
@@ -168,7 +163,7 @@ function ModelCapabilityOverridesPanel({
 }: {
   targets: ModelOverrideTarget[];
   overrides: ModelCapabilityOverride[];
-  onSave: (target: string, key: ModelOverrideKey, value: number) => void;
+  onSave: (target: string, key: ModelOverrideKey, value: number | string) => void;
   onRemove: (target: string, key: ModelOverrideKey) => void;
 }) {
   const [selectedTarget, setSelectedTarget] = useState("");
@@ -201,17 +196,9 @@ function ModelCapabilityOverridesPanel({
 }
 
 function useFilteredTargets(targets: ModelOverrideTarget[], search: string) {
-  return useMemo(() => {
-    const query = search.trim();
-    const source = query
-      ? targets.filter((entry) =>
-          [entry.label, entry.target, entry.provider, entry.modelId].some((candidate) =>
-            matchesSearch(candidate, query)
-          )
-        )
-      : targets;
-    return source.slice(0, 80);
-  }, [search, targets]);
+  // Filter + relevance ranking live in the lib (pure, unit-tested); see
+  // filterModelOverrideTargets for the scoring contract.
+  return useMemo(() => filterModelOverrideTargets(targets, search), [search, targets]);
 }
 
 function ModelOverridesHeader({ count }: { count: number }) {
@@ -219,15 +206,15 @@ function ModelOverridesHeader({ count }: { count: number }) {
   return (
     <div className="flex items-start justify-between gap-3 mb-3">
       <div>
-        <h3 className="text-sm font-semibold text-text-main flex items-center gap-2">
-          <span className="material-symbols-outlined text-[18px] text-text-muted">tune</span>
+        <h3 className="ci-heading flex items-center gap-2" data-size="sm">
+          <Icon name="tune" size={18} className="text-primary" />
           {t("modelOverridesTitle")}
         </h3>
         <p className="text-xs text-text-muted mt-1">{t("modelOverridesDesc")}</p>
       </div>
-      <span className="text-[10px] px-2 py-1 rounded-md border border-border bg-bg-subtle text-text-muted">
+      <Badge size="sm">
         {count} {t("configured")}
-      </span>
+      </Badge>
     </div>
   );
 }
@@ -251,12 +238,13 @@ function ModelOverrideTargetList({
   return (
     <div className="rounded-lg border border-border/50 overflow-hidden">
       <div className="p-2 border-b border-border/50 bg-bg-subtle/40">
-        <input
-          type="text"
+        <Input
+          type="search"
+          icon="search"
+          aria-label={t("searchModelOverrideTargets")}
           value={search}
           onChange={(event) => setSearch(event.target.value)}
           placeholder={t("searchModelOverrideTargets")}
-          className="w-full px-3 py-2 text-xs bg-bg-base border border-border rounded-md focus:outline-none focus:border-primary"
         />
       </div>
       <div className="max-h-56 overflow-y-auto divide-y divide-border/40">
@@ -286,20 +274,22 @@ function ModelOverrideTargetButton({
   onSelect: (target: string) => void;
 }) {
   return (
-    <button
-      type="button"
+    <Button
+      variant="ghost"
+      size="sm"
+      aria-pressed={active}
       onClick={() => onSelect(entry.target)}
-      className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 hover:bg-bg-hover/50 ${
-        active ? "bg-primary/10 text-primary-text" : "text-text-main"
+      className={`h-auto w-full justify-between gap-2 rounded-none px-3 py-2 text-left text-xs ${
+        active ? "bg-primary/10 text-primary" : "text-text-main"
       }`}
     >
       <span className="truncate font-mono">{entry.label}</span>
       {count > 0 && (
-        <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-warning/15 text-warning">
+        <Badge size="sm" variant="warning" className="shrink-0">
           {count}
-        </span>
+        </Badge>
       )}
-    </button>
+    </Button>
   );
 }
 
@@ -312,18 +302,20 @@ function ModelOverrideEditor({
   activeOverrides: ModelCapabilityOverride[];
   activeTarget: string;
   onRemove: (target: string, key: ModelOverrideKey) => void;
-  onSave: (target: string, key: ModelOverrideKey, value: number) => void;
+  onSave: (target: string, key: ModelOverrideKey, value: number | string) => void;
 }) {
   const t = useTranslations("settings");
   return (
-    <div className="rounded-lg border border-border/50 p-3 flex flex-col gap-3">
+    <Card.Section className="flex flex-col gap-3">
       <div>
-        <p className="text-xs font-medium text-text-muted mb-1">{t("selectedModel")}</p>
+        <p className="ci-eyebrow mb-1" data-size="3xs" data-weight="medium">
+          {t("selectedModel")}
+        </p>
         <p className="text-xs font-mono break-all">{activeTarget || t("none")}</p>
       </div>
       <ModelOverrideForm activeTarget={activeTarget} onSave={onSave} />
       <ModelOverrideRows activeOverrides={activeOverrides} onRemove={onRemove} />
-    </div>
+    </Card.Section>
   );
 }
 
@@ -332,38 +324,56 @@ function ModelOverrideForm({
   onSave,
 }: {
   activeTarget: string;
-  onSave: (target: string, key: ModelOverrideKey, value: number) => void;
+  onSave: (target: string, key: ModelOverrideKey, value: number | string) => void;
 }) {
   const t = useTranslations("settings");
-  const [key, setKey] = useState<ModelOverrideKey>("max_token");
+  const [key, setKey] = useState<ModelOverrideKey>("context_length");
   const [value, setValue] = useState("");
+  const isReasoningEfforts = key === "reasoning_efforts";
   const numericValue = Number(value);
-  const saveDisabled = !activeTarget || !Number.isInteger(numericValue) || numericValue <= 0;
+  const saveDisabled =
+    !activeTarget ||
+    (isReasoningEfforts
+      ? value.length === 0
+      : !Number.isInteger(numericValue) || numericValue <= 0);
 
   return (
     <div className="flex flex-col sm:flex-row gap-2">
-      <select
+      <Select
+        aria-label={t("modelOverrideKey")}
         value={key}
         onChange={(event) => setKey(event.target.value as ModelOverrideKey)}
-        className="sm:w-40 px-2 py-2 text-xs bg-bg-base border border-border rounded-md focus:outline-none focus:border-primary"
+        className="sm:w-44"
       >
-        <option value="max_token">max_token</option>
-      </select>
-      <input
-        type="number"
-        min="1"
-        step="1"
+        <option value="context_length">context_length</option>
+        <option value="max_input_tokens">max_input_tokens</option>
+        <option value="max_output_tokens">max_output_tokens</option>
+        <option value="reasoning_efforts">reasoning_efforts</option>
+      </Select>
+      <Input
+        aria-label={t(
+          isReasoningEfforts
+            ? "modelOverrideReasoningEffortsPlaceholder"
+            : "modelOverrideValuePlaceholder"
+        )}
+        type={isReasoningEfforts ? "text" : "number"}
+        min={isReasoningEfforts ? undefined : "1"}
+        step={isReasoningEfforts ? undefined : "1"}
         value={value}
         onChange={(event) => setValue(event.target.value)}
-        placeholder={t("modelOverrideValuePlaceholder")}
-        className="flex-1 px-3 py-2 text-xs bg-bg-base border border-border rounded-md focus:outline-none focus:border-primary"
+        placeholder={t(
+          isReasoningEfforts
+            ? "modelOverrideReasoningEffortsPlaceholder"
+            : "modelOverrideValuePlaceholder"
+        )}
+        className="flex-1"
       />
       <Button
         variant="primary"
         size="sm"
         disabled={saveDisabled}
         onClick={() => {
-          onSave(activeTarget, key, numericValue);
+          onSave(activeTarget, key, isReasoningEfforts ? value : numericValue);
           setValue("");
         }}
       >
@@ -384,7 +394,7 @@ function ModelOverrideRows({
   return (
     <div className="rounded-md border border-border/40 overflow-hidden">
       {activeOverrides.length === 0 ? (
-        <div className="px-3 py-4 text-xs text-text-muted text-center">{t("noModelOverrides")}</div>
+        <EmptyState compact icon={<Icon name="tune" size={20} />} title={t("noModelOverrides")} />
       ) : (
         <div className="divide-y divide-border/40">
           {activeOverrides.map((override) => (
@@ -412,15 +422,17 @@ function ModelOverrideRow({
     <div className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
       <div className="flex items-center gap-2 min-w-0">
         <span className="font-mono px-1.5 py-0.5 rounded bg-bg-subtle">{override.key}</span>
-        <span className="font-semibold tabular-nums">{override.value}</span>
+        <span className="font-semibold tabular-nums">
+          {Array.isArray(override.value) ? override.value.join(", ") : override.value}
+        </span>
       </div>
-      <button
-        type="button"
+      <Button
+        variant="destructive-ghost"
+        size="sm"
         onClick={() => onRemove(override.target, override.key)}
-        className="text-error hover:bg-error/10 rounded px-2 py-1"
       >
         {t("remove")}
-      </button>
+      </Button>
     </div>
   );
 }

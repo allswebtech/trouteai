@@ -1,45 +1,66 @@
 "use client";
 
-import type { MouseEvent, ReactNode } from "react";
+import Icon from "@/shared/components/Icon";
+
+import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { forwardRef, useCallback, useImperativeHandle, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 
-import { Badge, Card, Toggle } from "@/shared/components";
+import {
+  CODEX_ULTRAFAST_LABEL,
+  CODEX_ULTRAFAST_MODEL_LABEL,
+} from "@/lib/providers/codexServiceTierModels";
+import type { CodexServiceTier } from "@/lib/providers/requestDefaults";
+import { Badge, Button, Card, Modal, Toggle } from "@/shared/components";
 import ProviderTestSlideOver from "@/shared/components/ProviderTestSlideOver";
 import ProviderIcon from "@/shared/components/ProviderIcon";
+import { flowColorAlpha } from "@/shared/components/flow/edgeStyles";
 import {
   isAnthropicCompatibleProvider,
   isClaudeCodeCompatibleProvider,
   isOpenAICompatibleProvider,
 } from "@/shared/constants/providers";
+import { getCompatibleProviderIcon } from "@/shared/utils/compatibleProviderIcon";
 
-import { providerPageHref } from "../accountsSummary";
+import { useDevinAgenticAuthStatus } from "../hooks/useDevinAgenticAuthStatus";
 import { CategoryDot } from "./CategoryDot";
+import { useOpenRouterProviderStat } from "../context/openRouterProviderStatsContext";
+import type { ProviderRoutingSkip } from "../hooks/useProviderRoutingSkips";
+import ProviderRoutingWarning from "./ProviderRoutingWarning";
 
 interface ProviderStats {
   total?: number;
   connected?: number;
   error?: number;
   warning?: number;
+  /** Highest failure count among currently "warning" api keys (sanitized,
+   * never the raw upstream error text). */
+  warningMaxFailures?: number;
+  /** Pre-formatted relative time (e.g. "3h ago") of the most recent warning-key
+   * failure, computed by the caller via `getRelativeTime()`. */
+  warningLastFailureRelative?: string | null;
   errorCode?: string | null;
   errorTime?: string | null;
   allDisabled?: boolean;
-  codexServiceTier?: "default" | "priority" | "flex" | null;
+  expiryStatus?: "expired" | "expiring_soon" | string | null;
+  codexServiceTier?: CodexServiceTier | null;
+  routingSkips?: ProviderRoutingSkip[];
 }
 
-const KIND_LABEL: Record<string, string> = {
-  llm: "Chat",
-  embedding: "Embed",
-  image: "Image",
-  imageToText: "I→T",
-  tts: "TTS",
-  stt: "STT",
-  webSearch: "Search",
-  webFetch: "Fetch",
-  video: "Video",
-  music: "Music",
+const KIND_LABEL_KEYS: Record<string, { key: string; fallback: string }> = {
+  llm: { key: "serviceKindChat", fallback: "Chat" },
+  embedding: { key: "serviceKindEmbedding", fallback: "Embed" },
+  image: { key: "serviceKindImage", fallback: "Image" },
+  imageToText: { key: "serviceKindImageToText", fallback: "I→T" },
+  tts: { key: "serviceKindTts", fallback: "TTS" },
+  stt: { key: "serviceKindStt", fallback: "STT" },
+  webSearch: { key: "serviceKindWebSearch", fallback: "Search" },
+  webFetch: { key: "serviceKindWebFetch", fallback: "Fetch" },
+  video: { key: "serviceKindVideo", fallback: "Video" },
+  music: { key: "serviceKindMusic", fallback: "Music" },
 };
 
 /** Maps a compatible-provider `apiType` to its `KIND_LABEL` key (non-chat
@@ -63,6 +84,15 @@ interface ProviderCardProps {
     hasFree?: boolean;
     freeNote?: string;
     subscriptionRisk?: boolean;
+    /** Which risk copy variant to show in the details dialog. Falls back
+     * to "oauth" when absent — mirrors `ProviderModalsPanel`'s default. */
+    riskNoticeVariant?:
+      | "oauth"
+      | "webCookie"
+      | "deprecated"
+      | "embedded-service"
+      | "official-client-only"
+      | "unofficial-service";
     /** Declared service kinds — "llm" enables the inline Test button */
     serviceKinds?: string[];
     /** Optional operator-supplied remote icon URL for compatible provider nodes. */
@@ -76,19 +106,23 @@ interface ProviderCardProps {
   onCardClick?: (id: string) => void;
 }
 
-const DOT_COLORS: Record<string, string> = {
-  free: "bg-green-500",
-  "no-auth": "bg-stone-500",
-  oauth: "bg-blue-500",
-  apikey: "bg-amber-500",
-  compatible: "bg-orange-500",
-  "web-cookie": "bg-purple-500",
-  search: "bg-teal-500",
-  audio: "bg-rose-500",
-  local: "bg-emerald-500",
-  "upstream-proxy": "bg-indigo-500",
-  "cloud-agent": "bg-violet-500",
-};
+// Category identity dots (a legend shared with ProviderSummaryCard and the page's section
+// headers) come from the kit chart tokens via providerCategoryPalette.ts. Only
+// these auth types get their own dot; anything else keeps the API-key dot, as before.
+
+const CARD_DOT_CATEGORIES = new Set([
+  "free",
+  "no-auth",
+  "oauth",
+  "apikey",
+  "compatible",
+  "web-cookie",
+  "search",
+  "audio",
+  "local",
+  "upstream-proxy",
+  "cloud-agent",
+]);
 
 type ProviderMessageTranslator = ((key: string, values?: Record<string, unknown>) => string) & {
   has?: (key: string) => boolean;
@@ -112,28 +146,137 @@ function providerText(
   return fallback;
 }
 
+function renderCodexServiceTierChip(
+  providerId: string,
+  tier: CodexServiceTier | null | undefined,
+  t: ProviderMessageTranslator
+): ReactNode {
+  const codexServiceTierLabel =
+    tier === "ultrafast"
+      ? CODEX_ULTRAFAST_LABEL
+      : tier === "flex"
+        ? providerText(t, "codexTierFlexLabel", "Flex")
+        : providerText(t, "codexTierFastLabel", "Fast");
+  return providerId === "codex" && tier && tier !== "default" ? (
+    <Badge
+      key="codex-service-tier"
+      variant="info"
+      tone={tier === "flex" ? "chart-2" : undefined}
+      size="sm"
+      icon={<Icon name={tier === "flex" ? "speed" : "bolt"} size={12} />}
+      className="uppercase"
+      title={
+        tier === "ultrafast"
+          ? CODEX_ULTRAFAST_MODEL_LABEL
+          : providerText(t, "codexServiceTierActive", "Codex {tier} service tier is active", {
+              tier: codexServiceTierLabel,
+            })
+      }
+    >
+      {codexServiceTierLabel}
+    </Badge>
+  ) : null;
+}
+
+interface WarningBadgeDetails {
+  warningMaxFailures: number;
+  warningLastFailureRelative: string | null;
+  onActivate: () => void;
+}
+
+/** the warning-count badge previously had no `title` (no reasons exposed)
+ * and no click affordance, even though the reasons already exist in
+ * `providerSpecificData.apiKeyHealth[]`. Renders a keyboard- and pointer-
+ * interactive wrapper around the Badge that exposes a sanitized reasons summary
+ * (never raw upstream error text — Hard Rule) and navigates to the
+ * connection-health view on activation. */
+function WarningBadge({
+  count,
+  t,
+  details,
+}: {
+  count: number;
+  t: ReturnType<typeof useTranslations>;
+  details: WarningBadgeDetails;
+}) {
+  const lastFailureSuffix = details.warningLastFailureRelative
+    ? providerText(t, "warningNotice.lastFailureSuffix", " (last failure {time})", {
+        time: details.warningLastFailureRelative,
+      })
+    : "";
+  const tooltip = providerText(
+    t,
+    "warningNotice.tooltip",
+    "{count} connection(s) flagged — up to {maxFailures} recent failures{lastFailureSuffix}. Click to view connection health.",
+    {
+      count,
+      maxFailures: details.warningMaxFailures,
+      lastFailureSuffix,
+    }
+  );
+  const ariaLabel = providerText(
+    t,
+    "warningNotice.ariaLabel",
+    "View connection health details, {count} warning(s)",
+    {
+      count,
+    }
+  );
+
+  const activate = (e: MouseEvent | KeyboardEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    details.onActivate();
+  };
+
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      title={tooltip}
+      aria-label={ariaLabel}
+      onClick={activate}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") activate(e);
+      }}
+      className="cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-focus"
+    >
+      <Badge variant="warning" size="sm" icon="warning">
+        {t("warningCount", { count })}
+      </Badge>
+    </span>
+  );
+}
+
 function getStatusDisplay(
   connected: number,
   error: number,
   warning: number,
   errorCode: string | null | undefined,
   t: ReturnType<typeof useTranslations>,
-  afterConnected?: ReactNode
+  afterConnected?: ReactNode,
+  warningDetails?: WarningBadgeDetails,
+  runtimeConnected = false
 ) {
   const parts: ReactNode[] = [];
-  if (connected > 0) {
+  const displayedConnected = connected + (runtimeConnected && connected === 0 ? 1 : 0);
+  if (displayedConnected > 0) {
     parts.push(
       <Badge key="connected" variant="success" size="sm" dot>
-        {t("connected", { count: connected })}
+        {t("connected", { count: displayedConnected })}
       </Badge>
     );
     if (afterConnected) parts.push(afterConnected);
   }
   if (warning > 0) {
     parts.push(
-      <Badge key="warning" variant="warning" size="sm" dot>
-        {t("warningCount", { count: warning })}
-      </Badge>
+      warningDetails ? (
+        <WarningBadge key="warning" count={warning} t={t} details={warningDetails} />
+      ) : (
+        <Badge key="warning" variant="warning" size="sm" dot>
+          {t("warningCount", { count: warning })}
+        </Badge>
+      )
     );
   }
   if (error > 0) {
@@ -165,7 +308,13 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
   const t = useTranslations("providers");
   const tc = useTranslations("common");
   const tp = useTranslations("miniPlayground");
+  const router = useRouter();
+  const kindLabel = (kind: string) => {
+    const entry = KIND_LABEL_KEYS[kind];
+    return entry ? providerText(t, entry.key, entry.fallback) : kind;
+  };
   const [testExpanded, setTestExpanded] = useState<boolean>(false);
+  const [riskDetailsOpen, setRiskDetailsOpen] = useState<boolean>(false);
   const innerRef = useRef<HTMLDivElement>(null);
   const linkElementRef = useRef<HTMLAnchorElement>(null);
 
@@ -216,33 +365,56 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
     e.stopPropagation();
     setTestExpanded((v) => !v);
   };
+  const handleRiskIndicatorActivate = (e: MouseEvent | KeyboardEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setRiskDetailsOpen(true);
+  };
+  const handleWarningBadgeActivate = useCallback(() => {
+    router.push(`/dashboard/providers/${providerId}`);
+  }, [router, providerId]);
   const connected = Number(stats.connected || 0);
+  const devinAgenticAuthenticated = useDevinAgenticAuthStatus(providerId === "devin-cli-agentic");
   const error = Number(stats.error || 0);
   const allDisabled = Boolean(stats.allDisabled);
   const isCompatible = isOpenAICompatibleProvider(providerId);
   const isCcCompatible = isClaudeCodeCompatibleProvider(providerId);
   const isAnthropicCompatible = isAnthropicCompatibleProvider(providerId) && !isCcCompatible;
-  const codexServiceTierLabel =
-    stats.codexServiceTier === "flex"
-      ? providerText(t, "codexTierFlexLabel", "Flex")
-      : providerText(t, "codexTierFastLabel", "Fast");
-  const codexServiceTierChip =
-    providerId === "codex" && stats.codexServiceTier && stats.codexServiceTier !== "default" ? (
-      <span
-        key="codex-service-tier"
-        className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0 text-[10px] font-semibold uppercase tracking-wide ${
-          stats.codexServiceTier === "flex" ? "bg-info/10 text-info" : "bg-info/10 text-info"
-        }`}
-        title={providerText(t, "codexServiceTierActive", "Codex {tier} service tier is active", {
-          tier: codexServiceTierLabel,
-        })}
-      >
-        <span className="material-symbols-outlined text-[10px] leading-none">
-          {stats.codexServiceTier === "flex" ? "speed" : "bolt"}
-        </span>
-        {codexServiceTierLabel}
-      </span>
-    ) : null;
+  const openRouterStat = useOpenRouterProviderStat(provider.id || providerId);
+  const codexServiceTierChip = renderCodexServiceTierChip(providerId, stats.codexServiceTier, t);
+
+  const openRouterTooltipBits: string[] = [];
+  if (openRouterStat?.headquarters)
+    openRouterTooltipBits.push(`HQ: ${openRouterStat.headquarters}`);
+  if (openRouterStat?.dataPolicy?.training === false) {
+    openRouterTooltipBits.push(
+      providerText(t, "openRouterNoTraining", "Does not train on prompts")
+    );
+  }
+  if (openRouterStat?.dataPolicy?.retainsPrompts === false) {
+    openRouterTooltipBits.push(providerText(t, "openRouterNoRetention", "Does not retain prompts"));
+  }
+  const openRouterTooltip = openRouterStat
+    ? providerText(t, "openRouterPopularityTooltip", "OpenRouter usage rank #{rank}", {
+        rank: openRouterStat.popularityRank,
+      }) + (openRouterTooltipBits.length ? ` — ${openRouterTooltipBits.join(" · ")}` : "")
+    : "";
+
+  // OpenRouter popularity badge — data refreshed daily from OpenRouter's
+  // provider directory + usage rankings (see src/lib/catalog/openrouterProviderStats.ts).
+  // Absent entirely for providers OpenRouter doesn't track; never affects routing.
+  const openRouterPopularityChip = openRouterStat ? (
+    <Badge
+      key="openrouter-popularity"
+      size="sm"
+      icon={<Icon name="trending_up" size={12} />}
+      title={openRouterTooltip}
+    >
+      {providerText(t, "openRouterPopularityBadge", "OR #{rank}", {
+        rank: openRouterStat.popularityRank,
+      })}
+    </Badge>
+  ) : null;
 
   const dotLabels: Record<string, string> = {
     free: tc("free"),
@@ -258,13 +430,7 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
     "cloud-agent": t("cloudAgentProviders"),
   };
 
-  const staticIconPath = (() => {
-    if (isCompatible) {
-      return provider.apiType === "responses" ? "/providers/oai-r.png" : "/providers/oai-cc.png";
-    }
-    if (isAnthropicCompatible || isCcCompatible) return "/providers/anthropic-m.png";
-    return null;
-  })();
+  const staticIconPath = getCompatibleProviderIcon(providerId)?.src ?? null;
 
   const handleToggle = (event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -280,20 +446,20 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
     <div ref={innerRef} id={`provider-${providerId}`} className="flex flex-col h-full">
       <Link
         ref={linkElementRef}
-        href={providerPageHref(providerId, stats?.total ?? 0)}
-        className="group flex-1 flex flex-col focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary/60"
+        href={`/dashboard/providers/${providerId}`}
+        className="group flex-1 flex flex-col focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
         onClick={handleCardClick}
       >
         <Card
           padding="xs"
-          className={`h-full flex flex-col hover:bg-surface-2 transition-colors cursor-pointer hover:border-primary/40 ${allDisabled ? "opacity-50" : ""} ${provider.deprecated ? "opacity-60" : ""}`}
+          className={`h-full flex flex-col transition-colors cursor-pointer hover:bg-bg-subtle hover:border-primary/40 ${allDisabled ? "opacity-50" : ""} ${provider.deprecated ? "opacity-60" : ""}`}
         >
           <div className="flex flex-col gap-2 h-full">
             {/* Row 1 — Identity: icon + full name + risk/category indicators */}
             <div className="flex items-start gap-3 min-w-0">
               <div
                 className="size-9 rounded-lg flex items-center justify-center shrink-0"
-                style={{ backgroundColor: `${provider.color || "#64748b"}15` }}
+                style={{ backgroundColor: flowColorAlpha(provider.color || "#64748b", 8) }}
               >
                 {provider.iconUrl ? (
                   <ProviderIcon
@@ -318,7 +484,7 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
                   <ProviderIcon providerId={provider.id || providerId} size={24} type="color" />
                 )}
               </div>
-              <h3 className="text-sm font-semibold leading-snug flex-1 min-w-0">
+              <h3 className="ci-heading flex-1 min-w-0" data-size="sm">
                 <span
                   className={`block break-words ${provider.deprecated ? "line-through opacity-60" : ""}`}
                   title={provider.name}
@@ -329,27 +495,33 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
               <div className="flex items-center gap-1 shrink-0 pt-0.5">
                 {provider.deprecated && (
                   <span
-                    className="material-symbols-outlined text-[16px] leading-none text-text-muted"
+                    className="inline-flex text-text-muted"
                     title={provider.deprecationReason || t("deprecatedProvider")}
-                    aria-label={t("deprecated")}
                   >
-                    block
+                    <Icon name="block" size={16} ariaLabel={t("deprecated")} />
                   </span>
                 )}
                 {provider.subscriptionRisk === true && (
-                  <span
-                    className="material-symbols-outlined text-[16px] leading-none text-warning"
+                  <Button
+                    variant="ghost"
+                    size="icon-2xs"
+                    icon="info"
+                    className="text-warning"
                     title={t("riskNotice.tooltip")}
                     aria-label={t("riskNotice.tooltip")}
-                  >
-                    info
-                  </span>
+                    aria-haspopup="dialog"
+                    onClick={handleRiskIndicatorActivate}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") handleRiskIndicatorActivate(e);
+                    }}
+                  />
                 )}
                 <CategoryDot
-                  color={DOT_COLORS[authType] || DOT_COLORS.apikey}
+                  category={CARD_DOT_CATEGORIES.has(authType) ? authType : "apikey"}
                   hasFree={provider.hasFree === true}
                   label={dotLabels[authType] || t("apiKeyLabel")}
                   freeLabel={t("hasFreeTooltip")}
+                  announce
                 />
               </div>
             </div>
@@ -358,22 +530,21 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
             {((provider.serviceKinds && provider.serviceKinds.length > 0) ||
               isCompatible ||
               isCcCompatible ||
-              isAnthropicCompatible) && (
+              isAnthropicCompatible ||
+              Boolean(openRouterStat)) && (
               <div className="flex flex-wrap items-center gap-1">
+                {openRouterPopularityChip}
                 {provider.serviceKinds?.map((k) => (
-                  <span
-                    key={k}
-                    className="text-[10px] px-1.5 py-0.5 rounded bg-bg-subtle border border-border text-text-muted leading-none"
-                  >
-                    {KIND_LABEL[k] ?? k}
-                  </span>
+                  <Badge key={k} size="sm">
+                    {kindLabel(k)}
+                  </Badge>
                 ))}
                 {isCompatible && (
                   <Badge variant="default" size="sm">
                     {provider.apiType === "responses"
                       ? t("responses")
-                      : (KIND_LABEL[COMPATIBLE_API_TYPE_KIND[provider.apiType ?? ""] ?? ""] ??
-                        t("chat"))}
+                      : kindLabel(COMPATIBLE_API_TYPE_KIND[provider.apiType ?? ""] ?? "") ||
+                        t("chat")}
                   </Badge>
                 )}
                 {isCcCompatible && (
@@ -395,7 +566,7 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
                 {allDisabled ? (
                   <Badge variant="default" size="sm">
                     <span className="flex items-center gap-1">
-                      <span className="material-symbols-outlined text-[12px]">pause_circle</span>
+                      <Icon name="pause_circle" size={12} />
                       {t("disabled")}
                     </span>
                   </Badge>
@@ -407,7 +578,25 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
                       Number(stats.warning || 0),
                       stats.errorCode,
                       t,
-                      codexServiceTierChip
+                      codexServiceTierChip,
+                      Number(stats.warning || 0) > 0
+                        ? {
+                            warningMaxFailures: Number(stats.warningMaxFailures || 0),
+                            warningLastFailureRelative: stats.warningLastFailureRelative ?? null,
+                            onActivate: handleWarningBadgeActivate,
+                          }
+                        : undefined,
+                      devinAgenticAuthenticated
+                    )}
+                    {stats.expiryStatus === "expired" && (
+                      <Badge variant="error" size="sm" dot>
+                        {t("expiredBadge")}
+                      </Badge>
+                    )}
+                    {stats.expiryStatus === "expiring_soon" && (
+                      <Badge variant="warning" size="sm" dot>
+                        {t("expiringSoonBadge")}
+                      </Badge>
                     )}
                     {stats.errorTime && (
                       <span className="text-text-muted truncate min-w-0">* {stats.errorTime}</span>
@@ -416,7 +605,7 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
                 )}
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {Number(stats.total || 0) > 0 && (
+                {(Number(stats.total || 0) > 0 || authType === "no-auth") && (
                   <div onClick={handleToggle}>
                     <Toggle
                       size="xs"
@@ -427,28 +616,28 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
                   </div>
                 )}
                 {isLlmProvider && (
-                  <button
-                    type="button"
+                  <Button
+                    size="2xs"
+                    variant="outline"
+                    icon="play_arrow"
                     onClick={handleTestClick}
                     title={tp("expandTest")}
-                    className="inline-flex items-center gap-0.5 rounded-md border border-border bg-bg-subtle px-2 py-0.5 text-[11px] text-text-muted hover:text-text-primary hover:border-primary/30 transition-colors"
                   >
-                    <span className="material-symbols-outlined text-[11px] leading-none">
-                      play_arrow
-                    </span>
                     {tp("testLabel")}
-                  </button>
+                  </Button>
                 )}
                 {!isLlmProvider && (
-                  <span className="material-symbols-outlined text-text-muted opacity-0 group-hover:opacity-100 transition-opacity">
-                    chevron_right
-                  </span>
+                  <Icon
+                    name="chevron_right"
+                    className="text-text-muted opacity-0 group-hover:opacity-100 transition-opacity"
+                  />
                 )}
               </div>
             </div>
           </div>
         </Card>
       </Link>
+      {!!stats.routingSkips?.length && <ProviderRoutingWarning skips={stats.routingSkips} />}
       {isLlmProvider && (
         <ProviderTestSlideOver
           isOpen={testExpanded}
@@ -457,6 +646,21 @@ const ProviderCard = forwardRef<ProviderCardHandle, ProviderCardProps>(function 
           provider={provider}
           staticIconPath={staticIconPath}
         />
+      )}
+      {provider.subscriptionRisk === true && (
+        <Modal
+          isOpen={riskDetailsOpen}
+          onClose={() => setRiskDetailsOpen(false)}
+          title={providerText(t, "riskNotice.detailsTitle", "Usage caveats")}
+          size="sm"
+        >
+          <div className="flex items-start gap-3 rounded-lg border border-warning/25 bg-warning/10 p-4">
+            <Icon name="info" size={22} className="mt-0.5 leading-none text-warning" />
+            <p className="min-w-0 whitespace-pre-line text-sm leading-6 text-text-muted">
+              {t(`riskNotice.${provider.riskNoticeVariant ?? "oauth"}`)}
+            </p>
+          </div>
+        </Modal>
       )}
     </div>
   );

@@ -13,12 +13,17 @@ import { getServerLifecyclePhase } from "@/lib/serverLifecycle";
  * Costs no model request: it reads the lifecycle, pings the database and looks at the accounts.
  * 200 `{ ready: true, reason: "ok", usableAccounts }` when it can, 503 with the reason when it
  * cannot. `?model=<combo name>` asks about one combo: it is ready when one of its steps names a
- * provider that has a usable account. No sign-in: only counts and a plain reason come out.
+ * provider that has a usable account. `?report=1` answers 200 either way (the dashboard reads the
+ * reason, and an expected "not ready" is no failed request in the browser); probes leave it out.
+ * No sign-in: only counts and a plain reason come out.
  */
 
 export const dynamic = "force-dynamic";
 
-const querySchema = z.object({ model: z.string().min(1).max(200).optional() });
+const querySchema = z.object({
+  model: z.string().min(1).max(200).optional(),
+  report: z.literal("1").optional(),
+});
 
 type ComboStep = { provider?: unknown; model?: unknown };
 
@@ -41,8 +46,10 @@ function providersOfCombo(combo: { models?: unknown } | null): string[] | null {
 export async function GET(request: Request) {
   const headers = { "Cache-Control": "no-store, no-cache, must-revalidate" };
   try {
+    const params = new URL(request.url).searchParams;
     const parsed = querySchema.safeParse({
-      model: new URL(request.url).searchParams.get("model") || undefined,
+      model: params.get("model") || undefined,
+      report: params.get("report") || undefined,
     });
     if (!parsed.success) {
       return NextResponse.json({ ready: false, reason: "bad-request" }, { status: 400, headers });
@@ -63,7 +70,8 @@ export async function GET(request: Request) {
           : null;
     }
     const result = computeReadiness({ phase, databaseAlive, connections, wantedProviders });
-    return NextResponse.json(result, { status: result.ready ? 200 : 503, headers });
+    const status = result.ready || parsed.data.report ? 200 : 503;
+    return NextResponse.json(result, { status, headers });
   } catch (error) {
     console.error("[ready] Unexpected error in GET /api/health/ready:", error);
     return NextResponse.json({ ready: false, reason: "database", usableAccounts: 0 }, { status: 503, headers });

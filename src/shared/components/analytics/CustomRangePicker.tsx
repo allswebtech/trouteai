@@ -1,109 +1,126 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useCallback, type ReactElement } from "react";
 import { useTranslations } from "next-intl";
+import { Popover, PopoverContent, PopoverTrigger } from "@trouteai/ui-kit/popover";
+import Button from "@/shared/components/Button";
+import Input from "@/shared/components/Input";
+import { useDisplayTimeZone } from "@/shared/hooks/useDisplayTimeZone";
+import { fromDisplayDateTime, toDisplayDateTime } from "@/shared/utils/displayTimeZone";
 
 interface CustomRangePickerProps {
+  /** The control that opens the picker; the panel is anchored to it. */
+  children: ReactElement;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   start: string;
   end: string;
   onApply: (start: string, end: string) => void;
-  onClose: () => void;
 }
 
-function toLocalDatetime(iso: string): string {
+function toLocalDatetime(iso: string, timeZone: string): string {
   if (!iso) return "";
-  const d = new Date(iso);
-  if (isNaN(d.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const date = new Date(iso);
+  return Number.isFinite(date.getTime()) ? toDisplayDateTime(date, timeZone).slice(0, 16) : "";
 }
 
-function fromLocalDatetime(local: string): string {
-  if (!local) return "";
-  return new Date(local).toISOString();
-}
-
-function getPresetRange(preset: string): { start: string; end: string } {
-  const now = new Date();
-  const end = toLocalDatetime(now.toISOString());
-  const s = new Date(now);
+function getPresetRange(preset: string, timeZone: string): { start: string; end: string } {
+  // Treat the selected zone's wall clock as UTC for calendar arithmetic.
+  const wallNow = toDisplayDateTime(new Date(), timeZone);
+  const start = new Date(`${wallNow}Z`);
+  const end = wallNow.slice(0, 16);
 
   switch (preset) {
     case "today":
-      s.setHours(0, 0, 0, 0);
+      start.setUTCHours(0, 0, 0, 0);
       break;
-    case "yesterday": {
-      s.setDate(s.getDate() - 1);
-      s.setHours(0, 0, 0, 0);
-      const e = new Date(s);
-      e.setHours(23, 59, 59, 999);
-      return { start: toLocalDatetime(s.toISOString()), end: toLocalDatetime(e.toISOString()) };
-    }
+    case "yesterday":
+      start.setUTCDate(start.getUTCDate() - 1);
+      return {
+        start: `${start.toISOString().slice(0, 10)}T00:00`,
+        end: `${start.toISOString().slice(0, 10)}T23:59`,
+      };
     case "thisWeek":
-      s.setDate(s.getDate() - s.getDay());
-      s.setHours(0, 0, 0, 0);
+      start.setUTCDate(start.getUTCDate() - start.getUTCDay());
+      start.setUTCHours(0, 0, 0, 0);
       break;
     case "thisMonth":
-      s.setDate(1);
-      s.setHours(0, 0, 0, 0);
+      start.setUTCDate(1);
+      start.setUTCHours(0, 0, 0, 0);
       break;
     case "last3d":
-      s.setDate(s.getDate() - 3);
+      start.setUTCDate(start.getUTCDate() - 3);
       break;
     case "last14d":
-      s.setDate(s.getDate() - 14);
+      start.setUTCDate(start.getUTCDate() - 14);
       break;
     default:
-      s.setDate(s.getDate() - 7);
+      start.setUTCDate(start.getUTCDate() - 7);
   }
 
-  return { start: toLocalDatetime(s.toISOString()), end };
+  return { start: start.toISOString().slice(0, 16), end };
 }
 
+/**
+ * Custom date-range panel on the kit Popover: body portal, collision-aware placement, Escape and
+ * outside press to close, focus back on the trigger. The form mounts with the panel, so each
+ * opening starts from the applied range.
+ */
 export default function CustomRangePicker({
+  children,
+  open,
+  onOpenChange,
+  start,
+  end,
+  onApply,
+}: CustomRangePickerProps) {
+  const t = useTranslations("analytics");
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger asChild>{children}</PopoverTrigger>
+      <PopoverContent align="end" aria-label={t("customRange")} className="w-[340px]">
+        <RangeForm start={start} end={end} onApply={onApply} onClose={() => onOpenChange(false)} />
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function RangeForm({
   start,
   end,
   onApply,
   onClose,
-}: CustomRangePickerProps) {
+}: {
+  start: string;
+  end: string;
+  onApply: (start: string, end: string) => void;
+  onClose: () => void;
+}) {
   const t = useTranslations("analytics");
-  const [localStart, setLocalStart] = useState(toLocalDatetime(start) || "");
-  const [localEnd, setLocalEnd] = useState(toLocalDatetime(end) || "");
-  const ref = useRef<HTMLDivElement>(null);
+  const timeZone = useDisplayTimeZone();
+  const originalLocalStart = toLocalDatetime(start, timeZone);
+  const originalLocalEnd = toLocalDatetime(end, timeZone);
+  const [localStart, setLocalStart] = useState(originalLocalStart);
+  const [localEnd, setLocalEnd] = useState(originalLocalEnd);
 
-  // Close on click outside
-  useEffect(() => {
-    function handleClick(e: MouseEvent) {
-      if (ref.current && !ref.current.contains(e.target as Node)) {
-        onClose();
-      }
-    }
-    document.addEventListener("mousedown", handleClick);
-    return () => document.removeEventListener("mousedown", handleClick);
-  }, [onClose]);
+  // The displayed minute can represent two instants during a fall-back overlap.
+  const startInstant =
+    localStart === originalLocalStart ? new Date(start) : fromDisplayDateTime(localStart, timeZone);
+  const endInstant =
+    localEnd === originalLocalEnd ? new Date(end) : fromDisplayDateTime(localEnd, timeZone);
+  const isValid = startInstant <= endInstant;
+  const handleApply = () => {
+    if (isValid) onApply(startInstant.toISOString(), endInstant.toISOString());
+  };
 
-  // Close on Escape
-  useEffect(() => {
-    function handleKey(e: KeyboardEvent) {
-      if (e.key === "Escape") onClose();
-    }
-    document.addEventListener("keydown", handleKey);
-    return () => document.removeEventListener("keydown", handleKey);
-  }, [onClose]);
-
-  const handleApply = useCallback(() => {
-    if (localStart && localEnd) {
-      onApply(fromLocalDatetime(localStart), fromLocalDatetime(localEnd));
-    }
-  }, [localStart, localEnd, onApply]);
-
-  const handlePreset = useCallback((preset: string) => {
-    const { start: s, end: e } = getPresetRange(preset);
-    setLocalStart(s);
-    setLocalEnd(e);
-  }, []);
-
-  const isValid = localStart && localEnd && new Date(localStart) <= new Date(localEnd);
+  const handlePreset = useCallback(
+    (preset: string) => {
+      const { start: s, end: e } = getPresetRange(preset, timeZone);
+      setLocalStart(s);
+      setLocalEnd(e);
+    },
+    [timeZone]
+  );
 
   const presets = [
     { key: "today", label: t("rangeToday") },
@@ -115,76 +132,59 @@ export default function CustomRangePicker({
   ];
 
   return (
-    <div
-      ref={ref}
-      className="absolute right-0 top-full z-50 mt-2 w-[340px] rounded-card border border-border bg-surface p-4 shadow-xl"
-    >
+    <>
       {/* Quick presets */}
       <div className="mb-3">
-        <p className="text-xs font-medium text-text-muted mb-1.5">{t("rangeQuickSelect")}</p>
+        <p className="text-3xs font-semibold uppercase tracking-wider text-text-muted mb-1.5">
+          {t("rangeQuickSelect")}
+        </p>
         <div className="flex flex-wrap gap-1">
           {presets.map((p) => (
-            <button
+            <Button
               key={p.key}
-              type="button"
+              variant="outline"
+              size="sm"
               onClick={() => handlePreset(p.key)}
-              className="rounded-md border border-border bg-surface-2 px-2.5 py-1 text-xs font-medium text-text-muted transition-colors hover:bg-primary/10 hover:text-primary-text hover:border-primary/30"
+              className="h-7 min-h-7 px-2.5 text-2xs"
             >
               {p.label}
-            </button>
+            </Button>
           ))}
         </div>
       </div>
 
-      <div className="h-px bg-border mb-3" />
+      <div className="h-px bg-border/30 mb-3" />
 
       {/* Date inputs */}
       <div className="flex flex-col gap-2.5">
-        <div>
-          <label className="text-xs font-medium text-text-muted mb-1 block">
-            {t("rangeStart")}
-          </label>
-          <input
-            type="datetime-local"
-            value={localStart}
-            onChange={(e) => setLocalStart(e.target.value)}
-            className="w-full rounded-control border border-border bg-surface px-3 py-2 text-sm text-text-main focus:outline-none focus:border-primary"
-          />
-        </div>
-        <div>
-          <label className="text-xs font-medium text-text-muted mb-1 block">{t("rangeEnd")}</label>
-          <input
-            type="datetime-local"
-            value={localEnd}
-            onChange={(e) => setLocalEnd(e.target.value)}
-            className="w-full rounded-control border border-border bg-surface px-3 py-2 text-sm text-text-main focus:outline-none focus:border-primary"
-          />
-        </div>
+        <Input
+          type="datetime-local"
+          label={t("rangeStart")}
+          value={localStart}
+          onChange={(e) => setLocalStart(e.target.value)}
+        />
+        <Input
+          type="datetime-local"
+          label={t("rangeEnd")}
+          value={localEnd}
+          onChange={(e) => setLocalEnd(e.target.value)}
+        />
       </div>
 
       {/* Validation hint */}
       {localStart && localEnd && !isValid && (
-        <p className="mt-1.5 text-[11px] text-error">{t("rangeErrorInvalid")}</p>
+        <p className="mt-1.5 text-xs text-error">{t("rangeErrorInvalid")}</p>
       )}
 
       {/* Actions */}
       <div className="mt-3 flex items-center justify-end gap-2">
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-lg px-3 py-1.5 text-xs font-medium text-text-muted hover:text-text-main transition-colors"
-        >
+        <Button variant="ghost" size="sm" onClick={onClose}>
           {t("rangeCancel")}
-        </button>
-        <button
-          type="button"
-          disabled={!isValid}
-          onClick={handleApply}
-          className="rounded-control bg-primary px-4 py-1.5 text-xs font-semibold text-on-primary transition-colors hover:bg-primary-hover disabled:opacity-40 disabled:cursor-not-allowed"
-        >
+        </Button>
+        <Button size="sm" disabled={!isValid} onClick={handleApply}>
           {t("rangeApply")}
-        </button>
+        </Button>
       </div>
-    </div>
+    </>
   );
 }

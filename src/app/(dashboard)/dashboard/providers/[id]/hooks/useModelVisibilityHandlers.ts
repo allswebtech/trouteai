@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * useModelVisibilityHandlers
+ * useModelVisibilityHandlers — Phase 1l
  *
  * Owns model-visibility/compat state and handlers previously inline in
  * ProviderDetailPageClient:
@@ -20,21 +20,22 @@
  * ProviderDetailPageClient.
  */
 
-import { confirmDialog } from "@/shared/components/ConfirmDialog";
 import { useState, useMemo } from "react";
 import {
   formatProviderModelsErrorResponse,
   providerText,
-  testAllResultsText,
+  recordTestAllOutcome,
+  type TestAllTally,
+  testAllSummaryMessages,
   evaluateTestAllEntry,
   shouldSwitchToVisibleFilter,
   type ProviderMessageTranslator,
   type CompatByProtocolMap,
 } from "../providerPageHelpers";
-import { useNotificationStore } from "@/store/notificationStore";
+import type { NotificationStore } from "@/store/notificationStore";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
-type NotifyStore = ReturnType<typeof useNotificationStore>;
+type NotifyStore = NotificationStore;
 
 // ──── types ──────────────────────────────────────────────────────────────────
 
@@ -56,6 +57,8 @@ export interface UseModelVisibilityHandlersParams {
   fetchProviderModelMeta: () => Promise<void>;
   fetchAliases: () => Promise<void>;
   notify: NotifyStore;
+  /** Kit confirmation dialog (`useConfirmDialog().requestConfirm`); resolves true on confirm. */
+  requestConfirm: (message: string) => Promise<boolean>;
   t: ProviderMessageTranslator;
   formatProviderModelsErrorResponse?: typeof formatProviderModelsErrorResponse;
   /** The current selected connection (may be null). */
@@ -71,7 +74,7 @@ export interface UseModelVisibilityHandlersReturn {
   clearingModels: boolean;
   modelFilter: string;
   testingModelId: string | null;
-  modelTestStatus: Record<string, "ok" | "error">;
+  modelTestStatus: Record<string, "ok" | "error" | "quota">;
   testingAll: boolean;
   testProgress: { done: number; total: number } | null;
   autoHideFailed: boolean;
@@ -92,7 +95,7 @@ export interface UseModelVisibilityHandlersReturn {
   handleTestAll: (targets: Array<{ modelId: string; fullModel: string }>) => Promise<void>;
   /** Apply a model's test-all result to the per-row status icon (used by the
    *  passthrough section, which runs its own test-all loop). */
-  onModelTestStatusChange: (modelId: string, status: "ok" | "error") => void;
+  onModelTestStatusChange: (modelId: string, status: "ok" | "error" | "quota") => void;
 }
 
 // ──── hook ───────────────────────────────────────────────────────────────────
@@ -105,6 +108,7 @@ export function useModelVisibilityHandlers({
   fetchProviderModelMeta,
   fetchAliases,
   notify,
+  requestConfirm,
   t,
   selectedConnection,
   providerNode,
@@ -117,7 +121,9 @@ export function useModelVisibilityHandlers({
   const [clearingModels, setClearingModels] = useState(false);
   const [modelFilter, setModelFilter] = useState("");
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
-  const [modelTestStatus, setModelTestStatus] = useState<Record<string, "ok" | "error">>({});
+  const [modelTestStatus, setModelTestStatus] = useState<Record<string, "ok" | "error" | "quota">>(
+    {}
+  );
   const [testingAll, setTestingAll] = useState(false);
   const [testProgress, setTestProgress] = useState<{ done: number; total: number } | null>(null);
   const [autoHideFailed, setAutoHideFailed] = useState(false);
@@ -160,10 +166,15 @@ export function useModelVisibilityHandlers({
               Array.isArray(c.supportedEndpoints) && (c.supportedEndpoints as unknown[]).length
                 ? c.supportedEndpoints
                 : ["chat"],
+            // Keep an unset flag unset (JSON drops undefined) so a provider-level
+            // runtime default (mistral) is not pinned to false by an edit
+            // of an unrelated compat flag.
             normalizeToolCallId:
               patch.normalizeToolCallId !== undefined
                 ? patch.normalizeToolCallId
-                : Boolean(c.normalizeToolCallId),
+                : Object.prototype.hasOwnProperty.call(c, "normalizeToolCallId")
+                  ? Boolean(c.normalizeToolCallId)
+                  : undefined,
             preserveOpenAIDeveloperRole:
               patch.preserveOpenAIDeveloperRole !== undefined
                 ? patch.preserveOpenAIDeveloperRole
@@ -213,7 +224,10 @@ export function useModelVisibilityHandlers({
         {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ isHidden: hidden }),
+          // this page manages only Chat models — scope the hide/unhide to
+          // "chat" so it never suppresses an identically-ID'd model registered
+          // under a different modality's registry (e.g. Image).
+          body: JSON.stringify({ isHidden: hidden, modality: "chat" }),
         }
       );
       if (!res.ok) {
@@ -240,7 +254,8 @@ export function useModelVisibilityHandlers({
       const res = await fetch(`/api/provider-models?provider=${encodeURIComponent(providerKey)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isHidden: hidden, modelIds }),
+        // same "chat"-only scoping as the single-model toggle above.
+        body: JSON.stringify({ isHidden: hidden, modelIds, modality: "chat" }),
       });
       if (!res.ok) {
         const detail = await res.text().catch(() => "");
@@ -257,14 +272,20 @@ export function useModelVisibilityHandlers({
 
   const handleClearAllModels = async () => {
     if (clearingModels) return;
-    if (!(await confirmDialog({ message: t("clearAllModelsConfirm") }))) return;
+    if (!(await requestConfirm(t("clearAllModelsConfirm")))) return;
     setClearingModels(true);
     try {
-      const res = await fetch(
-        `/api/provider-models?provider=${encodeURIComponent(providerStorageAlias)}&all=true`,
-        { method: "DELETE" }
+      const targetProviders = Array.from(
+        new Set([providerStorageAlias, providerId].filter(Boolean))
       );
-      if (res.ok) {
+      const responses = await Promise.all(
+        targetProviders.map((targetProvider) =>
+          fetch(`/api/provider-models?provider=${encodeURIComponent(targetProvider)}&all=true`, {
+            method: "DELETE",
+          })
+        )
+      );
+      if (responses.every((res) => res.ok)) {
         // Also delete all aliases that belong to this provider
         await Promise.all(
           providerAliasEntries.map(([alias]) =>
@@ -313,10 +334,15 @@ export function useModelVisibilityHandlers({
           )
         );
         setModelTestStatus((prev) => ({ ...prev, [modelId]: "ok" }));
+      } else if (data.skipped) {
+        // A skipped probe never ran — neither healthy nor broken, so no status icon.
+        notify.info(
+          extractApiErrorMessage(data, providerText(t, "modelTestFailed", "Model test failed"))
+        );
       } else {
         // extractApiErrorMessage coerces any object-shaped `error` (e.g. a Zod
         // format object) to a string so notify.error never hands the toast a
-        // non-string child (React #31 → frozen page).
+        // non-string child (React → frozen page).
         notify.error(
           extractApiErrorMessage(data, providerText(t, "modelTestFailed", "Model test failed"))
         );
@@ -341,8 +367,7 @@ export function useModelVisibilityHandlers({
     setTestingAll(true);
     setTestProgress({ done: 0, total: targets.length });
 
-    let ok = 0;
-    let error = 0;
+    const tally: TestAllTally = { ok: 0, error: 0, skipped: 0 };
     let hiddenCount = 0;
 
     const CHUNK_SIZE = 3;
@@ -358,6 +383,7 @@ export function useModelVisibilityHandlers({
                   status?: "ok" | "error" | "slow";
                   rateLimited?: boolean;
                   isTimeout?: boolean;
+                  skipped?: boolean;
                   error?: string;
                 }
               >;
@@ -373,22 +399,25 @@ export function useModelVisibilityHandlers({
 
             const entry = result.results?.[fullModel];
             const outcome = evaluateTestAllEntry(entry, autoHideFailed);
-            // Paint the per-model icon green/red, same as the single-model ▶ test.
-            setModelTestStatus((prev) => ({ ...prev, [modelId]: outcome.status }));
-            if (outcome.status === "ok") {
-              ok++;
-            } else {
-              error++;
-              if (outcome.shouldHide) {
-                // Hidden flag keyed by providerId — same as the manual eye toggle and the read
-                // (fetchProviderModelMeta). providerStorageAlias wrote it under the alias while the
-                // read looked under the canonical id, so auto-hide never reflected.
-                await handleToggleModelHidden(providerId, modelId, true);
-                hiddenCount++;
-              }
+            recordTestAllOutcome(tally, outcome, entry?.error);
+            // A skipped probe never ran — neither healthy nor broken, so no status icon.
+            if (!outcome.skipped) {
+              // paint "quota" status for quota-exhausted models (amber badge),
+              // "ok" for healthy, "error" for genuine failures.
+              setModelTestStatus((prev) => ({
+                ...prev,
+                [modelId]: outcome.isQuota ? "quota" : outcome.status,
+              }));
+            }
+            if (outcome.shouldHide) {
+              // Hidden flag keyed by providerId — same as the manual eye toggle and the read
+              // (fetchProviderModelMeta). providerStorageAlias wrote it under the alias while the
+              // read looked under the canonical id, so auto-hide never reflected.
+              await handleToggleModelHidden(providerId, modelId, true);
+              hiddenCount++;
             }
           } catch (e) {
-            error++;
+            tally.error++;
             setModelTestStatus((prev) => ({ ...prev, [modelId]: "error" }));
           }
           setTestProgress((prev) => (prev ? { done: prev.done + 1, total: prev.total } : null));
@@ -396,10 +425,12 @@ export function useModelVisibilityHandlers({
       );
     }
 
-    notify.info(testAllResultsText(t, ok, ok + error));
+    for (const message of testAllSummaryMessages(t, tally)) {
+      notify.info(message);
+    }
     if (hiddenCount > 0) {
       notify.info(providerText(t, "testAllFailedHidden", "{count} hidden", { count: hiddenCount }));
-      // Switch to "visible" so the models we just auto-hid disappear
+      // Bug: switch to "visible" so the models we just auto-hid disappear
       // on-screen — parity with PassthroughModelsSection. Without this,
       // failed models were hidden in the DB but stayed visible under the "All"
       // filter, so on GLM (and other OAuth providers using this hook's handleTestAll)
@@ -434,7 +465,7 @@ export function useModelVisibilityHandlers({
     handleClearAllModels,
     onTestModel,
     handleTestAll,
-    onModelTestStatusChange: (modelId: string, status: "ok" | "error") =>
+    onModelTestStatusChange: (modelId: string, status: "ok" | "error" | "quota") =>
       setModelTestStatus((prev) => ({ ...prev, [modelId]: status })),
   };
 }

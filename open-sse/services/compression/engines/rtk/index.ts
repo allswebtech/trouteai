@@ -5,14 +5,30 @@ import { detectCommandType } from "./commandDetector.ts";
 import { RTK_SCHEMA, validateRtkEngineConfig } from "./configSchema.ts";
 import { deduplicateRepeatedLines } from "./deduplicator.ts";
 import { groupSimilarLines } from "./grouper.ts";
-import { matchRtkFilter } from "./filterLoader.ts";
+import { filterMatchesCommand, matchRtkFilter } from "./filterLoader.ts";
 import { applyLineFilter } from "./lineFilter.ts";
 import { smartTruncate } from "./smartTruncate.ts";
 import { normalizeCodeLanguage, stripCode } from "./codeStripper.ts";
-import { maybePersistRtkRawOutput, type RtkRawOutputPointer } from "./rawOutput.ts";
+import {
+  maybePersistRtkRawOutput,
+  scheduleRtkRawOutputPurge,
+  type RtkRawOutputPointer,
+} from "./rawOutput.ts";
 import { applyRenderer } from "./renderers/index.ts";
+import {
+  tryStructuralRender,
+  type RtkStructuralRuntimeOptions,
+  type RtkTextOptions,
+} from "./renderers/structural.ts";
+import { effectiveMaxLines } from "./intensity.ts";
+import { severityPattern } from "./severityVocabulary.ts";
 import { isTextBlock } from "../../messageContent.ts";
-import { adaptBodyForCompression } from "../../bodyAdapter.ts";
+import {
+  adaptBodyForCompression,
+  adaptGeminiToolResultsForCompression,
+  CODEX_RESPONSE_ITEM_META,
+  type CodexResponseItemMeta,
+} from "../../bodyAdapter.ts";
 import { isAnthropicToolResultBlock } from "../../toolResultCompressor.ts";
 
 type Message = {
@@ -34,7 +50,7 @@ const SHELL_TOOL_NAME_RE = /\b(bash|shell|terminal|run_command|execute_command|e
  * prompt-cache breakpoint — the provider caches the prefix up to and INCLUDING it. Rewriting
  * such a block's text invalidates that cached prefix every turn (guaranteed cache miss), the
  * "provider cache broken" regression once RTK started compressing Anthropic tool_result blocks.
- * So we preserve any cache_control-marked block byte-for-byte. (Under caching, only ever
+ * So we preserve any cache_control-marked block byte-for-byte. (under caching, only ever
  * preserve more of the prefix — never rewrite a client-declared breakpoint.)
  */
 function hasCacheControlMarker(part: unknown): boolean {
@@ -55,13 +71,25 @@ function hasCacheControlMarker(part: unknown): boolean {
 function resolveToolMeta(
   toolId: string | null,
   lookup: Map<string, ToolMeta>
-): { command: string | null; skipFilters: boolean } {
+): { command: string | null; skipFilters: boolean; toolName: string | null } {
   const meta = toolId ? lookup.get(toolId) : null;
-  if (!meta) return { command: null, skipFilters: false };
+  if (!meta) return { command: null, skipFilters: false, toolName: null };
   if (SHELL_TOOL_NAME_RE.test(meta.toolName.toLowerCase())) {
-    return { command: meta.command, skipFilters: false };
+    return { command: meta.command, skipFilters: false, toolName: meta.toolName };
   }
-  return { command: null, skipFilters: true };
+  return { command: null, skipFilters: true, toolName: meta.toolName };
+}
+
+/**
+ * Whether a role:"tool" message may go through the structural renderers. Chat-shape tool
+ * messages always may. A message synthesized from a Responses output item may only when it is
+ * an eligible `local_shell_call_output`: every other Responses item type stays on the legacy path.
+ */
+function structuralToolResult(message: Message): boolean {
+  if (message.role !== "tool") return false;
+  const meta = (message as Record<symbol, unknown>)[CODEX_RESPONSE_ITEM_META] as
+    CodexResponseItemMeta | undefined;
+  return !meta || (meta.type === "local_shell_call_output" && meta.eligible === true);
 }
 
 export interface RtkProcessResult {
@@ -89,6 +117,10 @@ function mergeRtkConfig(base?: Partial<RtkConfig>, override?: Record<string, unk
       : [],
     disabledFilters: Array.isArray(merged.disabledFilters)
       ? merged.disabledFilters.filter((id): id is string => typeof id === "string")
+      : [],
+    // An allowlist read as `config.renderers.includes(...)`: anything but an array of names is empty.
+    renderers: Array.isArray(merged.renderers)
+      ? merged.renderers.filter((id): id is string => typeof id === "string")
       : [],
     maxLinesPerResult:
       typeof merged.maxLinesPerResult === "number" && Number.isFinite(merged.maxLinesPerResult)
@@ -121,6 +153,14 @@ function mergeRtkConfig(base?: Partial<RtkConfig>, override?: Record<string, unk
       typeof merged.rawOutputMaxBytes === "number" && Number.isFinite(merged.rawOutputMaxBytes)
         ? Math.max(1024, Math.floor(merged.rawOutputMaxBytes))
         : DEFAULT_RTK_CONFIG.rawOutputMaxBytes,
+    rawOutputMaxFiles:
+      typeof merged.rawOutputMaxFiles === "number" && Number.isFinite(merged.rawOutputMaxFiles)
+        ? Math.max(1, Math.floor(merged.rawOutputMaxFiles))
+        : DEFAULT_RTK_CONFIG.rawOutputMaxFiles,
+    rawOutputMaxAgeDays:
+      typeof merged.rawOutputMaxAgeDays === "number" && Number.isFinite(merged.rawOutputMaxAgeDays)
+        ? Math.max(1, Math.floor(merged.rawOutputMaxAgeDays))
+        : DEFAULT_RTK_CONFIG.rawOutputMaxAgeDays,
   };
 }
 
@@ -212,16 +252,84 @@ function processRtkCodeBlocksOnly(
   };
 }
 
-export function processRtkText(
-  text: string,
-  options: { command?: string | null; config?: Partial<RtkConfig>; skipFilters?: boolean } = {}
+/**
+ * Token accounting plus bounded raw-output retention, shared by the legacy pipeline and by an
+ * accepted structural summary (which skips every filter, dedup and truncation step).
+ */
+function finishRtkText(
+  original: string,
+  result: string,
+  config: RtkConfig,
+  command: string | null,
+  originalTokens: number,
+  techniquesUsed: string[],
+  rulesApplied: string[]
 ): RtkProcessResult {
+  const rawOutputPointers: RtkRawOutputPointer[] = [];
+  const compressedTokens = estimateCompressionTokens(result);
+  if (compressedTokens < originalTokens) {
+    const pointer = maybePersistRtkRawOutput(original, {
+      retention: config.rawOutputRetention,
+      command,
+      maxBytes: config.rawOutputMaxBytes,
+    });
+    if (pointer) {
+      rawOutputPointers.push(pointer);
+      techniquesUsed.push("rtk-raw-output-retention");
+      rulesApplied.push("rtk:raw-output-retention");
+    }
+    // bounded retention — schedule a throttled async purge whenever retention is
+    // on so the store cannot grow unbounded again. Never blocks the hot path.
+    if (config.rawOutputRetention !== "never") {
+      scheduleRtkRawOutputPurge({
+        maxFiles: config.rawOutputMaxFiles,
+        maxAgeDays: config.rawOutputMaxAgeDays,
+      });
+    }
+  }
+  return {
+    text: result,
+    compressed: compressedTokens < originalTokens,
+    originalTokens,
+    compressedTokens,
+    techniquesUsed: [...new Set(techniquesUsed)],
+    rulesApplied: [...new Set(rulesApplied)],
+    ...(rawOutputPointers.length > 0 ? { rawOutputPointers } : {}),
+  };
+}
+
+export function processRtkText(text: string, options: RtkTextOptions = {}): RtkProcessResult {
   const config = mergeRtkConfig(options.config);
   const originalTokens = estimateCompressionTokens(text);
   const techniquesUsed: string[] = [];
   const rulesApplied: string[] = [];
-  const rawOutputPointers: RtkRawOutputPointer[] = [];
   let result = text;
+
+  // Opt-in structural renderers see the original text, before any filter can cut lines.
+  const structural = tryStructuralRender(text, config, options);
+  if (structural.kind === "preserve") {
+    return {
+      text,
+      compressed: false,
+      originalTokens,
+      compressedTokens: originalTokens,
+      techniquesUsed: [],
+      rulesApplied: [],
+    };
+  }
+  if (structural.kind === "rendered") {
+    return finishRtkText(
+      text,
+      structural.text,
+      config,
+      detectCommandType(text, options.command).command,
+      originalTokens,
+      [`rtk-render:${structural.renderer}`],
+      [`rtk:render:${structural.renderer}`]
+    );
+  }
+  // Inputs the structural parsers refused to analyse stay on this path, and are counted.
+  if (structural.reason === "over-budget") rulesApplied.push("rtk:structural:over-budget");
 
   const detection = detectCommandType(text, options.command);
   // A document/file read (e.g. a Read tool returning a ~147-line code/prose
@@ -235,8 +343,14 @@ export function processRtkText(
   const hasGenericErrorMarkers = /Error:|Exception:|Traceback \(most recent call last\):/.test(
     text
   );
+  // Non-shell tool results (read/grep/glob, i.e. `skipFilters`) only count as a real
+  // classification when at least two content patterns agree (confidence >= 0.5): a single hit
+  // (0.25) is how a file read whose content mentions `Error:` or a `* bullet` stopped looking
+  // like a document and got its middle capped out by the generic line/char limit.
   const isDocumentLikeRead =
-    detection.type === "unknown" && !detection.command && !hasGenericErrorMarkers;
+    detection.type === "unknown"
+      ? !detection.command && !hasGenericErrorMarkers
+      : Boolean(options.skipFilters) && detection.confidence < 0.5;
   let matchedFilterPatterns: string[] = [];
   if (!options.skipFilters && !isDocumentLikeRead) {
     const filter = matchRtkFilter(text, detection.command, {
@@ -245,8 +359,22 @@ export function processRtkText(
     });
     if (filter && !config.disabledFilters.includes(filter.id)) {
       if (config.enabledFilters.length === 0 || config.enabledFilters.includes(filter.id)) {
+        // A filter with `includePatterns` / `dropPatterns` / `collapsePatterns` DELETES lines.
+        // Selection is not always that confident: `matchRtkFilter` also falls back to the
+        // filter's own content regexes, and one content hit is confidence 0.25. That is how
+        // `bash cat README.md` came back as the two markdown bullets that matched git-branch's
+        // `^\*\s+\S+` probe, every other line deleted. A destructive stage therefore requires a
+        // confirmation the command actually matched (>= 0.5: a command pattern, or two aligned
+        // content patterns); on weaker evidence the filter still contributes its preserve /
+        // priority patterns, it just cannot delete anything.
+        const destructiveStagesAllowed =
+          detection.confidence >= 0.5 ||
+          filterMatchesCommand(filter, detection.command ?? options.command);
         const filtered = applyLineFilter(result, {
           ...filter,
+          ...(destructiveStagesAllowed
+            ? {}
+            : { keepPatterns: [], stripPatterns: [], collapsePatterns: [] }),
           maxLines: effectiveMaxLines(
             filter.maxLines || config.maxLinesPerResult,
             config.intensity
@@ -262,7 +390,7 @@ export function processRtkText(
     }
   }
 
-  // Semantic renderers — opt-in via enableRenderers flag (default OFF), fail-open
+  // semantic renderers — opt-in via enableRenderers flag (default OFF), fail-open
   if (config.enableRenderers) {
     try {
       const rendered = applyRenderer(result, detection, config);
@@ -299,7 +427,13 @@ export function processRtkText(
     }
   }
 
-  const deduped = deduplicateRepeatedLines(result, { threshold: config.deduplicateThreshold });
+  // skip dedup for non-shell tool results (file reads, grep, glob, etc.)
+  // where repeated structural lines are semantically meaningful. Also skip when
+  // the content is a document-like read to avoid false-positive dedup on code files.
+  const shouldSkipDedup = Boolean(options.skipFilters);
+  const deduped = shouldSkipDedup
+    ? { text: result, collapsed: 0 }
+    : deduplicateRepeatedLines(result, { threshold: config.deduplicateThreshold });
   if (deduped.collapsed > 0) {
     result = deduped.text;
     techniquesUsed.push("rtk-dedup");
@@ -318,7 +452,19 @@ export function processRtkText(
     }
   }
 
-  const defaultPriorityPatterns: RegExp[] = [/error|failed|exception|traceback|TS\d{4}|FAIL|✖/i];
+  // One shared severity vocabulary (./severityVocabulary.ts). It used to be an inline regex
+  // here, a separate array in filterSchema.ts and a THIRD list in rawOutput.ts — three
+  // spellings of the same idea, so whether a diagnostic line survived depended on which
+  // layer happened to run. Everything below now derives from that single file.
+  const defaultPriorityPatterns: RegExp[] = [
+    severityPattern(),
+    // Markers this pipeline already emitted (`[rtk:dropped N repeated lines]`,
+    // `[rtk:truncated N lines]`, `[dedup:ref sha=…]`, `[COMPRESSED:…]`) are the record of every
+    // lossy pass that ran. The cap runs after dedup, so without this the count of the lines
+    // dedup removed could itself be truncated out of the middle and the text would show no
+    // trace of either loss.
+    /^\s*\[(?:rtk|dedup|ccr|compressed)[:\]]/i,
+  ];
   const filterPriorityPatterns: RegExp[] = matchedFilterPatterns.flatMap((pattern) => {
     try {
       return [new RegExp(pattern, "i")];
@@ -326,8 +472,12 @@ export function processRtkText(
       return [];
     }
   });
-  // Skip the generic line/char hard-cap for document/file reads (see
+  // skip the generic line/char hard-cap for document/file reads (see
   // isDocumentLikeRead above) so the middle of a code/prose read is not dropped.
+  // Non-shell results that are NOT document-like (grep/glob/search output) still
+  // get the generic cap — only exempted dedup, which is what corrupts
+  // structured JSON; unlimited truncation-skip would reopen the problem fixed
+  // for a different class of tools.
   const truncated = isDocumentLikeRead
     ? { text: result, truncated: false, droppedLines: 0 }
     : smartTruncate(result, {
@@ -343,28 +493,15 @@ export function processRtkText(
     rulesApplied.push("rtk:truncate");
   }
 
-  const compressedTokens = estimateCompressionTokens(result);
-  if (compressedTokens < originalTokens) {
-    const pointer = maybePersistRtkRawOutput(text, {
-      retention: config.rawOutputRetention,
-      command: detection.command,
-      maxBytes: config.rawOutputMaxBytes,
-    });
-    if (pointer) {
-      rawOutputPointers.push(pointer);
-      techniquesUsed.push("rtk-raw-output-retention");
-      rulesApplied.push("rtk:raw-output-retention");
-    }
-  }
-  return {
-    text: result,
-    compressed: compressedTokens < originalTokens,
+  return finishRtkText(
+    text,
+    result,
+    config,
+    detection.command,
     originalTokens,
-    compressedTokens,
-    techniquesUsed: [...new Set(techniquesUsed)],
-    rulesApplied: [...new Set(rulesApplied)],
-    ...(rawOutputPointers.length > 0 ? { rawOutputPointers } : {}),
-  };
+    techniquesUsed,
+    rulesApplied
+  );
 }
 
 /**
@@ -375,7 +512,8 @@ export function processRtkText(
 function processToolResultBlocks(
   content: Message["content"],
   config: RtkConfig,
-  toolCallLookup: Map<string, ToolMeta>
+  toolCallLookup: Map<string, ToolMeta>,
+  structural: RtkStructuralRuntimeOptions
 ): {
   content: Message["content"];
   compressed: boolean;
@@ -400,15 +538,25 @@ function processToolResultBlocks(
   let compressed = false;
   const nextContent = content.map((part) => {
     if (!isAnthropicToolResultBlock(part)) return part;
+    // A failed tool call keeps its full error trace: a trimmed trace makes the model retry blind.
+    if (part.is_error === true) return part;
     // The block itself is a cache breakpoint — preserve it byte-for-byte.
     if (hasCacheControlMarker(part)) return part;
     const toolUseId = typeof part.tool_use_id === "string" ? part.tool_use_id : null;
-    const { command, skipFilters } = resolveToolMeta(toolUseId, toolCallLookup);
+    const { command, skipFilters, toolName } = resolveToolMeta(toolUseId, toolCallLookup);
+    const textOptions: RtkTextOptions = {
+      ...structural,
+      config,
+      command,
+      skipFilters,
+      toolName,
+      toolResult: true,
+    };
     const inner = part.content;
 
     if (typeof inner === "string") {
       if (!inner) return part;
-      const processed = processRtkText(inner, { config, command, skipFilters });
+      const processed = processRtkText(inner, textOptions);
       collect(processed);
       if (!processed.compressed) return part;
       compressed = true;
@@ -421,7 +569,7 @@ function processToolResultBlocks(
         if (!isTextBlock(sub) || !sub.text) return sub;
         // A text sub-block can carry its own cache breakpoint — preserve it byte-for-byte.
         if (hasCacheControlMarker(sub)) return sub;
-        const processed = processRtkText(sub.text, { config, command, skipFilters });
+        const processed = processRtkText(sub.text, textOptions);
         collect(processed);
         if (!processed.compressed) return sub;
         blockChanged = true;
@@ -446,7 +594,7 @@ function processToolResultBlocks(
 function processRtkContent(
   content: Message["content"],
   config: RtkConfig,
-  options?: { command?: string | null; skipFilters?: boolean }
+  options?: Omit<RtkTextOptions, "config">
 ): {
   content: Message["content"];
   compressed: boolean;
@@ -471,11 +619,7 @@ function processRtkContent(
     if (!content) {
       return { content, compressed: false, techniquesUsed, rulesApplied, rawOutputPointers };
     }
-    const processed = processRtkText(content, {
-      config,
-      command: options?.command,
-      skipFilters: options?.skipFilters,
-    });
+    const processed = processRtkText(content, { ...options, config });
     collect(processed);
     return {
       content: processed.compressed ? processed.text : content,
@@ -493,11 +637,7 @@ function processRtkContent(
   let compressed = false;
   const nextContent = content.map((part) => {
     if (!isTextBlock(part) || !part.text) return part;
-    const processed = processRtkText(part.text, {
-      config,
-      command: options?.command,
-      skipFilters: options?.skipFilters,
-    });
+    const processed = processRtkText(part.text, { ...options, config });
     collect(processed);
     if (!processed.compressed) return part;
     compressed = true;
@@ -513,21 +653,12 @@ function processRtkContent(
   };
 }
 
-/**
- * Scale a line budget by intensity so minimal / standard / aggressive produce
- * meaningfully different output on truncation-based filters (B-RTK-INTENSITY).
- * Truncation always runs through smartTruncate with priorityPatterns, so error /
- * failure lines survive at EVERY intensity. (Include/collapse filters like docker-logs
- * compress by content, not line budget, so they are intensity-independent by nature.)
- */
-export function effectiveMaxLines(base: number, intensity: string | undefined): number {
-  const factor = intensity === "aggressive" ? 0.5 : intensity === "minimal" ? 1.5 : 1;
-  return Math.max(1, Math.round(base * factor));
-}
-
 export function applyRtkCompression(
   body: Record<string, unknown>,
-  options: { config?: Partial<RtkConfig>; stepConfig?: Record<string, unknown> } = {}
+  options: {
+    config?: Partial<RtkConfig>;
+    stepConfig?: Record<string, unknown>;
+  } & RtkStructuralRuntimeOptions = {}
 ): CompressionResult {
   const start = performance.now();
   const stepConfig =
@@ -539,7 +670,11 @@ export function applyRtkCompression(
   const config = mergeRtkConfig(baseConfig, stepConfig);
   if (!config.enabled) return { body, compressed: false, stats: null };
 
-  const adapter = adaptBodyForCompression(body);
+  const chatAdapter = adaptBodyForCompression(body);
+  const geminiAdapter = Array.isArray(chatAdapter.body.messages)
+    ? null
+    : adaptGeminiToolResultsForCompression(body);
+  const adapter = geminiAdapter ?? chatAdapter;
   const messages = adapter.body.messages as Message[] | undefined;
   if (!Array.isArray(messages) || messages.length === 0) {
     return { body, compressed: false, stats: null };
@@ -548,6 +683,9 @@ export function applyRtkCompression(
   const allTechniques: string[] = [];
   const allRules: string[] = [];
   const rawOutputPointers: RtkRawOutputPointer[] = [];
+  const structural: RtkStructuralRuntimeOptions = {
+    rtkStructuralRenderersEnabled: options.rtkStructuralRenderersEnabled === true,
+  };
 
   // Build tool_call_id → tool metadata lookup from assistant messages.
   // This lets us distinguish bash tool results (which RTK filters are designed for)
@@ -611,7 +749,12 @@ export function applyRtkCompression(
     // role:"user") message. Compress each block's inner text, resolving the shell command
     // per block from the matching assistant `tool_use` (mirrors the OpenAI tool path).
     if (Array.isArray(message.content) && message.content.some(isAnthropicToolResultBlock)) {
-      const processed = processToolResultBlocks(message.content, config, toolCallLookup);
+      const processed = processToolResultBlocks(
+        message.content,
+        config,
+        toolCallLookup,
+        structural
+      );
       allTechniques.push(...processed.techniquesUsed);
       allRules.push(...processed.rulesApplied);
       rawOutputPointers.push(...processed.rawOutputPointers);
@@ -622,12 +765,19 @@ export function applyRtkCompression(
     // OpenAI-shape tool message: resolve metadata from the preceding assistant tool_calls.
     let command: string | null = null;
     let skipFilters = false;
+    let toolName: string | null = null;
     if (message.role === "tool") {
       const callId = typeof message.tool_call_id === "string" ? message.tool_call_id : null;
-      ({ command, skipFilters } = resolveToolMeta(callId, toolCallLookup));
+      ({ command, skipFilters, toolName } = resolveToolMeta(callId, toolCallLookup));
     }
 
-    const processed = processRtkContent(message.content, config, { command, skipFilters });
+    const processed = processRtkContent(message.content, config, {
+      ...structural,
+      command,
+      skipFilters,
+      toolName,
+      toolResult: structuralToolResult(message),
+    });
     allTechniques.push(...processed.techniquesUsed);
     allRules.push(...processed.rulesApplied);
     rawOutputPointers.push(...processed.rawOutputPointers);
@@ -638,10 +788,23 @@ export function applyRtkCompression(
     };
   });
 
+  // Mirror the sibling stacked engines (headroom, session-dedup, ccr, relevance,
+  // ionizer, readLifecycle): skip the expensive createCompressionStats() pass
+  // (full JSON.stringify + tokenizer over the whole body, twice) when nothing
+  // actually changed. Untouched messages keep their original reference above,
+  // so a reference-identity scan is enough to detect the no-op case.
+  const anyMessageChanged = compressedMessages.some(
+    (message, index) => message !== messages[index]
+  );
+  if (!anyMessageChanged) {
+    return { body, compressed: false, stats: null };
+  }
+
   const compressedBody = { ...adapter.body, messages: compressedMessages };
+  const restoredBody = adapter.restore(compressedBody);
   const stats = createCompressionStats(
-    adapter.body,
-    compressedBody,
+    geminiAdapter ? body : adapter.body,
+    geminiAdapter ? restoredBody : compressedBody,
     "rtk",
     [...new Set(allTechniques)],
     allRules.length > 0 ? [...new Set(allRules)] : undefined,
@@ -652,7 +815,7 @@ export function applyRtkCompression(
     stats.rtkRawOutputPointers = rawOutputPointers;
   }
   return {
-    body: adapter.restore(compressedBody),
+    body: restoredBody,
     compressed: stats.compressedTokens < stats.originalTokens,
     stats,
   };
@@ -679,6 +842,7 @@ export const rtkEngine: CompressionEngine = {
     return applyRtkCompression(body, {
       config: options?.config?.rtkConfig,
       stepConfig: options?.stepConfig,
+      rtkStructuralRenderersEnabled: options?.rtkStructuralRenderersEnabled,
     });
   },
   compress(body, config) {
@@ -697,6 +861,12 @@ export {
   detectCommandOutput,
   detectCommandType,
 } from "./commandDetector.ts";
+export { effectiveMaxLines } from "./intensity.ts";
+export {
+  RTK_STRUCTURAL_RENDERERS_FLAG,
+  resolveRtkStructuralFlag,
+  rtkRenderersMayRun,
+} from "./structuralFlag.ts";
 export { runRtkFilterTests } from "./verify.ts";
 export {
   maybePersistRtkRawOutput,

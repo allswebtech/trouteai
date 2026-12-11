@@ -36,8 +36,14 @@ function oauthFlow(id: string): AddFlow {
   ) {
     return "own-page";
   }
-  const flowType = (OAUTH_FLOWS as Record<string, { flowType?: string } | undefined>)[id]?.flowType;
-  if (!flowType || flowType === "import_token") return "own-page";
+  const flow = (
+    OAUTH_FLOWS as Record<string, { flowType?: string; supportsBrowserPkce?: boolean } | undefined>
+  )[id];
+  const flowType = flow?.flowType;
+  if (!flowType) return "own-page";
+  // A token import that also offers the browser sign-in (Devin Desktop) takes the link, and the
+  // address it ends on is pasted back.
+  if (flowType === "import_token") return flow.supportsBrowserPkce ? "link-and-paste" : "own-page";
   if (flowType === "device_code") return "device-code";
   return "link-and-paste";
 }

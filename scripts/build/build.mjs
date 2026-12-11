@@ -23,6 +23,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { inlineExternalAliases, writeExternalsManifest } from "./buildExternals.mjs";
+import { bundleWorkers } from "./bundleWorkers.mjs";
 
 const rootDir = process.cwd();
 const release = process.argv.includes("--release");
@@ -70,6 +71,14 @@ function stripBuildMachinePaths() {
     const content = fs.readFileSync(filePath, "utf8");
     fs.writeFileSync(filePath, content.split(escapedRoot).join("."), "utf8");
   }
+}
+
+// The worker threads and child processes the server starts by file path (bundleWorkers.mjs).
+try {
+  await bundleWorkers(rootDir);
+} catch (error) {
+  console.error("[build] Failed to bundle the worker files:", error);
+  process.exit(1);
 }
 
 const bundlerFlag = process.env.TROUTEAI_USE_TURBOPACK === "0" ? "--webpack" : "--turbopack";

@@ -7,6 +7,15 @@
 import { POST as messagesPost } from "../../src/app/api/v1/messages/route.ts";
 import { createProviderConnection, updateProviderConnection } from "../../src/lib/db/providers.ts";
 import { INTERNAL_CALL_HEADER, internalCallToken } from "../../src/lib/internalCall.ts";
+import { resolveSelfLoopBearer } from "../../src/shared/middleware/chatAdmissionIdentity.ts";
+import { createApiKey } from "../../src/lib/db/apiKeys.ts";
+
+// The /v1 routes check the caller's key themselves (an in-process call has no authz proxy in
+// front): a client sends its key, the gateway's own test call the process's self-loop bearer
+// (as the live model test does).
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+const CLIENT_KEY = ((await createApiKey("check client", "check-machine")) as { key: string }).key;
+const client = { authorization: `Bearer ${CLIENT_KEY}` };
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -63,28 +72,38 @@ async function send(extra: Record<string, string>) {
 
 const both = { "x-internal-test": "combo-health-check", "x-trouteai-connection": b.id };
 
-const plain = await send(both);
+const plain = await send({ ...client, ...both });
 check(
   "a client's request with both headers runs as a normal one: the cooling account is not forced",
   plain.status === 200 && plain.keys.length > 0 && plain.keys.every((k) => k === KEY_A),
   `${plain.status} ${plain.keys.map((k) => (k === KEY_A ? "A" : k === KEY_B ? "B" : k)).join(",")}`
 );
 
-const spoofed = await send({ ...both, [INTERNAL_CALL_HEADER]: "not-the-token" });
+const spoofed = await send({ ...client, ...both, [INTERNAL_CALL_HEADER]: "not-the-token" });
 check(
   "a made-up internal-call token changes nothing",
   spoofed.status === 200 && spoofed.keys.every((k) => k === KEY_A),
   `${spoofed.status} ${spoofed.keys.join(",")}`
 );
 
-const own = await send({ ...both, [INTERNAL_CALL_HEADER]: internalCallToken() });
+const own = await send({
+  authorization: `Bearer ${resolveSelfLoopBearer()}`,
+  ...both,
+  [INTERNAL_CALL_HEADER]: internalCallToken(),
+});
 check(
   "the gateway's own test call keeps them: the named account is asked, cooling or not",
   own.keys.length > 0 && own.keys.every((k) => k === KEY_B),
   `${own.status} ${own.keys.map((k) => (k === KEY_A ? "A" : k === KEY_B ? "B" : k)).join(",")}`
 );
 
-const dashboard = await send({ "x-trouteai-connection": b.id, "x-trouteai-auth-kind": "dashboard_session" });
+// The route's own key check reads the session cookie; the key stands in for it here, the stamp
+// is what the authz proxy sets for a signed-in dashboard.
+const dashboard = await send({
+  ...client,
+  "x-trouteai-connection": b.id,
+  "x-trouteai-auth-kind": "dashboard_session",
+});
 check(
   "the dashboard's own session may pick the account (the other one is not used)",
   dashboard.keys.every((k) => k !== KEY_A),

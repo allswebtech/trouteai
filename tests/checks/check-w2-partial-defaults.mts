@@ -110,11 +110,16 @@ check(
   "a proxy update with a wrong status is refused",
   updateProxyRegistrySchema.safeParse({ id: "proxy-1", status: "paused" }).success === false
 );
-const created = createProxyRegistrySchema.parse({ name: "p", host: "proxy.example", port: 8080 });
+// A new proxy: the schema leaves status out when none is sent, and the database write stores
+// "active" (src/lib/db/proxies.ts); family and type keep their schema defaults.
+const { createProxy } = await import("../../src/lib/db/proxies.ts");
+const created = (await createProxy(
+  createProxyRegistrySchema.parse({ name: "p", host: "proxy.example", port: 8080 })
+)) as { status?: string; family?: string; type?: string } | null;
 check(
   "a new proxy still gets active, auto and http",
-  created.status === "active" && created.family === "auto" && created.type === "http",
-  `${created.status} ${created.family} ${created.type}`
+  created?.status === "active" && created?.family === "auto" && created?.type === "http",
+  `${created?.status} ${created?.family} ${created?.type}`
 );
 
 if (failed) process.exitCode = 1;

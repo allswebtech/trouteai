@@ -56,15 +56,19 @@ const text = JSON.stringify(rows);
 check("nothing that looks like a key in the answer", !/\bsk-[A-Za-z0-9_-]{16,}/i.test(text));
 
 const flowOf = (id: string) => byId.get(id)?.flow;
-// A provider of the shared sets is listed with the flow its set says.
+// A provider of the shared sets is listed with the flow its set says. One the catalog hides
+// (another card fronts it, e.g. xAI's sign-in on the xAI card) is not listed, so it has no row.
 for (const id of BROWSER_DEVICE_FLOW_PROVIDERS as Set<string>) {
+  if (!byId.has(id)) continue;
   check(`${id} (browser device flow) is own-page`, flowOf(id) === "own-page");
 }
 for (const id of RETIRED_PKCE_PROVIDERS as Set<string>) {
+  if (!byId.has(id)) continue;
   check(`${id} (retired browser flow) is own-page`, flowOf(id) === "own-page");
 }
 for (const id of PKCE_CALLBACK_PROVIDERS as Set<string>) {
   if ((BROWSER_DEVICE_FLOW_PROVIDERS as Set<string>).has(id)) continue;
+  if (!byId.has(id)) continue;
   const device = (PROVIDERS as any)[id]?.flowType === "device_code";
   check(
     `${id} (browser callback) is ${device ? "device-code" : "link-and-paste"}`,
@@ -76,7 +80,10 @@ for (const [id, p] of Object.entries(PROVIDERS as Record<string, any>)) {
   const row = byId.get(id);
   if (!row) continue;
   const f = String(row.flow);
-  if (p.flowType === "import_token") check(`${id} (token import) is own-page`, f === "own-page");
+  // A token import that also offers the browser sign-in is a link to open and an address to paste.
+  if (p.flowType === "import_token" && p.supportsBrowserPkce === true)
+    check(`${id} (token import with browser sign-in) is link-and-paste`, f === "link-and-paste");
+  else if (p.flowType === "import_token") check(`${id} (token import) is own-page`, f === "own-page");
   else if (p.flowType === "device_code" && f !== "own-page")
     check(`${id} (device code) is device-code`, f === "device-code");
 }
@@ -84,6 +91,10 @@ check("github is device-code", flowOf("github") === "device-code");
 check("claude is link-and-paste", flowOf("claude") === "link-and-paste");
 check("codex is own-page", flowOf("codex") === "own-page");
 check("zed (keychain import) is own-page", flowOf("zed") === "own-page");
+if (byId.has("devin-desktop"))
+  check("devin-desktop (browser sign-in) is link-and-paste", flowOf("devin-desktop") === "link-and-paste");
+if (byId.has("devin-cli"))
+  check("devin-cli (token import only) is own-page", flowOf("devin-cli") === "own-page");
 check("an API-key provider (openai) is api-key", flowOf("openai") === "api-key");
 check(
   "a provider needing no account is own-page",

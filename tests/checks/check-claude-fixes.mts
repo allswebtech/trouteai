@@ -929,10 +929,17 @@ async function sendSubscription(
 
   const gemini = to("gemini", "gemini", "gemini-3-pro");
   const gParts = (gemini.contents || []).flatMap((c: any) => c.parts || []);
+  // Gemini 3 refuses an unsigned native functionCall in the current turn, so the tool call
+  // without a signature goes as context text, never as a functionCall with a made-up signature.
   check(
-    "unsigned thinking sent back -> Gemini: no made-up thought signature on the thought text, tool call kept",
+    "unsigned thinking sent back -> Gemini: no made-up thought signature, the unsigned tool call goes as context text",
     !gParts.some((p: any) => p.thought === true && p.thoughtSignature) &&
-      gParts.some((p: any) => p.functionCall?.name === "Read") &&
+      !gParts.some((p: any) => p.functionCall && !p.thoughtSignature) &&
+      gParts.some(
+        (p: any) =>
+          typeof p.text === "string" &&
+          p.text.startsWith('<previous_tool_result_context source="Read">')
+      ) &&
       gParts.some((p: any) => p.text === "Reading it now."),
     JSON.stringify(gParts).slice(0, 200)
   );

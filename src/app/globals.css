@@ -1,24 +1,39 @@
-@import "tailwindcss";
-/* Self-hosted Material Symbols icon font (#3695): the Google Fonts CDN
-   (fonts.googleapis.com) is blocked in some networks (e.g. mainland China),
-   which made every icon ligature fall back to its literal text name and broke
-   the layout. Bundling the font locally removes that runtime CDN dependency.
-   The bundled @font-face uses family "Material Symbols Outlined", matching the
-   .material-symbols-outlined rule defined later in this file. */
+@import "tailwindcss" source(none);
+/* The UI kit (packages/ui-kit). Declares the same `@layer theme, base, components, utilities` order
+   as Tailwind v4, so Tailwind utilities on older screens keep winning over kit components, and the
+   kit's `@layer base` (.ci-theme) wins over the preflight because of selector specificity. */
+@import "../../packages/ui-kit/src/ci-styles.css";
+/* Self-hosted Material Symbols icon font: no runtime font CDN (blocked in some networks). The
+   bundled @font-face uses family "Material Symbols Outlined", matching the rule further down. */
 @import "material-symbols/outlined.css";
 
-/* Tailwind v4 auto-detection cannot scan directories with parentheses
-   (e.g. Next.js route groups like "(dashboard)"). Explicit @source
-   directives ensure all utility classes in route groups are included. */
-@source "../app/(dashboard)";
-@source not "../../*.sqlite*";
-@source not "../../.claude*";
-@source not "../../.claude-memory";
+/* Our type: the system UI stack, Inter where installed; a monospace stack for code, keys, IDs,
+   JSON and logs. The kit reads --ci-font-ui and --ci-font-code (also on explicit lang attributes). */
+:root,
+.ci-theme,
+[lang] {
+  --ci-font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial,
+    sans-serif;
+  --ci-font-code: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* the kit also exposes --font-mono at runtime (ci-tokens.css): keep raw var() users monospace */
+  --font-mono: var(--ci-font-code);
+}
+
+/* Keep Tailwind v4 from scanning the whole repository (data files, notes): the UI lives in the App
+   Router, the shared component trees and the kit. Explicit sources also cover route groups such
+   as "(dashboard)", which automatic detection skips. */
+@source "../app";
+@source "../shared";
+@source "../../packages/ui-kit/src";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* TRouteAI look: one grey page, white borderless cards, one indigo accent, light and dark.
-   Every page paints through these names, so the whole dashboard changes from this block. */
+/* ── TRouteAI palette ─────────────────────────────────────────────────────────────────────────
+   The one place for colour values: one grey page, white cards, one indigo accent, light and dark.
+   The kit tokens (--ci-*) read these names (block "Kit tokens" below), so kit components and our
+   own screens paint the same colours. Dark is keyed on `data-theme` (set with `.dark` by
+   themeStore and the boot script), so a `.ci-theme[data-theme="dark"]` island or probe reads the
+   dark values too. */
 :root {
   color-scheme: light;
 
@@ -53,6 +68,7 @@
   --color-card: #ffffff;
   --color-sidebar: #ffffff;
   --surface-2: #fbfbfe;
+  --color-surface-muted: #e7e9f2;
   --color-border: #e7e9f2;
   --color-border-strong: #dcdfeb;
   --color-text-main: #101321;
@@ -64,6 +80,7 @@
   --color-console-bg: #0e101c;
   --color-console-text: #d7dbe8;
   --color-console-line: #23263a;
+  --color-console-accent: #a5b4fc;
 
   --overlay: rgba(13, 15, 23, 0.5);
   --shadow-1: 0 1px 2px rgba(16, 19, 33, 0.05), 0 8px 24px rgba(16, 19, 33, 0.05);
@@ -72,6 +89,9 @@
   --shadow-soft: var(--shadow-1);
   --shadow-warm: var(--shadow-1);
   --shadow-elevated: var(--shadow-2);
+
+  --scrollbar-thumb: rgba(113, 113, 122, 0.25);
+  --scrollbar-thumb-hover: rgba(113, 113, 122, 0.45);
 
   --mesh-a: 16%;
   --mesh-b: 9%;
@@ -82,10 +102,13 @@
   --grid-size: 32px;
   --section-alt: rgba(16, 19, 33, 0.02);
 
-  --radius-sm: 8px;
-  --radius-control: 10px;
-  --radius: 14px;
-  --radius-modal: 20px;
+  /* Radius: the kit's scale (surfaces --ci-radius-surface, controls --ci-radius-control). The
+     kit's `:root, .ci-theme` block also sets `--radius` (unlayered, = --ci-radius-md); ours wins
+     on the root by source order because this file comes after the kit @import. */
+  --radius-sm: var(--ci-radius-sm);
+  --radius-control: var(--ci-radius-control);
+  --radius: var(--ci-radius-surface);
+  --radius-modal: var(--ci-radius-lg);
   --tap: 38px;
   --tick: 0.16s ease-out;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -100,12 +123,13 @@
 
   --focus-ring: 0 0 0 1px var(--color-primary), 0 0 0 4px var(--color-primary-soft);
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial,
-    sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: var(--ci-font-ui);
+  --font-mono: var(--ci-font-code);
 }
 
-.dark {
+:root[data-theme="dark"],
+.ci-theme[data-theme="dark"],
+:root:not([data-theme]).dark {
   color-scheme: dark;
 
   --color-primary: #818cf8;
@@ -134,6 +158,7 @@
   --color-card: #151827;
   --color-sidebar: #151827;
   --surface-2: #191d30;
+  --color-surface-muted: #22263b;
   --color-border: #272b40;
   --color-border-strong: #2f3450;
   --color-text-main: #e9eaf3;
@@ -148,6 +173,9 @@
   --shadow-1: 0 0 0 1px rgba(39, 43, 64, 0.55), 0 8px 24px rgba(0, 0, 0, 0.35);
   --shadow-2: 0 0 0 1px rgba(47, 52, 80, 0.7), 0 20px 56px rgba(0, 0, 0, 0.55);
   --shadow-knob: 0 1px 2px rgba(0, 0, 0, 0.5);
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.08);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.2);
 
   --mesh-a: 11%;
   --mesh-b: 6%;
@@ -171,21 +199,214 @@
   --accent: var(--color-primary);
 }
 
+/* ── Kit tokens from our palette ──────────────────────────────────────────────────────────────
+   Same selectors as the kit's light and dark blocks (ci-tokens.css), later in the cascade, so on
+   every element the kit themes these win. Each value reads the palette above, so light and dark
+   follow it. The scales keep the kit's names: the accent scale (called lime there) carries our
+   indigo, the neutral scale our cool greys, so nothing of the kit's own colours shows. */
+:root,
+.ci-theme,
+:root[data-theme="dark"],
+.ci-theme[data-theme="dark"],
+[data-theme="dark"] .ci-theme {
+  --ci-lime-50: #eef0ff;
+  --ci-lime-100: #e0e7ff;
+  --ci-lime-200: #c7d2fe;
+  --ci-lime-300: #a5b4fc;
+  --ci-lime-400: #818cf8;
+  --ci-lime-500: #6366f1;
+  --ci-lime-600: #4f46e5;
+  --ci-lime-700: #4338ca;
+  --ci-lime-800: #3730a3;
+  --ci-lime-900: #312e81;
+  --ci-lime-950: #1e1b4b;
+
+  --ci-neutral-0: #ffffff;
+  --ci-neutral-25: #f6f7fb;
+  --ci-neutral-50: #eff1f7;
+  --ci-neutral-100: #e7e9f2;
+  --ci-neutral-200: #dcdfeb;
+  --ci-neutral-300: #c3c6d6;
+  --ci-neutral-400: #9aa0b5;
+  --ci-neutral-500: #737a8f;
+  --ci-neutral-600: #5b6172;
+  --ci-neutral-700: #3a3f50;
+  --ci-neutral-800: #272b40;
+  --ci-neutral-900: #151827;
+  --ci-neutral-950: #0d0f17;
+
+  --ci-observed-canvas: var(--color-bg);
+  --ci-observed-ink: var(--color-text-main);
+  --ci-observed-body: var(--color-text-main);
+  --ci-observed-muted: var(--color-text-muted);
+  --ci-observed-inverse: var(--color-console-text);
+
+  --ci-color-background: var(--color-bg);
+  --ci-color-canvas: var(--color-bg);
+  --ci-color-surface: var(--color-surface);
+  --ci-color-surface-subtle: var(--color-bg-subtle);
+  --ci-color-surface-muted: var(--color-surface-muted);
+  --ci-color-surface-inverse: var(--color-console-bg);
+  --ci-color-foreground: var(--color-text-main);
+  --ci-color-text: var(--color-text-main);
+  --ci-color-heading: var(--color-text-main);
+  --ci-color-brand-mark: var(--color-text-main);
+  --ci-color-text-muted: var(--color-text-muted);
+  --ci-color-text-subtle: var(--color-text-muted);
+  --ci-color-text-inverse: var(--color-console-text);
+  --ci-color-accent: var(--color-primary);
+  --ci-color-accent-hover: var(--color-primary-hover);
+  --ci-color-accent-active: var(--color-primary-hover);
+  --ci-color-accent-foreground: var(--color-on-primary);
+  --ci-color-accent-surface-subtle: var(--color-primary-soft);
+  --ci-color-accent-surface-strong: color-mix(in srgb, var(--color-primary) 22%, var(--color-surface));
+  --ci-color-accent-surface-range: color-mix(in srgb, var(--color-primary) 14%, transparent);
+  --ci-color-accent-ink: var(--color-primary-text);
+  --ci-color-control-active-bg: var(--color-primary);
+  --ci-color-control-active-fg: var(--color-on-primary);
+  --ci-color-control-thumb: var(--color-text-main);
+  --ci-color-control-thumb-checked: var(--color-on-primary);
+  --ci-color-border-subtle: var(--color-border);
+  --ci-color-border: var(--color-border-strong);
+  --ci-color-border-strong: color-mix(in srgb, var(--color-text-muted) 55%, transparent);
+  --ci-color-focus: var(--color-primary);
+  --ci-color-focus-ring: var(--color-primary);
+  --ci-color-selection: color-mix(in srgb, var(--color-primary) 18%, transparent);
+  --ci-color-selection-foreground: var(--color-text-main);
+  --ci-color-overlay: var(--overlay);
+  --ci-color-track: color-mix(in srgb, var(--color-text-main) 12%, transparent);
+  --ci-color-neutral-tint: color-mix(in srgb, var(--color-text-main) 4%, transparent);
+  --ci-color-loading-cell-muted: var(--color-text-muted);
+
+  /* Status colours as the kit uses them: text-safe ink on their soft tint */
+  --ci-color-live: var(--color-success);
+  --ci-color-success: var(--color-success-text);
+  --ci-color-success-bg: var(--color-success-soft);
+  --ci-color-warning: var(--color-warning-text);
+  --ci-color-warning-bg: var(--color-warning-soft);
+  --ci-color-danger: var(--color-error-text);
+  --ci-color-danger-bg: var(--color-error-soft);
+  --ci-color-danger-foreground: var(--color-on-primary);
+  --ci-color-info: var(--color-info-text);
+  --ci-color-info-bg: var(--color-info-soft);
+
+  /* Charts: the first series is our accent; the other categorical slots keep the kit's hues */
+  --ci-chart-1: var(--color-primary);
+  --ci-chart-1-ink: var(--color-primary-text);
+  --ci-chart-1-subtle: var(--color-primary-soft);
+  --ci-code-keyword: var(--color-primary-text);
+  --ci-code-comment: var(--color-text-muted);
+  --ci-code-inverse-keyword: var(--color-console-accent);
+  --ci-color-announcement-accent: var(--color-accent-light);
+
+  --ci-shadow-sm: var(--shadow-1);
+  --ci-shadow-md: var(--shadow-1);
+  --ci-shadow-lg: var(--shadow-2);
+  --ci-shadow-xl: var(--shadow-2);
+
+  --ci-button-primary-bg: var(--color-primary);
+  --ci-button-primary-fg: var(--color-on-primary);
+  --ci-button-primary-hover: var(--color-primary-hover);
+  --ci-card-border: var(--color-border);
+  --ci-sidebar-bg: var(--color-sidebar);
+  --ci-sidebar-fg: var(--color-text-main);
+  --ci-sidebar-active-bg: var(--color-primary-soft);
+  --ci-sidebar-active-fg: var(--color-primary-text);
+  --ci-scrollbar-thumb: var(--scrollbar-thumb);
+  --ci-scrollbar-thumb-hover: var(--scrollbar-thumb-hover);
+
+  --primary: var(--color-primary);
+  --primary-foreground: var(--color-on-primary);
+  --ring: var(--color-primary);
+}
+
+/* Names the dashboard reads next to the palette: text inks, tints and the chart series. */
+:root,
+.ci-theme[data-theme="dark"] {
+  /* Primary as TEXT (`text-primary` via @theme's --text-color-primary) */
+  --color-primary-ink: var(--color-primary-text);
+  --color-accent-foreground: var(--color-on-primary);
+  --color-error-bg: var(--color-error-soft);
+  --color-success-bg: var(--color-success-soft);
+  --color-warning-bg: var(--color-warning-soft);
+  --color-info-bg: var(--color-info-soft);
+  --color-error-ink: var(--color-error-text);
+  --color-success-ink: var(--color-success-text);
+  --color-warning-ink: var(--color-warning-text);
+  --color-info-ink: var(--color-info-text);
+  --color-surface-secondary: var(--color-bg-subtle);
+  --color-muted: var(--color-surface-muted);
+  --color-heading: var(--color-text-main);
+
+  /* Charts (categorical) */
+  --color-chart-1: var(--ci-chart-1);
+  --color-chart-2: var(--ci-chart-2);
+  --color-chart-3: var(--ci-chart-3);
+  --color-chart-4: var(--ci-chart-4);
+  --color-chart-5: var(--ci-chart-5);
+  --color-chart-6: var(--ci-chart-6);
+  --color-chart-7: var(--ci-chart-7);
+  --color-chart-8: var(--ci-chart-8);
+  /* Text-safe ink and opaque chip tint per chart token. */
+  --color-chart-1-ink: var(--ci-chart-1-ink);
+  --color-chart-2-ink: var(--ci-chart-2-ink);
+  --color-chart-3-ink: var(--ci-chart-3-ink);
+  --color-chart-4-ink: var(--ci-chart-4-ink);
+  --color-chart-5-ink: var(--ci-chart-5-ink);
+  --color-chart-6-ink: var(--ci-chart-6-ink);
+  --color-chart-7-ink: var(--ci-chart-7-ink);
+  --color-chart-8-ink: var(--ci-chart-8-ink);
+  --color-chart-1-subtle: var(--ci-chart-1-subtle);
+  --color-chart-2-subtle: var(--ci-chart-2-subtle);
+  --color-chart-3-subtle: var(--ci-chart-3-subtle);
+  --color-chart-4-subtle: var(--ci-chart-4-subtle);
+  --color-chart-5-subtle: var(--ci-chart-5-subtle);
+  --color-chart-6-subtle: var(--ci-chart-6-subtle);
+  --color-chart-7-subtle: var(--ci-chart-7-subtle);
+  --color-chart-8-subtle: var(--ci-chart-8-subtle);
+}
+
+/* Inside a brand tint the kit moves secondary text to the brand ink, the only ink it guarantees on
+   an arbitrary tint. The alias above resolved on the root and would keep the neutral, so
+   `text-text-muted` is pointed back at the tinted value here. */
+.ci-brand-tint {
+  --color-text-muted: var(--ci-color-text-muted);
+}
+
 @theme inline {
+  /* Primary */
   --color-primary: var(--color-primary);
   --color-primary-hover: var(--color-primary-hover);
   --color-primary-text: var(--color-primary-text);
   --color-primary-soft: var(--color-primary-soft);
   --color-primary-foreground: var(--color-on-primary);
   --color-on-primary: var(--color-on-primary);
+  /* ring-focus / outline-focus paint the kit focus colour */
+  --color-focus: var(--ci-color-focus);
+  /* `text-*` reads --text-color-* before --color-*: text-primary and the status texts get their
+     readable ink, while bg-/border-/ring-* keep the fill colour. */
+  --text-color-primary: var(--color-primary-ink);
+  --text-color-accent: var(--color-primary-ink);
+  --text-color-error: var(--color-error-ink);
+  --text-color-success: var(--color-success-ink);
+  --text-color-warning: var(--color-warning-ink);
+  --text-color-info: var(--color-info-ink);
 
+  /* Accent */
   --color-accent: var(--color-accent);
   --color-accent-hover: var(--color-accent-hover);
   --color-accent-light: var(--color-accent-light);
+  --color-accent-foreground: var(--color-accent-foreground);
 
+  /* Semantic */
   --color-error: var(--color-error);
   --color-success: var(--color-success);
   --color-warning: var(--color-warning);
+  --color-info: var(--color-info);
+  --color-error-bg: var(--color-error-bg);
+  --color-success-bg: var(--color-success-bg);
+  --color-warning-bg: var(--color-warning-bg);
+  --color-info-bg: var(--color-info-bg);
   --color-error-soft: var(--color-error-soft);
   --color-success-soft: var(--color-success-soft);
   --color-warning-soft: var(--color-warning-soft);
@@ -194,11 +415,40 @@
   --color-success-text: var(--color-success-text);
   --color-warning-text: var(--color-warning-text);
   --color-info-text: var(--color-info-text);
+  --color-heading: var(--color-heading);
+  --color-chart-1: var(--color-chart-1);
+  --color-chart-2: var(--color-chart-2);
+  --color-chart-3: var(--color-chart-3);
+  --color-chart-4: var(--color-chart-4);
+  --color-chart-5: var(--color-chart-5);
+  --color-chart-6: var(--color-chart-6);
+  --color-chart-7: var(--color-chart-7);
+  --color-chart-8: var(--color-chart-8);
+  --color-chart-1-ink: var(--color-chart-1-ink);
+  --color-chart-2-ink: var(--color-chart-2-ink);
+  --color-chart-3-ink: var(--color-chart-3-ink);
+  --color-chart-4-ink: var(--color-chart-4-ink);
+  --color-chart-5-ink: var(--color-chart-5-ink);
+  --color-chart-6-ink: var(--color-chart-6-ink);
+  --color-chart-7-ink: var(--color-chart-7-ink);
+  --color-chart-8-ink: var(--color-chart-8-ink);
+  --color-chart-1-subtle: var(--color-chart-1-subtle);
+  --color-chart-2-subtle: var(--color-chart-2-subtle);
+  --color-chart-3-subtle: var(--color-chart-3-subtle);
+  --color-chart-4-subtle: var(--color-chart-4-subtle);
+  --color-chart-5-subtle: var(--color-chart-5-subtle);
+  --color-chart-6-subtle: var(--color-chart-6-subtle);
+  --color-chart-7-subtle: var(--color-chart-7-subtle);
+  --color-chart-8-subtle: var(--color-chart-8-subtle);
 
+  /* Surfaces and text (they switch with the palette) */
   --color-bg: var(--color-bg);
   --color-bg-primary: var(--color-bg-primary);
+  --color-bg-alt: var(--color-bg-alt);
   --color-bg-subtle: var(--color-bg-subtle);
   --color-surface: var(--color-surface);
+  --color-surface-secondary: var(--color-surface-secondary);
+  --color-muted: var(--color-muted);
   --color-card: var(--color-card);
   --color-sidebar: var(--color-sidebar);
   --color-border: var(--color-border);
@@ -209,17 +459,14 @@
   --color-text-muted: var(--color-text-muted);
   --color-console-bg: var(--color-console-bg);
 
-  /* Aliases for class names used in the dashboard that had no color defined
-     (bg-background, bg-bg-alt, text-destructive, bg-muted, …). */
+  /* Aliases for class names used in the dashboard (bg-background, text-destructive, …). */
   --color-background: var(--color-bg);
   --color-foreground: var(--color-text-main);
-  --color-bg-alt: var(--color-bg-alt);
   --color-bg-base: var(--color-bg);
   --color-bg-card: var(--color-card);
   --color-bg-hover: var(--table-row-hover);
   --color-bg-muted: var(--color-bg-subtle);
   --color-bg-secondary: var(--color-bg-subtle);
-  --color-muted: var(--color-bg-subtle);
   --color-muted-foreground: var(--color-text-muted);
   --color-text: var(--color-text-main);
   --color-text-soft: var(--color-text-muted);
@@ -231,7 +478,6 @@
   --color-input: var(--color-surface);
   --color-border-default: var(--color-border);
   --color-destructive: var(--color-error);
-  --color-info: var(--color-info);
 
   /* Static colors (for explicit light/dark usage) */
   --color-bg-light: #f6f7fb;
@@ -247,6 +493,7 @@
   --color-text-muted-light: #5b6172;
   --color-text-muted-dark: #9aa0b5;
 
+  /* Shadows */
   --shadow-1: var(--shadow-1);
   --shadow-2: var(--shadow-2);
   --shadow-soft: var(--shadow-soft);
@@ -254,22 +501,23 @@
   --shadow-elevated: var(--shadow-elevated);
   --shadow-sm: var(--shadow-soft);
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial,
-    sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* Type: the kit's tokens, filled with our stacks above */
+  --font-sans: var(--ci-font-ui);
+  --font-mono: var(--ci-font-code);
+  --font-display: var(--ci-font-display);
+  /* The kit's two label sizes below `text-xs`: text-2xs (11px) and text-3xs (10px), labels only. */
+  --text-2xs: var(--ci-font-size-2xs);
+  --text-3xs: var(--ci-font-size-3xs);
 
+  /* Nested surface (enables bg-surface-2) */
   --color-surface-2: var(--surface-2);
 
-  /* Tailwind default radii re-pointed to the scale 8 / 10 / 14 / 20 */
-  --radius-md: 8px;
-  --radius-lg: 10px;
-  --radius-xl: 14px;
-  --radius-2xl: 20px;
-  /* rounded-card (cards, row lists 14) / rounded-control (controls 10) / rounded-modal (sheets 20) */
+  /* Semantic radius scale: rounded-card (surfaces) / rounded-control (controls) / rounded-modal
+     (sheets). Custom names so the default rounded-* utilities stay. */
   --radius-card: var(--radius);
   --radius-control: var(--radius-control);
+  --radius-card-nested: var(--ci-radius-surface-nested);
   --radius-modal: var(--radius-modal);
-
 }
 
 @theme {
@@ -283,20 +531,23 @@
   box-shadow: var(--shadow-1);
 }
 
-/* ── Focus ── */
-:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
-.focus-ring:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
-:focus:not(:focus-visible) {
-  outline: none;
-  box-shadow: none;
+/* ── Focus ── kept in @layer base so kit components (which style their own :focus-visible in
+   @layer components) win; other screens still get this ring. The generic rule is an OUTLINE on
+   purpose: a box-shadow here would lose to any Tailwind `shadow-*` utility while `outline: none`
+   still applied. `.focus-ring` keeps the two-step ring of --focus-ring. */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--ci-color-focus-ring);
+    outline-offset: 2px;
+  }
+  .focus-ring:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+  }
+  :focus:not(:focus-visible) {
+    outline: none;
+    box-shadow: none;
+  }
 }
 
 /* Base styles */
@@ -306,8 +557,16 @@ body {
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  font-size: 14px;
-  line-height: 1.55;
+}
+
+/* iOS standalone PWA safe-area — keeps the dashboard below the status bar */
+@media (display-mode: standalone) {
+  @supports (padding-top: env(safe-area-inset-top)) {
+    :root {
+      --ios-safe-top: env(safe-area-inset-top);
+      --ios-safe-bottom: env(safe-area-inset-bottom);
+    }
+  }
 }
 
 /* Numbers line up in tables, stats and counters */
@@ -317,7 +576,7 @@ table th {
   font-variant-numeric: tabular-nums;
 }
 
-/* Selection — with fallback for browsers that don't support color-mix() */
+/* Selection — accent tint (color-mix() is baseline in every supported browser) */
 ::selection {
   background-color: color-mix(in srgb, var(--color-primary) 18%, transparent);
   color: inherit;
@@ -334,36 +593,23 @@ table th {
 }
 
 *::-webkit-scrollbar-thumb {
-  background-color: rgba(113, 113, 122, 0.25);
+  background-color: var(--scrollbar-thumb);
   border-radius: 9999px;
   transition: background-color 0.2s;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(113, 113, 122, 0.45);
+  background-color: var(--scrollbar-thumb-hover);
 }
 
 *::-webkit-scrollbar-corner {
   background: transparent;
 }
 
-/* Dark theme scrollbar — slightly brighter thumb */
-.dark *::-webkit-scrollbar-thumb {
-  background-color: rgba(255, 255, 255, 0.08);
-}
-
-.dark *::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(255, 255, 255, 0.2);
-}
-
 /* Firefox support */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(113, 113, 122, 0.25) transparent;
-}
-
-.dark * {
-  scrollbar-color: rgba(255, 255, 255, 0.08) transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 /* Keep .custom-scrollbar alias for backward compatibility */
@@ -407,6 +653,48 @@ button .material-symbols-outlined,
     "wght" 400,
     "GRAD" 0,
     "opsz" 24;
+}
+
+/* Phones: any wrapping row of 3+ buttons, and any row made only of 3+ buttons (tabs,
+   filters, toolbars), stretches its buttons to fill each line instead of leaving a ragged
+   gap on the right. Same behaviour as the shared ActionBar / FilterPills; a component
+   opts out with `grow-0` on the button. Kit elements (`ci-*`) are excluded: same
+   `@layer components` as the kit, so source order would otherwise override them. */
+@layer components {
+  @media (max-width: 639px) {
+    main .flex-wrap:has(> button:nth-of-type(3)) > button:not([class*="ci-"]),
+    main .flex:has(> button:nth-of-type(3)):not(:has(> :not(button))) > button:not([class*="ci-"]) {
+      flex-grow: 1;
+      justify-content: center;
+    }
+  }
+}
+
+/* Phones: page and section titles stay on one line (ellipsis instead of wrapping), and a
+   header row that starts with the title drops its actions to the line below instead of
+   squeezing (or overlapping) the title. */
+@layer components {
+  @media (max-width: 639px) {
+    main :is(h1, h2):not([class*="ci-"]) {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    main
+      .flex:not(.flex-col):has(
+        > :is(h1, h2):first-child,
+        > div:first-child > :is(h1, h2):first-child
+      ) {
+      flex-wrap: wrap;
+    }
+    main .flex:not(.flex-col) > :is(h1, h2):first-child:not([class*="ci-"]),
+    main .flex:not(.flex-col) > div:first-child:has(> :is(h1, h2):first-child):not([class*="ci-"]) {
+      /* important: a `flex-1` (basis 0) on the title would otherwise squeeze it to nothing */
+      flex-basis: 100% !important;
+      min-width: 0;
+    }
+  }
 }
 
 /* Animations */
@@ -454,37 +742,16 @@ select option {
   --xy-controls-button-border-color: var(--color-border);
 }
 
-/* Dark mode: buttons and backgrounds keep the solid main color (white text on it stays
-   readable), but text and icons drawn in the main color use the lighter
-   --color-primary-text so they stay readable on dark surfaces. :where() keeps the
-   specificity equal to the generated utility, so hover/state colors still win. */
-@layer utilities {
-  :where(.dark) .text-primary,
-  :where(.dark) .hover\:text-primary:hover {
-    color: var(--color-primary-text);
-  }
-  :where(.dark) .text-accent {
-    color: var(--color-primary-text);
-  }
-  :where(.dark) .text-primary\/80,
-  :where(.dark) .hover\:text-primary\/80:hover {
-    color: color-mix(in oklab, var(--color-primary-text) 80%, transparent);
-  }
-  :where(.dark) .text-primary\/70 {
-    color: color-mix(in oklab, var(--color-primary-text) 70%, transparent);
-  }
-}
-
 /* Light mode: many status labels use light shades (text-green-400, text-amber-300, …) that
    were designed for dark backgrounds and are nearly invisible on white. In light mode show
    the darker 700 shade instead. Dark mode, dark: variants and always-dark panels
-   (.always-dark, e.g. the console log viewer) are unaffected. */
+   (.always-dark, e.g. the console log viewer) are unaffected. text-primary and the status
+   texts (text-success, …) read their ink above. */
 @layer utilities {
   :where(html:not(.dark)) .text-red-300:not(:where(.always-dark *)),
   :where(html:not(.dark)) .text-red-400:not(:where(.always-dark *)),
   :where(html:not(.dark)) .text-red-500:not(:where(.always-dark *)),
-  :where(html:not(.dark)) .text-red-600:not(:where(.always-dark *)),
-  :where(html:not(.dark)) .text-error:not(:where(.always-dark *)) {
+  :where(html:not(.dark)) .text-red-600:not(:where(.always-dark *)) {
     color: #991b1b;
   }
   :where(html:not(.dark)) .text-orange-300:not(:where(.always-dark *)),
@@ -496,8 +763,7 @@ select option {
   :where(html:not(.dark)) .text-amber-300:not(:where(.always-dark *)),
   :where(html:not(.dark)) .text-amber-400:not(:where(.always-dark *)),
   :where(html:not(.dark)) .text-amber-500:not(:where(.always-dark *)),
-  :where(html:not(.dark)) .text-amber-600:not(:where(.always-dark *)),
-  :where(html:not(.dark)) .text-warning:not(:where(.always-dark *)) {
+  :where(html:not(.dark)) .text-amber-600:not(:where(.always-dark *)) {
     color: #92400e;
   }
   :where(html:not(.dark)) .text-yellow-300:not(:where(.always-dark *)),
@@ -515,8 +781,7 @@ select option {
   :where(html:not(.dark)) .text-green-300:not(:where(.always-dark *)),
   :where(html:not(.dark)) .text-green-400:not(:where(.always-dark *)),
   :where(html:not(.dark)) .text-green-500:not(:where(.always-dark *)),
-  :where(html:not(.dark)) .text-green-600:not(:where(.always-dark *)),
-  :where(html:not(.dark)) .text-success:not(:where(.always-dark *)) {
+  :where(html:not(.dark)) .text-green-600:not(:where(.always-dark *)) {
     color: #166534;
   }
   :where(html:not(.dark)) .text-emerald-300:not(:where(.always-dark *)),
@@ -579,37 +844,6 @@ select option {
   :where(html:not(.dark)) .text-rose-500:not(:where(.always-dark *)),
   :where(html:not(.dark)) .text-rose-600:not(:where(.always-dark *)) {
     color: #9f1239;
-  }
-  :where(html:not(.dark)) .text-primary:not(:where(.always-dark *)),
-  :where(html:not(.dark)) .text-accent:not(:where(.always-dark *)) {
-    color: var(--color-primary-text);
-  }
-
-  /* Semantic colors as TEXT need more contrast than as fills/dots (WCAG AA 4.5:1).
-     Fills (bg-*, border-*) keep the token value; only text-* is shifted per theme. */
-  :where(html:not(.dark)) .text-success {
-    color: #15803d;
-  }
-  :where(html:not(.dark)) .text-warning {
-    color: #b45309;
-  }
-  :where(html:not(.dark)) .text-error {
-    color: #b91c1c;
-  }
-  :where(html:not(.dark)) .text-info {
-    color: #0369a1;
-  }
-  :where(.dark) .text-success {
-    color: #4ade80;
-  }
-  :where(.dark) .text-warning {
-    color: #fbbf24;
-  }
-  :where(.dark) .text-error {
-    color: #f87171;
-  }
-  :where(.dark) .text-info {
-    color: #38bdf8;
   }
 }
 

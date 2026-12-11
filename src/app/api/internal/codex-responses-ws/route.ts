@@ -1,4 +1,9 @@
 import { NextResponse } from "next/server";
+import { newestChromeProfile } from "@trouteai/open-sse/utils/browserProfiles.ts";
+import {
+  applyApiKeyCodexServiceMode,
+  withApiKeyCodexServiceMode,
+} from "@/lib/providers/codexApiKeyServiceMode";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { CodexExecutor } from "@trouteai/open-sse/executors/codex.ts";
@@ -7,13 +12,18 @@ import { authorizeWebSocketHandshake, extractWsTokenFromRequest } from "@/lib/ws
 import { getModelInfo } from "@/sse/services/model";
 import { resolveCcDiscoveryAliasStrip } from "@/lib/ccDiscoveryAliasResolve";
 import { getProviderCredentialsWithQuotaPreflight } from "@/sse/services/auth";
+import { acquireCodexWsLease, releaseCodexWsLease } from "@/sse/services/codexWsLease";
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
 import { checkAndRefreshToken } from "@/sse/services/tokenRefresh";
+import { StaleCodexOperationError } from "@/lib/db/codexConnectionFences";
 import { resolveCodexWsModelInfo } from "./modelResolution";
-import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
+import { isFeatureFlagEnabled, isRequireApiKeyEnabled } from "@/shared/utils/featureFlags";
+import { buildHandshakeOriginRequest, isWebSocketOriginAllowed } from "@/server/origin/wsOrigin";
 import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error.ts";
 import { logger } from "@trouteai/open-sse/utils/logger.ts";
-import { resolveProxy } from "@trouteai/open-sse/utils/networkProxy.ts";
+import { resolveProxyForConnection } from "@/lib/db/settings";
+import { withCodexFingerprintCredentials } from "@trouteai/open-sse/config/codexIdentity.ts";
+import { withReasoningRuleContext } from "@trouteai/open-sse/utils/reasoningRuleContext.ts";
 import { proxyConfigToUrl } from "@trouteai/open-sse/utils/proxyDispatcher.ts";
 import {
   attachReasoningRuleDirective,
@@ -24,22 +34,80 @@ import {
   validateCodexWsDecision,
 } from "@/lib/reasoningRouting/policy";
 import { resolveRequestRoutingTags } from "@/domain/tagRouter";
-import { validateApiKeyRoutingTarget } from "@/shared/utils/apiKeyPolicy";
+import {
+  validateApiKeyRoutingTarget,
+  type ApiKeyMetadata as PolicyApiKeyMetadata,
+} from "@/shared/utils/apiKeyPolicy";
 import { persistResponsesWsCallHistory } from "./history";
 import { applyResponsesWsCompression } from "./compression";
+import { getComboByName } from "@/lib/db/combos";
+import { getComboModelString } from "@/lib/combos/steps";
+import { isQuotaModelName } from "@/lib/quota/quotaModelNaming";
+import {
+  buildManagedLeaseErrorResponse,
+  isExclusiveLeaseManagedKey,
+  LeaseContextError,
+} from "@/sse/services/leaseContext";
+import { applyResponsesWsUpstreamHeaders } from "@trouteai/open-sse/handlers/chatCore/upstreamExecuteHeaders.ts";
 
 const CODEX_RESPONSES_WS_URL = "wss://chatgpt.com/backend-api/codex/responses";
 const executor = new CodexExecutor();
 const log = logger("RESPONSES_WS");
 
 type JsonRecord = Record<string, unknown>;
-type ApiKeyMetadata = Awaited<ReturnType<typeof getApiKeyMetadata>>;
+// Key metadata reaches this bridge from two sources that each declare their own
+// shape: `getApiKeyMetadata()` (every field required) and `enforceApiKeyPolicy()`
+// (every field optional). The policy shape is the wider of the two and the db
+// shape is assignable to it, so it is the only one that can hold both — pinning
+// the alias to the db shape is what produced the "Type 'ApiKeyMetadata' is
+// missing … from type 'ApiKeyMetadata'" mismatch at the policy boundary.
+type ApiKeyMetadata = PolicyApiKeyMetadata | null;
+
+/**
+ * Bridge helpers below either fail with a ready-made HTTP response or return
+ * their success payload. `error` must exist on exactly ONE member of each union:
+ * for an unannotated object-literal union TypeScript synthesises `error?:
+ * undefined` on the success member, and `"error" in x` then keeps that member
+ * too — which is how every `if ("error" in context)` guard in this file silently
+ * stopped narrowing. Annotating the returns keeps the discriminant real.
+ */
+type CodexWsFailure = { error: Response };
+
+type CodexWsReasoningRoute = {
+  decision: Awaited<ReturnType<typeof resolveReasoningRoutingRule>>;
+  intent: ReturnType<typeof extractReasoningIntent>;
+  sourceModels: Awaited<ReturnType<typeof resolveReasoningSourceModels>>;
+  routingTags: ReturnType<typeof resolveRequestRoutingTags>;
+};
+
+type CodexWsCredentials = {
+  credentials: NonNullable<Awaited<ReturnType<typeof checkAndRefreshToken>>>;
+  leaseId: string;
+};
+
+type CodexWsRequestContext = CodexWsReasoningRoute & {
+  authRequest: Request;
+  apiKey: string | null;
+  responseBody: JsonRecord;
+  requestedModel: string;
+  clientHeaders: Record<string, string>;
+  metadata: ApiKeyMetadata;
+  allowedConnections: string[] | null;
+};
+
+type CodexWsUpstreamContext = CodexWsRequestContext &
+  CodexWsCredentials & {
+    provider: string;
+    model: string;
+    reasoningDecision: Awaited<ReturnType<typeof resolveReasoningRoutingRule>>;
+  };
 
 const bridgePayloadSchema = z
   .object({
     action: z.string().optional(),
     requestUrl: z.string().optional(),
     headers: z.record(z.string(), z.unknown()).optional(),
+    handshake: z.record(z.string(), z.unknown()).optional(),
     response: z.record(z.string(), z.unknown()).optional(),
   })
   .passthrough();
@@ -114,15 +182,33 @@ function normalizeUpstreamHeaders(headers: Record<string, string>): Record<strin
   return result;
 }
 
-async function authenticate(body: JsonRecord) {
+function getHandshakeOriginRequest(body: JsonRecord, authRequest: Request): Request {
+  return buildHandshakeOriginRequest(body.handshake, authRequest.headers.get("origin"));
+}
+
+async function authenticate(body: JsonRecord, { checkOrigin = false } = {}) {
   const authRequest = getAuthRequest(body);
-  const auth = await authorizeWebSocketHandshake(authRequest);
+  // REQUIRE_API_KEY applies to this transport exactly as it does to HTTP /v1/responses.
+  const auth = await authorizeWebSocketHandshake(authRequest, {
+    requireAuth: isRequireApiKeyEnabled(),
+  });
   if (!auth.authorized) {
     return jsonError(
       auth.hasCredential ? 403 : 401,
       auth.hasCredential ? "ws_auth_invalid" : "ws_auth_required",
       auth.hasCredential ? "Invalid WebSocket credential" : "WebSocket auth required"
     );
+  }
+
+  // Browsers skip CORS for WebSocket, so a cross-site page must be stopped here. A valid
+  // API key is exempt, matching the HTTP CORS relaxation for token-authenticated calls:
+  // the page cannot know the key. A session cookie is not exempt (browsers attach it).
+  if (
+    checkOrigin &&
+    auth.authType !== "api_key" &&
+    !isWebSocketOriginAllowed(getHandshakeOriginRequest(body, authRequest))
+  ) {
+    return jsonError(403, "ws_origin_forbidden", "WebSocket origin not allowed");
   }
 
   return NextResponse.json({
@@ -134,7 +220,7 @@ async function authenticate(body: JsonRecord) {
 }
 
 /**
- * The WS bridge authenticates the API key (see `authenticate()`) but
+ * the WS bridge authenticates the API key (see `authenticate()`) but
  * historically never enforced the API-key model/combo policy the HTTP
  * `/v1/responses` path enforces via `enforceApiKeyPolicy()` — a key
  * restricted to `allowedModels`/`allowedCombos` could still reach a direct
@@ -158,10 +244,10 @@ async function enforceCodexWsApiKeyPolicy(
 async function prepareReasoningRoute(
   authRequest: Request,
   apiKey: string | null,
-  metadata: ApiKeyMetadata | null,
+  metadata: ApiKeyMetadata,
   requestedModel: string,
   responseBody: JsonRecord
-) {
+): Promise<CodexWsFailure | CodexWsReasoningRoute> {
   const reasoningIntent = extractReasoningIntent(requestedModel, responseBody);
   const sourceModels = await resolveReasoningSourceModels(reasoningIntent.model, (model) =>
     resolveCodexWsModelInfo(model, getModelInfo)
@@ -206,32 +292,75 @@ async function resolveCodexCredentials(
   provider: string,
   model: string,
   allowedConnections: string[] | null
-) {
-  const credentials = await getProviderCredentialsWithQuotaPreflight(
-    provider,
-    null,
-    allowedConnections,
-    model
-  );
-  if (!credentials || "allRateLimited" in credentials) {
-    return {
-      error: jsonError(
-        503,
-        "codex_credentials_unavailable",
-        "No available Codex OAuth connection for Responses WebSocket"
-      ),
-    };
+): Promise<CodexWsFailure | CodexWsCredentials> {
+  const excludedConnectionIds: string[] = [];
+  let credentials: Awaited<ReturnType<typeof getProviderCredentialsWithQuotaPreflight>> = null;
+
+  // A saturated account is excluded and another eligible account is selected;
+  // never queue a Responses WS session behind an existing tool turn — a queued
+  // session times out client-side as 499/502.
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    credentials = await getProviderCredentialsWithQuotaPreflight(
+      provider,
+      null,
+      allowedConnections,
+      model,
+      { excludeConnectionIds: excludedConnectionIds }
+    );
+    // Only a selected account carries a connection id; every other answer (rate-limited,
+    // hidden by key policy, model unavailable) ends the search.
+    if (!credentials || "allRateLimited" in credentials || !("connectionId" in credentials)) break;
+    const connectionId =
+      typeof credentials.connectionId === "string" ? credentials.connectionId : "";
+    if (!connectionId) break;
+    const maxConcurrent =
+      "maxConcurrent" in credentials && typeof credentials.maxConcurrent === "number"
+        ? credentials.maxConcurrent
+        : null;
+
+    const leaseId = await acquireCodexWsLease(connectionId, maxConcurrent);
+    if (!leaseId) {
+      excludedConnectionIds.push(connectionId);
+      continue;
+    }
+
+    let refreshed: Awaited<ReturnType<typeof checkAndRefreshToken>>;
+    try {
+      refreshed = await checkAndRefreshToken(provider, credentials);
+    } catch (error) {
+      releaseCodexWsLease(leaseId);
+      // A stale selection reached no upstream and is no account failure: read the row again.
+      if (error instanceof StaleCodexOperationError) continue;
+      return {
+        error: jsonError(
+          502,
+          "codex_ws_prepare_failed",
+          sanitizeErrorMessage(error instanceof Error ? error.message : String(error))
+        ),
+      };
+    }
+
+    if (!refreshed?.accessToken) {
+      releaseCodexWsLease(leaseId);
+      return {
+        error: jsonError(401, "codex_oauth_token_missing", "Codex OAuth access token is missing"),
+      };
+    }
+    return { credentials: refreshed, leaseId };
   }
-  const refreshed = await checkAndRefreshToken(provider, credentials);
-  if (!refreshed?.accessToken) {
-    return {
-      error: jsonError(401, "codex_oauth_token_missing", "Codex OAuth access token is missing"),
-    };
-  }
-  return { credentials: refreshed };
+
+  return {
+    error: jsonError(
+      503,
+      "codex_credentials_unavailable",
+      "No available Codex OAuth connection for Responses WebSocket"
+    ),
+  };
 }
 
-async function resolveCodexRequestContext(body: JsonRecord) {
+async function resolveCodexRequestContext(
+  body: JsonRecord
+): Promise<CodexWsFailure | CodexWsRequestContext> {
   if (!isFeatureFlagEnabled("TROUTEAI_CODEX_WS_ENABLED")) {
     return {
       error: jsonError(503, "codex_ws_disabled", "Codex Responses WebSocket transport is disabled"),
@@ -258,6 +387,17 @@ async function resolveCodexRequestContext(body: JsonRecord) {
   if (policyResult.rejection) return { error: policyResult.rejection };
   const metadata =
     policyResult.apiKeyInfo ?? (apiKey ? await getApiKeyMetadata(apiKey).catch(() => null) : null);
+  if (isExclusiveLeaseManagedKey(metadata)) {
+    return {
+      error: buildManagedLeaseErrorResponse(
+        new LeaseContextError(
+          409,
+          "LEASE_UNSUPPORTED_TRANSPORT",
+          "Managed leases require the fenced HTTP Responses transport"
+        )
+      ),
+    };
+  }
   const allowedConnections =
     metadata && Array.isArray(metadata.allowedConnections) && metadata.allowedConnections.length > 0
       ? metadata.allowedConnections
@@ -269,12 +409,13 @@ async function resolveCodexRequestContext(body: JsonRecord) {
     requestedModel,
     responseBody
   );
-  if (reasoningRoute.error) return { error: reasoningRoute.error };
+  if ("error" in reasoningRoute) return reasoningRoute;
   return {
     authRequest,
     apiKey,
     responseBody,
     requestedModel,
+    clientHeaders: Object.fromEntries(authRequest.headers.entries()),
     metadata,
     allowedConnections,
     ...reasoningRoute,
@@ -282,8 +423,8 @@ async function resolveCodexRequestContext(body: JsonRecord) {
 }
 
 async function resolveCodexUpstreamContext(
-  context: Awaited<ReturnType<typeof resolveCodexRequestContext>>
-) {
+  context: CodexWsFailure | CodexWsRequestContext
+): Promise<CodexWsFailure | CodexWsUpstreamContext> {
   if ("error" in context) return context;
   const routedModel = context.decision?.targetModel ?? context.requestedModel;
   const modelInfo = await resolveCodexWsModelInfo(routedModel, getModelInfo);
@@ -303,22 +444,34 @@ async function resolveCodexUpstreamContext(
     model,
     context.allowedConnections
   );
-  if (credentialResult.error) return credentialResult;
+  if ("error" in credentialResult) return credentialResult;
   let reasoningDecision = context.decision;
   if (!reasoningDecision) {
-    reasoningDecision = await resolveReasoningRoutingRule({
-      sourceModel: context.intent.model,
-      sourceModelAliases: context.sourceModels.aliases,
-      sourceEffort: context.intent.sourceEffort,
-      hasReasoningSignal: context.intent.hasReasoningSignal,
-      hasThinkingBudget: context.intent.hasThinkingBudget,
-      apiKeyId: context.metadata?.id ?? null,
-      connectionId: credentialResult.credentials.connectionId,
-      requestTags: context.routingTags.tags,
-      connectionOnly: true,
-      capabilityModel: `codex/${model}`,
-    });
+    try {
+      reasoningDecision = await resolveReasoningRoutingRule({
+        sourceModel: context.intent.model,
+        sourceModelAliases: context.sourceModels.aliases,
+        sourceEffort: context.intent.sourceEffort,
+        hasReasoningSignal: context.intent.hasReasoningSignal,
+        hasThinkingBudget: context.intent.hasThinkingBudget,
+        apiKeyId: context.metadata?.id ?? null,
+        connectionId: credentialResult.credentials.connectionId,
+        requestTags: context.routingTags.tags,
+        connectionOnly: true,
+        capabilityModel: `codex/${model}`,
+      });
+    } catch (error) {
+      releaseCodexWsLease(credentialResult.leaseId);
+      return {
+        error: jsonError(
+          502,
+          "codex_ws_prepare_failed",
+          sanitizeErrorMessage(error instanceof Error ? error.message : String(error))
+        ),
+      };
+    }
     if (reasoningDecision?.capability === "unsupported") {
+      releaseCodexWsLease(credentialResult.leaseId);
       return {
         error: jsonError(
           400,
@@ -333,73 +486,173 @@ async function resolveCodexUpstreamContext(
     provider,
     model,
     credentials: credentialResult.credentials,
+    leaseId: credentialResult.leaseId,
     reasoningDecision,
   };
 }
 
-async function resolveCodexProxy(provider: string): Promise<string | undefined> {
+async function resolveCodexProxy(
+  connectionId: string,
+  apiKeyId?: string | null,
+  provider?: string
+): Promise<string | undefined> {
   try {
-    return proxyConfigToUrl(await resolveProxy(provider)) || undefined;
+    // resolve through the same full cascade the HTTP path uses
+    // (per-key → account → provider → combo → global, Proxy Registry first,
+    // legacy key_value store after). The previous networkProxy.resolveProxy()
+    // read only the legacy store, so a proxy assigned in the Proxy Registry —
+    // what the dashboard's provider/account/global "Set Proxy" modals write —
+    // never reached the upstream WS connect and the bridge went out direct.
+    const resolved = await resolveProxyForConnection(
+      connectionId,
+      apiKeyId ?? undefined,
+      provider ?? undefined
+    );
+    return proxyConfigToUrl(resolved?.proxy ?? null) || undefined;
   } catch (err) {
-    logger.warn(`[codex-responses-ws] proxy resolution failed: ${sanitizeErrorMessage(err)}`);
+    log.warn(`[codex-responses-ws] proxy resolution failed: ${sanitizeErrorMessage(err)}`);
     return undefined;
   }
 }
 
 async function prepare(body: JsonRecord) {
+  // Resolve the fingerprint profile before anything below can acquire a WS
+  // lease: a fail-loud throw here must not strand the account semaphore.
+  const browser = newestChromeProfile();
   const context = await resolveCodexRequestContext(body);
   if ("error" in context) return context.error;
+  const combo = await getComboByName(context.requestedModel).catch(() => null);
+  if (combo) {
+    if (combo.strategy === "quota-share") {
+      return jsonError(
+        426,
+        "responses_websocket_http_fallback",
+        "Quota sharing requires the HTTP/SSE Responses transport for lease and quota coordination"
+      );
+    }
+    const models = Array.isArray(combo.models) ? combo.models : [];
+    if (models.some((model) => getComboModelString(model)?.startsWith("chatgpt-web-codex/"))) {
+      return jsonError(
+        426,
+        "responses_websocket_http_fallback",
+        "This Combo contains ChatGPT Web (Codex) and must use the HTTP/SSE Responses transport"
+      );
+    }
+  }
+  if (isQuotaModelName(context.requestedModel)) {
+    return jsonError(
+      426,
+      "responses_websocket_http_fallback",
+      "Quota sharing requires the HTTP/SSE Responses transport for lease and quota coordination"
+    );
+  }
   const upstream = await resolveCodexUpstreamContext(context);
   if ("error" in upstream) return upstream.error;
-  const { responseBody, provider, model, credentials: refreshedCredentials } = upstream;
+  const {
+    responseBody,
+    metadata,
+    provider,
+    model,
+    credentials: refreshedCredentials,
+    leaseId,
+  } = upstream;
   const reasoningDecision = upstream.reasoningDecision;
 
   let requestBody: JsonRecord = responseBody;
   let reasoningRouting: JsonRecord | null = null;
-  if (reasoningDecision) {
-    const withDirective = attachReasoningRuleDirective(requestBody, reasoningDecision);
-    reasoningRouting = isRecord(withDirective._trouteaiReasoningRouteTrace)
-      ? withDirective._trouteaiReasoningRouteTrace
-      : null;
-    requestBody = applyReasoningRuleDirective(withDirective) as JsonRecord;
-    delete requestBody._trouteaiReasoningRouteTrace;
+  let transformed: JsonRecord;
+  let credentialsWithFingerprint: typeof refreshedCredentials;
+  let reasoningRuleDirective: unknown;
+  try {
+    if (reasoningDecision) {
+      const withDirective = attachReasoningRuleDirective(requestBody, reasoningDecision);
+      reasoningRuleDirective = withDirective._trouteaiReasoningRule;
+      reasoningRouting = isRecord(withDirective._trouteaiReasoningRouteTrace)
+        ? withDirective._trouteaiReasoningRouteTrace
+        : null;
+      requestBody = applyReasoningRuleDirective(withDirective, "openai-responses") as JsonRecord;
+      delete requestBody._trouteaiReasoningRouteTrace;
+    }
+    // the WS bridge previously skipped the whole prompt-compression pipeline that the
+    // HTTP/SSE path (chatCore.ts) runs on every request — wire the same core pipeline in here,
+    // per logical turn, before handing off to the executor.
+    requestBody = await applyResponsesWsCompression(requestBody, {
+      provider,
+      model,
+      requestId: randomUUID(),
+      compressionEnabled: metadata?.compressionEnabled,
+      compressionEngines: metadata?.compressionEngines,
+      compressionHeader: upstream.authRequest.headers.get("x-trouteai-compression"),
+    });
+    requestBody = applyApiKeyCodexServiceMode(provider, requestBody, metadata?.codexServiceMode);
+    credentialsWithFingerprint = withCodexFingerprintCredentials(
+      withApiKeyCodexServiceMode(
+        provider,
+        withReasoningRuleContext(refreshedCredentials, reasoningRuleDirective),
+        metadata?.codexServiceMode
+      ),
+      context.clientHeaders,
+      requestBody
+    );
+    transformed = (await executor.transformRequest(
+      model,
+      // This route already accepts native Responses input. Match HTTP passthrough
+      // so the executor preserves custom tools and native tool-result history.
+      { ...requestBody, _nativeCodexPassthrough: true },
+      true,
+      credentialsWithFingerprint
+    )) as JsonRecord;
+    transformed.model = model;
+    delete transformed.stream;
+    delete transformed.stream_options;
+  } catch (error) {
+    releaseCodexWsLease(leaseId);
+    return jsonError(
+      502,
+      "codex_ws_prepare_failed",
+      sanitizeErrorMessage(error instanceof Error ? error.message : String(error))
+    );
   }
-  // The WS bridge previously skipped the whole prompt-compression pipeline that the
-  // HTTP/SSE path (chatCore.ts) runs on every request — wire the same core pipeline in here,
-  // per logical turn, before handing off to the executor.
-  requestBody = await applyResponsesWsCompression(requestBody, {
-    provider,
-    model,
-    requestId: randomUUID(),
-  });
-  const transformed = (await executor.transformRequest(
-    model,
-    requestBody,
-    true,
-    refreshedCredentials
-  )) as JsonRecord;
-  transformed.model = model;
-  delete transformed.stream;
-  delete transformed.stream_options;
 
-  const headers = normalizeUpstreamHeaders(executor.buildHeaders(refreshedCredentials, true));
+  let headers: Record<string, string>;
+  let proxy: string | undefined;
+  try {
+    // The HTTP/SSE path merges per-model upstreamHeaders and connection custom headers after the
+    // executor's own headers; without the same merge here a per-model `Version` override that
+    // unlocks a model over HTTP never reaches the WS upgrade (ChatGPT answers model_not_found).
+    headers = normalizeUpstreamHeaders(
+      applyResponsesWsUpstreamHeaders(executor.buildHeaders(credentialsWithFingerprint, true), {
+        provider,
+        model,
+        providerSpecificData: refreshedCredentials.providerSpecificData,
+      })
+    );
 
-  // Apply the configured Global/provider proxy to the upstream Codex
-  // Responses WebSocket too. The downstream client→TRouteAI hop works, but the
-  // upstream wreq-js.websocket() connect previously ignored the Proxy Registry,
-  // so a no-direct-egress container failed with a DNS lookup error.
-  const proxy = await resolveCodexProxy(provider);
+    // apply the configured proxy to the upstream Codex Responses
+    // WebSocket too.: resolve it through the full per-connection
+    // cascade (Proxy Registry + legacy store, per-key → account → provider →
+    // combo → global) the HTTP path uses, not just the legacy key_value map.
+    proxy = await resolveCodexProxy(
+      refreshedCredentials.connectionId,
+      metadata?.id ?? null,
+      provider
+    );
+  } catch (error) {
+    releaseCodexWsLease(leaseId);
+    return jsonError(
+      502,
+      "codex_ws_prepare_failed",
+      sanitizeErrorMessage(error instanceof Error ? error.message : String(error))
+    );
+  }
 
   return NextResponse.json({
     ok: true,
     upstreamUrl: CODEX_RESPONSES_WS_URL,
-    // chrome_149 does not exist in wreq-js 2.3.1 (max chrome_147) → the
-    // native layer yields a degenerate TLS fingerprint and ChatGPT rejects the
-    // upgrade ("Invalid JSON body"). chrome_142 is the profile that shipped earlier
-    // and is confirmed working against this upstream.
-    browser: "chrome_142",
+    browser,
     os: "windows",
     connectionId: refreshedCredentials.connectionId,
+    leaseId,
     provider,
     account: refreshedCredentials.email || null,
     model,
@@ -430,10 +683,16 @@ export async function POST(request: Request) {
 
   const action = typeof body.action === "string" ? body.action : "";
   if (action === "authenticate") {
-    return authenticate(body);
+    return authenticate(body, { checkOrigin: true });
   }
   if (action === "prepare") {
     return prepare(body);
+  }
+  if (action === "release") {
+    return NextResponse.json({
+      ok: true,
+      released: releaseCodexWsLease(toStringOrNull(body.leaseId)),
+    });
   }
   if (action === "log") {
     try {

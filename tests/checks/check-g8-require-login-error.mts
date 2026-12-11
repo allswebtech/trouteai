@@ -4,6 +4,8 @@
 // machine. The normal first-password setup still works. In-process, no network.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-g8-require-login-error.mts
+import { randomUUID } from "node:crypto";
+
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
 let failed = 0;
@@ -13,6 +15,9 @@ const check = (name: string, ok: boolean, detail = "") => {
 };
 
 delete process.env.INITIAL_PASSWORD;
+// The route trusts the pipeline's locality header only while the socket-stamp token exists, as in
+// production (scripts/dev/peer-stamp.mjs sets it at start).
+process.env.TROUTEAI_PEER_STAMP_TOKEN = randomUUID();
 
 const { POST } = await import("../../src/app/api/settings/require-login/route.ts");
 const { getDbInstance } = await import("../../src/lib/db/core.ts");

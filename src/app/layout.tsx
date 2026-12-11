@@ -1,33 +1,43 @@
 import "./globals.css";
 import { ThemeProvider } from "@/shared/components/ThemeProvider";
 import { NextIntlClientProvider } from "next-intl";
-import { getMessages, getLocale, getTranslations } from "next-intl/server";
+import { getMessages, getLocale } from "next-intl/server";
 import { RTL_LOCALES } from "@/i18n/config";
 import { normalizeComplianceEventTypes } from "@/i18n/request";
-import { getSettings } from "@/lib/db/settings";
+import { pickMessages } from "@/i18n/pickMessages";
+import routeNamespaces from "@/i18n/routeNamespaces.generated.json";
+import { getRootLayoutSettings } from "@/lib/db/rootLayoutSettings";
 import type { Viewport } from "next";
 import { PwaRegister } from "@/shared/components/PwaRegister";
 import { LocaleAutoDetect } from "@/shared/components/LocaleAutoDetect";
+import { HIDDEN_TAB_REVEAL_SCRIPT } from "@/shared/utils/hiddenTabReveal";
 import { BasePathNetworkProvider } from "@/shared/components/BasePathNetworkProvider";
+import { PWA_THEME_COLORS } from "@/shared/constants/pwaThemeColors";
+import { EDITIONS_APPEARANCE_VALUE } from "@/shared/constants/appearancePalette";
+import { THEME_BOOT_SCRIPT } from "@/shared/utils/themeBootScript";
 import { headers } from "next/headers";
 import { readCspNonce } from "@/server/security/csp.mjs";
 
 export const viewport: Viewport = {
-  themeColor: "#0b0f1a",
+  // Page background per colour scheme (pwaThemeColors.ts). THEME_BOOT_SCRIPT and the theme
+  // store rewrite these tags to the stored mode.
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: PWA_THEME_COLORS.light },
+    { media: "(prefers-color-scheme: dark)", color: PWA_THEME_COLORS.dark },
+  ],
   viewportFit: "cover",
 };
 
 export async function generateMetadata() {
-  const settings = await getSettings();
-  const instanceName = settings?.instanceName || "TRouteAI";
-  const customFaviconUrl = settings?.customFaviconUrl || settings?.customFaviconBase64;
+  const settings = await getRootLayoutSettings();
+  const instanceName = settings.instanceName;
+  const customFaviconUrl = settings.customFaviconUrl || settings.customFaviconBase64;
 
   return {
     title: `${instanceName} — Self-hosted AI Router`,
     description:
       "Self-hosted AI gateway to route, manage, and optimize multiple LLM providers through a single API.",
     manifest: "/manifest.webmanifest",
-    applicationName: instanceName,
     // A self-hosted admin dashboard: never in search engines or AI answers.
     robots: {
       index: false,
@@ -35,6 +45,7 @@ export async function generateMetadata() {
       nocache: true,
       googleBot: { index: false, follow: false },
     },
+    applicationName: instanceName,
     appleWebApp: {
       capable: true,
       title: instanceName,
@@ -58,15 +69,33 @@ export async function generateMetadata() {
 
 export default async function RootLayout({ children }) {
   const locale = await getLocale();
-  const t = await getTranslations("sidebar");
-  const messages = normalizeComplianceEventTypes((await getMessages()) as Record<string, unknown>);
+  // Serialize ONLY the public-surface namespaces into the flight payload.
+  // The full merged catalog is ~664 KB across 132 namespaces and used to be
+  // embedded in every rendered page (757-865 KB HTML even for /login and
+  // 404). Dashboard sections re-scope it with their own providers via
+  // SectionI18nProvider — see scripts/i18n/generate-route-namespaces.mjs.
+  // IMPORTANT: never remove the explicit `messages` prop — next-intl then
+  // falls back to embedding the whole catalog again.
+  const messages = normalizeComplianceEventTypes(
+    pickMessages((await getMessages()) as Record<string, unknown>, routeNamespaces.root)
+  );
   const isRtl = RTL_LOCALES.includes(locale as (typeof RTL_LOCALES)[number]);
   // Per-request CSP nonce from src/proxy.ts; the inline scripts below only run with it.
   const nonce = readCspNonce(await headers());
 
   return (
-    <html lang={locale} dir={isRtl ? "rtl" : "ltr"} suppressHydrationWarning>
+    // `data-ci-appearance="editions"` turns on the kit's appearance-scoped rules; the server
+    // renders it so the first paint has it even without JS.
+    <html
+      lang={locale}
+      dir={isRtl ? "rtl" : "ltr"}
+      className="ci-theme ci-scrollbars"
+      data-ci-appearance={EDITIONS_APPEARANCE_VALUE}
+      suppressHydrationWarning
+    >
       <head>
+        {/* seed React's $RT so Suspense reveals while the tab is hidden. */}
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: HIDDEN_TAB_REVEAL_SCRIPT }} />
         {/* Pre-hydration cleanup: browser extensions (Bitdefender's
             bis_skin_checked, Grammarly's data-gr-ext-installed, LanguageTool's
             data-lt-installed, etc.) inject attributes into the DOM after SSR
@@ -100,9 +129,6 @@ export default async function RootLayout({ children }) {
             `,
           }}
         />
-        {/* Material Symbols icon font is self-hosted via globals.css
-            (@import "material-symbols/outlined.css") so icons render even when
-            the Google Fonts CDN is unreachable. */}
         <script
           nonce={nonce}
           dangerouslySetInnerHTML={{
@@ -128,27 +154,16 @@ export default async function RootLayout({ children }) {
                   };
                 }
               }
-              try {
-                const stored = localStorage.getItem('theme');
-                const parsed = stored ? JSON.parse(stored) : null;
-                const theme = parsed?.state?.theme || 'system';
-                if (theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
-                  document.documentElement.classList.add('dark');
-                } else {
-                  document.documentElement.classList.remove('dark');
-                }
-              } catch (e) {}
             `,
           }}
         />
+        {/* Theme before paint (light/dark from the persisted `theme` store), so the first
+            frame already has the stored look. */}
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
       </head>
+      {/* No skip link here: its #main-content target exists only in the dashboard shell, which
+          renders its own skip link as the first tab stop (F4). */}
       <body className="font-sans antialiased" suppressHydrationWarning>
-        <a
-          href="#main-content"
-          className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-50 focus:px-4 focus:py-2 focus:bg-primary focus:text-on-primary focus:rounded-lg focus:text-sm focus:font-semibold focus:shadow-lg"
-        >
-          {t("skipToContent")}
-        </a>
         <NextIntlClientProvider locale={locale} messages={messages}>
           <BasePathNetworkProvider>
             <PwaRegister />

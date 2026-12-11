@@ -84,16 +84,19 @@ check(
 const execWith = (ms: number) => ({ getTimeoutMs: () => ms });
 check(
   "boost raises a 60s timeout to 180s",
-  getExecutorTimeoutMs(execWith(60000), "p", "m", true) === 180000
+  getExecutorTimeoutMs(execWith(60000), "p", "m", undefined, true) === 180000
 );
-check("no boost keeps 60s", getExecutorTimeoutMs(execWith(60000), "p", "m", false) === 60000);
+check(
+  "no boost keeps 60s",
+  getExecutorTimeoutMs(execWith(60000), "p", "m", undefined, false) === 60000
+);
 check(
   "boost does not lower a 200s timeout",
-  getExecutorTimeoutMs(execWith(200000), "p", "m", true) === 200000
+  getExecutorTimeoutMs(execWith(200000), "p", "m", undefined, true) === 200000
 );
 check(
   "boost leaves a disabled (0) timeout disabled",
-  getExecutorTimeoutMs(execWith(0), "p", "m", true) === 0
+  getExecutorTimeoutMs(execWith(0), "p", "m", undefined, true) === 0
 );
 check("no highReasoning arg keeps base", getExecutorTimeoutMs(execWith(60000), "p", "m") === 60000);
 

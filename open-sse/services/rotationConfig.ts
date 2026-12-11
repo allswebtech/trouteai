@@ -24,6 +24,8 @@
 
 import { RateLimitReason } from "../config/constants.ts";
 import { COOLDOWN_MS } from "../config/errorConfig.ts";
+import { getProviderRateLimitCooldownOverrideMs } from "./providerDefaultRateLimit.ts";
+import { resolveProviderAlias } from "./providerAlias.ts";
 
 export interface RotationErrorClassConfig {
   enabled: boolean;
@@ -384,10 +386,39 @@ export function gateFor(status: number, account?: unknown): RotationGateDecision
   return evaluateRotationGate(status, resolveRotationConfig(rotationOverrides), rotationKey);
 }
 
-/** Combines extractRotationContext + resolveRotationConfig + rotationRateLimitFallback for an account. */
-export function overrideFor(reason: string, account?: unknown): RotationRateLimitFallback | null {
+/**
+ * Per-provider rate-limit retry delay (ms) from resilience `providerQuotaOverrides`, looked up
+ * by the given id and then its canonical id (so aliases share the setting). null = unset/Auto.
+ */
+export function getProviderRateLimitCooldownMs(provider?: string | null): number | null {
+  if (!provider) return null;
+  const direct = getProviderRateLimitCooldownOverrideMs(provider);
+  if (direct !== null) return direct;
+  // Engine-local alias map (no src/ import — the open-sse → src boundary ratchet).
+  const canonical = resolveProviderAlias(provider);
+  return canonical && canonical !== provider
+    ? getProviderRateLimitCooldownOverrideMs(canonical)
+    : null;
+}
+
+/**
+ * Combines extractRotationContext + resolveRotationConfig + rotationRateLimitFallback for an
+ * account. Cooldown precedence (no upstream hint): per-connection `rateLimitResetSeconds` >
+ * per-provider retry delay > env TROUTEAI_ROTATION_RATE_LIMIT_RESET_SECONDS > engine backoff.
+ */
+export function overrideFor(
+  reason: string,
+  account?: unknown,
+  provider?: string | null
+): RotationRateLimitFallback | null {
   const { rotationOverrides } = extractRotationContext(account);
-  return rotationRateLimitFallback(reason, resolveRotationConfig(rotationOverrides));
+  const cfg = resolveRotationConfig(rotationOverrides);
+  const connectionPinned = !!rotationOverrides && "rateLimitResetSeconds" in rotationOverrides;
+  const providerMs = connectionPinned ? null : getProviderRateLimitCooldownMs(provider);
+  return rotationRateLimitFallback(
+    reason,
+    providerMs !== null ? { ...cfg, rateLimitResetMs: providerMs } : cfg
+  );
 }
 
 /**

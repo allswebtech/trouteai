@@ -1,31 +1,60 @@
 // Visible-thinking guard for the `redact-thinking-*` Anthropic beta.
 //
-// Our shape-derived and static API-key beta sets include `redact-thinking-2026-02-12`.
-// With that beta active, Anthropic returns thinking blocks whose `thinking` string is
-// empty (signature only), which silently overrides a client that explicitly asked for
-// readable thinking via `thinking.display: "summarized"` (e.g. @ai-sdk/anthropic, OpenCode).
+// TRouteAI adds `redact-thinking-2026-02-12` for opaque Claude clients and for
+// clients that negotiated `interleaved-thinking-2025-05-14` (selectBetaFlags),
+// and the static API-key beta set includes it too. With that beta active,
+// Anthropic returns thinking blocks with an empty `thinking` string (signature
+// only), which silently overrides a client that explicitly asked for readable
+// thinking via `thinking.display: "summarized"`.
 //
-// Rule: drop the redact beta from the outgoing header when the request body asks for
-// summarized thinking, or when the operator sets TROUTEAI_REDACT_THINKING=false — unless the
-// client itself negotiated a redact-thinking beta in its own anthropic-beta.
+// Rule: the redact beta is dropped when the request body asks for summarized
+// thinking, or when the operator sets TROUTEAI_REDACT_THINKING=false — unless
+// the client itself negotiated a redact-thinking beta in its own anthropic-beta
+// (or a CC-compatible connection explicitly opted in via requestDefaults).
 //
-// Claude OAuth exception: `redact-thinking-2026-02-12` is part of the Claude Code OAuth wire
-// fingerprint, so on an OAuth request the header is left untouched unless the operator sets
-// TROUTEAI_CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED=true (off by default).
+// Claude OAuth exception: `redact-thinking-2026-02-12` is part of the Claude Code
+// OAuth wire fingerprint (open-sse/config/anthropicHeaders.ts). TRouteAI leaves
+// it untouched on OAuth requests unless the operator opts in with the default-off
+// CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED feature flag (or the environment variable
+// TROUTEAI_CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED=true).
 
-type EnvLike = Record<string, string | undefined>;
+export const REDACT_THINKING_BETA_PREFIX = "redact-thinking-";
 
+/** Default-off feature flag that lets the OAuth fingerprint drop the redact beta. */
+export const CLAUDE_OAUTH_SUMMARIZED_THINKING_FLAG = "CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED";
+/** The environment switch for the same opt-in, as earlier releases read it. */
 export const CLAUDE_OAUTH_SUMMARIZED_THINKING_ENV =
   "TROUTEAI_CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED";
 
-/** True only when the operator lets a Claude subscription request drop the redact beta. */
-export function isClaudeOAuthSummarizedThinkingUnredacted(env: EnvLike = process.env): boolean {
-  const raw = env[CLAUDE_OAUTH_SUMMARIZED_THINKING_ENV];
-  if (typeof raw !== "string") return false;
-  return ["true", "1", "yes", "on"].includes(raw.trim().toLowerCase());
-}
+type EnvLike = Record<string, string | undefined>;
 
-export const REDACT_THINKING_BETA_PREFIX = "redact-thinking-";
+// The server feature-flag resolver (DB override > env > definition default) is
+// published on globalThis by src/shared/utils/featureFlagResolverBridge.ts under
+// this process-wide symbol. Reading it here keeps open-sse free of a new src
+// import (boundary ratchet); tests/unit/claude-summarized-thinking-redact-beta.test.ts
+// locks the key against the bridge.
+const FEATURE_FLAG_RESOLVER_KEY = Symbol.for("trouteai.featureFlagResolver");
+
+/**
+ * True only when the operator enabled CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED.
+ * Fails closed (OAuth fingerprint unchanged) when the resolver throws.
+ */
+export function isClaudeOAuthSummarizedThinkingUnredacted(env: EnvLike = process.env): boolean {
+  const ours = env[CLAUDE_OAUTH_SUMMARIZED_THINKING_ENV];
+  if (typeof ours === "string" && ["true", "1", "yes", "on"].includes(ours.trim().toLowerCase())) {
+    return true;
+  }
+  try {
+    const resolver = (globalThis as Record<symbol, unknown>)[FEATURE_FLAG_RESOLVER_KEY];
+    if (typeof resolver === "function") {
+      return (resolver as (key: string) => boolean)(CLAUDE_OAUTH_SUMMARIZED_THINKING_FLAG) === true;
+    }
+    const raw = env[CLAUDE_OAUTH_SUMMARIZED_THINKING_FLAG];
+    return raw === "true" || raw === "1" || raw === "yes";
+  } catch {
+    return false;
+  }
+}
 
 function isRedactThinkingToken(token: string): boolean {
   return token.trim().toLowerCase().startsWith(REDACT_THINKING_BETA_PREFIX);
@@ -50,7 +79,7 @@ export function clientNegotiatedRedactThinking(clientBeta: string | null | undef
   return clientBeta.split(",").some(isRedactThinkingToken);
 }
 
-/** True when we must not keep a redact-thinking beta we added on our own. */
+/** True when TRouteAI must not add/keep a redact-thinking beta on its own. */
 export function shouldSuppressRedactThinking(
   body: unknown,
   clientBeta?: string | null,
@@ -61,20 +90,24 @@ export function shouldSuppressRedactThinking(
 }
 
 /**
- * Remove `redact-thinking-*` tokens (any casing) from the outbound anthropic-beta header when
- * the client asked for readable summarized thinking (or the operator disabled the beta) and the
- * client did not negotiate redact-thinking itself. An OAuth request is left untouched — the beta
- * is part of its wire fingerprint — unless the operator opted in (see above). Mutates `headers`;
- * returns true when the header changed.
+ * Remove `redact-thinking-*` tokens from the outbound anthropic-beta header
+ * (any casing) when shouldSuppressRedactThinking() holds and the connection did
+ * not explicitly opt into redact-thinking. On a Claude OAuth request
+ * (`claudeOAuth: true`) the header is left alone unless the
+ * CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED flag is on. Returns true when the
+ * header changed.
  */
 export function stripRedactThinkingBetaForVisibleThinking(
   headers: Record<string, string>,
   body: unknown,
   clientHeaders?: Record<string, string> | null,
-  options: { claudeOAuth?: boolean; env?: EnvLike } = {}
+  options: { connectionOptedIn?: boolean; claudeOAuth?: boolean; env?: EnvLike } = {}
 ): boolean {
+  if (options.connectionOptedIn === true) return false;
   const env = options.env ?? process.env;
-  if (options.claudeOAuth === true && !isClaudeOAuthSummarizedThinkingUnredacted(env)) return false;
+  if (options.claudeOAuth === true && !isClaudeOAuthSummarizedThinkingUnredacted(env)) {
+    return false;
+  }
   const clientBeta = clientHeaders
     ? (Object.entries(clientHeaders).find(([key]) => key.toLowerCase() === "anthropic-beta")?.[1] ??
       null)

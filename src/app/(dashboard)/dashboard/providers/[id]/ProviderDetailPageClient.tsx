@@ -1,10 +1,13 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+// strangler-fig decomposition — Phase 1t (final push)
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useParams, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { Card, Button, CardSkeleton } from "@/shared/components";
+import FalNativeGate from "./components/FalNativeGate";
+import ProviderTosNotice from "@/shared/components/ProviderTosNotice";
 import {
   NOAUTH_PROVIDERS,
   getProviderAlias,
@@ -13,6 +16,8 @@ import {
   isAnthropicCompatibleProvider,
   isClaudeCodeCompatibleProvider,
   supportsApiKeyOnFreeProvider,
+  supportsDualAuthProvider,
+  supportsDeviceCodeLogin,
 } from "@/shared/constants/providers";
 import { getModelsByProviderId } from "@/shared/constants/models";
 import {
@@ -20,25 +25,32 @@ import {
   getCompatibleFallbackModels,
 } from "@/lib/providers/managedAvailableModels";
 import { getProviderServiceKinds } from "@/lib/providers/serviceKindIndex";
-import { providerLacksModelListing } from "@/lib/providers/modelListingCapability";
-import { providerUsesCuratedModelsOnly } from "@/lib/providers/modelListingCapability";
+import {
+  providerLacksModelListing,
+  providerUsesCuratedModelsOnly,
+} from "@/lib/providers/modelListingCapability";
+import { mergeProviderModelListing } from "@/lib/providers/mergeProviderModelListing";
 import { normalizeModelCatalogSource } from "@/shared/utils/modelCatalogSearch";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { useNotificationStore } from "@/store/notificationStore";
-import { resolveDashboardProviderInfo } from "../providerPageUtils";
-import { providerText } from "./providerCredentialText";
+import { resolveDashboardProviderInfo, resolveProviderOAuthBackendId } from "../providerPageUtils";
 import { type ConnectionRowConnection } from "./components/ConnectionRow";
 import { useProviderConnections } from "./hooks/useProviderConnections";
+import { useDevinAgenticAuthStatus } from "../hooks/useDevinAgenticAuthStatus";
+import { useProviderQuota } from "./hooks/useProviderQuota";
 import { useProviderSettings } from "./hooks/useProviderSettings";
 import { useProviderModels } from "./hooks/useProviderModels";
 import { useCommandCodeAuth } from "./hooks/useCommandCodeAuth";
+import { useConnectionAutoSync } from "./hooks/useConnectionAutoSync";
+import { useConnectionHealthCheck } from "./hooks/useConnectionHealthCheck";
 import { useExternalLinkFlow } from "./hooks/useExternalLinkFlow";
 import { useAuthFileHandlers } from "./hooks/useAuthFileHandlers";
 import { useModelImportHandlers } from "./hooks/useModelImportHandlers";
 import { useApiKeySave } from "./hooks/useApiKeySave";
 import { useModelVisibilityHandlers } from "./hooks/useModelVisibilityHandlers";
 import { useModelCompatState } from "./hooks/useModelCompatState";
+import { useModelComboUsage } from "./hooks/useModelComboUsage";
 import { useConnectionGate } from "./hooks/useConnectionGate";
 import { useProviderNodeActions } from "./hooks/useProviderNodeActions";
 import ProviderExtraPanels from "./components/ProviderExtraPanels";
@@ -46,28 +58,36 @@ import ProviderModelsSection from "./components/ProviderModelsSection";
 import CustomModelsSection from "./components/CustomModelsSection";
 import ConnectionsListPanel from "./components/ConnectionsListPanel";
 import CoolingConnectionsPanel from "./components/CoolingConnectionsPanel";
+import { KEYCHAIN_IMPORT_ONLY_PROVIDERS } from "@/shared/constants/keychainImportOnly";
 import ConnectionsHeaderToolbar from "./components/ConnectionsHeaderToolbar";
-import ConnectionOptions from "./components/ConnectionOptions";
-import ProviderSection from "../components/ProviderSection";
-import Fold from "@/shared/components/easy/Fold";
+import { ChatGptPlanNotice } from "@/shared/components/ChatGptPlanUi";
+import { ConnectionPinTip } from "./components/ConnectionIdChip";
+import VolcengineConnectModal from "./components/VolcengineConnectModal";
 import ProviderAccountRoutingCard from "../../settings/components/ProviderAccountRoutingCard";
 import ZedImportCard from "./components/ZedImportCard";
+import CursorAgentNudge from "./components/CursorAgentNudge";
 import ProviderPageHeader from "./components/ProviderPageHeader";
 import CompatibleNodeCard from "./components/CompatibleNodeCard";
 import ProviderModalsPanel from "./components/ProviderModalsPanel";
 import EmptyConnectionsPlaceholder from "./components/EmptyConnectionsPlaceholder";
 import SearchProviderCard from "./components/SearchProviderCard";
 import NoAuthProviderControls from "./components/NoAuthProviderControls";
-// providerText used by UpstreamProxyCard (Phase 1t.7)
+import AnonymousFallbackToggle from "./components/AnonymousFallbackToggle";
+import ProviderRetryDelaySelect from "./components/ProviderRetryDelaySelect";
+import OpenRouterRoutingCard from "./components/OpenRouterRoutingCard";
+import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 export default function ProviderDetailPageClient() {
   const params = useParams();
+  const searchParams = useSearchParams();
   const providerId = params.id as string;
 
   // ── UI-only modal state (not owned by hooks) ─────────────────────────────
   const [showOAuthModal, _setShowOAuthModal] = useState(false);
   const [reauthConnection, setReauthConnection] = useState<ConnectionRowConnection | null>(null);
   const [showKimiAuthMethodModal, setShowKimiAuthMethodModal] = useState(false);
+  const [showVolcengineConnectModal, setShowVolcengineConnectModal] = useState(false);
   const [showAddApiKeyModal, setShowAddApiKeyModal] = useState(false);
   const [showSiliconFlowEndpointModal, setShowSiliconFlowEndpointModal] = useState(false);
   const [siliconFlowInitialBaseUrl, setSiliconFlowInitialBaseUrl] = useState<string | undefined>();
@@ -77,10 +97,11 @@ export default function ProviderDetailPageClient() {
   const [selectedConnection, setSelectedConnection] = useState(null);
   const [proxyTarget, setProxyTarget] = useState(null);
   const [importCodexModalOpen, setImportCodexModalOpen] = useState(false);
-  const [codexCliGuideOpen, setCodexCliGuideOpen] = useState(false);
   const [importClaudeModalOpen, setImportClaudeModalOpen] = useState(false);
+  const [importAgyModalOpen, setImportAgyModalOpen] = useState(false);
   const [importGeminiModalOpen, setImportGeminiModalOpen] = useState(false);
   const [importGrokCliModalOpen, setImportGrokCliModalOpen] = useState(false);
+  const [connectingVolcengineAccount, setConnectingVolcengineAccount] = useState(false);
   const isOpenAICompatible = isOpenAICompatibleProvider(providerId);
   const isCcCompatible = isClaudeCodeCompatibleProvider(providerId);
   const isCommandCode = providerId === "command-code";
@@ -88,7 +109,7 @@ export default function ProviderDetailPageClient() {
     isAnthropicCompatibleProvider(providerId) && !isClaudeCodeCompatibleProvider(providerId);
   const isCompatible = isOpenAICompatible || isAnthropicCompatible || isCcCompatible;
   const isAnthropicProtocolCompatible = isAnthropicCompatible || isCcCompatible;
-  // Hide model listing for tool-only providers, not just `-search` ids.
+  // hide model listing for tool-only providers, not just `-search` ids.
   const declaredServiceKinds = (
     resolveDashboardProviderInfo(providerId) as { serviceKinds?: readonly string[] } | null
   )?.serviceKinds;
@@ -96,12 +117,16 @@ export default function ProviderDetailPageClient() {
     providerId,
     getProviderServiceKinds(providerId, declaredServiceKinds)
   );
+  const hidesModelCatalog = isSearchProvider;
   const usesCuratedModelsOnly = providerUsesCuratedModelsOnly(providerId);
   const {
     connections,
+    setConnections,
     providerNode,
     loading,
     retestingId,
+    handleClearCooldown,
+    clearingCooldownId,
     batchTesting,
     batchTestResults,
     selectedIds,
@@ -116,6 +141,7 @@ export default function ProviderDetailPageClient() {
     proxyConfig,
     connProxyMap,
     cpaProviderEnabled,
+    upstreamProxyMode,
     refreshingId,
     setPage,
     setHealthFilter,
@@ -124,15 +150,17 @@ export default function ProviderDetailPageClient() {
     setBatchDeleteConfirmOpen,
     setBatchTestResults,
     setProviderNode,
-    fetchConnections,
-    fetchProxyConfig,
+    fetchConnections: fetchConnectionsWithResult,
+    refreshProxyState,
     deleteConfirm,
     handleUpdateConnectionStatus,
     handleToggleRateLimit,
     handleToggleQuotaVisibility,
     handleToggleClaudeExtraUsage,
+    handleToggleCodexPaidCredits,
     handleToggleCodexLimit,
     handleToggleCliproxyapiMode,
+    handleSetUpstreamProxyMode,
     handleToggleProxyEnabled,
     handleTogglePerKeyProxyEnabled,
     handleRetestConnection,
@@ -151,7 +179,10 @@ export default function ProviderDetailPageClient() {
     parseApiErrorMessage,
     getAttachmentFilename,
     PAGE_SIZE,
-  } = useProviderConnections(providerId, isCompatible, isSearchProvider);
+  } = useProviderConnections(providerId, isCompatible, hidesModelCatalog);
+  const fetchConnections = useCallback(async () => {
+    await fetchConnectionsWithResult();
+  }, [fetchConnectionsWithResult]);
 
   const {
     codexGlobalServiceMode,
@@ -172,19 +203,40 @@ export default function ProviderDetailPageClient() {
   const {
     modelMeta,
     syncedAvailableModels,
+    syncedCatalogAuthoritative,
     modelAliases,
     fetchProviderModelMeta,
     fetchAliases,
     handleSetAlias,
     handleDeleteAlias,
-  } = useProviderModels(providerId, isSearchProvider);
+  } = useProviderModels(providerId, hidesModelCatalog);
 
   // ── shared hook/store ─────────────────────────────────────────────────────
   const { copied, copy } = useCopyToClipboard();
   const t = useTranslations("providers");
-  const te = useTranslations("easy");
   const emailsVisible = useEmailPrivacyStore((s) => s.emailsVisible);
   const notify = useNotificationStore();
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  // Per-account usage/limits strip — cached snapshot from the server's
+  // providerLimitsCache, with per-connection on-demand live refresh.
+  const {
+    quotaByConnectionId,
+    refreshingIds: quotaRefreshingIds,
+    refreshStates: quotaRefreshStates,
+    refreshConnection,
+  } = useProviderQuota({
+    providerId,
+    connectionIds: connections
+      .map((connection) => connection.id)
+      .filter((id): id is string => !!id),
+    refreshConnections: providerId === "codex" ? fetchConnectionsWithResult : undefined,
+  });
+  const handleRefreshQuota = useCallback(
+    (connectionId: string) => {
+      void refreshConnection(connectionId);
+    },
+    [refreshConnection]
+  );
 
   // Phase 1i: external link flow — placed after notify/fetchConnections are defined
   const {
@@ -211,8 +263,21 @@ export default function ProviderDetailPageClient() {
       openAiCompatibleName: t("openaiCompatibleName"),
     },
   });
+
+  const oauthProviderId = resolveProviderOAuthBackendId(providerId, providerInfo);
+  const isKeychainImportOnly = KEYCHAIN_IMPORT_ONLY_PROVIDERS.has(providerId);
+  // Keychain-import-only providers (zed) never get the OAuth add flow.
+  // copilot-m365-web is not keychain-only, so it stays first and unconditional.
   const providerSupportsOAuth =
-    providerInfo?.toggleAuthType === "oauth" || providerInfo?.toggleAuthType === "free";
+    providerId === "copilot-m365-web" ||
+    (!isKeychainImportOnly &&
+      (providerInfo?.toggleAuthType === "oauth" ||
+        providerInfo?.toggleAuthType === "free" ||
+        oauthProviderId !== providerId ||
+        // A no-auth provider can still offer a dashboard sign-in: MiniMax Code
+        // takes an account code here and writes the credential into the local
+        // MiniMax Code profile.
+        supportsDeviceCodeLogin(providerId)));
   const subscriptionRisk = providerInfo?.subscriptionRisk === true;
 
   // ── Phase 1t.3: connection gate + risk-notice modal state ───────────────
@@ -224,47 +289,47 @@ export default function ProviderDetailPageClient() {
   } = useConnectionGate({ providerId, subscriptionRisk });
 
   const providerSupportsPat = supportsApiKeyOnFreeProvider(providerId);
+  const supportsDualAuth = supportsDualAuthProvider(providerId);
   const isOAuth = providerSupportsOAuth && !providerSupportsPat;
   const providerAlias = getProviderAlias(providerId);
+  const devinAgenticAuthenticated = useDevinAgenticAuthStatus(providerId === "devin-cli-agentic");
+  const displayConnectionCount =
+    connections.length + (devinAgenticAuthenticated && connections.length === 0 ? 1 : 0);
   const isFreeNoAuth =
     NOAUTH_PROVIDERS[providerId]?.noAuth === true ||
     getProviderById(providerId)?.managedAccount === true;
   const registryModels = getModelsByProviderId(providerId);
-  // Prefer synced API-discovered models when available, then merge built-ins
-  // and user-managed custom models without duplicating IDs.
+  // Use the server's active-catalog authority decision for display and Test All.
+  // Registry entries supply metadata/fallback; operator custom models remain.
   const models = useMemo(() => {
-    // Synced models keep their full property spread so provider-specific fields
-    // (e.g. Gemini's `supportedGenerationMethods`) survive into the table.
-    const builtInModels = registryModels.map((model) => ({
-      ...model,
-      source: "system",
-    }));
-
-    const registryIds = new Set(builtInModels.map((m) => m.id));
-    const syncedExtras = (usesCuratedModelsOnly ? [] : syncedAvailableModels)
-      .filter((model: any) => model?.id && !registryIds.has(model.id))
-      .map((model: any) => ({
-        ...model,
-        id: model.id,
-        name: model.name || model.id,
-        source: "imported",
-      }));
-    const knownIds = new Set([...registryIds, ...syncedExtras.map((model: any) => model.id)]);
-    const customExtras = (usesCuratedModelsOnly ? [] : modelMeta.customModels)
-      .filter((cm: any) => cm.id && !knownIds.has(cm.id))
-      .map((cm: any) => ({
+    return mergeProviderModelListing({
+      providerId,
+      registryModels,
+      syncedModels: syncedAvailableModels,
+      syncedCatalogAuthoritative,
+      customModels: (modelMeta.customModels || []).map((cm) => ({
+        ...cm,
         id: cm.id,
         name: cm.name || cm.id,
         source: normalizeModelCatalogSource(cm.source) === "imported" ? "imported" : "custom",
-      }));
-    const allModels = [...builtInModels, ...syncedExtras, ...customExtras];
-    const deduped = new Map<string, (typeof allModels)[0]>();
-    for (const m of allModels) {
-      if (m.id && !deduped.has(m.id)) deduped.set(m.id, m);
-    }
-    return Array.from(deduped.values());
-  }, [registryModels, syncedAvailableModels, modelMeta.customModels, usesCuratedModelsOnly]);
+      })),
+      usesCuratedModelsOnly,
+    });
+  }, [
+    providerId,
+    registryModels,
+    syncedAvailableModels,
+    modelMeta.customModels,
+    syncedCatalogAuthoritative,
+    usesCuratedModelsOnly,
+  ]);
   const isUpstreamProxyProvider = providerInfo?.category === "upstream-proxy";
+  // A no-auth provider can still offer a dashboard sign-in: MiniMax Code takes
+  // an account code here and writes the credential into the local MiniMax Code
+  // profile. Declared after the three flags it reads (const TDZ).
+  const showAccountRouting =
+    !isUpstreamProxyProvider &&
+    (!isFreeNoAuth || providerSupportsPat || supportsDeviceCodeLogin(providerId));
   const compatibleSupportsModelImport = compatibleProviderSupportsModelImport(providerId);
 
   const providerStorageAlias = isCompatible ? providerId : providerAlias;
@@ -275,13 +340,16 @@ export default function ProviderDetailPageClient() {
     showImportModal,
     importProgress,
     togglingAutoSync,
+    togglingAutoFetchModels,
     canImportModels,
     isAutoSyncEnabled,
+    isAutoFetchModelsEnabled,
     setShowImportModal,
     setImportProgress,
     handleImportModels,
     handleCompatibleImportWithProgress,
     handleToggleAutoSync,
+    handleToggleAutoFetchModels,
   } = useModelImportHandlers({
     providerId,
     models,
@@ -298,12 +366,23 @@ export default function ProviderDetailPageClient() {
     providerStorageAlias,
   });
 
+  const handleToggleConnectionAutoSync = useConnectionAutoSync(
+    connections,
+    setConnections,
+    notify,
+    t,
+    async () => {
+      await Promise.all([fetchConnections(), fetchProviderModelMeta()]);
+    }
+  );
+  const handleToggleConnectionHealthCheck = useConnectionHealthCheck(setConnections, notify, t);
+
   // ── model-related effects (loading gate) ────────────────────────────────
   useEffect(() => {
-    if (loading || isSearchProvider) return;
+    if (loading || hidesModelCatalog) return;
     fetchProviderModelMeta();
     fetchAliases();
-  }, [loading, isSearchProvider, fetchProviderModelMeta, fetchAliases]);
+  }, [loading, hidesModelCatalog, fetchProviderModelMeta, fetchAliases]);
 
   const handleOAuthSuccess = useCallback(() => {
     fetchConnections();
@@ -318,7 +397,17 @@ export default function ProviderDetailPageClient() {
     setShowAddApiKeyModal(true);
   }, [providerId]);
 
+  useEffect(() => {
+    if (searchParams.get("action") === "add-api-key") gateConnectionFlow(openApiKeyAddFlow);
+  }, [searchParams, gateConnectionFlow, openApiKeyAddFlow]);
+
   const openPrimaryAddFlow = useCallback(() => {
+    // Keychain-import-only providers (zed) have no OAuth/API-key add flow: the
+    // import card is the single path, so bring it into view.
+    if (KEYCHAIN_IMPORT_ONLY_PROVIDERS.has(providerId)) {
+      document.getElementById("keychain-import-card")?.scrollIntoView?.({ behavior: "smooth" });
+      return;
+    }
     if (providerId === "kimi-coding") return setShowKimiAuthMethodModal(true);
     if (isOAuth) {
       setShowOAuthModal(true);
@@ -326,6 +415,43 @@ export default function ProviderDetailPageClient() {
     }
     openApiKeyAddFlow();
   }, [providerId, isOAuth, openApiKeyAddFlow]);
+
+  // Legacy manual flow: headful browser login on the machine running TRouteAI.
+  // Kept as the fallback for the phone/SMS auto-login modal.
+  const connectVolcengineAccountManually = useCallback(async () => {
+    setConnectingVolcengineAccount(true);
+    try {
+      const response = await fetch("/api/providers/volcengine-plan/connect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ timeout: 300_000 }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data?.success) {
+        throw new Error(extractApiErrorMessage(data, "Failed to connect Volcano account"));
+      }
+      const results = Array.isArray(data?.binding?.results) ? data.binding.results : [];
+      const connected = results.filter((item: any) => item?.ok).length;
+      const failed = results.filter((item: any) => item && item.ok === false && item.available);
+      if (connected > 0) {
+        notify.success(`Connected ${connected} Volcano plan${connected > 1 ? "s" : ""}`);
+      }
+      if (failed.length > 0) {
+        notify.error(
+          failed.map((item: any) => `${item.plan}: ${item.error || "failed"}`).join("; ")
+        );
+      }
+      await fetchConnections();
+    } catch (error) {
+      notify.error(error instanceof Error ? error.message : "Failed to connect Volcano account");
+    } finally {
+      setConnectingVolcengineAccount(false);
+    }
+  }, [fetchConnections, notify]);
+
+  const connectVolcengineAccount = useCallback(() => {
+    setShowVolcengineConnectModal(true);
+  }, []);
 
   const {
     commandCodeAuthState,
@@ -339,38 +465,6 @@ export default function ProviderDetailPageClient() {
     setShowAddApiKeyModal,
     notify,
   });
-
-  // A catalog Connect lands here with ?add=1: open the add form at once when there is no
-  // account yet, then drop the mark so going back does not open it again.
-  const searchParams = useSearchParams();
-  const addFormAskedRef = useRef(false);
-  useEffect(() => {
-    if (loading || addFormAskedRef.current || searchParams.get("add") !== "1") return;
-    addFormAskedRef.current = true;
-    const url = new URL(window.location.href);
-    url.searchParams.delete("add");
-    window.history.replaceState(window.history.state, "", url.pathname + url.search);
-    if (connections.length > 0 || isFreeNoAuth || isUpstreamProxyProvider) return;
-    gateConnectionFlow(
-      isCompatible
-        ? openApiKeyAddFlow
-        : isCommandCode
-          ? handleOpenCommandCodeConnect
-          : openPrimaryAddFlow
-    );
-  }, [
-    loading,
-    searchParams,
-    connections.length,
-    isFreeNoAuth,
-    isUpstreamProxyProvider,
-    isCompatible,
-    isCommandCode,
-    gateConnectionFlow,
-    openApiKeyAddFlow,
-    openPrimaryAddFlow,
-    handleOpenCommandCodeConnect,
-  ]);
 
   // Phase 1s: handleSaveApiKey extracted to hooks/useApiKeySave.ts
   const { handleSaveApiKey } = useApiKeySave({
@@ -413,7 +507,14 @@ export default function ProviderDetailPageClient() {
   } = useAuthFileHandlers({ parseApiErrorMessage, getAttachmentFilename, notify, t });
 
   // Phase 1e: compat-state derivations
-  const compat = useModelCompatState(modelMeta.customModels, modelMeta.modelCompatOverrides);
+  const compat = useModelCompatState(
+    modelMeta.customModels,
+    modelMeta.modelCompatOverrides,
+    providerId
+  );
+  // Combo membership for every model on this provider — drives the small
+  // "used in combo X" badge behind each model row.
+  const comboUsage = useModelComboUsage(providerId);
   const { customMap } = compat;
   const effectiveModelNormalize = compat.effectiveModelNormalize;
   const effectiveModelPreserveDeveloper = compat.effectiveModelPreserveDeveloper;
@@ -457,6 +558,7 @@ export default function ProviderDetailPageClient() {
     fetchProviderModelMeta,
     fetchAliases,
     notify,
+    requestConfirm,
     t,
     selectedConnection,
     providerNode,
@@ -487,16 +589,21 @@ export default function ProviderDetailPageClient() {
       <ProviderPageHeader
         providerId={providerId}
         providerInfo={providerInfo}
-        connectionsCount={connections.length}
+        connectionsCount={displayConnectionCount}
         isOpenAICompatible={isOpenAICompatible}
         isAnthropicProtocolCompatible={isAnthropicProtocolCompatible}
         onOpenTutorial={() => setShowTutorialModal(true)}
         t={t}
       />
 
+      <ProviderTosNotice providerId={providerId} />
+
       {providerId === "zed" && (
-        <ZedImportCard fetchConnections={fetchConnections} notify={notify} />
+        <div id="keychain-import-card">
+          <ZedImportCard fetchConnections={fetchConnections} notify={notify} />
+        </div>
       )}
+      {providerId === "cursor" && <CursorAgentNudge />}
       {isCompatible && providerNode && (
         <CompatibleNodeCard
           providerId={providerId}
@@ -508,7 +615,6 @@ export default function ProviderDetailPageClient() {
           openApiKeyAddFlow={openApiKeyAddFlow}
           onOpenEditNodeModal={() => setShowEditNodeModal(true)}
           t={t}
-          notify={notify}
         />
       )}
       {!isUpstreamProxyProvider && isFreeNoAuth && (
@@ -526,32 +632,38 @@ export default function ProviderDetailPageClient() {
         />
       )}
       {!isUpstreamProxyProvider && !isFreeNoAuth && (
+        <AnonymousFallbackToggle
+          providerId={providerId}
+          providerName={providerInfo?.name || providerId}
+        />
+      )}
+      {!isUpstreamProxyProvider && <ProviderRetryDelaySelect providerId={providerId} />}
+      {showAccountRouting && (
         <Card>
+          <ProviderAccountRoutingCard
+            providerKey={providerId}
+            connectionCount={connections.length}
+          />
+          {providerId === "chatgpt" && (
+            <ChatGptPlanNotice
+              connected={connections.some(
+                (connection) => connection.isActive !== false && connection.testStatus === "active"
+              )}
+            />
+          )}
           <ConnectionsHeaderToolbar
             providerId={providerId}
-            isCompatible={isCompatible}
-            isCommandCode={isCommandCode}
-            providerSupportsPat={providerSupportsPat}
-            connections={connections}
-            gateConnectionFlow={gateConnectionFlow}
-            openApiKeyAddFlow={openApiKeyAddFlow}
-            openPrimaryAddFlow={openPrimaryAddFlow}
-            handleOpenCommandCodeConnect={handleOpenCommandCodeConnect}
-            commandCodeAuthState={commandCodeAuthState}
-            t={t}
-          />
-
-          <ConnectionOptions
-            providerId={providerId}
             providerInfo={providerInfo}
-            isCommandCode={isCommandCode}
             isCompatible={isCompatible}
+            isCommandCode={isCommandCode}
             isOAuth={isOAuth}
+            supportsDualAuth={supportsDualAuth}
             providerSupportsPat={providerSupportsPat}
             connections={connections}
             batchTesting={batchTesting}
             batchRetesting={batchRetesting}
             retestingId={retestingId}
+            distributingProxies={distributingProxies}
             proxyConfig={proxyConfig}
             reorderingByAvailability={reorderingByAvailability}
             handleReorderByAvailability={handleReorderByAvailability}
@@ -570,17 +682,23 @@ export default function ProviderDetailPageClient() {
             loadCodexSettings={loadCodexSettings}
             onSetProxyTarget={setProxyTarget}
             handleDistributeProxies={handleDistributeProxies}
+            onAccountProxiesReset={async () => {
+              await fetchConnections();
+              await refreshProxyState();
+            }}
             handleBatchTestAll={handleBatchTestAll}
             gateConnectionFlow={gateConnectionFlow}
             openApiKeyAddFlow={openApiKeyAddFlow}
             openPrimaryAddFlow={openPrimaryAddFlow}
+            connectVolcengineAccount={connectVolcengineAccount}
+            connectingVolcengineAccount={connectingVolcengineAccount}
             openExternalLinkFlow={openExternalLinkFlow}
             handleOpenCommandCodeConnect={handleOpenCommandCodeConnect}
             commandCodeAuthState={commandCodeAuthState}
             onOpenOAuthModal={() => setShowOAuthModal(true)}
-            onOpenCodexCliGuide={() => setCodexCliGuideOpen(true)}
             onOpenImportCodex={() => setImportCodexModalOpen(true)}
             onOpenImportClaude={() => setImportClaudeModalOpen(true)}
+            onOpenImportAgy={() => setImportAgyModalOpen(true)}
             onOpenImportGemini={() => setImportGeminiModalOpen(true)}
             onOpenImportGrokCli={() => setImportGrokCliModalOpen(true)}
             t={t}
@@ -592,6 +710,7 @@ export default function ProviderDetailPageClient() {
               isCompatible={isCompatible}
               isCommandCode={isCommandCode}
               providerId={providerId}
+              supportsDualAuth={supportsDualAuth}
               providerSupportsPat={providerSupportsPat}
               commandCodeAuthState={commandCodeAuthState}
               gateConnectionFlow={gateConnectionFlow}
@@ -601,13 +720,19 @@ export default function ProviderDetailPageClient() {
               onOpenOAuthModal={() => setShowOAuthModal(true)}
               onOpenImportCodex={() => setImportCodexModalOpen(true)}
               onOpenImportClaude={() => setImportClaudeModalOpen(true)}
+              onOpenImportAgy={() => setImportAgyModalOpen(true)}
               onOpenImportGemini={() => setImportGeminiModalOpen(true)}
               onOpenImportGrokCli={() => setImportGrokCliModalOpen(true)}
               t={t}
             />
           ) : (
             <>
-              <CoolingConnectionsPanel connections={connections} />
+              <ConnectionPinTip />
+              <CoolingConnectionsPanel
+                connections={connections}
+                onClearCooldown={handleClearCooldown}
+                clearingCooldownId={clearingCooldownId}
+              />
               <ConnectionsListPanel
                 connections={connections}
                 providerId={providerId}
@@ -642,7 +767,13 @@ export default function ProviderDetailPageClient() {
                 handleToggleRateLimit={handleToggleRateLimit}
                 handleToggleQuotaVisibility={handleToggleQuotaVisibility}
                 handleToggleClaudeExtraUsage={handleToggleClaudeExtraUsage}
+                handleToggleCodexPaidCredits={handleToggleCodexPaidCredits}
+                canAutoSync={!usesCuratedModelsOnly && compatibleSupportsModelImport}
+                handleToggleConnectionAutoSync={handleToggleConnectionAutoSync}
+                handleToggleConnectionHealthCheck={handleToggleConnectionHealthCheck}
                 handleToggleCliproxyapiMode={handleToggleCliproxyapiMode}
+                handleSetUpstreamProxyMode={handleSetUpstreamProxyMode}
+                upstreamProxyMode={upstreamProxyMode}
                 handleToggleCodexLimit={handleToggleCodexLimit}
                 handleToggleProxyEnabled={handleToggleProxyEnabled}
                 handleTogglePerKeyProxyEnabled={handleTogglePerKeyProxyEnabled}
@@ -656,6 +787,10 @@ export default function ProviderDetailPageClient() {
                 handleToggleSelectAll={handleToggleSelectAll}
                 handleDistributeProxies={handleDistributeProxies}
                 cpaProviderEnabled={cpaProviderEnabled}
+                quotaByConnectionId={quotaByConnectionId}
+                quotaRefreshingIds={quotaRefreshingIds}
+                quotaRefreshStates={quotaRefreshStates}
+                handleRefreshQuota={handleRefreshQuota}
                 onOpenEditModal={(conn) => {
                   setSelectedConnection(conn);
                   setShowEditModal(true);
@@ -673,15 +808,18 @@ export default function ProviderDetailPageClient() {
           )}
         </Card>
       )}
+      {providerId === "openrouter" && <OpenRouterRoutingCard />}
+      {providerId === "fal-ai" && (
+        <FalNativeGate
+          key={selectedConnection?.id ?? connections[0]?.id ?? "none"}
+          connectionId={selectedConnection?.id ?? connections[0]?.id ?? null}
+        />
+      )}
 
-      {/* Models: open, it is the page itself. Hidden for search providers (they have no models). */}
-      {!isSearchProvider && !isUpstreamProxyProvider && (
-        <ProviderSection
-          title={providerText(t, "modelsTitle", "Models")}
-          count={models.length}
-          framed
-          testId="provider-models"
-        >
+      {/* Models — hidden for search providers (they don't have models) */}
+      {!hidesModelCatalog && !isUpstreamProxyProvider && (
+        <Card>
+          <h2 className="text-lg mb-4">{t("availableModels")}</h2>
           <ProviderModelsSection
             providerId={providerId}
             providerAlias={providerAlias}
@@ -697,7 +835,9 @@ export default function ProviderDetailPageClient() {
             models={models}
             modelMeta={modelMeta}
             modelAliases={modelAliases}
+            comboUsage={comboUsage}
             syncedAvailableModels={syncedAvailableModels}
+            syncedCatalogAuthoritative={syncedCatalogAuthoritative}
             compatibleFallbackModels={compatibleFallbackModels}
             copied={copied}
             onCopy={copy}
@@ -712,6 +852,9 @@ export default function ProviderDetailPageClient() {
             isAutoSyncEnabled={isAutoSyncEnabled}
             togglingAutoSync={togglingAutoSync}
             handleToggleAutoSync={handleToggleAutoSync}
+            isAutoFetchModelsEnabled={isAutoFetchModelsEnabled}
+            togglingAutoFetchModels={togglingAutoFetchModels}
+            handleToggleAutoFetchModels={handleToggleAutoFetchModels}
             handleCompatibleImportWithProgress={handleCompatibleImportWithProgress}
             compatSavingModelId={compatSavingModelId}
             togglingModelId={togglingModelId}
@@ -741,36 +884,24 @@ export default function ProviderDetailPageClient() {
             getUpstreamHeadersRecordForModel={getUpstreamHeadersRecordForModel}
             t={t}
           />
-        </ProviderSection>
-      )}
 
-      {/* Search provider info */}
-      {isSearchProvider && <SearchProviderCard providerId={providerId} t={t} />}
-
-      {/* Options: one fold; its title says what is inside (rare and long). */}
-      <div data-testid="provider-options">
-      <Fold title={te("optionsFold")} className="mt-0">
-        <div className="flex flex-col gap-6">
-        {!isUpstreamProxyProvider && !isFreeNoAuth && (
-          <ProviderAccountRoutingCard
-            providerKey={providerId}
-            connectionCount={connections.length}
-          />
-        )}
-        {!isSearchProvider && !isUpstreamProxyProvider && (
+          {/* Custom Models — available for all providers */}
           <CustomModelsSection
             providerId={providerId}
             providerAlias={providerDisplayAlias}
             copied={copied}
             onCopy={copy}
             onModelsChanged={fetchProviderModelMeta}
+            syncedModelIds={syncedAvailableModels.map((model) => model.id)}
           />
-        )}
-        {/* Playground + param filters — extracted to components/ProviderExtraPanels.tsx */}
-        <ProviderExtraPanels providerId={providerId} />
-        </div>
-      </Fold>
-      </div>
+        </Card>
+      )}
+
+      {/* Search provider info */}
+      {isSearchProvider && <SearchProviderCard providerId={providerId} t={t} />}
+
+      {/* Playground + param filters — extracted to components/ProviderExtraPanels.tsx */}
+      <ProviderExtraPanels providerId={providerId} />
 
       <ProviderModalsPanel
         providerId={providerId}
@@ -781,7 +912,7 @@ export default function ProviderDetailPageClient() {
         isCommandCode={isCommandCode}
         isUpstreamProxyProvider={isUpstreamProxyProvider}
         subscriptionRisk={subscriptionRisk}
-        existingConnectionCount={connections.length}
+        existingConnectionNames={connections.map((c) => c.name ?? "").filter(Boolean)}
         showRiskNoticeModal={showRiskNoticeModal}
         handleConfirmRiskNotice={handleConfirmRiskNotice}
         handleCancelRiskNotice={handleCancelRiskNotice}
@@ -830,14 +961,14 @@ export default function ProviderDetailPageClient() {
         setShowEditNodeModal={setShowEditNodeModal}
         providerNode={providerNode}
         handleUpdateNode={handleUpdateNode}
-        codexCliGuideOpen={codexCliGuideOpen}
-        setCodexCliGuideOpen={setCodexCliGuideOpen}
         applyClaudeModalConnectionId={applyClaudeModalConnectionId}
         setApplyClaudeModalConnectionId={setApplyClaudeModalConnectionId}
         applyingClaudeAuthId={applyingClaudeAuthId}
         handleApplyClaudeAuthLocal={handleApplyClaudeAuthLocal}
         importClaudeModalOpen={importClaudeModalOpen}
         setImportClaudeModalOpen={setImportClaudeModalOpen}
+        importAgyModalOpen={importAgyModalOpen}
+        setImportAgyModalOpen={setImportAgyModalOpen}
         importGrokCliModalOpen={importGrokCliModalOpen}
         setImportGrokCliModalOpen={setImportGrokCliModalOpen}
         batchTestResults={batchTestResults}
@@ -845,7 +976,7 @@ export default function ProviderDetailPageClient() {
         emailsVisible={emailsVisible}
         proxyTarget={proxyTarget}
         setProxyTarget={setProxyTarget}
-        fetchProxyConfig={fetchProxyConfig}
+        refreshProxyState={refreshProxyState}
         importProgress={importProgress}
         showImportModal={showImportModal}
         setShowImportModal={setShowImportModal}
@@ -853,6 +984,17 @@ export default function ProviderDetailPageClient() {
         setShowTutorialModal={setShowTutorialModal}
         t={t}
       />
+
+      {/* Volcano Engine console phone/SMS auto-login (falls back to manual browser login) */}
+      <VolcengineConnectModal
+        isOpen={showVolcengineConnectModal}
+        onClose={() => setShowVolcengineConnectModal(false)}
+        onFallbackManual={connectVolcengineAccountManually}
+        onConnected={fetchConnections}
+        notify={notify}
+        t={t}
+      />
+      {confirmDialog}
     </div>
   );
 }

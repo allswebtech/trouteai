@@ -38,7 +38,7 @@ const PASSWORD = "Install-E2e-Pass-123";
 const OLD_VERSION = process.env.INSTALL_E2E_OLD || "1.0.10";
 const IDLE_WAIT = Number(process.env.INSTALL_E2E_IDLE_WAIT ?? 120);
 const IDLE_SAMPLE = Number(process.env.INSTALL_E2E_IDLE_SAMPLE ?? 60);
-const INSTALL_LINE = ["--allow-scripts=tls-client-node,koffi", "--loglevel=error"];
+const INSTALL_LINE = ["--loglevel=error"];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let failed = 0;

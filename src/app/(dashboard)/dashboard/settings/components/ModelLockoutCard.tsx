@@ -1,10 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Button } from "@/shared/components";
-import { Rows, GroupHead, SwitchRow, FieldBlock } from "@/shared/components/easy";
-import { useNotificationStore } from "@/store/notificationStore";
+import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
+import { Field } from "@trouteai/ui-kit/field";
+import { ScopeChip } from "@trouteai/ui-kit/scope-chip";
+import { Button, Card, Input, NumberInput, Toggle, whenNumber } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import { Spinner } from "@/shared/components/Loading";
+import { useNotificationStore } from "@/store/notificationStore";
 
 type ModelLockoutSettings = {
   enabled: boolean;
@@ -24,60 +27,92 @@ const DEFAULTS: ModelLockoutSettings = {
   useExponentialBackoff: true,
 };
 
-function NumberField({
-  label,
-  sub,
-  value,
-  suffix,
-  min = 0,
-  max,
-  hint,
-  onChange,
-}: {
-  label: string;
-  sub?: string;
-  value: number;
-  suffix?: string;
-  min?: number;
-  max?: number;
-  hint?: string;
-  onChange: (value: number) => void;
-}) {
-  return (
-    <FieldBlock title={label} sub={sub}>
-      <div className="flex items-center gap-2">
-        <input
-          type="number"
-          aria-label={label}
-          min={min}
-          max={max}
-          value={value}
-          onChange={(event) => {
-            if (event.target.value === "") return;
-            const nextValue = Number(event.target.value);
-            if (Number.isFinite(nextValue)) {
-              onChange(nextValue);
-            }
-          }}
-          className="min-h-[var(--tap)] w-full rounded-control border border-border-strong bg-surface px-3 text-[16px] text-text-main focus:border-primary focus:outline-none sm:text-sm"
-        />
-        {suffix ? <span className="text-xs text-text-muted">{suffix}</span> : null}
-      </div>
-      {hint ? <p className="mt-1.5 text-xs text-text-muted">{hint}</p> : null}
-    </FieldBlock>
-  );
+type WebkitAudioWindow = Window & {
+  webkitAudioContext?: typeof AudioContext;
+};
+
+function scheduleNotifyChime(context: AudioContext): void {
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  const startsAt = context.currentTime;
+  const endsAt = startsAt + 0.1;
+
+  // A short, locally synthesized tone avoids shipping a third-party audio asset.
+  oscillator.type = "sine";
+  oscillator.frequency.setValueAtTime(880, startsAt);
+  gain.gain.setValueAtTime(0.0001, startsAt);
+  gain.gain.exponentialRampToValueAtTime(0.045, startsAt + 0.012);
+  gain.gain.exponentialRampToValueAtTime(0.0001, startsAt + 0.09);
+
+  oscillator.connect(gain);
+  gain.connect(context.destination);
+  oscillator.onended = () => {
+    oscillator.disconnect();
+    gain.disconnect();
+  };
+  oscillator.start(startsAt);
+  oscillator.stop(endsAt);
+}
+
+function playNotifyChime(contextRef: { current: AudioContext | null }): void {
+  try {
+    if (typeof window === "undefined") return;
+
+    const AudioContextConstructor =
+      window.AudioContext ?? (window as WebkitAudioWindow).webkitAudioContext;
+    if (!AudioContextConstructor) return;
+
+    if (!contextRef.current || contextRef.current.state === "closed") {
+      contextRef.current = new AudioContextConstructor();
+    }
+
+    const context = contextRef.current;
+    if (context.state !== "running") {
+      void context
+        .resume()
+        .then(() => {
+          try {
+            scheduleNotifyChime(context);
+          } catch {
+            // Sound is optional and must never block a settings change.
+          }
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    scheduleNotifyChime(context);
+  } catch {
+    // Sound is optional and must never block a settings change.
+  }
 }
 
 export default function ModelLockoutCard() {
   const t = useTranslations("settings");
   const tc = useTranslations("common");
   const notify = useNotificationStore();
+  const notifyAudioContextRef = useRef<AudioContext | null>(null);
 
   const [data, setData] = useState<ModelLockoutSettings>(DEFAULTS);
   const [draft, setDraft] = useState<ModelLockoutSettings>(DEFAULTS);
   const [errorCodesInput, setErrorCodesInput] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+
+  useEffect(
+    () => () => {
+      const context = notifyAudioContextRef.current;
+      notifyAudioContextRef.current = null;
+      if (context && context.state !== "closed") {
+        try {
+          void context.close().catch(() => undefined);
+        } catch {
+          // Sound cleanup is optional and must never block the page from unmounting.
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -116,7 +151,7 @@ export default function ModelLockoutCard() {
         setErrorCodesInput("");
       } catch (error) {
         // Read from the store here: `notify` is a new object after every toast, and as a
-        // dependency it loaded the settings again each time and threw away the draft.
+        // dependency it loaded again after every toast and wiped unsaved edits.
         useNotificationStore
           .getState()
           .error(error instanceof Error ? error.message : t("modelLockoutLoadFailed"));
@@ -255,192 +290,206 @@ export default function ModelLockoutCard() {
     setErrorCodesInput("");
   };
 
-  const notifyRef = useRef<HTMLAudioElement | null>(null);
-  const playNotify = useCallback(() => {
-    try {
-      if (notifyRef.current) {
-        notifyRef.current.pause();
-        notifyRef.current.currentTime = 0;
-      } else {
-        notifyRef.current = new Audio("/audio/ui-notify.mp3");
-        notifyRef.current.volume = 0.3;
-      }
-      void notifyRef.current.play();
-    } catch {
-      // Audio is optional.
-    }
-  }, []);
+  const fmt = (ms: number) => {
+    if (ms >= 60_000) return `${ms / 1000 / 60}m`;
+    if (ms >= 1_000) return `${ms / 1000}s`;
+    return `${ms}ms`;
+  };
 
   if (loading) {
     return (
-      <section>
-        <GroupHead title={t("modelLockout")} />
-        <Rows>
-          <div
-            data-easy="row"
-            className="flex items-center gap-2 px-4 py-3 text-sm text-text-muted"
-          >
-            <span className="material-symbols-outlined animate-spin">progress_activity</span>
-            {t("modelLockoutLoading")}
-          </div>
-        </Rows>
-      </section>
+      <Card className="p-6">
+        <div role="status" className="flex items-center gap-2 text-sm text-text-muted">
+          <Spinner decorative size="sm" />
+          {t("modelLockoutLoading")}
+        </div>
+      </Card>
     );
   }
 
   return (
-    <section>
-      <GroupHead title={t("modelLockout")} />
-      <Rows>
-        <p data-easy="row" className="px-4 py-3 text-[12.5px] leading-snug text-text-muted">
-          {t("modelLockoutPageDescription")}
-        </p>
-
-        <SwitchRow
-          title={t("modelLockoutEnabled")}
-          sub={t("modelLockoutEnabledDescription")}
-          checked={draft.enabled}
-          onChange={(checked) => {
-            setDraft((prev) => ({ ...prev, enabled: checked }));
-            playNotify();
-          }}
-        />
-
-        <FieldBlock
-          title={t("modelLockoutErrorCodes")}
-          sub={t("modelLockoutErrorCodesDescription")}
-        >
-          {draft.errorCodes.length > 0 && (
-            <div className="mb-3 flex flex-wrap items-center gap-1.5">
-              {draft.errorCodes.map((code) => (
-                <span
-                  key={code}
-                  className="inline-flex items-center gap-1 rounded-full bg-primary-soft py-0.5 ps-3 text-sm font-medium text-primary-text"
-                >
-                  {code}
-                  <button
-                    type="button"
-                    onClick={() => removeErrorCode(code)}
-                    className="inline-flex size-11 items-center justify-center rounded-full transition-colors hover:bg-surface-2"
-                    aria-label={t("removeErrorCode", { code })}
-                  >
-                    <span className="material-symbols-outlined text-[18px] leading-none">
-                      close
-                    </span>
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-
+    <Card className="p-6">
+      <div className="mb-4 flex items-start justify-between gap-4">
+        <div className="space-y-2">
           <div className="flex items-center gap-2">
-            <input
-              type="text"
-              inputMode="numeric"
-              aria-label={t("addErrorCode")}
-              value={errorCodesInput}
-              onChange={(e) => {
-                const raw = e.target.value.replace(/[^0-9]/g, "");
-                if (raw.length <= 3) setErrorCodesInput(raw);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  commitErrorCodes();
-                }
-              }}
-              placeholder={t("addErrorCode")}
-              className="min-h-[var(--tap)] min-w-0 flex-1 rounded-control border border-border-strong bg-surface px-3 text-[16px] text-text-main outline-none transition-colors placeholder:text-text-muted focus:border-primary sm:text-sm"
-            />
-            <button
-              type="button"
-              onClick={() => commitErrorCodes()}
-              disabled={!errorCodesInput.trim()}
-              className="min-h-[var(--tap)] shrink-0 rounded-control border border-border-strong bg-surface px-4 text-sm font-semibold text-text-main transition-colors hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {tc("add")}
-            </button>
+            <Icon name="gpp_maybe" size={20} className="text-primary" />
+            <h2 className="ci-heading" data-size="lg">
+              {t("modelLockout")}
+            </h2>
           </div>
-
-          {draft.errorCodes.length === 0 && errorCodesInput === "" && (
-            <div className="mt-3 flex flex-wrap items-center gap-1.5">
-              <span className="me-1 text-xs text-text-muted">{t("suggestions")}</span>
-              {[403, 404, 429, 502, 503, 504].map((code) => (
-                <button
-                  key={code}
-                  type="button"
-                  onClick={() => commitErrorCodes(String(code))}
-                  className="inline-flex min-h-11 items-center rounded-full border border-border-strong bg-surface px-3 text-xs text-text-muted transition-colors hover:text-primary-text"
-                >
-                  +{code}
-                </button>
-              ))}
-            </div>
-          )}
-        </FieldBlock>
-
-        <NumberField
-          label={t("modelLockoutBaseCooldown")}
-          sub={t("modelLockoutBaseCooldownDescription")}
-          value={draft.baseCooldownMs}
-          min={5000}
-          max={600000}
-          suffix="ms"
-          hint="5,000ms — 600,000ms"
-          onChange={(baseCooldownMs) => setDraft((prev) => ({ ...prev, baseCooldownMs }))}
-        />
-
-        <NumberField
-          label={t("modelLockoutMaxCooldown")}
-          sub={t("modelLockoutMaxCooldownDescription")}
-          value={draft.maxCooldownMs}
-          min={draft.baseCooldownMs}
-          max={3600000}
-          suffix="ms"
-          hint={t("modelLockoutMaxCooldownHint")}
-          onChange={(maxCooldownMs) => setDraft((prev) => ({ ...prev, maxCooldownMs }))}
-        />
-
-        <SwitchRow
-          title={t("modelLockoutExponentialBackoff")}
-          sub={t("modelLockoutExponentialBackoffDescription")}
-          checked={draft.useExponentialBackoff}
-          onChange={(checked) => {
-            setDraft((prev) => ({
-              ...prev,
-              useExponentialBackoff: checked,
-            }));
-            playNotify();
-          }}
-        />
-
-        <NumberField
-          label={t("modelLockoutMaxBackoffSteps")}
-          sub={t("modelLockoutMaxBackoffStepsDescription")}
-          value={draft.maxBackoffSteps}
-          min={0}
-          onChange={(maxBackoffSteps) => setDraft((prev) => ({ ...prev, maxBackoffSteps }))}
-        />
-
-        <div data-easy="row" className="flex flex-wrap items-center justify-end gap-2 px-4 py-3">
-          <Button variant="secondary" onClick={handleResetDefaults} disabled={saving}>
-            {t("resetDefaults")}
-          </Button>
-          {hasChanges && (
-            <Button variant="secondary" onClick={handleReset} disabled={saving}>
+          <p className="text-sm text-text-muted">{t("modelLockoutPageDescription")}</p>
+        </div>
+        {hasChanges ? (
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="secondary" onClick={handleReset}>
               {tc("cancel")}
             </Button>
-          )}
-          <Button
-            variant="primary"
-            icon="save"
-            onClick={handleSave}
-            disabled={!hasChanges || saving}
-          >
-            {saving ? tc("saving") : tc("save")}
+            <Button size="sm" variant="primary" icon="save" onClick={handleSave} disabled={saving}>
+              {saving ? tc("saving") : tc("save")}
+            </Button>
+          </div>
+        ) : (
+          <Button size="sm" variant="secondary" onClick={handleResetDefaults}>
+            {t("resetDefaults")}
           </Button>
+        )}
+      </div>
+
+      <div className="space-y-5">
+        {/* Master toggle */}
+        <Card.Section>
+          <Toggle
+            checked={draft.enabled}
+            onChange={(checked) => {
+              setDraft((prev) => ({ ...prev, enabled: checked }));
+              playNotifyChime(notifyAudioContextRef);
+            }}
+            label={t("modelLockoutEnabled")}
+            description={t("modelLockoutEnabledDescription")}
+          />
+        </Card.Section>
+
+        {/* Error codes — tag input */}
+        <Card.Section>
+          <Field
+            label={t("modelLockoutErrorCodes")}
+            hint={t("modelLockoutErrorCodesDescription")}
+            htmlFor="model-lockout-error-code"
+          >
+            {/* Chips row */}
+            {draft.errorCodes.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {draft.errorCodes.map((code) => (
+                  <ScopeChip
+                    key={code}
+                    tone="accent"
+                    onRemove={() => removeErrorCode(code)}
+                    removeLabel={t("removeErrorCode", { code })}
+                  >
+                    {code}
+                  </ScopeChip>
+                ))}
+              </div>
+            )}
+
+            {/* Input row */}
+            <div className="flex items-center gap-2">
+              <Input
+                id="model-lockout-error-code"
+                type="text"
+                inputMode="numeric"
+                value={errorCodesInput}
+                onChange={(e) => {
+                  const raw = e.target.value.replace(/[^0-9]/g, "");
+                  if (raw.length <= 3) setErrorCodesInput(raw);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitErrorCodes();
+                  }
+                }}
+                placeholder={t("addErrorCode")}
+                className="w-32"
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => commitErrorCodes()}
+                disabled={!errorCodesInput.trim()}
+              >
+                {tc("add")}
+              </Button>
+            </div>
+
+            {/* Suggested common codes — chips as clickable suggestions */}
+            {draft.errorCodes.length === 0 && errorCodesInput === "" && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="mr-1 text-xs text-text-muted">{t("suggestions")}</span>
+                {[403, 404, 429, 502, 503, 504].map((code) => (
+                  <Button
+                    key={code}
+                    variant="outline"
+                    size="sm"
+                    onClick={() => commitErrorCodes(String(code))}
+                    className="rounded-full"
+                  >
+                    +{code}
+                  </Button>
+                ))}
+              </div>
+            )}
+          </Field>
+        </Card.Section>
+
+        {/* Cooldowns - grid */}
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <Card.Section>
+            <NumberInput
+              label={t("modelLockoutBaseCooldown")}
+              value={draft.baseCooldownMs}
+              min={5000}
+              max={600000}
+              suffix="ms"
+              hint="5,000ms — 600,000ms"
+              onValueChange={whenNumber((baseCooldownMs) =>
+                setDraft((prev) => ({ ...prev, baseCooldownMs }))
+              )}
+            />
+            <p className="mt-1.5 text-xs text-text-muted">
+              {t("modelLockoutBaseCooldownDescription")}
+            </p>
+          </Card.Section>
+
+          <Card.Section>
+            <NumberInput
+              label={t("modelLockoutMaxCooldown")}
+              value={draft.maxCooldownMs}
+              min={draft.baseCooldownMs}
+              max={3600000}
+              suffix="ms"
+              hint={t("modelLockoutMaxCooldownHint")}
+              onValueChange={whenNumber((maxCooldownMs) =>
+                setDraft((prev) => ({ ...prev, maxCooldownMs }))
+              )}
+            />
+            <p className="mt-1.5 text-xs text-text-muted">
+              {t("modelLockoutMaxCooldownDescription")}
+            </p>
+          </Card.Section>
         </div>
-      </Rows>
-    </section>
+
+        {/* Exponential backoff */}
+        <Card.Section>
+          <Toggle
+            checked={draft.useExponentialBackoff}
+            onChange={(checked) => {
+              setDraft((prev) => ({
+                ...prev,
+                useExponentialBackoff: checked,
+              }));
+              playNotifyChime(notifyAudioContextRef);
+            }}
+            label={t("modelLockoutExponentialBackoff")}
+            description={t("modelLockoutExponentialBackoffDescription")}
+          />
+        </Card.Section>
+
+        {/* Max backoff steps */}
+        <Card.Section>
+          <NumberInput
+            label={t("modelLockoutMaxBackoffSteps")}
+            value={draft.maxBackoffSteps}
+            min={0}
+            onValueChange={whenNumber((maxBackoffSteps) =>
+              setDraft((prev) => ({ ...prev, maxBackoffSteps }))
+            )}
+          />
+          <p className="mt-1.5 text-xs text-text-muted">
+            {t("modelLockoutMaxBackoffStepsDescription")}
+          </p>
+        </Card.Section>
+      </div>
+    </Card>
   );
 }

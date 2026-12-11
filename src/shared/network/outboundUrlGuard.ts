@@ -1,4 +1,10 @@
-import { isIP } from "node:net";
+import { embeddedIpv4Host, isPrivateHost, isSameIpv6Address, normalizeHost } from "./privateHost";
+
+// the host classification lives in `./privateHost.ts` because
+// `open-sse/config/providerRegistry.ts` imports it from a module reachable by a browser
+// bundle, and `node:net` cannot be resolved there. Re-exported so every existing caller of
+// `isPrivateHost` from this module keeps working unchanged.
+export { isPrivateHost };
 
 export const PROVIDER_URL_BLOCKED_MESSAGE = "Blocked private or local provider URL";
 export const CLOUD_METADATA_BLOCKED_MESSAGE = "Blocked cloud-metadata endpoint";
@@ -29,59 +35,12 @@ export class OutboundUrlGuardError extends Error {
   }
 }
 
-function normalizeHost(hostname: string) {
-  const normalized = hostname.trim().toLowerCase();
-  if (normalized.startsWith("[") && normalized.endsWith("]")) {
-    return normalized.slice(1, -1);
-  }
-  return normalized;
-}
-
-export function isPrivateHost(hostname: string) {
-  const normalized = normalizeHost(hostname);
-  if (!normalized) return true;
-
-  if (
-    normalized === "localhost" ||
-    normalized === "0.0.0.0" ||
-    normalized === "127.0.0.1" ||
-    normalized === "::1" ||
-    normalized.endsWith(".localhost") ||
-    normalized.endsWith(".local") ||
-    // `.internal` is reserved for private use (ICANN-style) and is the
-    // hostname suffix used by GCP/Azure metadata probes
-    // (e.g. `metadata.google.internal`).
-    normalized.endsWith(".internal") ||
-    normalized.startsWith("::ffff:")
-  ) {
-    return true;
-  }
-
-  if (isIP(normalized) === 4) {
-    const octets = normalized.split(".").map((segment) => parseInt(segment, 10));
-    const [a, b] = octets;
-
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-
-  if (isIP(normalized) === 6) {
-    return (
-      // The unspecified address "::" (any spelling of all zeros) connects to this computer,
-      // the same as 0.0.0.0.
-      /^[0:]+$/.test(normalized) ||
-      normalized === "::1" ||
-      normalized.startsWith("fc") ||
-      normalized.startsWith("fd") ||
-      normalized.startsWith("fe80:")
-    );
-  }
-
-  return false;
+// WHATWG URL serialises an IPv4-mapped IPv6 address as hextets, so
+// `http://[::ffff:169.254.169.254]/` reaches these helpers as `::ffff:a9fe:a9fe`.
+// Matching the dotted spelling alone therefore misses every mapped address that
+// arrives through a parsed URL. Fold the embedded IPv4 back out before deciding.
+export function mappedIpv4Host(hostname: string): string | null {
+  return embeddedIpv4Host(hostname, true);
 }
 
 const CLOUD_METADATA_HOSTNAMES = new Set([
@@ -89,33 +48,15 @@ const CLOUD_METADATA_HOSTNAMES = new Set([
   "metadata.google.internal", // GCP
   "metadata.goog", // GCP
   "100.100.100.200", // Alibaba Cloud
-  "fd00:ec2::254", // AWS IPv6 IMDS
+  "168.63.129.16", // Azure host fabric (WireServer)
+  "192.0.0.192", // Oracle Cloud secondary IMDS
 ]);
 
-/**
- * If `host` is an IPv4-mapped IPv6 address, return the embedded IPv4 in dotted
- * form; otherwise null. Covers both the dotted shorthand (`::ffff:169.254.169.254`)
- * and the hex form the WHATWG URL parser canonicalizes to (`::ffff:a9fe:a9fe`),
- * plus a fully-expanded `0:0:0:0:0:ffff:…` prefix. Without this, a metadata IP
- * wrapped as IPv4-mapped IPv6 (literal URL or an AAAA DNS answer) slips past the
- * metadata block in `block-metadata` mode, where `isPrivateHost` is not consulted.
- */
-function mappedIpv4(host: string): string | null {
-  const m = /^(?:0*:)*0*:ffff:(.+)$/i.exec(host);
-  if (!m) return null;
-  const tail = m[1];
-  // Already dotted: "::ffff:169.254.169.254"
-  if (isIP(tail) === 4) return tail;
-  // Hex pair: "::ffff:a9fe:a9fe" -> 169.254.169.254
-  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(tail);
-  if (hex) {
-    const hi = parseInt(hex[1], 16);
-    const lo = parseInt(hex[2], 16);
-    if (hi <= 0xffff && lo <= 0xffff) {
-      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    }
-  }
-  return null;
+const AWS_IPV6_IMDS = "fd00:ec2::254";
+
+function isCloudMetadataIpv4(host: string): boolean {
+  if (CLOUD_METADATA_HOSTNAMES.has(host)) return true;
+  return host.startsWith("169.254."); // IPv4 link-local /16
 }
 
 /**
@@ -126,12 +67,14 @@ function mappedIpv4(host: string): string | null {
 export function isCloudMetadataHost(hostname: string): boolean {
   const host = normalizeHost(hostname);
   if (!host) return false;
-  // Canonicalize an IPv4-mapped IPv6 metadata address to its IPv4 form first, so
-  // `::ffff:169.254.169.254` / `::ffff:a9fe:a9fe` cannot slip past this check.
-  const effective = mappedIpv4(host) ?? host;
-  if (CLOUD_METADATA_HOSTNAMES.has(effective)) return true;
-  if (effective.startsWith("169.254.")) return true; // IPv4 link-local /16
-  return false;
+  if (isCloudMetadataIpv4(host)) return true;
+  // The AWS IPv6 IMDS address is compared as an address: `fd00:ec2:0:0:0:0:0:254` is the same one.
+  if (isSameIpv6Address(host, AWS_IPV6_IMDS)) return true;
+  // An IPv6 literal that carries an IPv4 address (mapped, compatible, NAT64, 6to4) routes to
+  // the embedded address, so the same verdict has to apply to it, or this block would depend
+  // on how the address is spelled.
+  const embedded = embeddedIpv4Host(host);
+  return embedded !== null && isCloudMetadataIpv4(embedded);
 }
 
 export function parseOutboundUrl(input: string | URL) {
@@ -179,7 +122,7 @@ export function parseAndValidatePublicUrl(input: string | URL) {
 }
 
 /**
- * Provider-validation variant. Allows private/LAN hosts (so a local OpenAI-compatible
+ * provider-validation variant. Allows private/LAN hosts (so a local OpenAI-compatible
  * provider at 127.0.0.1 validates) but ALWAYS rejects cloud-metadata / link-local endpoints —
  * the classic SSRF→IAM-credential pivot, which is never a legitimate provider endpoint.
  * Protocol and embedded-credential checks from {@link parseOutboundUrl} still apply.
@@ -205,4 +148,5 @@ export function parseAndValidateNonMetadataUrl(input: string | URL) {
 // loaded by the packaged CLI (`trouteai setup-opencode` → cli-helper/config-generator/
 // opencode.ts) where no `tsconfig.json` is present to resolve the `@/*` path alias. Keeping
 // this module free of ANY `@/`-aliased import is what makes it safe to load from the CLI.
-// Do not add a `@/`-aliased import here (packaging).
+// Do not add a `@/`-aliased import here — see docs/security/… (packaging).
+// The same rule binds `./privateHost.ts`, which this module re-exports from.

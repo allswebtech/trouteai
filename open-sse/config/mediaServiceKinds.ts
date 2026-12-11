@@ -13,14 +13,20 @@
  * derives membership from here instead of duplicating it by hand, so adding a
  * provider to a registry automatically surfaces it — no second edit, no drift.
  *
- * Kinds without a backing registry (imageToText, webSearch, webFetch, llm) are
- * still declared explicitly via `serviceKinds` on the provider entry; callers
- * union the two sources.
+ * `imageToText` is additionally derived from `OCR_PROVIDERS` (see
+ * `resolveProviderServiceKinds`): a provider registered in the OCR registry gets
+ * `imageToText` for free, no manual `serviceKinds` edit needed. Kinds without any
+ * backing registry (webSearch, webFetch, llm) are still declared explicitly via
+ * `serviceKinds` on the provider entry; callers union declared + derived sources.
  */
-import { AUDIO_TRANSCRIPTION_PROVIDERS, AUDIO_SPEECH_PROVIDERS } from "./audioRegistry.ts";
+import {
+  AUDIO_TRANSCRIPTION_PROVIDERS,
+  AUDIO_SPEECH_PROVIDERS,
+  getSpeechProviderForConnection,
+} from "./audioRegistry.ts";
 import { VIDEO_PROVIDERS } from "./videoRegistry.ts";
 import { MUSIC_PROVIDERS } from "./musicRegistry.ts";
-import { IMAGE_PROVIDERS } from "./imageRegistry.ts";
+import { IMAGE_PROVIDERS } from "./imageRegistryData.ts";
 import { EMBEDDING_PROVIDERS } from "./embeddingRegistry.ts";
 import { OCR_PROVIDERS } from "./ocrRegistry.ts";
 
@@ -49,7 +55,10 @@ export const REGISTRY_MEDIA_KINDS: readonly RegistryMediaKind[] = Object.freeze(
 export function getRegistryMediaKinds(providerId: string): RegistryMediaKind[] {
   const kinds: RegistryMediaKind[] = [];
   for (const kind of REGISTRY_MEDIA_KINDS) {
-    if (Object.prototype.hasOwnProperty.call(MEDIA_KIND_REGISTRIES[kind], providerId)) {
+    if (
+      Object.prototype.hasOwnProperty.call(MEDIA_KIND_REGISTRIES[kind], providerId) ||
+      (kind === "tts" && getSpeechProviderForConnection(providerId))
+    ) {
       kinds.push(kind);
     }
   }
@@ -58,7 +67,8 @@ export function getRegistryMediaKinds(providerId: string): RegistryMediaKind[] {
 
 /**
  * Full set of serviceKinds for a provider: the explicitly declared ones (llm,
- * web*, imageToText) unioned with the media kinds derived from the registries.
+ * web*, imageToText) unioned with the media kinds derived from the registries,
+ * plus `imageToText` derived from the OCR registry when not already declared.
  */
 export function resolveProviderServiceKinds(
   providerId: string,
@@ -66,5 +76,8 @@ export function resolveProviderServiceKinds(
 ): string[] {
   const set = new Set<string>(declared ?? []);
   for (const kind of getRegistryMediaKinds(providerId)) set.add(kind);
+  if (Object.prototype.hasOwnProperty.call(OCR_PROVIDERS, providerId)) {
+    set.add("imageToText");
+  }
   return [...set];
 }

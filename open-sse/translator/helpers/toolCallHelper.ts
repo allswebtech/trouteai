@@ -1,9 +1,168 @@
-// Tool call helper functions for translator
-
+import { createHash } from "node:crypto";
 import { invalidRequestError } from "./claudeRequestParts.ts";
 import { coerceToolCallArguments } from "./toolArguments.ts";
 
+// Tool call helper functions for translator
+
 const ALPHANUM9 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+type JsonRecord = Record<string, unknown>;
+type ToolNameAliases = Map<string, string>;
+
+interface ToolFunction extends JsonRecord {
+  name?: unknown;
+  arguments?: unknown;
+}
+
+interface ToolCallRecord extends JsonRecord {
+  id?: unknown;
+  type?: unknown;
+  function?: ToolFunction;
+}
+
+interface ToolContentBlock extends JsonRecord {
+  type?: unknown;
+  id?: unknown;
+  tool_use_id?: unknown;
+}
+
+interface ToolMessage extends JsonRecord {
+  role?: unknown;
+  tool_calls?: ToolCallRecord[];
+  tool_call_id?: unknown;
+  content?: unknown;
+}
+
+interface ToolCallBody extends JsonRecord {
+  messages?: ToolMessage[];
+}
+
+function toRecord(value: unknown): JsonRecord | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : null;
+}
+
+function aliasOpenAIToolName(name: unknown, maxLength: number, aliases: ToolNameAliases): unknown {
+  if (typeof name !== "string" || name.length === 0) return name;
+
+  const safe = name.replace(/[^A-Za-z0-9_-]/g, "_");
+  if (safe === name && safe.length <= maxLength) return safe;
+
+  const hash = createHash("sha256").update(name).digest("hex").slice(0, 12);
+  const prefixLength = Math.max(0, maxLength - hash.length - 1);
+  const shortened =
+    prefixLength > 0 ? `${safe.slice(0, prefixLength)}_${hash}` : hash.slice(0, maxLength);
+  aliases.set(shortened, name);
+  return shortened;
+}
+
+/**
+ * Mutates an OpenAI-compatible request so every function name satisfies a
+ * provider's maximum length and `[A-Za-z0-9_-]` character constraints.
+ * Returns alias → original entries for response restoration.
+ * Rejects ambiguous aliases before changing any name in the request.
+ */
+export function normalizeOpenAIToolNames(body: unknown, maxLength: number): ToolNameAliases {
+  const aliases: ToolNameAliases = new Map();
+  const root = toRecord(body);
+  if (!root || !Number.isInteger(maxLength) || maxLength < 1) return aliases;
+
+  const updates: Array<{ target: JsonRecord; name: string }> = [];
+  const claimedNames = new Map<string, { original: string; aliased: boolean }>();
+  const planAlias = (target: JsonRecord): void => {
+    const original = target.name;
+    if (typeof original !== "string") return;
+    const name = aliasOpenAIToolName(original, maxLength, aliases);
+    if (typeof name !== "string") return;
+
+    // Response restoration also falls back to case-insensitive matching. A generated
+    // alias must not shadow another original, including an already valid short name.
+    const key = name.toLowerCase();
+    const aliased = name !== original;
+    const claimed = claimedNames.get(key);
+    if (claimed && claimed.original !== original && (claimed.aliased || aliased)) {
+      throw new Error("Tool names become ambiguous after length normalization.");
+    }
+    if (!claimed || aliased) claimedNames.set(key, { original, aliased });
+    updates.push({ target, name });
+  };
+
+  if (Array.isArray(root.tools)) {
+    for (const tool of root.tools) {
+      const fn = toRecord(toRecord(tool)?.function);
+      if (fn) planAlias(fn);
+    }
+  }
+
+  const toolChoiceFunction = toRecord(toRecord(root.tool_choice)?.function);
+  if (toolChoiceFunction) planAlias(toolChoiceFunction);
+
+  if (Array.isArray(root.messages)) {
+    for (const message of root.messages) {
+      const msg = toRecord(message);
+      if (!msg) continue;
+      if (Array.isArray(msg.tool_calls)) {
+        for (const toolCall of msg.tool_calls) {
+          const fn = toRecord(toRecord(toolCall)?.function);
+          if (fn) planAlias(fn);
+        }
+      }
+      if (msg.role === "tool") planAlias(msg);
+    }
+  }
+
+  for (const { target, name } of updates) target.name = name;
+  return aliases;
+}
+
+/**
+ * A tool-name lookup for names that come back from an upstream. Some providers and models return
+ * a tool call's name in another case ("bash" for the declared "Bash"): an exact match is tried
+ * first, then a case-insensitive one. Returns undefined when nothing matches.
+ */
+export function caseInsensitiveToolNameLookup(
+  name: unknown,
+  map: Map<string, string> | null | undefined
+): string | undefined {
+  if (!(map instanceof Map) || map.size === 0 || typeof name !== "string" || !name) {
+    return undefined;
+  }
+  const exact = map.get(name);
+  if (exact !== undefined) return exact;
+  const lowerName = name.toLowerCase();
+  for (const [key, value] of map) {
+    if (key.toLowerCase() === lowerName) return value;
+  }
+  return undefined;
+}
+
+/** Restore normalized function names in OpenAI Chat Completions responses. */
+export function restoreOpenAIToolNames(body: unknown, aliases: unknown): boolean {
+  if (!(aliases instanceof Map) || aliases.size === 0) return false;
+  const root = toRecord(body);
+  if (!root || !Array.isArray(root.choices)) return false;
+
+  let changed = false;
+  const restoreCalls = (calls: unknown): void => {
+    if (!Array.isArray(calls)) return;
+    for (const toolCall of calls) {
+      const fn = toRecord(toRecord(toolCall)?.function);
+      if (!fn || typeof fn.name !== "string") continue;
+      const original = caseInsensitiveToolNameLookup(fn.name, aliases);
+      if (typeof original !== "string" || original === fn.name) continue;
+      fn.name = original;
+      changed = true;
+    }
+  };
+
+  for (const choice of root.choices) {
+    const record = toRecord(choice);
+    if (!record) continue;
+    restoreCalls(toRecord(record.delta)?.tool_calls);
+    restoreCalls(toRecord(record.message)?.tool_calls);
+  }
+
+  return changed;
+}
 
 // Fallback streaming tool_call id when a provider response omits one (index optional).
 // `call_<ts>` when no index is given; `call_<index>_<ts>` when an index is supplied.
@@ -24,9 +183,6 @@ function generateToolCallId9(): string {
   }
   return s;
 }
-
-type ToolBlock = Record<string, unknown>;
-type ToolMessage = { role?: unknown; content?: unknown; tool_call_id?: unknown };
 
 function readToolId(value: unknown): string | undefined {
   if (value == null) return undefined;
@@ -74,8 +230,8 @@ function linkToolResults(
         msg.tool_call_id = id;
       });
     } else if (msg.role === "user" && Array.isArray(msg.content)) {
-      const content = msg.content as ToolBlock[];
-      let ownedContent: ToolBlock[] | undefined;
+      const content = msg.content as ToolContentBlock[];
+      let ownedContent: ToolContentBlock[] | undefined;
       content.forEach((block, index) => {
         if (block?.type !== "tool_result") return;
         link(block.tool_use_id, (id) => {
@@ -151,7 +307,8 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
       // Normalize the arguments to a valid JSON string so strict upstreams never 400 on a
       // missing/null/empty field or a replayed unparseable fragment. A valid JSON object string
       // is kept byte-for-byte; a plain object is serialized once; anything else becomes "{}".
-      if (tc.function) {
+      // A missing `function` object is never made up.
+      if (tc.function && typeof tc.function === "object") {
         tc.function.arguments = coerceToolCallArguments(tc.function.arguments);
       }
       const originalId = readToolId(tc.id);
@@ -169,7 +326,7 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
       pendingIds.add(id);
     }
 
-    let ownedContent: ToolBlock[] | undefined;
+    let ownedContent: ToolContentBlock[] | undefined;
     content.forEach((block, index) => {
       if (block?.type !== "tool_use") return;
       // A non-text id is refused later with a typed 400; it is not made into text here.
@@ -192,15 +349,15 @@ export function ensureToolCallIds(body, options?: { use9CharId?: boolean }) {
 }
 
 // Get tool_call ids from assistant message (OpenAI format: tool_calls, Claude format: tool_use in content)
-export function getToolCallIds(msg) {
+export function getToolCallIds(msg: ToolMessage): string[] {
   if (msg.role !== "assistant") return [];
 
-  const ids = [];
+  const ids: string[] = [];
 
   // OpenAI format: tool_calls array
   if (msg.tool_calls && Array.isArray(msg.tool_calls)) {
     for (const tc of msg.tool_calls) {
-      if (tc.id) ids.push(tc.id);
+      if (tc.id) ids.push(String(tc.id));
     }
   }
 
@@ -211,7 +368,7 @@ export function getToolCallIds(msg) {
         throw invalidRequestError("Invalid request: a message's content holds a null entry.");
       }
       if (block.type === "tool_use" && block.id) {
-        ids.push(block.id);
+        ids.push(String(block.id));
       }
     }
   }
@@ -220,12 +377,15 @@ export function getToolCallIds(msg) {
 }
 
 // Check if user message has tool_result for given ids (OpenAI format: role=tool, Claude format: tool_result in content)
-export function hasToolResults(msg, toolCallIds) {
+export function hasToolResults(
+  msg: ToolMessage | null | undefined,
+  toolCallIds: string[]
+): boolean {
   if (!msg || !toolCallIds.length) return false;
 
   // OpenAI format: role = "tool" with tool_call_id
   if (msg.role === "tool" && msg.tool_call_id) {
-    return toolCallIds.includes(msg.tool_call_id);
+    return toolCallIds.includes(String(msg.tool_call_id));
   }
 
   // Claude format: tool_result blocks in user message content
@@ -234,7 +394,11 @@ export function hasToolResults(msg, toolCallIds) {
       if (block == null) {
         throw invalidRequestError("Invalid request: a message's content holds a null entry.");
       }
-      if (block.type === "tool_result" && toolCallIds.includes(block.tool_use_id)) {
+      if (
+        block.type === "tool_result" &&
+        block.tool_use_id &&
+        toolCallIds.includes(String(block.tool_use_id))
+      ) {
         return true;
       }
     }
@@ -490,11 +654,11 @@ export function stripOrphanedToolResults(body, opts: { keepText?: boolean } = {}
   }
 
   let changed = false;
-  const filteredMessages = [];
+  const filteredMessages: ToolMessage[] = [];
 
   for (const msg of body.messages) {
     if (msg.role === "tool" && msg.tool_call_id) {
-      if (knownCallIds.has(msg.tool_call_id)) {
+      if (knownCallIds.has(String(msg.tool_call_id))) {
         filteredMessages.push(msg);
       } else {
         changed = true;
@@ -531,25 +695,4 @@ export function stripOrphanedToolResults(body, opts: { keepText?: boolean } = {}
   if (!changed) return body;
   body.messages = filteredMessages;
   return body;
-}
-
-/**
- * A tool-name lookup for names that come back from an upstream. Some providers and models return
- * a tool call's name in another case ("bash" for the declared "Bash"): an exact match is tried
- * first, then a case-insensitive one. Returns undefined when nothing matches.
- */
-export function caseInsensitiveToolNameLookup(
-  name: unknown,
-  map: Map<string, string> | null | undefined
-): string | undefined {
-  if (!(map instanceof Map) || map.size === 0 || typeof name !== "string" || !name) {
-    return undefined;
-  }
-  const exact = map.get(name);
-  if (exact !== undefined) return exact;
-  const lowerName = name.toLowerCase();
-  for (const [key, value] of map) {
-    if (key.toLowerCase() === lowerName) return value;
-  }
-  return undefined;
 }

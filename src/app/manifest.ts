@@ -1,4 +1,5 @@
 import type { MetadataRoute } from "next";
+import { PWA_THEME_COLORS } from "@/shared/constants/pwaThemeColors";
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
@@ -10,8 +11,10 @@ export default function manifest(): MetadataRoute.Manifest {
     scope: "/",
     display: "standalone",
     orientation: "any",
-    background_color: "#0b0f1a",
-    theme_color: "#0b0f1a",
+    // The manifest holds one colour: the light page background. It is fetched once per install,
+    // so it can't follow the mode; the live viewport theme-color in layout.tsx does.
+    background_color: PWA_THEME_COLORS.light,
+    theme_color: PWA_THEME_COLORS.light,
     categories: ["developer-tools", "productivity", "utilities"],
     lang: "en",
     dir: "ltr",
@@ -27,7 +30,7 @@ export default function manifest(): MetadataRoute.Manifest {
         src: "/icon-512.png",
         sizes: "512x512",
         type: "image/png",
-        purpose: "any maskable",
+        purpose: "any",
       },
       {
         src: "/icon-512.png",

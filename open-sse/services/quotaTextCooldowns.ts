@@ -11,6 +11,8 @@
  */
 
 import { RateLimitReason } from "../config/constants.ts";
+import { parseDayGranularityResetMs, parseIsoDateTimeResetMs } from "./quotaResetParsing.ts";
+import { quotaTextSignalCountsForStatus } from "./accountFallback/creditsExhaustedForStatus.ts";
 
 type RateLimitReasonValue = (typeof RateLimitReason)[keyof typeof RateLimitReason];
 
@@ -19,6 +21,9 @@ export interface QuotaTextFallback {
   cooldownMs: number;
   reason: RateLimitReasonValue;
   usedUpstreamRetryHint?: boolean;
+  /** Mirrors accountFallback.ts's RetryHintProvenance — kept local to avoid a circular import. */
+  retryHintSource?:
+    "header" | "google_rpc_retry_info" | "body" | "body_structured" | "body_iso_reset";
   quotaResetHintMs?: number;
 }
 
@@ -28,6 +33,21 @@ export interface QuotaTextFallback {
 // for the 5-hour subscription quota. Without a dedicated branch the request
 // falls through to the generic 429 retry path (~5s base cooldown).
 
+/** an explicit model entitlement is not depleted account-wide credits. */
+export function isClaudeModelCreditEntitlementText(errorText: string | null | undefined): boolean {
+  return errorText?.toLowerCase().includes("usage credits are required for this model") ?? false;
+}
+
+/** Claude-only subscription wording, isolated to keep the generic classifier bounded. */
+function isClaudeSubscriptionQuotaText(lower: string, provider?: string | null): boolean {
+  return (
+    provider === "claude" &&
+    (lower.includes("this request would exceed your account's rate limit") ||
+      lower.includes("monthly spend limit") ||
+      isClaudeModelCreditEntitlementText(lower))
+  );
+}
+
 export function isSubscriptionQuotaText(lower: string, provider?: string | null): boolean {
   return (
     lower.includes("usage limit reached") ||
@@ -35,46 +55,76 @@ export function isSubscriptionQuotaText(lower: string, provider?: string | null)
     lower.includes("claude pro usage limit") ||
     lower.includes("you've reached your usage limit") ||
     lower.includes("you have reached your usage limit") ||
-    // Native Claude OAuth uses this otherwise-generic 429 wording for an
-    // exhausted subscription window. Keep it provider-scoped: other upstreams
-    // can use the same phrase for a short RPM throttle.
-    (provider === "claude" &&
-      lower.includes("this request would exceed your account's rate limit")) ||
-    // A Claude extra-usage cap ("monthly spend limit") is a long-window quota, not a
-    // short throttle: park the connection for the subscription cooldown instead of
-    // retrying it on every request. Provider-scoped for the same reason as above.
-    (provider === "claude" && lower.includes("monthly spend limit"))
+    lower.includes("exceeds your plan") ||
+    lower.includes("plan limit") ||
+    lower.includes("plan's set usage limit") ||
+    lower.includes("plan limit exceeded") ||
+    lower.includes("usage limit exceeded") ||
+    // Model and account subscription limits are Claude-only, not generic RPM.
+    isClaudeSubscriptionQuotaText(lower, provider)
   );
 }
 
-const SUBSCRIPTION_QUOTA_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
+/**
+ * Status-aware form of isSubscriptionQuotaText, under the same contract as the
+ * credit signal (creditsExhaustedForStatus.ts): a 400 often quotes the caller's
+ * own input back in its message, so on 400 the phrase counts only with a
+ * structured credit/quota code or for a provider whose documented 400 form is
+ * message-only. Every other status keeps the plain text match.
+ */
+export function isSubscriptionQuotaForStatus(
+  status: number,
+  provider: string | null | undefined,
+  errorText: string,
+  structured?: unknown
+): boolean {
+  const text = String(errorText || "");
+  return (
+    isSubscriptionQuotaText(text.toLowerCase(), provider) &&
+    quotaTextSignalCountsForStatus(status, provider, text, structured)
+  );
+}
+
+export const SUBSCRIPTION_QUOTA_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
+
+/** Same value space as accountFallback.ts's RetryHintProvenance (kept local to avoid a circular import). */
+export type QuotaTextHintProvenance =
+  "header" | "google_rpc_retry_info" | "body" | "body_structured" | "body_iso_reset";
 
 /**
  * Builds the QUOTA_EXHAUSTED fallback for the subscription-quota text above.
  * Honor upstream Retry-After / reset hints only when the caller's profile
- * enables them (via `getUpstreamRetryHintMs`); otherwise apply a local 1h
+ * enables them (via `getUpstreamRetryHint`); otherwise apply a local 1h
  * cooldown so all Pro accounts on the same subscription tier stop cycling
  * through tight retries. (We deliberately do not use COOLDOWN_MS.paymentRequired
  * — that constant is 2 minutes, shorter than the recovery time of a
  * subscription quota.)
  *
- * `getUpstreamRetryHintMs`/`parseRetryFromErrorText` are injected by the
- * caller (accountFallback.ts) to avoid importing back into that file.
+ * `getUpstreamRetryHint` (whole hint, so the provenance survives to callers:
+ * auth.ts's per-model 402/403 branch treats only an actually-applied upstream
+ * hint as authoritative when shortening a lock) and `parseRetryFromErrorText`
+ * are injected by the caller (accountFallback.ts) to avoid importing back into that file.
  */
 export function buildSubscriptionQuotaFallback(
   errorStr: string,
-  getUpstreamRetryHintMs: () => number | null,
-  parseRetryFromErrorText: (text: string) => number | null,
-  provider?: string | null
+  getUpstreamRetryHint: () => { retryAfterMs: number; provenance: QuotaTextHintProvenance } | null,
+  parseRetryFromErrorText: (text: string, provider?: string | null) => number | null,
+  provider?: string | null,
+  detectRetryHint?: () => { retryAfterMs: number; provenance: QuotaTextHintProvenance } | null
 ): QuotaTextFallback | null {
   if (!isSubscriptionQuotaText(errorStr.toLowerCase(), provider)) return null;
-  const hintMs = getUpstreamRetryHintMs();
-  const bodyHint = parseRetryFromErrorText(errorStr);
+  const hint = getUpstreamRetryHint();
+  const detected = detectRetryHint ? detectRetryHint() : null;
+  const bodyHint = detected?.retryAfterMs ?? parseRetryFromErrorText(errorStr, provider);
   return {
     shouldFallback: true,
-    cooldownMs: hintMs ?? SUBSCRIPTION_QUOTA_COOLDOWN_MS,
+    cooldownMs: hint?.retryAfterMs ?? SUBSCRIPTION_QUOTA_COOLDOWN_MS,
     reason: RateLimitReason.QUOTA_EXHAUSTED,
-    usedUpstreamRetryHint: Boolean(hintMs),
+    usedUpstreamRetryHint: Boolean(hint?.retryAfterMs),
+    // Keep the applied hint's provenance: callers decide which cooldowns may shorten
+    // an existing lock from provenance, and a locally scaled cooldown (no applied
+    // hint) must never look authoritative (#CO-402 review).
+    retryHintSource: hint?.provenance ?? detected?.provenance,
     quotaResetHintMs: bodyHint ?? undefined,
   };
 }
@@ -101,16 +151,49 @@ export function isWeeklyUsageLimitText(lower: string): boolean {
   return (
     lower.includes("weekly usage limit") ||
     lower.includes("weekly limit reached") ||
-    lower.includes("reached your weekly")
+    lower.includes("reached your weekly") ||
+    lower.includes("1-week quota") ||
+    lower.includes("week quota") ||
+    lower.includes("weekly/monthly limit") ||
+    (lower.includes("weekly") && lower.includes("quota") && lower.includes("exhaust"))
   );
 }
 
-export function buildWeeklyQuotaFallback(errorStr: string): QuotaTextFallback | null {
+const MAX_WEEKLY_QUOTA_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function buildWeeklyQuotaFallback(
+  errorStr: string,
+  nowMs: number = Date.now(),
+  provider?: string | null
+): QuotaTextFallback | null {
   if (!isWeeklyUsageLimitText(errorStr.toLowerCase())) return null;
+  const parsedResetMs = parseDayGranularityResetMs(
+    errorStr,
+    MAX_WEEKLY_QUOTA_COOLDOWN_MS,
+    nowMs,
+    provider
+  );
+  const cooldownMs =
+    typeof parsedResetMs === "number" && parsedResetMs > 0
+      ? parsedResetMs
+      : WEEKLY_QUOTA_COOLDOWN_MS;
+  // Provenance follows the selected hint: a "resets in N days" countdown wins over an ISO
+  // instant in parseDayGranularityResetMs and must stay capped by maxCooldownMs.
+  const isoResetMs = parseIsoDateTimeResetMs(
+    errorStr,
+    MAX_WEEKLY_QUOTA_COOLDOWN_MS,
+    nowMs,
+    provider
+  );
+  const isIso = isoResetMs !== null && isoResetMs === parsedResetMs;
   return {
     shouldFallback: true,
-    cooldownMs: WEEKLY_QUOTA_COOLDOWN_MS,
+    cooldownMs,
     reason: RateLimitReason.QUOTA_EXHAUSTED,
+    usedUpstreamRetryHint: typeof parsedResetMs === "number" && parsedResetMs > 0,
+    retryHintSource: isIso ? "body_iso_reset" : "body",
+    quotaResetHintMs:
+      typeof parsedResetMs === "number" && parsedResetMs > 0 ? parsedResetMs : undefined,
   };
 }
 
@@ -145,5 +228,30 @@ export function buildSessionQuotaFallback(errorStr: string): QuotaTextFallback |
     shouldFallback: true,
     cooldownMs: SESSION_QUOTA_COOLDOWN_MS,
     reason: RateLimitReason.QUOTA_EXHAUSTED,
+  };
+}
+
+// xAI Grok Build free-tier per-model rolling 24h token cap. Live 429:
+// "You've used all the included free usage for model grok-4.6 for now.
+//  Usage resets over a rolling 24-hour window — tokens (actual/limit): N/M."
+// Grok Build is passthroughModels, so this stays a model lockout (not a
+// connection park). Combo must treat it as quota_exhausted so it does not
+// wait comboCooldownWait.maxWaitMs (~30s) and retry the same login.
+const ROLLING_24H_QUOTA_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+export function isRolling24hUsageLimitText(lower: string): boolean {
+  return (
+    lower.includes("used all the included free usage") ||
+    (lower.includes("rolling 24-hour window") && lower.includes("tokens (actual/limit)"))
+  );
+}
+
+export function buildRolling24hQuotaFallback(errorStr: string): QuotaTextFallback | null {
+  if (!isRolling24hUsageLimitText(errorStr.toLowerCase())) return null;
+  return {
+    shouldFallback: true,
+    cooldownMs: ROLLING_24H_QUOTA_COOLDOWN_MS,
+    reason: RateLimitReason.QUOTA_EXHAUSTED,
+    quotaResetHintMs: ROLLING_24H_QUOTA_COOLDOWN_MS,
   };
 }

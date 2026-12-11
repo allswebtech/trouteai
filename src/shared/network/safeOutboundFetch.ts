@@ -1,24 +1,47 @@
 import { isIP } from "node:net";
-import dns from "node:dns";
-import { runWithProxyContext, getOriginalFetch } from "@trouteai/open-sse/utils/proxyFetch.ts";
+import {
+  runWithProxyContext,
+  getOriginalFetch,
+  resolveProxyForRequest,
+} from "@trouteai/open-sse/utils/proxyFetch.ts";
+import {
+  registerSafeOutboundFetch,
+  type RegisteredSafeOutboundFetch,
+} from "@trouteai/open-sse/utils/registeredSafeOutboundFetch.ts";
+import { isConnectGuardRefusal } from "@trouteai/open-sse/utils/connectGuardDispatcher.ts";
 import {
   FetchTimeoutError,
   fetchWithTimeout,
   getConfiguredTimeout,
 } from "@/shared/utils/fetchTimeout";
 import {
-  CLOUD_METADATA_BLOCKED_MESSAGE,
-  isCloudMetadataHost,
-  isPrivateHost,
+  bareHostname,
+  createPinnedFetch,
+  resolveHostnameAddresses,
+  type DnsLookup,
+  type DnsLookupResult,
+} from "@/shared/network/dnsPinnedFetch";
+import {
   OutboundUrlGuardError,
   type OutboundUrlGuardMode,
   parseAndValidateNonMetadataUrl,
   parseAndValidatePublicUrl,
   parseOutboundUrl,
-  PROVIDER_URL_BLOCKED_MESSAGE,
 } from "@/shared/network/outboundUrlGuard";
 
 const DEFAULT_IDEMPOTENT_METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"];
+
+// Some upstream providers (Cerebras, Cloudflare AI, Groq observed in practice) routinely take
+// close to 5s to answer a lightweight /models probe, which is indistinguishable from a real
+// outage under the previous fixed 5000ms budget — the connection flaps between "active" and
+// "error" in the dashboard/topology view purely from being near the edge of the timeout, not
+// from any real failure. Configurable via env so it can be tuned per-deployment without a code
+// change; default raised from 5000ms to 8000ms to give slow-but-healthy providers headroom.
+function resolveProbeTimeoutMs(): number {
+  const parsed = parseInt(process.env.TROUTEAI_PROVIDER_PROBE_TIMEOUT_MS || "", 10);
+  return Number.isFinite(parsed) && parsed >= 1000 ? parsed : 8000;
+}
+const PROVIDER_PROBE_TIMEOUT_MS = resolveProbeTimeoutMs();
 
 export type SafeOutboundFetchGuard = OutboundUrlGuardMode;
 export type SafeOutboundFetchErrorCode =
@@ -41,6 +64,11 @@ export interface SafeOutboundFetchOptions extends RequestInit {
    *  fetch directly. Use when a provider endpoint has compatibility issues
    *  with the undici dispatcher layer. */
   bypassProxyPatch?: boolean;
+  /** With a checking guard, connect to the address that was checked instead of resolving the name
+   *  again. Skipped when the request goes through a proxy or follows redirects. */
+  pinDns?: boolean;
+  /** Resolver used by the host check; tests inject a fake one. */
+  dnsLookup?: DnsLookup;
 }
 
 type SafeOutboundFetchPresetMap = {
@@ -53,7 +81,7 @@ type SafeOutboundFetchPresetMap = {
 
 export const SAFE_OUTBOUND_FETCH_PRESETS: SafeOutboundFetchPresetMap = {
   validationRead: {
-    timeoutMs: 5000,
+    timeoutMs: PROVIDER_PROBE_TIMEOUT_MS,
     allowRedirect: false,
     retry: {
       attempts: 2,
@@ -67,7 +95,7 @@ export const SAFE_OUTBOUND_FETCH_PRESETS: SafeOutboundFetchPresetMap = {
     retry: false,
   },
   modelsProbe: {
-    timeoutMs: 5000,
+    timeoutMs: PROVIDER_PROBE_TIMEOUT_MS,
     allowRedirect: false,
     retry: {
       attempts: 2,
@@ -189,82 +217,123 @@ function applyUrlGuard(targetUrl: URL, guard: SafeOutboundFetchGuard, method: st
   }
 }
 
+type PinnedFetchFactory = (address: string, family: number) => typeof fetch;
+let pinnedFetchTestOverride: PinnedFetchFactory | undefined;
+
 /**
- * DNS-rebind / TOCTOU SSRF guard. The string-level {@link applyUrlGuard} only
- * inspects the literal hostname, so an attacker-controlled domain whose A/AAAA
- * record points at a private / loopback / cloud-metadata address slips past it
- * (classic DNS rebinding — the same class fixed for remote images in
- * GHSA-cmhj-wh2f-9cgx). Here we resolve the hostname and reject if ANY answer
- * falls in a blocked range, mirroring the per-mode policy:
- *   - "public-only"    → block private AND cloud-metadata addresses
- *   - "block-metadata" → allow private/LAN, block only cloud-metadata
- *
- * Literal-IP hosts are already fully checked by the string guard, so DNS is
- * skipped for them. A host that fails to resolve is blocked (fail closed).
- *
- * This closes the practical attack (the resolved IP is validated right before
- * the request). A residual TOCTOU window remains: undici performs its own DNS
- * lookup at connect time, which could in theory return a different address than
- * the one validated here. Fully closing it requires pinning the connection to a
- * validated IP (see createPinnedFetch in remoteImageFetch.ts); that is invasive
- * through the proxy/timeout dispatcher chain used below and is intentionally out
- * of scope for this minimal fix.
+ * Test-only: replace the pinned connection used by `pinDns` (same escape hatch as
+ * `setPinnedFetchTestOverride` in remoteImageFetch.ts), for callers such as the built-in
+ * HTTP skill that have no `fetchImpl` seam of their own. Production code never calls it.
  */
-const guardLookup = (hostname: string) => dns.promises.lookup(hostname, { all: true });
+export function setSafeOutboundPinnedFetchTestOverride(factory: PinnedFetchFactory | undefined) {
+  pinnedFetchTestOverride = factory;
+}
 
-async function assertResolvedIpsAllowed(targetUrl: URL, guard: SafeOutboundFetchGuard) {
-  if (guard === "none") return;
+/** Upper bound for the host lookup; the request's own timeout applies when shorter. */
+const HOST_LOOKUP_TIMEOUT_MS = 5000;
 
-  const hostname = targetUrl.hostname;
-  const bare =
-    hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
-  // Literal IPs were already validated by the string-level guard above.
-  if (!bare || isIP(bare) !== 0) return;
+/** Run a lookup that gives up after `timeoutMs` or when `signal` aborts, whichever comes first. */
+function lookupWithDeadline(
+  host: string,
+  lookup: DnsLookup | undefined,
+  timeoutMs: number,
+  signal: AbortSignal | null | undefined
+): Promise<DnsLookupResult[]> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (run: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      run();
+    };
+    const onAbort = () => finish(() => reject(new Error(`Lookup of "${host}" was aborted`)));
+    const timer = setTimeout(
+      () => finish(() => reject(new Error(`Lookup of "${host}" timed out`))),
+      timeoutMs
+    );
+    timer.unref?.();
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    resolveHostnameAddresses(host, lookup).then(
+      (addresses) => finish(() => resolve(addresses)),
+      (error) => finish(() => reject(error))
+    );
+  });
+}
 
-  let resolved: Array<{ address: string; family: number }>;
+/** Apply the guard to one resolved address, the same way it applies to a literal host. */
+function assertResolvedAddressAllowed(
+  targetUrl: URL,
+  address: string,
+  guard: SafeOutboundFetchGuard
+): void {
+  const url = `${targetUrl.protocol}//${address.includes(":") ? `[${address}]` : address}/`;
+  if (guard === "block-metadata") parseAndValidateNonMetadataUrl(url);
+  else parseAndValidatePublicUrl(url);
+}
+
+/**
+ * The URL guard judges the host name, and a name can point anywhere. Resolve it and refuse it when
+ * any answer is one the guard blocks: `public-only` refuses private, loopback and metadata
+ * addresses; `block-metadata` refuses metadata addresses only, so a name on the LAN keeps working.
+ *
+ * The lookup is bounded (the request timeout, at most HOST_LOOKUP_TIMEOUT_MS) and follows
+ * the caller's abort signal, so it never holds a request longer than the request itself would
+ * run. A host that does not resolve, or not in time, is refused (fail closed): letting it through
+ * would connect to whatever a second lookup returns, the very answer the check exists to judge.
+ */
+async function resolveCheckedHost(
+  targetUrl: URL,
+  method: string,
+  options: {
+    guard: SafeOutboundFetchGuard;
+    lookup?: DnsLookup;
+    timeoutMs?: number;
+    signal?: AbortSignal | null;
+  }
+): Promise<DnsLookupResult[] | null> {
+  const host = bareHostname(targetUrl.hostname);
+  if (!host || isIP(host)) return null;
+
+  const deadline =
+    typeof options.timeoutMs === "number" && options.timeoutMs > 0
+      ? Math.min(options.timeoutMs, HOST_LOOKUP_TIMEOUT_MS)
+      : HOST_LOOKUP_TIMEOUT_MS;
+
+  let addresses: DnsLookupResult[];
   try {
-    resolved = await guardLookup(bare);
-  } catch {
-    throw new SafeOutboundFetchError(`${PROVIDER_URL_BLOCKED_MESSAGE} (host did not resolve)`, {
+    addresses = await lookupWithDeadline(host, options.lookup, deadline, options.signal);
+  } catch (error) {
+    throw new SafeOutboundFetchError(`Host "${host}" could not be resolved to check it`, {
       code: "URL_GUARD_BLOCKED",
       url: targetUrl.toString(),
-      method: "GET",
+      method,
       attempts: 1,
       isRetryable: false,
-    });
-  }
-  if (!resolved.length) {
-    throw new SafeOutboundFetchError(`${PROVIDER_URL_BLOCKED_MESSAGE} (host did not resolve)`, {
-      code: "URL_GUARD_BLOCKED",
-      url: targetUrl.toString(),
-      method: "GET",
-      attempts: 1,
-      isRetryable: false,
+      cause: error,
     });
   }
 
-  for (const { address } of resolved) {
-    // Cloud-metadata is blocked in BOTH guard modes (SSRF→IAM pivot).
-    if (isCloudMetadataHost(address)) {
-      throw new SafeOutboundFetchError(`${CLOUD_METADATA_BLOCKED_MESSAGE} (DNS rebinding)`, {
-        code: "URL_GUARD_BLOCKED",
-        url: targetUrl.toString(),
-        method: "GET",
-        attempts: 1,
-        isRetryable: false,
-      });
-    }
-    // Private ranges are blocked only under "public-only".
-    if (guard === "public-only" && isPrivateHost(address)) {
-      throw new SafeOutboundFetchError(`${PROVIDER_URL_BLOCKED_MESSAGE} (DNS rebinding)`, {
-        code: "URL_GUARD_BLOCKED",
-        url: targetUrl.toString(),
-        method: "GET",
-        attempts: 1,
-        isRetryable: false,
-      });
+  for (const { address } of addresses) {
+    try {
+      assertResolvedAddressAllowed(targetUrl, address, options.guard);
+    } catch (error) {
+      if (error instanceof OutboundUrlGuardError) {
+        throw new SafeOutboundFetchError(`Host "${host}" resolves to a blocked address`, {
+          code: "URL_GUARD_BLOCKED",
+          url: targetUrl.toString(),
+          method,
+          attempts: 1,
+          isRetryable: false,
+          cause: error,
+        });
+      }
+      throw error;
     }
   }
+  return addresses;
 }
 
 // The redirect rules of fetch itself, kept for the hops followed below.
@@ -280,11 +349,12 @@ const CROSS_ORIGIN_DROPPED_HEADERS = ["authorization", "proxy-authorization", "c
 
 /**
  * fetch follows a redirect to any address, so a guarded request that allows redirects follows
- * them here instead: every hop passes the same guard and DNS check as the first address.
+ * them here instead: every hop passes the same guard and host check as the first address.
  */
 async function followGuardedRedirects(
   firstUrl: URL,
   first: RequestInit,
+  check: (url: URL, method: string) => Promise<unknown>,
   guard: SafeOutboundFetchGuard,
   fetchOnce: (url: URL, init: RequestInit) => Promise<Response>
 ): Promise<Response> {
@@ -302,7 +372,7 @@ async function followGuardedRedirects(
     const next = new URL(location, url);
     const method = hop.method || "GET";
     applyUrlGuard(next, guard, method);
-    await assertResolvedIpsAllowed(next, guard);
+    await check(next, method);
 
     const headers = new Headers(hop.headers);
     if (
@@ -390,6 +460,17 @@ function normalizeFetchFailure(
     });
   }
 
+  if (isConnectGuardRefusal(error)) {
+    return new SafeOutboundFetchError(`Host of ${targetUrl} resolves to a blocked address`, {
+      code: "URL_GUARD_BLOCKED",
+      url: targetUrl,
+      method,
+      attempts,
+      isRetryable: false,
+      cause: error,
+    });
+  }
+
   const message = error instanceof Error ? error.message : String(error);
   const code = error && typeof error === "object" ? (error as { code?: string }).code : undefined;
 
@@ -413,30 +494,53 @@ export async function safeOutboundFetch(url: string | URL, options: SafeOutbound
     guard = "none",
     proxyConfig,
     bypassProxyPatch = false,
+    pinDns = false,
+    dnsLookup,
     signal,
     ...fetchOptions
   } = options;
 
   applyUrlGuard(targetUrl, guard, method);
-  // DNS-rebind guard: the string-level check above only sees the hostname; this
-  // resolves it and rejects if any answer is a blocked (private/metadata) IP.
-  await assertResolvedIpsAllowed(targetUrl, guard);
+  // A proxy resolves the name itself and a followed redirect leaves the checked host, so the
+  // connection is only pinned to the checked address for a direct request to that one host.
+  const pinsConnection =
+    guard !== "none" &&
+    pinDns &&
+    !allowRedirect &&
+    !proxyConfig &&
+    resolveProxyForRequest(targetUrl.toString()).source === "direct";
+  const checkHost = (hostUrl: URL, hostMethod: string) =>
+    resolveCheckedHost(hostUrl, hostMethod, { guard, lookup: dnsLookup, timeoutMs, signal });
+  const checkedAddresses = guard !== "none" ? await checkHost(targetUrl, method) : null;
 
   const retryConfig = getRetryConfig(retry, method);
   const redirect = allowRedirect ? (fetchOptions.redirect ?? "follow") : "manual";
   const guardHops = redirect === "follow" && guard !== "none";
+  const pinTo =
+    pinsConnection && checkedAddresses?.length
+      ? (checkedAddresses.find((entry) => entry.family === 4) ?? checkedAddresses[0])
+      : null;
+  // Without a pin the connection makes its own lookup, so it re-checks that answer. Patched fetch
+  // applies this on its direct route only; a proxy resolves the name itself.
+  const connectGuard =
+    guard !== "none" && !pinTo && !bypassProxyPatch ? { connectGuard: guard } : {};
 
   for (let attempt = 1; attempt <= retryConfig.attempts; attempt++) {
     try {
-      const fetchOnce = (url: URL, init: RequestInit, hopSignal = signal) =>
-        fetchWithTimeout(url.toString(), {
+      const fetchOnce = (hopUrl: URL, init: RequestInit, hopSignal = signal) =>
+        fetchWithTimeout(hopUrl.toString(), {
           ...fetchOptions,
+          ...connectGuard,
           ...init,
           redirect: guardHops ? "manual" : redirect,
           signal: hopSignal,
           timeoutMs,
           // When bypassing the proxy patch, use the original native fetch directly.
-          fetchFn: bypassProxyPatch ? getOriginalFetch() : undefined,
+          fetchFn: pinTo
+            ? (pinnedFetchTestOverride ?? createPinnedFetch)(pinTo.address, pinTo.family)
+            : bypassProxyPatch
+              ? getOriginalFetch()
+              : undefined,
         });
       const executeFetch = async () => {
         if (!guardHops) return fetchOnce(targetUrl, { method });
@@ -449,8 +553,9 @@ export async function safeOutboundFetch(url: string | URL, options: SafeOutbound
           return await followGuardedRedirects(
             targetUrl,
             { method, headers: fetchOptions.headers, body: fetchOptions.body },
+            checkHost,
             guard,
-            (url, init) => fetchOnce(url, init, chainSignal)
+            (hopUrl, init) => fetchOnce(hopUrl, init, chainSignal)
           );
         } finally {
           clearTimeout(chainTimer);
@@ -529,3 +634,6 @@ export function getSafeOutboundFetchErrorStatus(error: unknown) {
 
   return null;
 }
+
+// open-sse reaches this guarded fetch through its registration (boundary ratchet).
+registerSafeOutboundFetch(safeOutboundFetch as RegisteredSafeOutboundFetch);

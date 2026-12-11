@@ -7,6 +7,9 @@
 for (const level of ["log", "info", "debug", "warn", "error"] as const) console[level] = () => {};
 delete process.env.WEB_COOKIE_USE_BROWSER;
 delete process.env.TROUTEAI_BROWSER_POOL;
+// Without the browser pool the executor refuses (503) unless the in-process solver is turned on;
+// this check is about the in-process path, so it turns it on (the last case runs without it).
+process.env.TROUTEAI_DDG_UNSAFE_NODE_SOLVER = "1";
 const ddg = await import("../../open-sse/executors/duckduckgo-web.ts");
 
 let failed = 0;
@@ -17,7 +20,9 @@ const check = (name: string, ok: boolean, detail = "") => {
 
 let chatMode: "wait-for-abort" | "network-error" = "wait-for-abort";
 let onChat: (() => void) | null = null;
+let requests = 0;
 globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+  requests++;
   const url = String(input instanceof Request ? input.url : input);
   if (url === ddg.STATUS_URL) {
     return new Response("", { status: 200, headers: { "x-vqd-4": "shop-vqd" } });
@@ -86,6 +91,39 @@ const cancelOnce = () => {
     state.failures === 1 && res.status === 500,
     `failures ${state.failures}, status ${res.status}`
   );
+}
+
+// Neither the browser pool nor the switch: a plain error that names both settings, before any
+// request to DuckDuckGo and without counting a DuckDuckGo failure. The provider's dashboard card
+// says the same.
+{
+  ddg.__setDdgCircuitBreakerStateForTests(0, 0);
+  delete process.env.TROUTEAI_DDG_UNSAFE_NODE_SOLVER;
+  requests = 0;
+  const res = await ask(new AbortController().signal);
+  const body = await res.text();
+  const state = ddg.__getDdgCircuitBreakerStateForTests();
+  check(
+    "with no setting DuckDuckGo answers an error naming what to switch on, before any request",
+    res.status === 503 &&
+      requests === 0 &&
+      state.failures === 0 &&
+      body.includes("TROUTEAI_BROWSER_POOL=on") &&
+      body.includes("TROUTEAI_DDG_UNSAFE_NODE_SOLVER=1"),
+    `status ${res.status}, requests ${requests}, failures ${state.failures}, body ${body.slice(0, 300)}`
+  );
+  const { resolveNoAuthBannerDescription } = await import(
+    "../../src/shared/components/NoAuthProviderCard.tsx"
+  );
+  const card = resolveNoAuthBannerDescription("duckduckgo-web", "No account needed.");
+  check(
+    "the DuckDuckGo dashboard card names the same two settings",
+    card.startsWith("No account needed. ") &&
+      card.includes("TROUTEAI_BROWSER_POOL=on") &&
+      card.includes("TROUTEAI_DDG_UNSAFE_NODE_SOLVER=1"),
+    card
+  );
+  process.env.TROUTEAI_DDG_UNSAFE_NODE_SOLVER = "1";
 }
 
 ddg.__setDdgCircuitBreakerStateForTests(0, 0);

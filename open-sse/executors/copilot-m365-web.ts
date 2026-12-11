@@ -1,32 +1,48 @@
 import WebSocket from "ws";
-import { FETCH_TIMEOUT_MS } from "../config/constants.ts";
-import { sanitizeErrorMessage } from "../utils/error.ts";
-import { BaseExecutor, type ExecuteInput, type ExecutorLog } from "./base.ts";
+import { getAccessToken } from "../services/tokenRefresh.ts";
+import { BaseExecutor, type ExecuteInput } from "./base.ts";
 import {
-  buildPrompt,
   buildWsUrl,
-  redactWsUrl,
+  currentM365AccessToken,
+  extractToolSpec,
   resolveConnectionParams,
+  tokenNeedsRefresh,
 } from "./copilot-m365-connection.ts";
+import { buildChatInvocation, clientPlugins } from "./copilot-m365-frames.ts";
 import {
-  accumulateBotContent,
-  buildChatInvocation,
-  encodeFrame,
-  extractFinalResultMessage,
-  handshakeError,
-  handshakeFrame,
-  isCompletionFrame,
-  isUpdateFrame,
-  keepaliveFrame,
-  parseFrame,
-  resolveChatInvocationOverrides,
-  resolveToneForModel,
-  splitFrames,
-} from "./copilot-m365-frames.ts";
+  M365TurnComposer,
+  M365_MAX_TEXT_LENGTH,
+  type M365ComposedUpdate,
+} from "./m365Protocol/composer.ts";
+import {
+  m365Conversations,
+  m365ReplyFingerprint,
+  type M365ConversationClaim,
+} from "./m365Protocol/conversations.ts";
+import {
+  M365ImageResolver,
+  m365ImagePartRef,
+  uploadM365Image,
+  type M365ImageAnnotation,
+} from "./m365Protocol/images.ts";
+import { resolveM365Profile, type M365ResolvedProfile } from "./m365Protocol/profile.ts";
+import { buildM365ToolInstructions, parseM365ToolOutput } from "./m365Protocol/tools.ts";
+import { runM365Turn, M365TurnError, type M365WebSocketConstructor } from "./m365Turn.ts";
+import {
+  M365ExecutorError,
+  m365ErrorResponse,
+  m365Failure,
+  m365Output,
+  type M365TurnOutput,
+} from "./m365ExecutorOutput.ts";
 
 type JsonRecord = Record<string, unknown>;
+const DIAGNOSTIC_URL = "wss://substrate.office.com/m365Copilot/Chathub?access_token=REDACTED";
 let WebSocketCtor: typeof WebSocket = WebSocket;
-
+/** The WebSocket constructor M365 turns use (swappable in tests). */
+export function m365WebSocketCtor(): M365WebSocketConstructor {
+  return WebSocketCtor as unknown as M365WebSocketConstructor;
+}
 export function __setCopilotM365WebSocketForTesting(ctor: typeof WebSocket): () => void {
   const previous = WebSocketCtor;
   WebSocketCtor = ctor;
@@ -34,373 +50,452 @@ export function __setCopilotM365WebSocketForTesting(ctor: typeof WebSocket): () 
     WebSocketCtor = previous;
   };
 }
+const record = (value: unknown): JsonRecord =>
+  value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
 
-function sseChunk(model: string, delta: JsonRecord, finishReason: string | null = null): string {
-  return `data: ${JSON.stringify({
-    id: `chatcmpl-copilot-m365-${Date.now()}`,
-    object: "chat.completion.chunk",
-    created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [{ index: 0, delta, finish_reason: finishReason }],
-  })}\n\n`;
+/** A turn's text and the images it carries, in the order their markers appear in the text. */
+interface M365TurnInput {
+  text: string;
+  imageRefs: string[];
+}
+
+/** One content part as turn text; an image part becomes a numbered marker and is collected. */
+function partText(rawPart: unknown, imageRefs: string[]): string {
+  const imageRef = m365ImagePartRef(rawPart);
+  if (imageRef !== null) {
+    imageRefs.push(imageRef);
+    return `[image ${imageRefs.length}]`;
+  }
+  const part = record(rawPart);
+  if (part.type !== "text" || typeof part.text !== "string")
+    throw new M365ExecutorError(
+      400,
+      "unsupported_content",
+      "Microsoft 365 Copilot accepts text and image parts only."
+    );
+  return part.text;
+}
+
+/** Format messages as turn text. A fresh conversation sends the entire history, including
+ * unabridged tool results and every image; a continued one sends only the messages after our
+ * last reply. */
+function historyPrompt(messages: readonly unknown[]): M365TurnInput {
+  const parts: string[] = [];
+  const imageRefs: string[] = [];
+  for (const raw of messages) {
+    const message = record(raw);
+    let content = typeof message.content === "string" ? message.content : "";
+    if (Array.isArray(message.content)) {
+      content = message.content.map((rawPart) => partText(rawPart, imageRefs)).join("\n");
+    }
+    const role = typeof message.role === "string" ? message.role : "user";
+    const item =
+      `[${role}${role === "tool" ? ` result id=${String(message.tool_call_id ?? "")}` : ""}]\n${content}` +
+      (Array.isArray(message.tool_calls)
+        ? `\n[assistant tool_calls]\n${JSON.stringify(message.tool_calls)}`
+        : "");
+    if (content || Array.isArray(message.tool_calls)) parts.push(item);
+  }
+  return { text: parts.join("\n\n"), imageRefs };
+}
+/**
+ * Which conversations a request may continue: same connection (Copilot keeps conversations per
+ * account), same model profile and same tool set. Null without a connection identity, so the
+ * request stays stateless.
+ */
+function conversationScope(
+  credentials: unknown,
+  profile: M365ResolvedProfile,
+  tools: ReadonlyArray<{ name: string }>
+): string | null {
+  const connectionId = record(credentials).connectionId;
+  if (typeof connectionId !== "string" || !connectionId) return null;
+  const names = tools.map((tool) => tool.name).sort();
+  return [
+    connectionId,
+    profile.tone,
+    profile.scenario,
+    profile.licenseType,
+    profile.agent,
+    names.join(","),
+  ].join("|");
+}
+
+/** What a request needs to refresh its connection's credentials. */
+type M365CredentialInput = Pick<ExecuteInput, "credentials" | "onCredentialsRefreshed" | "signal">;
+
+async function refreshM365Credentials(input: M365CredentialInput): Promise<void> {
+  const credentials = input.credentials;
+  const psd = record(credentials.providerSpecificData);
+  const legacy = typeof psd.refreshToken === "string" ? psd.refreshToken : "";
+  if (!credentials.refreshToken && legacy) credentials.refreshToken = legacy;
+  if (!credentials.refreshToken) return;
+  const current = currentM365AccessToken(credentials);
+  const expires = credentials.expiresAt ? Date.parse(credentials.expiresAt) : NaN;
+  if (!(Number.isFinite(expires) ? expires <= Date.now() + 300_000 : tokenNeedsRefresh(current)))
+    return;
+  const nextCredentials = (result: JsonRecord) => ({
+    ...credentials,
+    ...result,
+    accessToken: typeof result.accessToken === "string" ? result.accessToken : "",
+    refreshToken:
+      typeof result.refreshToken === "string" && result.refreshToken
+        ? result.refreshToken
+        : credentials.refreshToken,
+  });
+  let refreshed: unknown;
+  try {
+    refreshed = await getAccessToken(
+      "copilot-m365-web",
+      credentials,
+      undefined,
+      null,
+      async (result: JsonRecord) => {
+        await input.onCredentialsRefreshed?.(nextCredentials(result));
+      }
+    );
+  } catch {
+    throw new M365ExecutorError(
+      401,
+      "m365_refresh_failed",
+      "Microsoft 365 Copilot credential refresh failed."
+    );
+  }
+  const result = record(refreshed);
+  if (typeof result.accessToken !== "string" || !result.accessToken || result.error)
+    throw new M365ExecutorError(
+      401,
+      "m365_refresh_failed",
+      "Microsoft 365 Copilot credential refresh failed. Reconnect this account."
+    );
+  Object.assign(credentials, nextCredentials(result));
 }
 
 /**
- * Describe an unrecognized `type:1 target:update` frame by its top-level argument keys
- * only (log shape, never content/tokens/cookies) so the next unrecognized-shape
- * report arrives with the data needed to add a handler.
+ * Refresh the connection's chat token when it is close to expiry and persist the result. The
+ * refresh belongs to the canonical connection mutex, not this request: cancellation detaches
+ * only our wait, and the grant, its persistence and any rejection still complete and are
+ * observed.
  */
-function describeUpdateFrameShape(frame: Record<string, unknown> | null): string | null {
-  if (!isUpdateFrame(frame) || !frame) return null;
-  const args = frame.arguments;
-  const first = Array.isArray(args) ? (args[0] as Record<string, unknown> | undefined) : undefined;
-  if (!first) return null;
-  return Object.keys(first).join(",");
-}
-
-function errorResponse(message: string, status = 502): Response {
-  return new Response(JSON.stringify({ error: { message } }), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
+export async function prepareM365Credentials(input: M365CredentialInput): Promise<void> {
+  const preflight = refreshM365Credentials(input);
+  if (input.signal) {
+    const requestSignal = input.signal;
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        requestSignal.removeEventListener("abort", onAbort);
+        reject(new M365TurnError("M365_ABORTED"));
+      };
+      const cleanup = () => requestSignal.removeEventListener("abort", onAbort);
+      requestSignal.addEventListener("abort", onAbort, { once: true });
+      if (requestSignal.aborted) onAbort();
+      preflight.then(
+        () => {
+          cleanup();
+          resolve();
+        },
+        (error: unknown) => {
+          cleanup();
+          reject(error);
+        }
+      );
+    });
+  } else {
+    await preflight;
+  }
+  if (input.signal?.aborted) throw new M365TurnError("M365_ABORTED");
 }
 
 export class CopilotM365WebExecutor extends BaseExecutor {
+  /**
+   * Every turn, fresh or continued, carries `disableMemory=1`, Copilot's temporary chat:
+   * the conversation keeps its context while it runs and never appears in the account's
+   * history. Automated chat probes (model tests, combo tests) may therefore reach it.
+   */
+  readonly chatProbeIsolation = "temporary-chat" as const;
+
   constructor() {
     super("copilot-m365-web", { id: "copilot-m365-web", baseUrl: "wss://substrate.office.com" });
   }
-
-  private async wsChat(input: {
-    wsUrl: string;
-    prompt: string;
-    model: string;
-    tier?: string;
-    signal?: AbortSignal;
-    log?: ExecutorLog | null;
-  }): Promise<ReadableStream<Uint8Array>> {
-    // Observability for the empty-response class. The access_token rides
-    // in the WS query string, so every URL logged here goes through redactWsUrl().
-    const log = input.log ?? null;
-    return new ReadableStream<Uint8Array>(
-      {
-        start: async (controller) => {
-          const encoder = new TextEncoder();
-          let ws: WebSocket | null = null;
-          let settled = false;
-          let buffer = "";
-          let previousText = "";
-          let finalResultMessage = "";
-          let handshakeComplete = false;
-
-          const cleanup = () => {
-            if (ws) {
-              try {
-                ws.close();
-              } catch {
-                /* ignore */
-              }
-              ws = null;
-            }
-          };
-
-          const finish = () => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            // Last-resort fallback: some EDU turns surface the answer only in the
-            // type:2 invocation result. Emit it if nothing was streamed.
-            if (!previousText && finalResultMessage) {
-              controller.enqueue(
-                encoder.encode(sseChunk(input.model, { content: finalResultMessage }))
-              );
-            } else if (!previousText && !finalResultMessage) {
-              // A turn that completed with no content in ANY known shape is
-              // indistinguishable, from the outside, from a genuine successful-but-empty
-              // reply. Fail loudly instead of a silent `stop`.
-              const tierNote = input.tier
-                ? `resolved tier: ${input.tier}`
-                : "resolved tier: individual (default)";
-              const message = sanitizeErrorMessage(
-                `Microsoft 365 Copilot turn completed with no content in any known frame ` +
-                  `shape (${tierNote}). Possible causes: an unrecognized frame shape for ` +
-                  `this tenant, or a misconfigured tier.`
-              );
-              controller.enqueue(
-                encoder.encode(`data: ${JSON.stringify({ error: { message } })}\n\n`)
-              );
-              controller.close();
-              return;
-            }
-            controller.enqueue(encoder.encode(sseChunk(input.model, {}, "stop")));
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-            controller.close();
-          };
-
-          const abort = (reason: string) => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            const message = sanitizeErrorMessage(reason);
-            controller.enqueue(
-              encoder.encode(`data: ${JSON.stringify({ error: { message } })}\n\n`)
-            );
-            controller.close();
-          };
-
-          input.signal?.addEventListener("abort", () => abort("Request aborted"), { once: true });
-
-          const timeout = setTimeout(
-            () => abort("Microsoft 365 Copilot WebSocket timeout"),
-            FETCH_TIMEOUT_MS
-          );
-
-          try {
-            const wsUrlParts = new URL(input.wsUrl);
-            const traceId =
-              wsUrlParts.searchParams.get("clientrequestid") ??
-              crypto.randomUUID().replace(/-/g, "");
-            const sessionId = wsUrlParts.searchParams.get("X-SessionId") ?? crypto.randomUUID();
-
-            log?.debug?.("M365_WS", `connecting → ${redactWsUrl(input.wsUrl)}`);
-
-            ws = new WebSocketCtor(input.wsUrl, {
-              headers: {
-                Origin: "https://m365.cloud.microsoft",
-                "User-Agent":
-                  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-              },
-            });
-
-            const sendChat = () => {
-              ws?.send(keepaliveFrame());
-              const overrides = resolveChatInvocationOverrides(input.tier);
-              // Model-driven tone wins over the tier default; a bare/unknown id
-              // keeps the tier tone resolved above.
-              const tone = resolveToneForModel(input.model) ?? overrides.tone;
-              ws?.send(
-                encodeFrame(
-                  buildChatInvocation({
-                    text: input.prompt,
-                    traceId,
-                    sessionId,
-                    isStartOfSession: true,
-                    ...overrides,
-                    tone,
-                  })
-                )
-              );
-            };
-
-            ws.on("open", () => {
-              log?.debug?.("M365_WS", "socket open — sending handshake");
-              ws?.send(handshakeFrame());
-            });
-
-            ws.on("message", (data) => {
-              if (settled) return;
-              buffer += data.toString();
-              const split = splitFrames(buffer);
-              buffer = split.rest;
-
-              for (const rawFrame of split.frames) {
-                const frame = parseFrame(rawFrame);
-                log?.debug?.(
-                  "M365_WS",
-                  `frame type=${String(frame?.type)} target=${String(frame?.target)}`
-                );
-                if (!handshakeComplete) {
-                  const err = handshakeError(frame);
-                  if (err) {
-                    clearTimeout(timeout);
-                    log?.debug?.("M365_WS", `handshake failed: ${err}`);
-                    abort(`Microsoft 365 Copilot handshake failed: ${err}`);
-                    return;
-                  }
-                  handshakeComplete = true;
-                  log?.debug?.("M365_WS", "handshake complete — sending chat invocation");
-                  sendChat();
-                  continue;
-                }
-
-                const { delta, next } = accumulateBotContent(previousText, frame);
-                if (!delta && next === previousText) {
-                  // Log unrecognized-shape update frames by KEY only, so
-                  // the next report ships the data needed to add a handler without a
-                  // manual capture round-trip. Never log message content, tokens, cookies.
-                  const shape = describeUpdateFrameShape(frame);
-                  if (shape) log?.debug?.("M365_WS", `unrecognized update frame keys: ${shape}`);
-                }
-                previousText = next;
-                if (delta) {
-                  controller.enqueue(encoder.encode(sseChunk(input.model, { content: delta })));
-                }
-
-                const finalMsg = extractFinalResultMessage(frame);
-                if (finalMsg) {
-                  finalResultMessage = finalMsg;
-                }
-
-                if (isCompletionFrame(frame)) {
-                  clearTimeout(timeout);
-                  finish();
-                  return;
-                }
-              }
-            });
-
-            ws.on("error", (err) => {
-              clearTimeout(timeout);
-              log?.debug?.(
-                "M365_WS",
-                `socket error: ${err instanceof Error ? err.message : String(err)}`
-              );
-              abort(
-                sanitizeErrorMessage(
-                  err instanceof Error ? err.message : "Microsoft 365 Copilot WebSocket error"
-                )
-              );
-            });
-
-            ws.on("close", () => {
-              clearTimeout(timeout);
-              finish();
-            });
-          } catch (err) {
-            clearTimeout(timeout);
-            abort(
-              sanitizeErrorMessage(
-                err instanceof Error ? err.message : "Failed to connect to Microsoft 365 Copilot"
-              )
-            );
-          }
-        },
-      },
-      { highWaterMark: 16384 }
-    );
-  }
-
   async execute(input: ExecuteInput): Promise<{
     response: Response;
     url: string;
     headers: Record<string, string>;
     transformedBody: unknown;
   }> {
-    const body = input.body as JsonRecord | undefined;
-    const model = input.model || (body?.model as string) || "copilot-m365";
-    const stream = input.stream !== false;
-    const prompt = buildPrompt(body).trim();
-
-    if (!prompt) {
-      return {
-        response: errorResponse("No user message provided", 400),
-        url: "wss://substrate.office.com/m365Copilot/Chathub",
-        headers: {},
-        transformedBody: null,
-      };
-    }
-
-    const connectionParams = resolveConnectionParams(input.credentials);
-    if ("error" in connectionParams) {
-      return {
-        response: errorResponse(connectionParams.error, 400),
-        url: "wss://substrate.office.com/m365Copilot/Chathub",
-        headers: {},
-        transformedBody: { model, prompt: prompt.slice(0, 100) },
-      };
-    }
-
-    const wsUrl = buildWsUrl(connectionParams);
-
+    const body = record(input.body);
+    const model = input.model || (typeof body.model === "string" ? body.model : "copilot-m365");
+    // No credential URL, prompt, history, or tool arguments enter call logs.
+    const wrap = (response: Response) => ({
+      response,
+      url: DIAGNOSTIC_URL,
+      headers: {},
+      transformedBody: { model },
+    });
     try {
-      const wsStream = await this.wsChat({
-        wsUrl,
-        prompt,
+      if (input.signal?.aborted) throw new M365TurnError("M365_ABORTED");
+      const messages: readonly unknown[] = Array.isArray(body.messages) ? body.messages : [];
+      const history = historyPrompt(messages);
+      if (!history.text)
+        throw new M365ExecutorError(400, "invalid_request", "No user message provided.");
+      const { tools, toolChoice } = extractToolSpec(body);
+      const toolOptions = { toolChoice, parallelToolCalls: body.parallel_tool_calls !== false };
+      const instructions = buildM365ToolInstructions(tools, toolOptions);
+      const prompt = [instructions, history.text].filter(Boolean).join("\n\n");
+      await prepareM365Credentials(input);
+      const params = resolveConnectionParams(input.credentials);
+      if ("error" in params) throw new M365ExecutorError(400, "invalid_credentials", params.error);
+      const psd = record(input.credentials.providerSpecificData);
+      const override = (key: string) =>
+        typeof psd[key] === "string" && psd[key] ? (psd[key] as string) : undefined;
+      const profile = resolveM365Profile({
         model,
-        tier: connectionParams.tier,
-        signal: input.signal ?? undefined,
-        log: input.log,
+        tier: params.tier,
+        tone: override("tone"),
+        scenario: override("scenario"),
+        licenseType: override("licenseType"),
+        agent: override("agent"),
       });
-
-      if (stream) {
-        return {
-          response: new Response(wsStream, {
-            headers: {
-              "Content-Type": "text/event-stream",
-              "Cache-Control": "no-cache",
-              Connection: "keep-alive",
+      const conversations = m365Conversations();
+      const scope = conversationScope(input.credentials, profile, tools);
+      const claimed = scope ? conversations.claim(scope, messages) : null;
+      const delta = claimed ? historyPrompt(claimed.delta) : null;
+      const images = new M365ImageResolver(input.signal ?? undefined);
+      // One upstream turn: continue `resume` with only the new messages, or open a fresh
+      // conversation with the whole history.
+      const turnFor = (resume: M365ConversationClaim | null) => {
+        // The limit is on what this turn sends: a long conversation continues with its delta.
+        const text = resume ? (delta?.text ?? "") : prompt;
+        if (text.length > M365_MAX_TEXT_LENGTH)
+          throw new M365ExecutorError(
+            400,
+            "m365_input_too_large",
+            "Microsoft 365 Copilot input exceeded the size limit."
+          );
+        const url = new URL(
+          buildWsUrl(
+            {
+              ...params,
+              scenario: profile.scenario,
+              licenseType: profile.licenseType,
+              agent: profile.agent,
             },
-          }),
-          url: redactWsUrl(wsUrl),
-          headers: {},
-          transformedBody: { model, prompt: prompt.slice(0, 100) },
+            resume?.ids
+          )
+        );
+        url.searchParams.set("disableMemory", "1");
+        const ids = {
+          conversationId: url.searchParams.get("ConversationId")!,
+          sessionId: url.searchParams.get("X-SessionId")!,
         };
-      }
-
-      const reader = wsStream.getReader();
-      const decoder = new TextDecoder();
-      let fullText = "";
-      // A failed handshake, a socket error or a turn with no content arrives as an error
-      // line; it stays an error answer instead of a normal finish with no text.
-      let streamError = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        for (const line of decoder.decode(value, { stream: true }).split("\n")) {
-          if (!line.startsWith("data: ")) continue;
-          const data = line.slice(6).trim();
-          if (!data || data === "[DONE]") continue;
-          try {
-            const parsed = JSON.parse(data);
-            if (typeof parsed.error?.message === "string") streamError = parsed.error.message;
-            const content = parsed.choices?.[0]?.delta?.content;
-            if (typeof content === "string") fullText += content;
-          } catch {
-            /* skip malformed SSE lines */
-          }
+        const invocation = (messageAnnotations: readonly M365ImageAnnotation[]) =>
+          buildChatInvocation({
+            ...profile,
+            text,
+            traceId: crypto.randomUUID(),
+            sessionId: ids.sessionId,
+            requestId: url.searchParams.get("chatsessionid")!,
+            conversationId: ids.conversationId,
+            isStartOfSession: !resume,
+            messageAnnotations,
+            ...(instructions
+              ? { plugins: clientPlugins(tools), toolChoice, customInstructions: instructions }
+              : {}),
+          });
+        const imageRefs = resume ? (delta?.imageRefs ?? []) : history.imageRefs;
+        return { url, ids, imageRefs, invocation, turns: (resume?.turns ?? 0) + 1 };
+      };
+      // Uploads are keyed to the conversation, so each turn uploads its own images: all of
+      // them for a fresh conversation, only the new messages' for a continued one.
+      const uploadImages = async (turn: ReturnType<typeof turnFor>) => {
+        const annotations: M365ImageAnnotation[] = [];
+        for (const image of await images.resolve(turn.imageRefs)) {
+          annotations.push(
+            await uploadM365Image({
+              host: params.host,
+              accessToken: params.accessToken,
+              conversationId: turn.ids.conversationId,
+              image,
+              signal,
+            })
+          );
         }
-      }
-
-      if (streamError) {
+        return annotations;
+      };
+      const output = m365Output(model);
+      const buffered = input.stream === false || instructions.length > 0;
+      const controller = new AbortController();
+      const signal = input.signal
+        ? AbortSignal.any([input.signal, controller.signal])
+        : controller.signal;
+      let streamRewriteError: M365ExecutorError | undefined;
+      let published = false;
+      const attempt = async (
+        turn: ReturnType<typeof turnFor>,
+        onUpdate?: (update: M365ComposedUpdate) => void
+      ): Promise<M365TurnOutput> => {
+        const composer = new M365TurnComposer();
+        const invocation = turn.invocation(await uploadImages(turn));
+        input.log?.debug?.("M365_WS", `connecting ${DIAGNOSTIC_URL}`);
+        try {
+          await runM365Turn({
+            url: turn.url.toString(),
+            invocation,
+            signal,
+            WebSocketCtor: WebSocketCtor as unknown as M365WebSocketConstructor,
+            onFrame(frame) {
+              // Only protocol enums are diagnostics; frame text, IDs and raw URLs stay private.
+              if (frame.type === undefined) input.log?.debug?.("M365_WS", "handshake complete");
+              else
+                input.log?.debug?.(
+                  "M365_WS",
+                  `frame type=${Number(frame.type)} target=${frame.target === "update" ? "update" : "other"}`
+                );
+              const update = composer.push(frame);
+              if (!buffered && update.streamingDiverged) {
+                streamRewriteError = new M365ExecutorError(
+                  502,
+                  "m365_stream_rewritten",
+                  "Microsoft 365 Copilot rewrote content already published in this stream. Retry without streaming."
+                );
+                // Abort owns transport cleanup; callback exceptions are deliberately sanitized
+                // by the transport, so retain this local typed failure at the executor boundary.
+                controller.abort();
+                return;
+              }
+              if (update.delta || update.reasoningDelta) {
+                published = true;
+                onUpdate?.(update);
+              }
+            },
+          });
+        } catch (error) {
+          throw streamRewriteError ?? error;
+        }
+        if (streamRewriteError) throw streamRewriteError;
+        if (!composer.text)
+          throw new M365ExecutorError(
+            502,
+            "m365_empty_response",
+            "Microsoft 365 Copilot turn completed with no content in any known frame shape."
+          );
+        const parsed = parseM365ToolOutput(composer.text, tools, toolOptions);
+        if (parsed.constraintViolation)
+          throw new M365ExecutorError(
+            502,
+            "m365_tool_constraint",
+            "Microsoft 365 Copilot did not satisfy the requested tool contract."
+          );
+        // Citation offsets index the composed answer; they hold only while it is returned as is.
+        const cited = !parsed.calls.length && parsed.text === composer.text;
         return {
-          response: errorResponse(sanitizeErrorMessage(streamError)),
-          url: redactWsUrl(wsUrl),
-          headers: {},
-          transformedBody: { model, prompt: prompt.slice(0, 100) },
+          ...parsed,
+          annotations: cited ? composer.annotations : [],
+          reasoning: composer.reasoning,
         };
+      };
+      const run = async (
+        onUpdate?: (update: M365ComposedUpdate) => void
+      ): Promise<M365TurnOutput> => {
+        let turn = turnFor(claimed && delta?.text ? claimed : null);
+        let parsed: M365TurnOutput;
+        try {
+          parsed = await attempt(turn, onUpdate);
+        } catch (error) {
+          // A content-less InternalError is a turn Copilot dropped, and the conversation it
+          // happened in tends to stay broken: re-send the whole request once, in a fresh one.
+          // A failed conversation is never committed back, so later requests start fresh too.
+          // A history too long to re-send keeps this failure, not a refusal of the request.
+          if (
+            !(error instanceof M365TurnError) ||
+            error.code !== "M365_INTERNAL_ERROR" ||
+            published ||
+            prompt.length > M365_MAX_TEXT_LENGTH
+          )
+            throw error;
+          input.log?.info?.(
+            "M365",
+            "InternalError without content; retrying once in a fresh conversation"
+          );
+          turn = turnFor(null);
+          parsed = await attempt(turn, onUpdate);
+        }
+        if (scope)
+          conversations.commit(scope, messages, turn.ids, m365ReplyFingerprint(parsed), turn.turns);
+        return parsed;
+      };
+      if (buffered) {
+        const parsed = await run();
+        return wrap(
+          input.stream === false
+            ? output.json(parsed)
+            : new Response(output.bufferedSse(parsed), {
+                headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+              })
+        );
       }
-
-      return {
-        response: new Response(
-          JSON.stringify({
-            id: `chatcmpl-copilot-m365-${Date.now()}`,
-            object: "chat.completion",
-            created: Math.floor(Date.now() / 1000),
-            model,
-            choices: [
-              {
-                index: 0,
-                message: { role: "assistant", content: fullText || "(empty response)" },
-                finish_reason: "stop",
-              },
-            ],
-            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-          }),
-          { headers: { "Content-Type": "application/json" } }
-        ),
-        url: redactWsUrl(wsUrl),
-        headers: {},
-        transformedBody: { model, prompt: prompt.slice(0, 100) },
-      };
-    } catch (err) {
-      const message = sanitizeErrorMessage(
-        err instanceof Error ? err.message : "Microsoft 365 Copilot executor error"
+      // Hold HTTP commitment until meaningful content or a terminal failure.
+      let ready!: (error?: unknown) => void;
+      const first = new Promise<unknown>((resolve) => {
+        ready = resolve;
+      });
+      const encoder = new TextEncoder();
+      let cancelled = false;
+      const stream = new ReadableStream<Uint8Array>({
+        start(sink) {
+          void run((update) => {
+            if (cancelled) return;
+            // Reasoning first: it describes the work behind the text that follows it.
+            if (update.reasoningDelta)
+              sink.enqueue(
+                encoder.encode(output.chunk({ reasoning_content: update.reasoningDelta }))
+              );
+            if (update.delta)
+              sink.enqueue(
+                encoder.encode(
+                  output.chunk({
+                    content: update.delta,
+                    ...(update.annotations.length ? { annotations: update.annotations } : {}),
+                  })
+                )
+              );
+            ready();
+          }).then(
+            () => {
+              if (cancelled) return;
+              sink.enqueue(encoder.encode(output.chunk({}, "stop") + "data: [DONE]\n\n"));
+              sink.close();
+              ready();
+            },
+            (error: unknown) => {
+              ready(error);
+              if (cancelled) return;
+              sink.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify(m365Failure(error, model).body)}\n\ndata: [DONE]\n\n`
+                )
+              );
+              sink.close();
+            }
+          );
+        },
+        cancel() {
+          cancelled = true;
+          controller.abort();
+        },
+      });
+      const earlyError = await first;
+      if (earlyError) {
+        await stream.cancel();
+        return wrap(m365ErrorResponse(earlyError, model));
+      }
+      return wrap(
+        new Response(stream, {
+          headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+        })
       );
-      return {
-        response: errorResponse(message),
-        url: redactWsUrl(wsUrl),
-        headers: {},
-        transformedBody: { model, prompt: prompt.slice(0, 100) },
-      };
+    } catch (error) {
+      return wrap(m365ErrorResponse(error, model));
     }
   }
 }

@@ -9,8 +9,9 @@
 
 import { getDbInstance } from "@/lib/db/core";
 import { randomUUID } from "crypto";
+import { invalidateModelCatalogCache } from "./readCache";
 import { resolveProviderId } from "@/shared/constants/providers";
-import { segmentMatchesWildcard } from "./apiKeys/modelPermissions";
+import { segmentMatchesWildcard } from "@/domain/modelPermissions";
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -53,6 +54,12 @@ function clearKeyModelPermissionCache(): void {
   holder.__trouteaiApiKeyCaches?.modelPermission?.clear();
 }
 
+/** What a group change touches: the model list and the keys' permission answers. */
+function groupRulesChanged(): void {
+  invalidateModelCatalogCache();
+  clearKeyModelPermissionCache();
+}
+
 // ── Key Groups CRUD ──────────────────────────────────────────────────────
 
 export function getAllKeyGroups(): KeyGroup[] {
@@ -65,6 +72,30 @@ export function getKeyGroup(id: string): KeyGroup | undefined {
   const db = getDbInstance() as any;
   const row = db.prepare("SELECT * FROM key_groups WHERE id = ?").get(id) as any;
   return row ? rowToGroup(row) : undefined;
+}
+
+/**
+ * Narrow a list of key-group ids to the ones that exist AND are active.
+ *
+ * Callers that grant access by group membership must use this before trusting
+ * ids from configuration: `addKeyToGroup` swallows a bad id, and a key that
+ * ends up in zero groups is treated as UNRESTRICTED by `checkKeyModelAccess`.
+ * A typo'd or deleted group would therefore widen access instead of denying it.
+ */
+export function filterExistingActiveKeyGroupIds(ids: readonly string[]): string[] {
+  const unique = [...new Set(ids.filter((id) => typeof id === "string" && id.length > 0))];
+  if (unique.length === 0) return [];
+
+  const db = getDbInstance() as any;
+  const placeholders = unique.map(() => "?").join(",");
+  const rows = db
+    .prepare(`SELECT id FROM key_groups WHERE is_active = 1 AND id IN (${placeholders})`)
+    .all(...unique) as Array<{ id?: unknown }>;
+
+  const live = new Set(
+    rows.map((row) => (typeof row.id === "string" ? row.id : "")).filter((id) => id.length > 0)
+  );
+  return unique.filter((id) => live.has(id));
 }
 
 export function getKeyGroupWithPermissions(id: string): KeyGroupWithPermissions | undefined {
@@ -114,19 +145,28 @@ export function updateKeyGroup(
   }
 
   if (sets.length === 0) return existing;
+  const catalogInvalidationNeeded =
+    updates.isActive !== undefined && updates.isActive !== existing.isActive;
+
   sets.push("updated_at = datetime('now')");
 
-  db.prepare(`UPDATE key_groups SET ${sets.join(", ")} WHERE id = @id`).run(params);
-  clearKeyModelPermissionCache();
-  return getKeyGroup(id);
+  const result = db.prepare(`UPDATE key_groups SET ${sets.join(", ")} WHERE id = @id`).run(params);
+  if (result.changes > 0) clearKeyModelPermissionCache();
+  if (catalogInvalidationNeeded && result.changes > 0) {
+    invalidateModelCatalogCache();
+  }
+  return result.changes > 0 ? getKeyGroup(id) : existing;
 }
 
 export function deleteKeyGroup(id: string): boolean {
   const db = getDbInstance() as any;
   // CASCADE deletes permissions and members
   const result = db.prepare("DELETE FROM key_groups WHERE id = ?").run(id);
-  clearKeyModelPermissionCache();
-  return result.changes > 0;
+  if (result.changes > 0) {
+    groupRulesChanged();
+    return true;
+  }
+  return false;
 }
 
 // ── Group Permissions ────────────────────────────────────────────────────
@@ -151,10 +191,15 @@ export function addGroupPermission(
   const id = randomUUID();
   const now = new Date().toISOString();
 
-  db.prepare(
-    "INSERT INTO group_model_permissions (id, group_id, model_pattern, provider, access_type, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-  ).run(id, groupId, modelPattern, provider || null, accessType, now);
-  clearKeyModelPermissionCache();
+  const result = db
+    .prepare(
+      "INSERT INTO group_model_permissions (id, group_id, model_pattern, provider, access_type, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+    )
+    .run(id, groupId, modelPattern, provider || null, accessType, now);
+
+  if (result.changes > 0) {
+    groupRulesChanged();
+  }
 
   return getGroupPermissions(groupId).find((p) => p.id === id)!;
 }
@@ -162,14 +207,17 @@ export function addGroupPermission(
 export function removeGroupPermission(permissionId: string): boolean {
   const db = getDbInstance() as any;
   const result = db.prepare("DELETE FROM group_model_permissions WHERE id = ?").run(permissionId);
-  clearKeyModelPermissionCache();
+  if (result.changes > 0) {
+    groupRulesChanged();
+  }
   return result.changes > 0;
 }
-
 export function clearGroupPermissions(groupId: string): void {
   const db = getDbInstance() as any;
-  db.prepare("DELETE FROM group_model_permissions WHERE group_id = ?").run(groupId);
-  clearKeyModelPermissionCache();
+  const result = db.prepare("DELETE FROM group_model_permissions WHERE group_id = ?").run(groupId);
+  if (result.changes > 0) {
+    groupRulesChanged();
+  }
 }
 
 // ── Key Group Members ────────────────────────────────────────────────────
@@ -182,18 +230,18 @@ export function getGroupMembers(groupId: string): KeyGroupMember[] {
   return rows.map(rowToMember);
 }
 
-export function getKeyGroupsForApiKey(keyId: string): KeyGroup[] {
+export function getKeyGroupsForApiKey(keyId: string, includeInactive = false): KeyGroup[] {
   const db = getDbInstance() as any;
   const rows = db
     .prepare(
       `
     SELECT g.* FROM key_groups g
     INNER JOIN key_group_members m ON g.id = m.group_id
-    WHERE m.key_id = ? AND g.is_active = 1
+    WHERE m.key_id = ? AND (? = 1 OR g.is_active = 1)
     ORDER BY g.name ASC
   `
     )
-    .all(keyId) as any[];
+    .all(keyId, includeInactive ? 1 : 0) as any[];
   return rows.map(rowToGroup);
 }
 
@@ -218,11 +266,12 @@ export function keyHasGroupModelRules(keyId: string): boolean {
 export function addKeyToGroup(keyId: string, groupId: string): boolean {
   const db = getDbInstance() as any;
   try {
-    db.prepare("INSERT OR IGNORE INTO key_group_members (key_id, group_id) VALUES (?, ?)").run(
-      keyId,
-      groupId
-    );
-    clearKeyModelPermissionCache();
+    const result = db
+      .prepare("INSERT OR IGNORE INTO key_group_members (key_id, group_id) VALUES (?, ?)")
+      .run(keyId, groupId);
+    if (result.changes > 0) {
+      groupRulesChanged();
+    }
     return true;
   } catch {
     return false;
@@ -234,7 +283,9 @@ export function removeKeyFromGroup(keyId: string, groupId: string): boolean {
   const result = db
     .prepare("DELETE FROM key_group_members WHERE key_id = ? AND group_id = ?")
     .run(keyId, groupId);
-  clearKeyModelPermissionCache();
+  if (result.changes > 0) {
+    groupRulesChanged();
+  }
   return result.changes > 0;
 }
 
@@ -256,8 +307,9 @@ export interface ModelAccessCheck {
 
 /**
  * Check if an API key has access to a specific model.
- * Deny rules override allow rules. Allow rules make an allow list: when the key's groups have any,
- * a model none of them names is refused. Without allow rules, only the deny rules restrict.
+ * Only switched-on groups count: a switched-off group restricts nothing. Deny rules override
+ * allow rules. Allow rules make an allow list: when the key's groups have any, a model none of
+ * them names is refused. Without allow rules, only the deny rules restrict.
  *
  * `provider` and `resolvedModel` are what the request resolves to ("kr/claude-x" is provider kiro,
  * model claude-x). A rule's pattern is held against the name as sent, the name without its

@@ -28,6 +28,11 @@ const fakeFetch = (async () => {
 // The import chain patches globalThis.fetch (open-sse/utils/proxyFetch.ts), so the fake goes in
 // after it; the check stops before any request when the fake is not the fetch in use.
 const { handleImageGeneration } = await import("../../open-sse/handlers/imageGeneration.ts");
+// The first Codex call also looks up the newest Codex CLI version once (cached for hours); a
+// cache filled before the run keeps that lookup out of the image call count. The advertised
+// version stays the built-in one (an older seed never replaces it).
+const { seedCodexClientVersionCache } = await import("../../open-sse/config/codexClient.ts");
+seedCodexClientVersionCache("0.0.1");
 globalThis.fetch = fakeFetch;
 if (globalThis.fetch !== fakeFetch) {
   write("FAIL  the fake upstream is not in place; no request sent");

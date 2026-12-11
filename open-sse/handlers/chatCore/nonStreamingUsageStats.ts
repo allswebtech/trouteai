@@ -1,6 +1,6 @@
 /**
- * chatCore non-streaming usage-stats persistence (chatCore god-file
- * decomposition — response-handling slice of executeProviderRequest).
+ * chatCore non-streaming usage-stats persistence (Quality Gate v2 / Fase 9 — chatCore god-file
+ * decomposition, — response-handling slice of executeProviderRequest).
  *
  * Extracted from handleChatCore's non-streaming success path: records per-request usage analytics
  * for a successful non-streaming response — an optional trace console line, the fire-and-forget
@@ -10,12 +10,16 @@
  * unchanged.
  */
 
-import { saveRequestUsage } from "@/lib/usageDb";
+import { recordMissingUsageMetrics, saveRequestUsage } from "@/lib/usageDb";
+import { recordKeyQuotaUsage } from "@/domain/keyQuota";
 import { formatUsageLog } from "@/lib/usage/tokenAccounting";
+import { isRegisteredFeatureFlagEnabled } from "../../utils/registeredFeatureFlag.ts";
 import { COLORS } from "../../utils/stream.ts";
 import { recordTokenUsage } from "../../services/tokenLimitCounter.ts";
 import { computeBillableTokens } from "./upstreamTimeouts.ts";
 import { type EffectiveServiceTier } from "./serviceTier.ts";
+import { type AgentContext } from "./agentContext.ts";
+import { type AgentSessionTurn } from "./agentSessionTurn.ts";
 
 export type RecordNonStreamingUsageStatsContext = {
   traceEnabled: boolean;
@@ -28,6 +32,8 @@ export type RecordNonStreamingUsageStatsContext = {
   isCombo: boolean;
   comboStrategy: string | null | undefined;
   endpoint?: string | null | undefined;
+  agentContext?: AgentContext | null;
+  sessionTurn?: AgentSessionTurn | null;
   /** This request's id: tells two requests with the same tokens in one millisecond apart. */
   requestId?: string;
 };
@@ -50,7 +56,9 @@ function persistUsageRow(usage: object, ctx: RecordNonStreamingUsageStatsContext
     status: "200",
     success: true,
     latencyMs: Date.now() - startTime,
-    timeToFirstTokenMs: Date.now() - startTime,
+    timeToFirstTokenMs: isRegisteredFeatureFlagEnabled("NONSTREAM_USAGE_NULL_TTFT_ENABLED")
+      ? null
+      : Date.now() - startTime,
     errorCode: null,
     timestamp: new Date().toISOString(),
     connectionId: connectionId || undefined,
@@ -59,23 +67,36 @@ function persistUsageRow(usage: object, ctx: RecordNonStreamingUsageStatsContext
     serviceTier: effectiveServiceTier,
     comboStrategy: ctx.isCombo ? ctx.comboStrategy || undefined : undefined,
     endpoint: ctx.endpoint || undefined,
+    agentContext: ctx.agentContext ?? null,
+    sessionTurn: ctx.sessionTurn ?? null,
     requestId: ctx.requestId,
   }).catch((err) => {
     console.error("Failed to save usage stats:", err.message);
   });
 }
 
-function recordBillableTokens(
-  usage: object,
-  apiKeyInfo: RecordNonStreamingUsageStatsContext["apiKeyInfo"],
-  provider: string | null | undefined,
-  model: string | null | undefined
+export function recordNonStreamingKeyUsage(
+  usage: unknown,
+  {
+    apiKeyInfo,
+    provider,
+    model,
+    startTime,
+  }: Pick<RecordNonStreamingUsageStatsContext, "apiKeyInfo" | "provider" | "model" | "startTime">
 ): void {
   if (!apiKeyInfo?.id) return;
   try {
     const billable = computeBillableTokens(usage, provider || "unknown");
+    // Count the request even when the provider did not report tokens.
+    recordKeyQuotaUsage(apiKeyInfo.id, billable);
     if (billable > 0)
-      recordTokenUsage(apiKeyInfo.id, provider || "unknown", model || "unknown", billable);
+      recordTokenUsage(
+        apiKeyInfo.id,
+        provider || "unknown",
+        model || "unknown",
+        billable,
+        startTime
+      );
   } catch {
     // never block the response on counter recording
   }
@@ -85,9 +106,12 @@ export function recordNonStreamingUsageStats(
   usage: unknown,
   ctx: RecordNonStreamingUsageStatsContext
 ): void {
-  if (!usage || typeof usage !== "object") return;
+  if (!usage || typeof usage !== "object") {
+    recordMissingUsageMetrics(ctx, ctx.apiKeyInfo);
+    return;
+  }
 
   if (ctx.traceEnabled) logUsageTrace(usage, ctx.provider, ctx.connectionId);
   persistUsageRow(usage, ctx);
-  recordBillableTokens(usage, ctx.apiKeyInfo, ctx.provider, ctx.model);
+  recordNonStreamingKeyUsage(usage, ctx);
 }

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { STATUS_CODES } from "node:http";
+import { stampPeerIp } from "./peer-stamp.mjs";
 
 import { bridgePeerHeaders } from "./ws-peer-forward.mjs";
 
@@ -21,6 +22,36 @@ function getWebSocketTransport() {
   return _websocketFn;
 }
 
+// Newest plain chrome profile the installed wreq-js ships, mirroring
+// newestChromeProfile() in open-sse/utils/tlsClient.ts (kept dependency-free
+// here because this dev proxy is plain .mjs).
+let _newestChrome = null;
+function newestChromeBrowser() {
+  if (_newestChrome) return _newestChrome;
+  let best = null;
+  let bestVersion = -1;
+  try {
+    const mod = _wreqRequire("wreq-js");
+    const profiles = typeof mod.getProfiles === "function" ? mod.getProfiles() : [];
+    for (const profile of profiles) {
+      if (!profile.startsWith("chrome_")) continue;
+      const versionStr = profile.slice("chrome_".length);
+      const version = Number(versionStr);
+      if (versionStr !== "" && Number.isInteger(version) && version > bestVersion) {
+        best = profile;
+        bestVersion = version;
+      }
+    }
+  } catch (err) {
+    throw new Error(`wreq-js browser profiles unavailable: ${err?.message ?? err}`);
+  }
+  if (best === null) {
+    throw new Error("wreq-js exposes no chrome_* browser profiles");
+  }
+  _newestChrome = best;
+  return _newestChrome;
+}
+
 export const RESPONSES_WS_PUBLIC_PATHS = new Set([
   "/responses",
   "/v1/responses",
@@ -36,6 +67,8 @@ const DEFAULT_MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 // How long a closed session still reads before the socket is destroyed (RFC 6455 7.1.1: the
 // server waits for the client to close the connection after the close frame).
 const CLOSE_GRACE_MS = 5000;
+// Tries to give an account slot back to the app before the session stops asking.
+const LEASE_RELEASE_ATTEMPTS = 5;
 // Sentinel turn key for session-ending terminal events that don't carry
 // a `response.id` (prepare failure, upstream error/close, connect failure).
 const SESSION_TERMINAL_TURN_KEY = "__session_terminal__";
@@ -124,6 +157,41 @@ function getResponseErrorStatus(error) {
     if (Number.isInteger(status) && status >= 400 && status <= 599) return status;
   }
   return null;
+}
+
+const RESPONSES_TOOL_ITEM_TYPES = new Set([
+  "function_call",
+  "custom_tool_call",
+  "local_shell_call",
+  "mcp_call",
+  "computer_call",
+]);
+
+/**
+ * True when an upstream Responses event carries output the user sees: a non-empty text,
+ * reasoning or tool-argument delta, or a tool call item (first-output timing).
+ */
+function responsesEventCarriesOutput(data) {
+  if (
+    typeof data !== "string" ||
+    (!data.includes(".delta") && !data.includes("output_item.added"))
+  ) {
+    return false;
+  }
+  let event;
+  try {
+    event = JSON.parse(data);
+  } catch {
+    return false;
+  }
+  const type = typeof event?.type === "string" ? event.type : "";
+  if (type.startsWith("response.") && type.endsWith(".delta")) {
+    return typeof event.delta === "string" ? event.delta.length > 0 : Boolean(event.delta);
+  }
+  if (type === "response.output_item.added") {
+    return RESPONSES_TOOL_ITEM_TYPES.has(event.item?.type);
+  }
+  return false;
 }
 
 function getTerminalResponseEvent(rawData) {
@@ -319,6 +387,39 @@ function getAuthHeaders(requestUrl, requestHeaders) {
 
   if (isText(requestHeaders.cookie)) headers.cookie = requestHeaders.cookie;
   if (isText(requestHeaders.origin)) headers.origin = requestHeaders.origin;
+  // Codex session headers: the prepare route builds the upstream request from them.
+  for (const key of [
+    "session-id",
+    "session_id",
+    "x-codex-installation-id",
+    "x-codex-window-id",
+    "x-codex-turn-metadata",
+    "originator",
+    "user-agent",
+  ]) {
+    if (isText(requestHeaders[key])) headers[key] = requestHeaders[key];
+  }
+  return headers;
+}
+
+// Handshake headers the bridge's Origin check needs (see src/server/origin/wsOrigin.ts).
+// Keep in sync with HANDSHAKE_ORIGIN_HEADERS in src/app/api/internal/codex-responses-ws/route.ts.
+const HANDSHAKE_ORIGIN_HEADERS = [
+  "host",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "forwarded",
+  "x-trouteai-peer-ip",
+];
+
+/** Host, forwarding headers and a token-stamped peer IP, read from a copy of the upgrade request. */
+export function getHandshakeOriginHeaders(req) {
+  const copy = { headers: { ...req.headers }, socket: req.socket };
+  stampPeerIp(copy);
+  const headers = {};
+  for (const name of HANDSHAKE_ORIGIN_HEADERS) {
+    if (isText(copy.headers[name])) headers[name] = copy.headers[name];
+  }
   return headers;
 }
 
@@ -413,6 +514,10 @@ class ResponsesWsSession {
     this.maxMessageBytes = normalizePositiveInteger(maxMessageBytes, DEFAULT_MAX_WS_MESSAGE_BYTES);
     this.sessionId = randomUUID();
     this.startedAt = Date.now();
+    // Per-turn timing. A reused connection serves many response.create turns, so
+    // history must measure each turn from its own request, not from the connection open.
+    this.turnStartedAt = this.startedAt;
+    this.turnFirstOutputAt = null;
     this.closed = false;
     this.buffer = Buffer.alloc(0);
     this.fragmentOpcode = null;
@@ -424,6 +529,9 @@ class ResponsesWsSession {
     this.firstResponseBody = null;
     this.currentRequestBody = null;
     this.preparedContext = null;
+    this.leaseId = null;
+    this.leaseReleased = false;
+    this.leaseReleaseInFlight = false;
     // Logging must be scoped per logical turn (one `response.create`
     // through its terminal event), not once for the lifetime of the WS
     // connection — a single boolean here silently dropped every turn after
@@ -617,6 +725,7 @@ class ResponsesWsSession {
       error.status = prepared.status;
       // The app's own answer (already a client text), shown to the client as it is.
       error.clientText = true;
+      if (code === "responses_websocket_http_fallback") error.httpFallback = true;
       throw error;
     }
 
@@ -637,6 +746,23 @@ class ResponsesWsSession {
         toStringOrNull(responseBody.service_tier) || toStringOrNull(responseBody.serviceTier),
     };
 
+    // A reused WS connection re-runs prepare per logical turn, and each prepare
+    // acquires a fresh per-account lease. Release the previous turn before
+    // adopting the new lease so one session cannot hoard account slots.
+    const previousLeaseId = this.leaseId;
+    const newLeaseId = toStringOrNull(prepared.json?.leaseId);
+    if (this.closed) {
+      this.leaseId = null;
+      this.releaseLeaseId(newLeaseId);
+      return prepared;
+    }
+    this.leaseId = newLeaseId;
+    if (previousLeaseId && previousLeaseId !== newLeaseId) {
+      this.releaseLeaseId(previousLeaseId);
+    }
+    this.leaseReleased = false;
+    this.leaseReleaseInFlight = false;
+
     return prepared;
   }
 
@@ -656,9 +782,9 @@ class ResponsesWsSession {
       const prepared = await this.runPrepare(firstMessage, responseBody);
 
       const wsOptions = {
-        // chrome_149 is not a wreq-js 2.3.1 profile (max chrome_147); the
-        // prepare route now sends chrome_142, this fallback matches it.
-        browser: prepared.json.browser || "chrome_142",
+        // Match the prepare route (src/app/api/internal/codex-responses-ws/route.ts),
+        // which resolves the newest profile from the installed wreq-js catalog.
+        browser: prepared.json.browser || newestChromeBrowser(),
         os: prepared.json.os || "windows",
         headers: prepared.json.headers || {},
       };
@@ -671,9 +797,16 @@ class ResponsesWsSession {
         if (this.closed) return;
         const data =
           typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
+        if (this.turnFirstOutputAt === null && responsesEventCarriesOutput(data)) {
+          this.turnFirstOutputAt = Date.now();
+        }
         const terminalEvent = getTerminalResponseEvent(data);
         if (terminalEvent) {
+          // persistHistory reads the turn timing synchronously before its first await.
           void this.persistHistory(terminalEvent);
+          // The turn is over; a later session-level failure row must not reuse its timing.
+          this.turnStartedAt = null;
+          this.turnFirstOutputAt = null;
         }
         this.sendFrame(0x1, Buffer.from(data, "utf8"));
       };
@@ -719,6 +852,10 @@ class ResponsesWsSession {
   }
 
   async forwardClientMessage(message) {
+    if (getResponseCreatePayload(message) !== null) {
+      this.turnStartedAt = Date.now();
+      this.turnFirstOutputAt = null;
+    }
     try {
       if (!this.upstream) {
         const { upstream, firstMessage } = await this.ensureUpstream(message);
@@ -744,6 +881,21 @@ class ResponsesWsSession {
       }
       this.upstream.send(jsonStringifySafe(message));
     } catch (error) {
+      if (error?.httpFallback) {
+        const failurePayload = this.sendFailure(
+          "responses_websocket_http_fallback",
+          "Retry this request over HTTP/SSE Responses"
+        );
+        void this.persistHistory({
+          status: 426,
+          success: false,
+          errorCode: "responses_websocket_http_fallback",
+          errorMessage: "HTTP/SSE Responses transport required",
+          terminalMessage: failurePayload,
+        });
+        this.close(1013, "http_fallback_required");
+        return;
+      }
       const ownText = error?.clientText === true;
       const code = (ownText && error?.code) || "upstream_websocket_connect_failed";
       const messageText = error instanceof Error ? error.message : String(error);
@@ -762,6 +914,38 @@ class ResponsesWsSession {
       });
       this.close(1011, "upstream_connect_failed");
     }
+  }
+
+  releaseLease() {
+    if (this.leaseReleased || this.leaseReleaseInFlight || !this.leaseId) return;
+    this.leaseReleaseInFlight = true;
+    this.releaseLeaseId(this.leaseId, () => {
+      this.leaseReleased = true;
+      this.leaseId = null;
+    });
+  }
+
+  // A refused or failed release is tried again a few times, one second apart; after that the
+  // account slot is left to the process (no retry timer keeps running).
+  releaseLeaseId(leaseId, onReleased = () => {}, attempt = 1) {
+    if (!leaseId) return;
+    void callInternal(
+      this.fetchImpl,
+      this.baseUrl,
+      this.bridgeSecret,
+      "release",
+      { leaseId },
+      bridgePeerHeaders(this.requestHeaders)
+    )
+      .then((response) => {
+        if (!response.ok) throw new Error("lease release rejected");
+        onReleased();
+      })
+      .catch(() => {
+        if (attempt >= LEASE_RELEASE_ATTEMPTS) return;
+        const retry = setTimeout(() => this.releaseLeaseId(leaseId, onReleased, attempt + 1), 1000);
+        retry.unref?.();
+      });
   }
 
   async persistHistory({
@@ -785,27 +969,40 @@ class ResponsesWsSession {
     this.loggedTurnIds.add(turnId);
 
     const finishedAt = Date.now();
+    // No turn in flight (e.g. upstream closed after the last turn finished): the row covers
+    // no request, so it gets no duration or TTFT instead of the previous turn's.
+    const turnStartedAt = this.turnStartedAt ?? finishedAt;
+    const firstOutputMs =
+      this.turnFirstOutputAt === null ? null : Math.max(0, this.turnFirstOutputAt - turnStartedAt);
     try {
-      await callInternal(this.fetchImpl, this.baseUrl, this.bridgeSecret, "log", {
-        sessionId: this.sessionId,
-        transport: "responses_websocket",
-        requestUrl: this.requestUrl,
-        headers: getAuthHeaders(this.requestUrl, this.requestHeaders),
-        path: new URL(this.requestUrl || "/v1/responses", "http://trouteai.local").pathname,
-        startedAt: new Date(this.startedAt).toISOString(),
-        completedAt: new Date(finishedAt).toISOString(),
-        durationMs: Math.max(0, finishedAt - this.startedAt),
-        status: toFiniteNumber(status),
-        success,
-        errorCode,
-        errorMessage,
-        clientRequest: this.currentRequestBody || this.firstResponseBody,
-        terminalMessage,
-        responseBody,
-        sourceFormat: "openai-responses",
-        targetFormat: "openai-responses",
-        ...this.preparedContext,
-      });
+      await callInternal(
+        this.fetchImpl,
+        this.baseUrl,
+        this.bridgeSecret,
+        "log",
+        {
+          sessionId: this.sessionId,
+          transport: "responses_websocket",
+          requestUrl: this.requestUrl,
+          headers: getAuthHeaders(this.requestUrl, this.requestHeaders),
+          path: new URL(this.requestUrl || "/v1/responses", "http://trouteai.local").pathname,
+          startedAt: new Date(turnStartedAt).toISOString(),
+          completedAt: new Date(finishedAt).toISOString(),
+          durationMs: Math.max(0, finishedAt - turnStartedAt),
+          firstOutputMs,
+          status: toFiniteNumber(status),
+          success,
+          errorCode,
+          errorMessage,
+          clientRequest: this.currentRequestBody || this.firstResponseBody,
+          terminalMessage,
+          responseBody,
+          sourceFormat: "openai-responses",
+          targetFormat: "openai-responses",
+          ...this.preparedContext,
+        },
+        bridgePeerHeaders(this.requestHeaders)
+      );
     } catch {
       // History logging must never break an already-established WebSocket session.
     }
@@ -814,6 +1011,7 @@ class ResponsesWsSession {
   close(code = 1000, reason = "normal_closure") {
     if (this.closed) return;
     this.closed = true;
+    this.releaseLease();
 
     clearInterval(this.pingTimer);
     this.cleanupBuffers();
@@ -844,6 +1042,7 @@ class ResponsesWsSession {
   dispose() {
     if (this.closed) return;
     this.closed = true;
+    this.releaseLease();
     clearInterval(this.pingTimer);
     this.cleanupBuffers();
     try {
@@ -863,6 +1062,7 @@ export function createResponsesWsProxy({
   idleTimeoutMs = 90000,
   maxBufferBytes = DEFAULT_MAX_WS_BUFFER_BYTES,
   maxMessageBytes = DEFAULT_MAX_WS_MESSAGE_BYTES,
+  onSession = null,
 } = {}) {
   if (!isText(baseUrl)) {
     throw new Error("createResponsesWsProxy requires a baseUrl");
@@ -919,6 +1119,7 @@ export function createResponsesWsProxy({
           {
             requestUrl: req.url || pathname,
             headers: getAuthHeaders(req.url || pathname, req.headers),
+            handshake: getHandshakeOriginHeaders(req),
           },
           bridgePeerHeaders(req.headers)
         );
@@ -974,6 +1175,14 @@ export function createResponsesWsProxy({
           maxBufferBytes,
           maxMessageBytes,
         });
+        // The socket passed its sign-in and is open: the server counts it as a client's work.
+        if (typeof onSession === "function") {
+          try {
+            onSession(socket);
+          } catch {
+            // A count is never a reason to fail the session.
+          }
+        }
         return true;
       } catch (error) {
         console.warn(

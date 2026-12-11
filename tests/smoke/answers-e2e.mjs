@@ -333,23 +333,25 @@ async function logRow(asked) {
       !header(spelling, "fallback"),
     `${spelling.status} ${afterSpelling.at(-1)} ${header(spelling, "fallback")}`
   );
-  const off = await ask("chat", "as/claude-3-opus-20240229", false);
+  // Claude 3 Haiku: its successor (the one Anthropic names) is not touched by the family cases
+  // above, which leave claude-opus-4-8 missing and locked on this account.
+  const off = await ask("chat", "as/claude-3-haiku-20240307", false);
   const afterOff = await sentTo();
   check(
     "alias off: a retired name reaches the provider as sent",
-    off.status === 200 && afterOff.at(-1) === "claude-3-opus-20240229" && !header(off, "fallback"),
+    off.status === 200 && afterOff.at(-1) === "claude-3-haiku-20240307" && !header(off, "fallback"),
     `${off.status} ${afterOff.at(-1)} ${header(off, "fallback")}`
   );
   await settings({ answerRetiredModelsWithSuccessor: true });
-  const asked = "as/claude-3-opus-20240229";
+  const asked = "as/claude-3-haiku-20240307";
   const on = await ask("chat", asked, false);
   const afterOn = await sentTo();
   check(
     "alias on: the successor answers, marked alias, the body keeps the name sent",
     on.status === 200 &&
-      afterOn.at(-1) === "claude-opus-4-20250514" &&
+      afterOn.at(-1) === "claude-haiku-4-5-20251001" &&
       header(on, "fallback") === "alias" &&
-      header(on, "model") === "claude-opus-4-20250514" &&
+      header(on, "model") === "claude-haiku-4-5-20251001" &&
       modelsIn("chat", false, on.text).every((m) => m === asked),
     `${on.status} ${afterOn.at(-1)} ${header(on, "fallback")} ${header(on, "model")}`
   );

@@ -1,6 +1,21 @@
 import type { RtkFilterDefinition } from "./filterSchema.ts";
 import { smartTruncate } from "./smartTruncate.ts";
 import { deduplicateRepeatedLines } from "./deduplicator.ts";
+import { isOutcomeLine, severityPattern } from "./severityVocabulary.ts";
+
+/**
+ * The shared severity vocabulary, compiled once (see severityVocabulary.ts for why it is
+ * shared rather than duplicated per layer). Used to let diagnostic lines bypass the keep
+ * stage below.
+ */
+const SEVERITY_PATTERN = severityPattern();
+
+/**
+ * The outcome vocabulary ("VET_OK", "exit code 0", `[rtk:truncated …]`, …). Every line-dropping
+ * stage below consults it: a run's only evidence that it SUCCEEDED is one short line, and the
+ * include-only keep stage used to delete it whenever some other line matched. Additive — no stage
+ * drops more because this exists.
+ */
 
 export interface LineFilterResult {
   text: string;
@@ -152,14 +167,32 @@ export function applyLineFilter(text: string, filter: RtkFilterDefinition): Line
   }
 
   if (stripPatterns.length > 0) {
-    lines = lines.filter((line) => !stripPatterns.some((pattern) => pattern.test(line)));
+    // Outcome lines are exempt from an explicit drop list too: a filter that strips "noise" also
+    // matched `PASS`/`exit code 0`/its own `[rtk:…]` markers, and losing those turns a green run
+    // into an empty result that reads like a crash.
+    lines = lines.filter(
+      (line) => isOutcomeLine(line) || !stripPatterns.some((pattern) => pattern.test(line))
+    );
     if (lines.length !== originalLineCount) appliedRules.push(`${filter.id}:strip`);
   }
 
   if (keepPatterns.length > 0) {
-    const kept = lines.filter((line) => keepPatterns.some((pattern) => pattern.test(line)));
-    if (kept.length > 0) {
-      lines = kept;
+    // Severity lines bypass the keep stage. The stage TRUNCATES (not reorders): a filter whose
+    // `includePatterns` do not mention a diagnostic word delete that line here, before
+    // `priorityPatterns` below is ever consulted — so a `FATAL … rollback required` line died in
+    // a filter that only listed ERROR/WARN. The shared vocabulary (severityVocabulary.ts) is
+    // consulted alongside the filter's own patterns, never instead of them.
+    //
+    // A filter with an EMPTY includePatterns keeps skipping this stage entirely (the guard
+    // above), so no non-severity line starts being dropped where it previously survived.
+    //
+    // Outcome lines ride along only once a keep/severity line matched: when nothing matched, the
+    // stage leaves the text alone, and an outcome line on its own (a summary's `(+9 omitted)`)
+    // must not turn that no-op into "keep only the outcome lines".
+    const matched = (line: string) =>
+      keepPatterns.some((pattern) => pattern.test(line)) || SEVERITY_PATTERN.test(line);
+    if (lines.some(matched)) {
+      lines = lines.filter((line) => matched(line) || isOutcomeLine(line));
       appliedRules.push(`${filter.id}:keep`);
     }
   }
@@ -167,6 +200,7 @@ export function applyLineFilter(text: string, filter: RtkFilterDefinition): Line
   if (collapsePatterns.length > 0) {
     const seen = new Set<string>();
     lines = lines.filter((line) => {
+      if (isOutcomeLine(line)) return true;
       if (!collapsePatterns.some((pattern) => pattern.test(line))) return true;
       const key = line.trim();
       if (seen.has(key)) return false;

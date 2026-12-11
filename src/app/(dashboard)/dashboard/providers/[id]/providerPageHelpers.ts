@@ -1,3 +1,4 @@
+import { CODEX_ULTRAFAST_MODEL_LABEL } from "@/lib/providers/codexServiceTierModels";
 // Pure, shared helpers for the provider-detail page and its extracted modals
 // (strangler-fig decomposition, Phase 2). Leaf module — imports only
 // from @/shared, @/lib and colocated sibling modules that are themselves acyclic,
@@ -10,6 +11,8 @@ import {
   MODEL_COMPAT_PROTOCOL_KEYS,
   type ModelCompatProtocolKey,
 } from "@/shared/constants/modelCompat";
+import { type ModelSupportedEndpoint } from "@/shared/constants/modelSupportedEndpoints";
+import { isHiddenForModality } from "@/shared/utils/modelVisibility";
 import {
   getClaudeCodeCompatibleRequestDefaults as _getClaudeCodeCompatibleRequestDefaults,
   getCodexRequestDefaults as _getCodexRequestDefaults,
@@ -30,7 +33,7 @@ import {
 
 // Re-exported for backward compatibility — these used to be defined here
 // (strangler-fig home), but were extracted to providerCredentialText.ts
-// once this leaf hit its frozen file-size cap.
+// once this leaf hit its frozen file-size cap (own growth).
 export {
   type ProviderMessageTranslator,
   providerText,
@@ -82,24 +85,31 @@ export type CompatModelRow = {
   source?: string;
   apiFormat?: string;
   supportedEndpoints?: string[];
+  endpointCapabilitySource?: string;
   normalizeToolCallId?: boolean;
   preserveOpenAIDeveloperRole?: boolean;
   isHidden?: boolean;
-  isDeleted?: boolean;
+  /** per-modality visibility overrides (`{ chat: true }`) — see `isHiddenForModality`. */
+  hiddenModalities?: Record<string, boolean>;
   upstreamHeaders?: Record<string, string>;
   compatByProtocol?: CompatByProtocolMap;
-  /** Per-model upstream wire-format override. */ targetFormat?: string;
-  /** Manual context-window override (tokens), when set. */ contextWindowOverride?: number;
-  /** Manual vision-capability override for custom models whose upstream
+  /** per-model upstream wire-format override. */ targetFormat?: string;
+  /** manual context-window override (tokens), when set. */ contextWindowOverride?: number;
+  /** Manual output-token-limit override (tokens), when set. Same persistence
+   * path as contextWindowOverride but via maxOutputTokenOverride / the
+   * `max_output_tokens` model-capability-override key. */
+  maxOutputTokenOverride?: number;
+  /** manual vision-capability override for custom models whose upstream
    * discovery metadata doesn't self-report an image input modality. */
   supportsVision?: boolean;
+  isFree?: boolean;
 };
 
 export type CompatModelMap = Map<string, CompatModelRow>;
 export type HeaderDraftRow = { id: string; name: string; value: string };
 
 // ---------------------------------------------------------------------------
-// Per-model targetFormat badge label mapping (pure, so it can be unit-tested
+// per-model targetFormat badge label mapping (pure, so it can be unit-tested
 // outside the .tsx). Returns the i18n key for a targetFormat value, or null when the
 // value is unknown (the caller then renders the raw value verbatim).
 // ---------------------------------------------------------------------------
@@ -115,7 +125,24 @@ export function targetFormatBadgeI18nKey(value: string): string | null {
   return TARGET_FORMAT_BADGE_I18N_KEYS[value] ?? null;
 }
 
-/** Badge for add-credential validation; unsupported → neutral N/A (not red Invalid). */
+const GENERATION_FORMAT_ENDPOINTS: Record<string, ModelSupportedEndpoint[]> = {
+  "images-generations": ["images"],
+  video: ["videos"],
+};
+
+/**
+ * endpoint ticks to apply when the custom-model API Format changes, or null to keep
+ * them. A generation format replaces the form's default "chat" tick (else the row advertises
+ * chat for an image/video-only model); leaving one restores the "chat" default.
+ */
+export function endpointsForApiFormatChange(
+  from: string,
+  to: string
+): ModelSupportedEndpoint[] | null {
+  return GENERATION_FORMAT_ENDPOINTS[to] ?? (GENERATION_FORMAT_ENDPOINTS[from] ? ["chat"] : null);
+}
+
+/** badge for add-credential validation; unsupported → neutral N/A (not red Invalid). */
 export function validationBadgeProps(result: string): {
   variant: "success" | "error" | "info";
   labelKey: string;
@@ -127,9 +154,28 @@ export function validationBadgeProps(result: string): {
   return { variant: "error", labelKey: "invalid", fallback: "Invalid" };
 }
 
+/**
+ * Extract a human-readable reason from a validate/test response `error` field. The
+ * field is a bare string for validator results but an `{ code, message }` envelope
+ * for pipeline rejections (403 LOCAL_ONLY, AUTH_*) — swallowing the envelope made a
+ * reverse-proxied dashboard's Check button show a bare "Invalid" with no reason.
+ */
+export function validationErrorMessage(error: unknown): string | null {
+  if (typeof error === "string" && error.trim()) return error;
+  if (error && typeof error === "object") {
+    const { message, code } = error as { message?: unknown; code?: unknown };
+    if (typeof message === "string" && message.trim()) return message;
+    if (typeof code === "string" && code.trim()) return code;
+  }
+  return null;
+}
+
 /** A single model's outcome from a `/api/models/test-all` response. */
 export interface TestAllModelOutcome {
   status: "ok" | "error";
+  isQuota?: boolean;
+  /** The runner never dispatched this probe: neither working nor broken. */
+  skipped?: boolean;
   shouldHide: boolean;
 }
 type TestAllEntryStatus = "ok" | "error" | "slow";
@@ -159,16 +205,30 @@ export function evaluateTestAllEntry(
         rateLimited?: boolean;
         isTimeout?: boolean;
         isTransient?: boolean;
+        isQuota?: boolean;
+        skipped?: boolean;
       }
     | null
     | undefined,
   autoHideFailed: boolean
 ): TestAllModelOutcome {
   const ok = entry?.status === "ok";
-  const transient = [entry?.rateLimited, entry?.isTimeout, entry?.isTransient].some(Boolean);
+  // a skipped probe (web-session provider) was never dispatched — keep it visible.
+  const transient = [
+    entry?.rateLimited,
+    entry?.isTimeout,
+    entry?.isTransient,
+    entry?.isQuota,
+    entry?.skipped,
+  ].some(Boolean);
   return {
     status: ok ? "ok" : "error",
-    // Hide only persistent failures. Transient (rate-limited, timeout) are
+    // quota errors (isQuota) are surfaced on the icon but kept visible
+    // so an evening Test All on a free-tier provider doesn't silently wipe the
+    // catalog for the next day.
+    ...(entry?.isQuota ? { isQuota: true } : {}),
+    ...(!ok && entry?.skipped ? { skipped: true } : {}),
+    // Hide only persistent failures. Transient (rate-limited, timeout, quota) are
     // surfaced on the icon but kept visible so a single throttled batch test
     // does not silently wipe the catalog.
     shouldHide: !ok && autoHideFailed && !transient,
@@ -187,6 +247,50 @@ export function testAllResultsText(
   total: number
 ): string {
   return providerText(t, "testAllResults", "{ok} of {total} models working", { ok, total });
+}
+
+/**
+ * Running counts for a "Test all models" batch. Skipped probes (a web-session
+ * provider's models are never dispatched) are neither working nor failing.
+ */
+export interface TestAllTally {
+  ok: number;
+  error: number;
+  skipped: number;
+  /** The runner's reason for the first skipped probe, shown in the summary. */
+  skipReason?: string;
+}
+
+/** Count one model's Test All outcome; `reason` is the entry's error message. */
+export function recordTestAllOutcome(
+  tally: TestAllTally,
+  outcome: Pick<TestAllModelOutcome, "status" | "skipped">,
+  reason?: string
+): void {
+  if (outcome.skipped) {
+    tally.skipped++;
+    tally.skipReason ??= reason;
+  } else if (outcome.status === "ok") {
+    tally.ok++;
+  } else {
+    tally.error++;
+  }
+}
+
+/**
+ * The toast lines for a finished "Test all models" batch: the count covers only
+ * the models that were tested, then the runner's skip reason is shown, as the
+ * single-model test does.
+ */
+export function testAllSummaryMessages(
+  t: ProviderMessageTranslator,
+  tally: TestAllTally
+): string[] {
+  const { ok, error, skipped, skipReason } = tally;
+  const tested = ok + error;
+  const messages = tested > 0 || skipped === 0 ? [testAllResultsText(t, ok, tested)] : [];
+  if (skipped > 0 && skipReason) messages.push(skipReason);
+  return messages.length > 0 ? messages : [testAllResultsText(t, ok, tested)];
 }
 
 export function providerCountText(
@@ -220,11 +324,21 @@ export const CONFIGURABLE_BASE_URL_PROVIDERS = new Set([
   "xiaomi-mimo",
   "siliconflow",
   "heroku",
+  "cerebrium",
   "databricks",
   "snowflake",
   "searxng-search",
+  "firecrawl",
   "petals",
   "comfyui",
+  // Modal is bring-your-own-deploy: every user runs their model on a
+  // unique endpoint (https://<workspace>--<app>.modal.run/v1), so there is no
+  // fixed host to preset. The server-side validator (src/lib/providers/
+  // validation.ts) requires providerSpecificData.baseUrl for modal, but the
+  // add-connection modal never exposed the field — connections could not be
+  // validated or saved at all. Expose the generic base-URL override
+  // affordance for this id (same mechanism as the kimi/moonshot case above).
+  "modal",
   // Moonshot/Kimi's international host (api.moonshot.ai) rejects
   // CN-region keys (issued on platform.kimi.com/moonshot.cn — a separate
   // account/keyspace). Neither "kimi" (legacy id) nor "moonshot" (current
@@ -235,22 +349,28 @@ export const CONFIGURABLE_BASE_URL_PROVIDERS = new Set([
   // the existing override affordance for these two ids.
   "kimi",
   "moonshot",
+  // Agnes CN-region keys (agnes-ai.cn) use a separate host from
+  // the international apihub.agnes-ai.com default. Same always-on field as
+  // Kimi/Moonshot so Add-connection can point at api.agnes-ai.cn.
+  "agnes",
 ]);
 
 export const DEFAULT_PROVIDER_BASE_URLS: Record<string, string> = {
   "azure-openai": "https://example-resource.openai.azure.com",
   "azure-ai": "https://example-resource.services.ai.azure.com/openai/v1",
-  "bailian-coding-plan": "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic/v1",
-  "xiaomi-mimo": "https://token-plan-sgp.xiaomimimo.com/v1",
+  "bailian-coding-plan": "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic/v1",
+  "xiaomi-mimo": "https://api.xiaomimimo.com/v1",
   siliconflow: "https://api.siliconflow.com/v1",
   "searxng-search": "http://localhost:8888/search",
+  firecrawl: "https://api.firecrawl.dev",
   petals: "https://chat.petals.dev/api/v1/generate",
   comfyui: "http://localhost:8188",
-  // Default stays the international host so existing/new
+  // default stays the international host so existing/new
   // international Kimi/Moonshot users see the same prefilled value as
   // before; a CN-region user overrides it (see placeholder hint below).
   kimi: "https://api.moonshot.ai/v1",
   moonshot: "https://api.moonshot.ai/v1",
+  agnes: "https://apihub.agnes-ai.com/v1",
 };
 
 export function getLocalProviderMetadata(providerId?: string | null) {
@@ -266,7 +386,7 @@ export function isBaseUrlConfigurableProvider(providerId?: string | null) {
 }
 
 /**
- * Whether a built-in provider is eligible for an OPT-IN "Advanced →
+ * whether a built-in provider is eligible for an OPT-IN "Advanced →
  * override base URL" affordance in the edit-connection modal.
  *
  * This does NOT widen the always-on base-URL field: providers already covered by
@@ -322,46 +442,56 @@ export function getProviderBaseUrlHint(
       return t ? t("xiaomiMimoBaseUrlHint") : undefined;
     case "heroku":
       return t ? t("herokuBaseUrlHint") : undefined;
+    case "cerebrium":
+      return t ? t("cerebriumBaseUrlHint") : undefined;
     case "databricks":
       return t ? t("databricksBaseUrlHint") : undefined;
     case "snowflake":
       return t ? t("snowflakeBaseUrlHint") : undefined;
     case "searxng-search":
       return t ? t("searxngBaseUrlHint") : undefined;
+    case "firecrawl":
+      return t ? t("firecrawlBaseUrlHint") : undefined;
     default:
       return undefined;
   }
 }
 
+// Literal placeholder examples keyed by provider id. Kept in a record instead
+// of a switch so the function stays under the complexity cap as ids are added.
+const BUILTIN_BASE_URL_PLACEHOLDER_EXAMPLES: Readonly<Record<string, string>> = {
+  "azure-openai": "https://my-resource.openai.azure.com",
+  siliconflow: "https://api.siliconflow.cn/v1",
+  heroku: "https://us.inference.heroku.com",
+  cerebrium: "https://api.cerebrium.ai/v4/p-xxxxxxxx/my-app/run",
+  databricks: "https://adb-1234567890123456.7.azuredatabricks.net/serving-endpoints",
+  snowflake: "https://example-account.snowflakecomputing.com",
+  "searxng-search": "http://localhost:8888/search",
+  // surfaces the CN-region alternative host as the placeholder
+  // example (mirrors the siliconflow.com/siliconflow.cn pattern above).
+  kimi: "https://api.moonshot.cn/v1",
+  moonshot: "https://api.moonshot.cn/v1",
+  agnes: "https://api.agnes-ai.cn/v1",
+  // shows the Modal app URL shape the validator demands.
+  modal: "https://<workspace>--<app>.modal.run/v1",
+};
+
+// These ids have no literal example: the placeholder is their configured default URL.
+const DEFAULT_BASED_PLACEHOLDER_PROVIDERS = new Set([
+  "bailian-coding-plan",
+  "xiaomi-mimo",
+  "comfyui",
+  "firecrawl",
+]);
+
 export function getProviderBaseUrlPlaceholder(providerId?: string | null) {
   if (isSelfHostedChatProvider(providerId || "")) {
     return getProviderBaseUrlDefault(providerId);
   }
-  switch (providerId) {
-    case "azure-openai":
-      return "https://my-resource.openai.azure.com";
-    case "bailian-coding-plan":
-    case "xiaomi-mimo":
-    case "comfyui":
-      return getProviderBaseUrlDefault(providerId);
-    case "siliconflow":
-      return "https://api.siliconflow.cn/v1";
-    case "heroku":
-      return "https://us.inference.heroku.com";
-    case "databricks":
-      return "https://adb-1234567890123456.7.azuredatabricks.net/serving-endpoints";
-    case "snowflake":
-      return "https://example-account.snowflakecomputing.com";
-    case "searxng-search":
-      return "http://localhost:8888/search";
-    case "kimi":
-    case "moonshot":
-      // Surfaces the CN-region alternative host as the placeholder
-      // example (mirrors the siliconflow.com/siliconflow.cn pattern above).
-      return "https://api.moonshot.cn/v1";
-    default:
-      return "";
-  }
+  const id = providerId || "";
+  const example = BUILTIN_BASE_URL_PLACEHOLDER_EXAMPLES[id];
+  if (example) return example;
+  return DEFAULT_BASED_PLACEHOLDER_PROVIDERS.has(id) ? getProviderBaseUrlDefault(providerId) : "";
 }
 
 export function isGlmProvider(providerId?: string | null) {
@@ -394,7 +524,7 @@ export function formatExcludedModelsInput(value: unknown): string {
 
 // ---------------------------------------------------------------------------
 // Web-session credential label / hint helpers (Phase 2b) — moved to
-// providerCredentialText.ts; re-exported above.
+// providerCredentialText.ts (own growth); re-exported above.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -484,16 +614,26 @@ export function buildCompatMap(rows: CompatModelRow[]): CompatModelMap {
   return m;
 }
 
+/** The endpoint/modality this dashboard hides models from — see `readActiveHiddenFlag`. */
+const DASHBOARD_MODEL_MODALITY = "chat";
+
 export function getDisplayModelAlias(modelId: string, alias?: string | null): string | null {
   const trimmed = typeof alias === "string" ? alias.trim() : "";
   if (!trimmed || trimmed === modelId) return null;
   return trimmed;
 }
 
+/**
+ * this page manages Chat models only, and its hide/unhide PATCH sends
+ * `modality: "chat"` — so the stored flag lives in `hiddenModalities.chat`, not in the
+ * legacy all-modalities `isHidden`. Reading only the legacy flag made the eye toggle,
+ * "Hide all" and the Hidden filter silently report every model as visible.
+ */
 function readActiveHiddenFlag(row: CompatModelRow | undefined): boolean | undefined {
-  if (!row || row.isDeleted === true) return undefined;
-  if (Object.prototype.hasOwnProperty.call(row, "isHidden")) {
-    return Boolean(row.isHidden);
+  if (!row) return undefined;
+  const hasScopedFlag = row.hiddenModalities?.[DASHBOARD_MODEL_MODALITY] !== undefined;
+  if (hasScopedFlag || Object.prototype.hasOwnProperty.call(row, "isHidden")) {
+    return isHiddenForModality(row, DASHBOARD_MODEL_MODALITY);
   }
   return undefined;
 }
@@ -512,11 +652,15 @@ export function isModelHiddenFn(
   return false;
 }
 
+/** Providers whose runtime normalizes tool call ids when no flag is set (mirrors getModelNormalizeToolCallId). */
+const NORMALIZE_TOOL_CALL_ID_DEFAULT_PROVIDERS = new Set(["mistral"]);
+
 export function effectiveNormalizeForProtocol(
   modelId: string,
   protocol: string,
   customMap: CompatModelMap,
-  overrideMap: CompatModelMap
+  overrideMap: CompatModelMap,
+  providerId?: string
 ): boolean {
   const c = customMap.get(modelId);
   const o = overrideMap.get(modelId);
@@ -525,7 +669,10 @@ export function effectiveNormalizeForProtocol(
     return Boolean(pc.normalizeToolCallId);
   }
   if (c?.normalizeToolCallId) return true;
-  return Boolean(o?.normalizeToolCallId);
+  const hasOwnFlag = (row: unknown) =>
+    Boolean(row) && Object.prototype.hasOwnProperty.call(row, "normalizeToolCallId");
+  if (hasOwnFlag(c) || hasOwnFlag(o)) return Boolean(o?.normalizeToolCallId);
+  return NORMALIZE_TOOL_CALL_ID_DEFAULT_PROVIDERS.has(providerId ?? "");
 }
 
 export function effectivePreserveForProtocol(
@@ -615,7 +762,72 @@ export const CODEX_ACCOUNT_SERVICE_TIER_VALUES: CodexServiceTier[] = [
   "default",
   "priority",
   "flex",
+  "ultrafast",
 ];
+
+export const CODEX_FINGERPRINT_MODE_VALUES = ["off", "device", "session", "full"] as const;
+export type CodexFingerprintModeValue = (typeof CODEX_FINGERPRINT_MODE_VALUES)[number];
+
+export function getCodexFingerprintMode(providerSpecificData: unknown): CodexFingerprintModeValue {
+  const data =
+    providerSpecificData &&
+    typeof providerSpecificData === "object" &&
+    !Array.isArray(providerSpecificData)
+      ? (providerSpecificData as Record<string, unknown>)
+      : undefined;
+  const raw = data?.codexFingerprintMode ?? data?.codex_fingerprint_mode;
+  const normalized = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return (CODEX_FINGERPRINT_MODE_VALUES as readonly string[]).includes(normalized)
+    ? (normalized as CodexFingerprintModeValue)
+    : "session";
+}
+
+export const CODEX_PROMPT_CACHE_KEY_SCOPE_VALUES = ["client", "thread"] as const;
+export type CodexPromptCacheKeyScopeValue = (typeof CODEX_PROMPT_CACHE_KEY_SCOPE_VALUES)[number];
+
+export function getCodexPromptCacheKeyScope(
+  providerSpecificData: unknown
+): CodexPromptCacheKeyScopeValue {
+  const data =
+    providerSpecificData &&
+    typeof providerSpecificData === "object" &&
+    !Array.isArray(providerSpecificData)
+      ? (providerSpecificData as Record<string, unknown>)
+      : undefined;
+  const raw = data?.codexPromptCacheKeyScope;
+  const normalized = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return normalized === "thread" ? "thread" : "client";
+}
+
+export function getCodexPromptCacheKeyScopeLabel(
+  t: ProviderMessageTranslator,
+  value: CodexPromptCacheKeyScopeValue
+): string {
+  if (value === "thread") {
+    return providerText(t, "codexPromptCacheKeyScopeThread", "Thread — match the converged thread");
+  }
+  return providerText(t, "codexPromptCacheKeyScopeClient", "Client — forward the client's key");
+}
+
+export function getCodexFingerprintModeLabel(
+  t: ProviderMessageTranslator,
+  value: CodexFingerprintModeValue
+): string {
+  if (value === "off") {
+    return providerText(t, "codexFingerprintModeOff", "Off — pass client IDs through");
+  }
+  if (value === "device") {
+    return providerText(t, "codexFingerprintModeDevice", "Device — one installation ID");
+  }
+  if (value === "full") {
+    return providerText(t, "codexFingerprintModeFull", "Full — one device, session, and thread");
+  }
+  return providerText(
+    t,
+    "codexFingerprintModeSession",
+    "Session — one device and session, thread per client"
+  );
+}
 
 export const CODEX_GLOBAL_SERVICE_MODE_VALUES: CodexGlobalServiceMode[] = [
   "none",
@@ -629,6 +841,7 @@ export function getCodexServiceTierLabel(
   if (value === "none") {
     return providerText(t, "codexServiceModeNone", "No global setting");
   }
+  if (value === "ultrafast") return CODEX_ULTRAFAST_MODEL_LABEL;
   if (value === "default") return providerText(t, "codexServiceTierDefault", "Default");
   if (value === "priority") return providerText(t, "codexServiceTierPriority", "Priority");
   return providerText(t, "codexServiceTierFlex", "Flex");
@@ -693,7 +906,7 @@ export function compatProtocolLabelKey(protocol: string): string {
  * field is filled, it is returned verbatim so users can still paste a pre-combined
  * `id:secret` string into the single field.
  */
-// Modal is bring-your-own-deploy, but the server-side
+// checklist item 4 — Modal is bring-your-own-deploy, but the server-side
 // validator probes a known public model; pre-fill the same id so the UI and the
 // probe never drift.
 export function defaultValidationModelIdForProvider(provider: string | undefined): string {
@@ -816,7 +1029,10 @@ export function shouldSwitchToVisibleFilter(opts: {
 // ---------------------------------------------------------------------------
 // Error-type label map — shared by ConnectionRow and EditConnectionModal
 // ---------------------------------------------------------------------------
-export const ERROR_TYPE_LABELS: Record<string, { labelKey: string; variant: string }> = {
+export const ERROR_TYPE_LABELS: Record<
+  string,
+  { labelKey: string; variant: "error" | "default" | "warning" | "success" | "info" | "primary" }
+> = {
   runtime_error: { labelKey: "errorTypeRuntime", variant: "warning" },
   upstream_auth_error: { labelKey: "errorTypeUpstreamAuth", variant: "error" },
   account_deactivated: { labelKey: "Account Deactivated", variant: "error" },
@@ -957,4 +1173,23 @@ export function getHeaderIconProviderId(
     return "anthropic-m";
   }
   return providerInfoId;
+}
+
+/**
+ * parse the free-text "Context Window Override" field. Blank → no override
+ * (`value: null`, not an error). A non-empty value must be a positive whole number of
+ * tokens; anything else is rejected.
+ *
+ * Lives here rather than in one section because gives synced/imported rows the
+ * same control: two copies of this rule would be two places for "blank clears" and
+ * "zero is invalid" to drift apart.
+ */
+export function parseContextWindowOverrideInput(raw: string): {
+  value: number | null;
+  invalid: boolean;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: null, invalid: false };
+  if (!/^\d+$/.test(trimmed) || Number(trimmed) <= 0) return { value: null, invalid: true };
+  return { value: Number(trimmed), invalid: false };
 }
