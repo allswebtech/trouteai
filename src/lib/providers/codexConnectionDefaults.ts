@@ -43,6 +43,8 @@ export async function migrateCodexConnectionDefaultsFromLegacySettings(): Promis
   const updatedConnectionIds: string[] = [];
 
   for (const connection of codexConnections) {
+    const connectionId = typeof connection.id === "string" ? connection.id : "";
+    if (!connectionId) continue;
     const providerSpecificData = asRecord(connection.providerSpecificData);
     const existingDefaults = getCodexRequestDefaults(providerSpecificData);
     const nextDefaults: JsonRecord = { ...existingDefaults };
@@ -60,13 +62,13 @@ export async function migrateCodexConnectionDefaultsFromLegacySettings(): Promis
 
     if (!defaultsChanged) continue;
 
-    await updateProviderConnection(connection.id, {
+    await updateProviderConnection(connectionId, {
       providerSpecificData: {
         ...providerSpecificData,
         requestDefaults: nextDefaults,
       },
     });
-    updatedConnectionIds.push(connection.id);
+    updatedConnectionIds.push(connectionId);
   }
 
   await updateSettings({

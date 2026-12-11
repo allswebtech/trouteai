@@ -9,11 +9,32 @@
  */
 
 import { useState, useEffect, useCallback } from "react";
-import { Button, Input } from "@/shared/components";
-import { Rows, GroupHead } from "@/shared/components/easy";
-import { useNotificationStore } from "@/store/notificationStore";
-import { confirmDialog } from "@/shared/components/ConfirmDialog";
 import { useTranslations } from "next-intl";
+import { Badge, Card, Button, Input, EmptyState, Skeleton } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import { useNotificationStore } from "@/store/notificationStore";
+import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
+
+// Chain position colours are data series (1st, 2nd, … provider), so each chip is a Badge in a
+// kit chart tone (the series ink on its tint, which keeps the label readable), cycling through
+// the first five steps of the palette.
+const CHAIN_TONES = ["chart-1", "chart-2", "chart-3", "chart-4", "chart-5"] as const;
+function chainTone(index: number) {
+  return CHAIN_TONES[index % CHAIN_TONES.length];
+}
+
+async function fetchChainsData() {
+  try {
+    const res = await fetch("/api/fallback/chains");
+    if (res.ok) {
+      const data = await res.json();
+      return data.chains || data || {};
+    }
+  } catch {
+    // silent
+  }
+  return null;
+}
 
 export default function FallbackChainsEditor() {
   const [chains, setChains] = useState({});
@@ -25,24 +46,27 @@ export default function FallbackChainsEditor() {
   const notify = useNotificationStore();
   const t = useTranslations("settings");
   const tc = useTranslations("common");
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
 
-  const fetchChains = useCallback(async () => {
-    try {
-      const res = await fetch("/api/fallback/chains");
-      if (res.ok) {
-        const data = await res.json();
-        setChains(data.chains || data || {});
-      }
-    } catch {
-      // silent
-    } finally {
-      setLoading(false);
-    }
+  const applyChains = useCallback((data) => {
+    if (data) setChains(data);
+    setLoading(false);
   }, []);
 
+  const fetchChains = useCallback(async () => {
+    applyChains(await fetchChainsData());
+  }, [applyChains]);
+
   useEffect(() => {
-    fetchChains();
-  }, [fetchChains]);
+    let cancelled = false;
+    void (async () => {
+      const data = await fetchChainsData();
+      if (!cancelled) applyChains(data);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyChains]);
 
   const handleCreate = async () => {
     if (!newModel.trim() || !newProviders.trim()) {
@@ -85,7 +109,7 @@ export default function FallbackChainsEditor() {
   };
 
   const handleDelete = async (model) => {
-    if (!(await confirmDialog({ message: t("deleteChainConfirm", { model }) }))) return;
+    if (!(await requestConfirm(t("deleteChainConfirm", { model })))) return;
     try {
       const res = await fetch("/api/fallback/chains", {
         method: "DELETE",
@@ -105,34 +129,37 @@ export default function FallbackChainsEditor() {
 
   if (loading) {
     return (
-      <section>
-        <GroupHead title={t("fallbackChainsTitle")} />
-        <Rows>
-          <p data-easy="row" className="animate-pulse px-4 py-3 text-[12.5px] text-text-muted">
-            {t("loadingFallbackChains")}
-          </p>
-        </Rows>
-      </section>
+      <Card icon="timeline" title={t("fallbackChainsTitle")}>
+        <p className="sr-only" role="status">
+          {t("loadingFallbackChains")}
+        </p>
+        <Skeleton className="h-16 w-full" />
+      </Card>
     );
   }
 
   const chainEntries = Object.entries(chains);
 
   return (
-    <section>
-      <GroupHead title={t("fallbackChainsTitle")} />
-      <Rows>
-        <div data-easy="row" className="flex items-center gap-3 px-4 py-3">
-          <p className="min-w-0 flex-1 text-[12.5px] leading-snug text-text-muted">
-            {t("fallbackChainsDesc")}
-          </p>
-          <Button variant="primary" onClick={() => setShowCreate(!showCreate)}>
-            {showCreate ? tc("cancel") : t("addChain")}
-          </Button>
-        </div>
-
-        {showCreate && (
-          <div data-easy="row" className="flex flex-col gap-3 px-4 py-3">
+    <Card
+      icon="timeline"
+      title={t("fallbackChainsTitle")}
+      subtitle={t("fallbackChainsDesc")}
+      action={
+        <Button
+          size="sm"
+          variant={showCreate ? "outline" : "primary"}
+          aria-expanded={showCreate}
+          onClick={() => setShowCreate(!showCreate)}
+        >
+          {showCreate ? tc("cancel") : t("addChain")}
+        </Button>
+      }
+    >
+      {/* Create Form */}
+      {showCreate && (
+        <Card.Section className="mb-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-3">
             <Input
               label={t("modelName")}
               placeholder={t("modelNamePlaceholder")}
@@ -145,58 +172,53 @@ export default function FallbackChainsEditor() {
               value={newProviders}
               onChange={(e) => setNewProviders(e.target.value)}
             />
-            <div>
-              <Button variant="primary" onClick={handleCreate} loading={saving}>
-                {t("createChain")}
-              </Button>
-            </div>
           </div>
-        )}
+          <Button variant="primary" size="sm" onClick={handleCreate} loading={saving}>
+            {t("createChain")}
+          </Button>
+        </Card.Section>
+      )}
 
+      {/* Chains List */}
+      <div>
         {chainEntries.length === 0 ? (
-          <div data-easy="row" className="px-4 py-3">
-            <p className="text-[13.5px] font-[550] text-text-main">{t("noFallbackChains")}</p>
-            <p className="mt-0.5 text-[12.5px] leading-snug text-text-muted">
-              {t("noFallbackChainsDesc")}
-            </p>
-          </div>
+          <EmptyState
+            icon="timeline"
+            title={t("noFallbackChains")}
+            description={t("noFallbackChainsDesc")}
+          />
         ) : (
-          chainEntries.map(([model, chain]) => (
-            <div key={model} data-easy="row" className="flex items-center gap-2 py-2 ps-4 pe-1">
-              <div className="min-w-0 flex-1">
-                <span className="block break-all font-mono text-[13px] text-text-main">
-                  {model}
-                </span>
-                <div className="mt-1 flex flex-wrap gap-1.5">
-                  {(Array.isArray(chain) ? chain : []).map((entry, i) => (
-                    <span
-                      key={`${entry.provider}-${i}`}
-                      className={`rounded-full border px-2 py-0.5 text-xs font-medium ${
-                        i === 0
-                          ? "border-primary/30 bg-primary/10 text-primary-text"
-                          : "border-border bg-surface-2 text-text-main"
-                      }`}
-                    >
-                      {i + 1}. {entry.provider}
-                    </span>
-                  ))}
+          <div className="flex flex-col gap-2">
+            {chainEntries.map(([model, chain]) => (
+              <Card.Section key={model} className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-3 flex-1 min-w-0">
+                  <span className="font-mono text-sm text-text-main truncate max-w-[200px]">
+                    {model}
+                  </span>
+                  <Icon name="arrow_forward" size={14} className="text-text-muted" />
+                  <div className="flex gap-1.5 flex-wrap">
+                    {(Array.isArray(chain) ? chain : []).map((entry, i) => (
+                      <Badge key={`${entry.provider}-${i}`} size="sm" tone={chainTone(i)} dot>
+                        {i + 1}. {entry.provider}
+                      </Badge>
+                    ))}
+                  </div>
                 </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleDelete(model)}
-                className="easy-iconbtn inline-flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-control text-text-muted hover:bg-surface-2 hover:text-error"
-                title={t("deleteChain")}
-                aria-label={t("deleteChain")}
-              >
-                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                  close
-                </span>
-              </button>
-            </div>
-          ))
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => handleDelete(model)}
+                  title={t("deleteChain")}
+                  aria-label={`${t("deleteChain")} ${model}`}
+                >
+                  <Icon name="close" size={16} />
+                </Button>
+              </Card.Section>
+            ))}
+          </div>
         )}
-      </Rows>
-    </section>
+      </div>
+      {confirmDialog}
+    </Card>
   );
 }

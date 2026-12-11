@@ -52,13 +52,25 @@ async function press(target: string, reply: { status: number; body: unknown }) {
   stubFetch((req) => {
     if (req.url.startsWith("/api/proxy-fallback/test")) return reply;
     if (req.url.startsWith("/api/settings/proxy")) return { body: { proxy: null } };
+    if (req.url === "/api/settings")
+      return {
+        body: {
+          defaultNewConnectionProxyEnabled: false,
+          perKeyProxyEnabled: false,
+          settingsRevision: 1,
+        },
+      };
     return { body: {} };
   });
   const page = mount(GlobalConfigTab);
   let tree = page.render();
   await settle();
   tree = page.render();
-  const field = findAll(tree, (el) => el.type === "input" && el.props.type === "text")[0];
+  // The target field (the kit's Input, type url) and the button with the play icon.
+  const field = findAll(
+    tree,
+    (el) => el.props.type === "url" && typeof el.props.onChange === "function"
+  )[0];
   field?.props.onChange({ target: { value: target } });
   tree = page.render();
   const run = findAll(
@@ -68,11 +80,8 @@ async function press(target: string, reply: { status: number; body: unknown }) {
   await run?.props.onClick();
   await settle();
   tree = page.render();
-  // The error box: the one div with the error tone.
-  const box = findAll(
-    tree,
-    (el) => el.type === "div" && String(el.props.className || "").includes("text-error")
-  )[0];
+  // The error box: the critical notice of the healthcheck card.
+  const box = findAll(tree, (el) => el.props.variant === "critical")[0];
   return { found: !!field && !!run, box };
 }
 

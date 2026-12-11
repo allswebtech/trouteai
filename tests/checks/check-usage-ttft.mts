@@ -13,6 +13,7 @@ const { initTranslators } = await import("../../open-sse/translator/index.ts");
 const { createSSEStream } = await import("../../open-sse/utils/stream.ts");
 const { recordStreamingUsageStats } =
   await import("../../open-sse/handlers/chatCore/streamingUsageStats.ts");
+const { requestTtftMs } = await import("../../open-sse/utils/streamTiming.ts");
 const { getDbInstance } = await import("../../src/lib/db/core.ts");
 await initTranslators();
 
@@ -69,6 +70,8 @@ const upstream = new Response(
   })
 );
 let completed: any = null;
+// The time from the request's arrival to the stream's start (chatCore adds it the same way).
+const streamOffsetMs = Date.now() - startTime;
 const sse = new KiroExecutor().transformEventStreamToSSE(upstream, MODEL, {
   answerFormat: "claude",
 });
@@ -87,12 +90,14 @@ await new Response(
   )
 ).text();
 const endedAt = Date.now();
+const ttft = requestTtftMs(streamOffsetMs, completed?.firstOutputMs);
 check(
   "the stream pipeline reports when its first answer event went to the client",
-  typeof completed?.firstOutputAt === "number" &&
-    completed.firstOutputAt >= startTime &&
-    completed.firstOutputAt - startTime < 400,
-  `${completed?.firstOutputAt ? completed.firstOutputAt - startTime : "none"} ms after the start`
+  typeof completed?.firstOutputMs === "number" &&
+    typeof ttft === "number" &&
+    ttft >= 0 &&
+    ttft < 400,
+  `${ttft ?? "none"} ms after the start`
 );
 
 recordStreamingUsageStats(completed?.usage ?? { prompt_tokens: 10, completion_tokens: 5 }, {
@@ -100,8 +105,7 @@ recordStreamingUsageStats(completed?.usage ?? { prompt_tokens: 10, completion_to
   model: MODEL,
   streamStatus: 200,
   startTime,
-  ttft: 0,
-  firstOutputAt: completed?.firstOutputAt,
+  ttft: ttft ?? 0,
   streamErrorCode: null,
   connectionId: "check-connection",
   apiKeyInfo: null,

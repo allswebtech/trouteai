@@ -1,12 +1,26 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { Button, Modal } from "@/shared/components";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
+import { Button, Checkbox, FileTrigger, Modal } from "@/shared/components";
 import type {
   ParsedProviderImportEntry,
   ProviderImportParseError,
 } from "./parseProviderImportFile";
 import { useImportProvidersFromFile } from "./useImportProvidersFromFile";
+import {
+  downloadProviderImportCsvTemplate,
+  formatImportErrorLine,
+  visibleImportErrors,
+  type ImportResult,
+} from "./providerImportFeedback";
 
 interface ImportProvidersFromFileModalProps {
   isOpen: boolean;
@@ -56,7 +70,7 @@ interface EntriesTableProps {
   t: Translator;
 }
 
-/** Parsed-rows selection checklist. */
+/** Parsed-rows selection checklist (acceptance criterion #3). */
 function EntriesTable({ entries, selected, onToggleRow, onToggleAll, t }: EntriesTableProps) {
   if (entries.length === 0) return null;
   return (
@@ -64,74 +78,87 @@ function EntriesTable({ entries, selected, onToggleRow, onToggleAll, t }: Entrie
       <div className="text-xs text-text-muted">
         {t("importFromFileSelectHint", { count: selected.size, total: entries.length })}
       </div>
-      <div className="overflow-x-auto max-h-64 overflow-y-auto rounded border border-border">
-        <table className="w-full text-xs">
-          <thead>
-            <tr className="text-left text-text-muted border-b border-border bg-bg-subtle sticky top-0">
-              <th className="py-1.5 px-2">
-                <input
-                  type="checkbox"
-                  checked={selected.size === entries.length}
-                  onChange={(e) => onToggleAll(e.target.checked)}
-                />
-              </th>
-              <th className="py-1.5 px-2">{t("importFromFileColProvider")}</th>
-              <th className="py-1.5 px-2">{t("importFromFileColName")}</th>
-              <th className="py-1.5 px-2">{t("importFromFileColBaseUrl")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {entries.map((entry, idx) => (
-              <tr key={idx} className="border-b border-border/40">
-                <td className="py-1 px-2">
-                  <input
-                    type="checkbox"
-                    checked={selected.has(idx)}
-                    onChange={() => onToggleRow(idx)}
-                  />
-                </td>
-                <td className="py-1 px-2 font-mono text-text-muted">{entry.provider}</td>
-                <td className="py-1 px-2 font-medium text-text-main">{entry.name}</td>
-                <td className="py-1 px-2 text-text-muted">{entry.baseUrl || "—"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <Table
+        density="compact"
+        maxHeight="16rem"
+        scrollLabel={t("importFromFileTitle")}
+        scrollbarLabel={t("importFromFileTitle")}
+      >
+        <TableHeader>
+          <TableRow>
+            <TableHead>
+              <Checkbox
+                checked={selected.size === entries.length}
+                onChange={(e) => onToggleAll(e.target.checked)}
+              />
+            </TableHead>
+            <TableHead>{t("importFromFileColProvider")}</TableHead>
+            <TableHead>{t("importFromFileColName")}</TableHead>
+            <TableHead>{t("importFromFileColBaseUrl")}</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {entries.map((entry, idx) => (
+            <TableRow key={idx}>
+              <TableCell>
+                <Checkbox checked={selected.has(idx)} onChange={() => onToggleRow(idx)} />
+              </TableCell>
+              <TableCell className="font-mono text-text-muted">{entry.provider}</TableCell>
+              <TableCell className="text-text-main">{entry.name}</TableCell>
+              <TableCell className="text-text-muted">{entry.baseUrl || "—"}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
     </>
   );
 }
 
 interface FilePickerRowProps {
-  fileInputRef: React.RefObject<HTMLInputElement | null>;
   fileName: string;
   onFile: (file: File) => void;
   t: Translator;
 }
 
 /** File-input trigger + chosen filename display. */
-function FilePickerRow({ fileInputRef, fileName, onFile, t }: FilePickerRowProps) {
+function FilePickerRow({ fileName, onFile, t }: FilePickerRowProps) {
   return (
     <div className="flex items-center gap-3">
-      <input
-        ref={fileInputRef}
-        type="file"
+      {/* A file the picker filter would hide is read too: the parser lists what is wrong. */}
+      <FileTrigger
         accept=".csv,.json,text/csv,application/json"
-        className="hidden"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) onFile(file);
-        }}
-      />
-      <Button
-        size="sm"
-        variant="secondary"
-        icon="upload_file"
-        onClick={() => fileInputRef.current?.click()}
+        onFilesChange={(files) => onFile(files[0])}
+        onFilesRejected={(rejected) => onFile(rejected[0].file)}
       >
-        {t("importFromFileChoose")}
-      </Button>
+        <Button size="sm" variant="secondary" icon="upload_file">
+          {t("importFromFileChoose")}
+        </Button>
+      </FileTrigger>
       {fileName && <span className="text-xs text-text-muted font-mono">{fileName}</span>}
+    </div>
+  );
+}
+
+function ImportResultPanel({ result, t }: { result: ImportResult; t: Translator }) {
+  const { shown, extra } = visibleImportErrors(result.errors);
+  const failed = result.failed > 0 || shown.length > 0;
+  return (
+    <div
+      className={`px-3 py-2 rounded border text-sm ${
+        failed
+          ? "border-warning/30 bg-warning/10 text-warning"
+          : "border-success/30 bg-success/10 text-success"
+      }`}
+    >
+      {t("importFromFileResult", { success: result.success, failed: result.failed })}
+      {shown.length > 0 && (
+        <ul className="mt-2 list-disc pl-5 text-xs text-text-muted font-normal space-y-0.5">
+          {shown.map((err, i) => (
+            <li key={i}>{formatImportErrorLine(err)}</li>
+          ))}
+          {extra > 0 && <li>{t("importFromFileMoreErrors", { count: extra })}</li>}
+        </ul>
+      )}
     </div>
   );
 }
@@ -160,13 +187,9 @@ export function ImportProvidersFromFileModal({
     >
       <div className="flex flex-col gap-4">
         <p className="text-sm text-text-muted">{t("importFromFileDescription")}</p>
+        <p className="text-xs text-text-muted">{t("importFromFileSchemaHint")}</p>
 
-        <FilePickerRow
-          fileInputRef={s.fileInputRef}
-          fileName={s.fileName}
-          onFile={s.handleFile}
-          t={t}
-        />
+        <FilePickerRow fileName={s.fileName} onFile={s.handleFile} t={t} />
         <ParseErrorsList errors={s.errors} t={t} />
         <EntriesTable
           entries={s.entries}
@@ -176,19 +199,12 @@ export function ImportProvidersFromFileModal({
           t={t}
         />
 
-        {s.result && (
-          <div className="px-3 py-2 rounded border border-success/30 bg-success/10 text-sm text-success">
-            {t("importFromFileResult", { success: s.result.success, failed: s.result.failed })}
-          </div>
-        )}
-
-        {s.importError && (
-          <div className="px-3 py-2 rounded border border-error/30 bg-error/10 text-sm text-error">
-            {`${t("importFailed")}: ${s.importError}`}
-          </div>
-        )}
+        {s.result && <ImportResultPanel result={s.result} t={t} />}
 
         <div className="flex items-center justify-end gap-2 pt-2 border-t border-border">
+          <Button size="sm" variant="ghost" onClick={downloadProviderImportCsvTemplate}>
+            {t("importFromFileDownloadTemplate")}
+          </Button>
           <Button size="sm" variant="secondary" onClick={() => s.handleClose(onClose)}>
             {t("cancel")}
           </Button>

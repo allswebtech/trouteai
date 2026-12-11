@@ -3,12 +3,14 @@
 // Groups the provider detail page's "extra" sections — playground + param
 // filters — behind a single import/render call from ProviderDetailPageClient.tsx.
 // Extracted so the frozen host file stays within the file-size ratchet
-// (keeps ProviderDetailPageClient.tsx at its ≤784 cap).
+// (review follow-up: keeps ProviderDetailPageClient.tsx at its ≤784 cap).
 
 import ProviderPlaygroundPanel from "./ProviderPlaygroundPanel";
 import ProviderParamFilterSection from "./ProviderParamFilterSection";
 import ProviderInterceptionSection from "./ProviderInterceptionSection";
 import ProviderCcAliasSection from "./ProviderCcAliasSection";
+import OpencodeServerSettingsCard from "../../components/OpencodeServerSettingsCard";
+import ProviderCliVersionSection from "./ProviderCliVersionSection";
 
 export default function ProviderExtraPanels({ providerId }: { providerId: string }) {
   return (
@@ -22,8 +24,14 @@ export default function ProviderExtraPanels({ providerId }: { providerId: string
       {/* Web search/fetch tool interception toggles */}
       <ProviderInterceptionSection providerId={providerId} />
 
+      {/* opencode CLI server: address + CLI binary path (local provider) */}
+      {providerId === "opencode-server" && <OpencodeServerSettingsCard />}
+
       {/* Claude Code discovery-alias gate — provider/model on/off/inherit */}
       <ProviderCcAliasSection providerId={providerId} />
+
+      {/* Advertised CLI client version — renders only for the claude/codex presets */}
+      <ProviderCliVersionSection providerId={providerId} />
     </>
   );
 }

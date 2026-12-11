@@ -22,30 +22,100 @@
  * client-safe schema and the server routeGuard import it with no server coupling.
  */
 export const SPAWN_CAPABLE_PREFIXES: ReadonlyArray<string> = [
-  // Spawns nothing, but reads this computer's Kiro sign-in files and saves them as an account:
-  // never reachable from another machine, whatever the bypass list says.
-  "/api/oauth/kiro/auto-import",
+  "/api/cli-tools/runtime/",
+  "/api/cli-tools/qwen-settings", // GET probes the Qwen Code binary; the route also mutates local ~/.qwen files
+  // GHSA-35fw-cv32-2373: 14 cli-tools routes that reach the same getCliRuntimeStatus() /
+  // detectAllTools() spawn as their gated siblings — must never be whitelistable via
+  // manage-scope bypass (Hard Rules). Exact entries; NOT a "/api/cli-tools/" blanket.
+  "/api/cli-tools/all-statuses", // GET calls getCliRuntimeStatus() per CLI_TOOL_IDS entry
+  "/api/cli-tools/claude-settings", // GET probes the `claude` binary via getCliRuntimeStatus()
+  "/api/cli-tools/cline-settings", // GET probes the `cline` binary via getCliRuntimeStatus()
+  "/api/cli-tools/codewhale-settings", // GET probes the `codewhale` binary via getCliRuntimeStatus()
+  "/api/cli-tools/codex-profiles", // PUT rebuilds the managed catalog and reloads the daemon.
+  "/api/cli-tools/codex-settings", // GET probes the `codex` binary via getCliRuntimeStatus()
+  "/api/cli-tools/crush-settings", // GET probes the `crush` binary via getCliRuntimeStatus()
+  "/api/cli-tools/deepseek-tui-settings", // GET probes the `deepseek-tui` binary via getCliRuntimeStatus()
+  "/api/cli-tools/detect", // GET calls detectAllTools() -> execFile(binary, --version) + execFile("which") per tool
+  "/api/cli-tools/droid-settings", // GET probes the `droid` binary via getCliRuntimeStatus()
+  "/api/cli-tools/kilo-settings", // GET probes the `kilo` binary via getCliRuntimeStatus()
+  "/api/cli-tools/openclaw-settings", // GET probes the `openclaw` binary via getCliRuntimeStatus()
+  "/api/cli-tools/pi-settings", // GET probes the `pi` binary via getCliRuntimeStatus()
+  "/api/cli-tools/smelt-settings", // GET probes the `smelt` binary via getCliRuntimeStatus()
+  "/api/cli-tools/status", // GET calls getCliRuntimeStatus() per CLI_TOOL_IDS entry
+  "/api/cli-tools/whycodes-settings", // GET probes the `whycodes` binary via getCliRuntimeStatus()
+  "/api/headroom/start", // spawns headroom-ai python CLI — must never be bypassable (Hard Rules)
+  "/api/headroom/stop", // kills tracked PID — must never be bypassable (Hard Rules)
+  // LOCAL_ONLY routes that reach a spawn / code-exec sink but were never mirrored here, so
+  // both enforcement layers treated them as whitelistable. Every LOCAL_ONLY prefix must now be
+  // either listed here or reviewed as bypass-eligible — drift guard:
+  // tests/unit/authz/local-only-bypass-spawn-denylist.test.ts (Hard Rules).
+  "/api/db-backups/exportAll", // spawns tar for the export archive
+  "/api/db/health", // runManagedDbHealthCheck() forks native diagnostics (healthCheckRunner.ts)
+  "/api/oauth/cursor/auto-import", // execFile("which", ["cursor"]) before importing creds
+  "/api/cli-tools/omp-settings", // spawns `which omp`
+  "/api/cli-tools/letta-settings", // spawns `which letta`
+  "/api/cli-tools/grok-build-settings", // GET probes the `grok` binary via getCliRuntimeStatus()
+  "/api/cli-tools/forge-settings", // GET probes the `forge` binary via getCliRuntimeStatus()
+  "/api/cli-tools/jcode-settings", // GET probes the `jcode` binary via getCliRuntimeStatus()
+  "/api/discovery/", // not a spawn, but declared strict-loopback with no manage-scope bypass (outbound provider probes, SSRF-adjacent)
+  "/api/issue-agent/", // local triage executor surface, held loopback/LAN "until sandbox + audit hardening is complete" — not opt-in remote until then
+  // Host-credential reads: no spawn, but the handler reads credential files from the host's
+  // home directory and imports them, so a manage-scoped key must never reach it remotely
+  // either. Held to the same never-bypassable bar as the spawn routes above.
+  "/api/oauth/kiro/auto-import", // reads kiro-cli data.sqlite3, ~/.aws/sso/cache and the Kiro profile.json
 ];
 
 /**
- * True when a manage-scope bypass prefix would reach a path of `SPAWN_CAPABLE_PREFIXES`: the
- * prefix is one of them, lies under one, or is a parent of one (`/api/oauth/` reaches
- * `/api/oauth/kiro/auto-import`). The runtime check in `routeGuard.ts` refuses all three; the
- * settings schema uses this so such a prefix is refused when it is saved, not only when used.
+ * Regex-matched companion to `SPAWN_CAPABLE_PREFIXES`, for spawn-capable
+ * routes whose spawn-capable segment sits AFTER a dynamic path parameter
+ * (e.g. `/api/providers/{id}/refresh-cursor`) — a flat prefix would either
+ * miss them entirely or require over-broadening the shared `/api/providers/`
+ * prefix (used for legitimate remote provider CRUD). Mirrors the
+ * `LOCAL_ONLY_API_PREFIXES`/`LOCAL_ONLY_API_PATTERNS` split already
+ * established in `routeGuard.ts` for this exact shape. Checked against a
+ * CONCRETE resolved request path — an exact regex match, no approximation.
  */
-export function isSpawnCapableBypassPrefix(prefix: string): boolean {
-  return SPAWN_CAPABLE_PREFIXES.some(
-    (denied) => prefix === denied || prefix.startsWith(denied) || denied.startsWith(prefix)
-  );
-}
+export const SPAWN_CAPABLE_PATTERNS: ReadonlyArray<RegExp> = [
+  /^\/api\/providers\/[^/]+\/login\/?$/, // pre-existing gap: in LOCAL_ONLY_API_PATTERNS today but never in a spawn-capable deny-list
+  /^\/api\/providers\/volcengine-plan\/connect(\/.*)?$/, // launches Playwright to bind a Volcano Engine console session — covers the manual headful flow AND the session-based phone/SMS auto-login sub-routes (/code, /status, /cancel, /resend)
+  /^\/api\/providers\/[^/]+\/refresh-cursor\/?$/, // spawns cursor-agent via renewal.ts (Hard Rules)
+  /^\/api\/providers\/cursor\/agent-availability\/?$/, // static path (no dynamic segment), but kept in this array alongside its /api/providers/ siblings rather than the flat SPAWN_CAPABLE_PREFIXES array — spawns cursor-agent status via checkCursorAgentAvailability()/getCachedCursorAgentAvailability() (Hard Rules)
+  /^\/api\/providers\/agy-auth\/apply-local\/?$/, // static path kept with its /api/providers/ siblings, like cursor/agent-availability above — spawns `secret-tool` via detectLocalAgyTokenRaw() (Hard Rules)
+  /^\/api\/providers\/[^/]+\/chatgpt-web-codex-doctor\/?$/, // spawns via getTunnelRuntimeStatus() → spawnSync("...","runtimes status") (open-sse/executors/chatgpt-web-codex/tunnelClient.ts). Mirrors LOCAL_ONLY_API_PATTERNS in routeGuard.ts; keep the two in sync (GHSA-9q3h-mjm5-f4gj).
+  // S-01: web-provider validation spawns `<bin> acp --agent-type summarizer`.
+  // Mirrors LOCAL_ONLY_API_PATTERNS (every LOCAL_ONLY pattern must have a twin here).
+  /^\/api\/providers\/(validate|import|bulk)\/?$/,
+];
 
 /**
- * The rule the settings schema applies to a bypass prefix: refused when it reaches a
- * spawn-capable path, with or without its trailing slash (`/api/oauth` is `/api/oauth/`).
+ * Companion to `SPAWN_CAPABLE_PATTERNS`, used ONLY by the zod-level candidate
+ * bypass-prefix check (`settingsSchemas.ts`), which validates a candidate
+ * BYPASS PREFIX STRING (not a concrete path) at `PATCH /api/settings` time —
+ * general prefix-vs-regex reachability is undecidable, so this conservatively
+ * treats the shared literal ancestor of the dynamic/static-segment patterns
+ * as off-limits. Intentionally coarser than `SPAWN_CAPABLE_PATTERNS`'s exact
+ * per-route match, but costs nothing security-wise: the runtime check in
+ * `isLocalOnlyBypassableByManageScope` (Layer 2) is the actual enforcement
+ * boundary and stays exact. `SPAWN_CAPABLE_PREFIXES` itself is untouched.
  */
-export function isRefusedBypassPrefix(prefix: string): boolean {
-  const normalized = prefix.endsWith("/") ? prefix : `${prefix}/`;
-  return isSpawnCapableBypassPrefix(prefix) || isSpawnCapableBypassPrefix(normalized);
+export const SPAWN_CAPABLE_PATTERN_ANCESTORS: ReadonlyArray<string> = ["/api/providers/"];
+
+/**
+ * Single source of truth for "may this candidate bypass prefix ever be honoured?".
+ * (Covers the few non-spawn entries above too, e.g. the Kiro host-credential import.)
+ * Returns true when `prefix` overlaps a spawn-capable route in EITHER direction:
+ *   - it equals or sits under a spawn-capable prefix (`/api/middleware/hooks`), or
+ *   - it is a parent that would cover one (`/api/`, `/api/cli-tools/`, `/api/middleware`),
+ * or it overlaps a `SPAWN_CAPABLE_PATTERN_ANCESTORS` entry the same way.
+ *
+ * Consumed by all three enforcement points so they cannot drift apart:
+ *   1. the zod refine on `localOnlyManageScopeBypassPrefixes` (settingsSchemas.ts),
+ *   2. `normalizeAuthzBypass` when the runtime snapshot is loaded (runtimeSettings.ts),
+ *   3. `isLocalOnlyBypassableByManageScope` on the request hot path (routeGuard.ts).
+ */
+export function isSpawnCapableBypassPrefix(prefix: string): boolean {
+  const overlaps = (denied: string) => prefix.startsWith(denied) || denied.startsWith(prefix);
+  return SPAWN_CAPABLE_PREFIXES.some(overlaps) || SPAWN_CAPABLE_PATTERN_ANCESTORS.some(overlaps);
 }
 
 /**
@@ -55,5 +125,5 @@ export function isRefusedBypassPrefix(prefix: string): boolean {
  * the bypass off.
  */
 export function savableBypassPrefixes(prefixes: readonly string[]): string[] {
-  return prefixes.filter((prefix) => !isRefusedBypassPrefix(prefix));
+  return prefixes.filter((prefix) => !isSpawnCapableBypassPrefix(prefix.trim()));
 }

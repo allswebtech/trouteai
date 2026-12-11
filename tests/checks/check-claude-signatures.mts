@@ -7,6 +7,12 @@
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-claude-signatures.mts
 import { POST as messagesPost } from "../../src/app/api/v1/messages/route.ts";
 import { createProviderConnection } from "../../src/lib/db/providers.ts";
+import { createApiKey } from "../../src/lib/db/apiKeys.ts";
+
+// The /v1 routes check the client's key themselves (an in-process call has no authz proxy
+// in front), so the requests carry a real key of the throwaway database.
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+const CLIENT_KEY = ((await createApiKey("check client", "check-machine")) as { key: string }).key;
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -57,6 +63,7 @@ await createProviderConnection({
 });
 
 const headers = {
+  authorization: `Bearer ${CLIENT_KEY}`,
   "content-type": "application/json",
   "anthropic-version": "2023-06-01",
   "user-agent": "claude-cli/2.1.333 (external, cli)",

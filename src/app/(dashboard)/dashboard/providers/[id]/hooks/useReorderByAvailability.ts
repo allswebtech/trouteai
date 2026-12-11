@@ -16,7 +16,11 @@
  */
 
 import { useState } from "react";
-import { sortConnectionsByAvailability } from "../components/connectionRowHelpers";
+import {
+  buildPriorityUpdates,
+  persistPriorityUpdates,
+  sortConnectionsByAvailability,
+} from "../components/connectionRowHelpers";
 import type { ConnectionRowConnection } from "../components/ConnectionRow";
 
 /** Minimal surface of the notification store this hook needs. */
@@ -56,7 +60,7 @@ export function useReorderByAvailability({
    * sort — see `sortConnectionsByAvailability`). Persists the new order as
    * sequential `priority` values via the same PUT endpoint `handleSwapPriority`
    * already uses, then re-fetches from the server so the UI never runs ahead
-   * of persisted state on a partial failure.
+   * of persisted state on a partial failure (upstream: fzrilsh).
    */
   const handleReorderByAvailability = async () => {
     if (reorderingByAvailability || (connections as any[]).length < 2) return;
@@ -64,16 +68,8 @@ export function useReorderByAvailability({
     const sorted = sortConnectionsByAvailability(connections as any[]);
     setConnections(sorted as ConnectionRowConnection[]);
     try {
-      await Promise.all(
-        sorted.map((conn: any, idx: number) =>
-          fetch(`/api/providers/${conn.id}`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            // Priorities start at 1: the route refuses 0, which left the best account unsaved.
-            body: JSON.stringify({ priority: idx + 1 }),
-          })
-        )
-      );
+      // 1-based: a 0-based `priority: 0` on the first row was rejected (400).
+      await persistPriorityUpdates(buildPriorityUpdates(sorted));
       await fetchConnections();
     } catch (error) {
       console.log("Error reordering connections by availability:", error);

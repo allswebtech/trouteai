@@ -10,21 +10,13 @@
  * Configuration via env vars:
  *   - APP_LOG_TO_FILE: enable file logging (default: true)
  *   - APP_LOG_FILE_PATH: path to log file (default: logs/application/app.log)
- *   - APP_LOG_MAX_FILE_SIZE: max file size before rotation (default: 10MB)
+ *   - APP_LOG_MAX_FILE_SIZE: max file size before rotation (default: 50MB)
  *   - APP_LOG_RETENTION_DAYS: days to keep old logs (default: 7)
- *   - APP_LOG_MAX_FILES: max number of rotated log files to keep (default: 3)
+ *   - APP_LOG_MAX_FILES: max number of rotated log files to keep (default: 20)
  *   - APP_LOG_ROTATION_CHECK_INTERVAL_MS: how often to check log size at runtime (default: 60000ms)
  */
 
-import {
-  existsSync,
-  mkdirSync,
-  statSync,
-  copyFileSync,
-  truncateSync,
-  readdirSync,
-  unlinkSync,
-} from "fs";
+import { existsSync, mkdirSync, statSync, renameSync, readdirSync, unlinkSync } from "fs";
 import { dirname, join, basename, extname } from "path";
 import {
   getAppLogFilePath,
@@ -51,19 +43,33 @@ export function getAppLogRotationCheckInterval(): number {
   );
 }
 
-/**
- * True only for a copy rotateIfNeeded made (<base>.YYYY-MM-DD_HHmmss<ext>). The log folder can be
- * one the operator shares (APP_LOG_FILE_PATH), so another file that merely starts with the same
- * name is never deleted.
- */
-function isRotatedLogName(file: string, base: string, ext: string): boolean {
-  if (!file.startsWith(base + ".") || !file.endsWith(ext)) return false;
-  const stamp = file.slice(base.length + 1, file.length - ext.length);
-  return /^\d{4}-\d{2}-\d{2}_\d{6}$/.test(stamp);
+/** Listener notified with the current log path after a rotation. */
+export type LogRotationListener = (currentPath: string) => void;
+
+interface LogRotationState {
+  /** Stops the rotation timer (an idle-aware interval); null while none runs. */
+  stopTimer: (() => void) | null;
+  /**
+   * Rotation listeners live next to the timer on the process-wide state, so a
+   * logger subscribed from one HMR/server-chunk copy of this module is still
+   * notified by the timer another copy started.
+   */
+  listeners?: Set<LogRotationListener>;
 }
 
-/** Module-level timer handle — cleared by closeLogRotation(). */
-let rotationTimer: (() => void) | null = null;
+declare global {
+  var __trouteaiLogRotationState: LogRotationState | undefined;
+}
+
+/** Process-wide state survives Next.js development HMR and split server chunks. */
+function getLogRotationState(): LogRotationState {
+  return (globalThis.__trouteaiLogRotationState ??= { stopTimer: null });
+}
+
+function getRotationListeners(): Set<LogRotationListener> {
+  const state = getLogRotationState();
+  return (state.listeners ??= new Set<LogRotationListener>());
+}
 
 export function getLogConfig() {
   const logToFile = getAppLogToFile();
@@ -86,14 +92,48 @@ export function ensureLogDir(logFilePath: string): void {
 }
 
 /**
- * Rotate the log file if it exceeds the max size.
- * Copies the current file to app.YYYY-MM-DD_HHmmss.log, then truncates it in place.
+ * Register a listener notified with the current log path after each rotation
+ * (own rotation, or an external one detected by the periodic check). Returns an
+ * unsubscribe function. Backed by a Set, so subscribing the same listener twice
+ * notifies it once.
  */
-export function rotateIfNeeded(logFilePath: string, maxFileSize: number): void {
+export function onLogRotation(listener: LogRotationListener): () => void {
+  const listeners = getRotationListeners();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function notifyLogRotationListeners(currentPath: string): void {
+  for (const listener of getRotationListeners()) {
+    try {
+      listener(currentPath);
+    } catch (error) {
+      try {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[logRotation] rotation listener failed: ${message}`);
+      } catch {
+        // Never let logging break rotation.
+      }
+    }
+  }
+}
+
+/**
+ * Rotate the log file if it exceeds the max size.
+ * Renames current file to app.YYYY-MM-DD_HHmmss.log and notifies rotation
+ * listeners so open writers can reopen the current path.
+ *
+ * Returns the rotated file path when a rotation happened, `null` otherwise
+ * (missing file, below the size limit, or a failed rotation — the documented
+ * policy keeps writing to the same file in that case).
+ */
+export function rotateIfNeeded(logFilePath: string, maxFileSize: number): string | null {
   try {
-    if (!existsSync(logFilePath)) return;
+    if (!existsSync(logFilePath)) return null;
     const stats = statSync(logFilePath);
-    if (stats.size < maxFileSize) return;
+    if (stats.size < maxFileSize) return null;
 
     const dir = dirname(logFilePath);
     const ext = extname(logFilePath);
@@ -106,19 +146,29 @@ export function rotateIfNeeded(logFilePath: string, maxFileSize: number): void {
     ).padStart(2, "0")}${String(now.getSeconds()).padStart(2, "0")}`;
 
     const rotatedPath = join(dir, `${base}.${ts}${ext}`);
-    // Copy-truncate: pino/file keeps an O_APPEND fd open in a worker, so a rename would
-    // leave it writing to the rotated file forever. Truncating in place works for every
-    // append-mode writer. Lines written between copy and truncate may be lost.
-    copyFileSync(logFilePath, rotatedPath);
-    truncateSync(logFilePath, 0);
+    renameSync(logFilePath, rotatedPath);
+    notifyLogRotationListeners(logFilePath);
+    return rotatedPath;
   } catch {
     // If rotation fails, continue writing to the same file
+    return null;
   }
 }
 
 /**
  * Remove log files older than the retention period.
  */
+/**
+ * True only for a copy rotateIfNeeded made (<base>.YYYY-MM-DD_HHmmss<ext>). The log folder can be
+ * one the operator shares (APP_LOG_FILE_PATH), so another file that merely starts with the same
+ * name is never deleted.
+ */
+function isRotatedLogName(file: string, base: string, ext: string): boolean {
+  if (!file.startsWith(base + ".") || !file.endsWith(ext)) return false;
+  const stamp = file.slice(base.length + 1, file.length - ext.length);
+  return /^\d{4}-\d{2}-\d{2}_\d{6}$/.test(stamp);
+}
+
 export function cleanupOldLogs(logFilePath: string, retentionDays: number): void {
   try {
     const dir = dirname(logFilePath);
@@ -159,7 +209,10 @@ export function cleanupOverflowLogs(logFilePath: string, maxFiles: number): void
     const ext = extname(logFilePath);
     const base = basename(logFilePath, ext);
     const rotatedFiles = readdirSync(dir)
-      .filter((file) => file !== basename(logFilePath) && isRotatedLogName(file, base, ext))
+      .filter(
+        (file) =>
+          file !== basename(logFilePath) && isRotatedLogName(file, base, ext)
+      )
       .map((file) => {
         const filePath = join(dir, file);
         try {
@@ -193,6 +246,9 @@ export function cleanupOverflowLogs(logFilePath: string, maxFiles: number): void
  * Call closeLogRotation() during application shutdown to clear the timer.
  */
 export function initLogRotation(): void {
+  const state = getLogRotationState();
+  if (state.stopTimer) return;
+
   const config = getLogConfig();
   if (!config.logToFile) return;
 
@@ -202,12 +258,33 @@ export function initLogRotation(): void {
   cleanupOverflowLogs(config.logFilePath, config.maxFiles);
 
   const intervalMs = getAppLogRotationCheckInterval();
+  // External-rotation check (one existsSync per tick, never per write): when the
+  // current file vanished without this process rotating it (logrotate, another
+  // process, an operator), listeners are notified ONCE so the writer reopens the
+  // current path. `notifiedMissing` bounds that to one notification per absence
+  // window — if the reopen cannot recreate the file, later ticks stay quiet
+  // instead of rebuilding the writer every interval. It re-arms as soon as the
+  // current file exists again.
+  // Residual window (declared): if the file is renamed AND recreated by someone
+  // else between two ticks, the path exists and this check cannot tell that the
+  // writer still points at the renamed file; those lines stay readable in that
+  // file until the next own rotation reopens the writer.
   // Pauses while the server is idle: the log hardly grows then, and the next request resumes it.
-  rotationTimer = setIdleAwareInterval(
+  let notifiedMissing = false;
+  const { logFilePath: filePath, maxFileSize: maxSize, maxFiles } = config;
+  state.stopTimer = setIdleAwareInterval(
     "log-rotation",
     () => {
-      rotateIfNeeded(config.logFilePath, config.maxFileSize);
-      cleanupOverflowLogs(config.logFilePath, config.maxFiles);
+      if (rotateIfNeeded(filePath, maxSize) !== null) {
+        // Own rotation: listeners were already notified inside rotateIfNeeded.
+        notifiedMissing = true;
+      } else if (existsSync(filePath)) {
+        notifiedMissing = false;
+      } else if (!notifiedMissing && getRotationListeners().size > 0) {
+        notifiedMissing = true;
+        notifyLogRotationListeners(filePath);
+      }
+      cleanupOverflowLogs(filePath, maxFiles);
     },
     intervalMs
   );
@@ -218,8 +295,9 @@ export function initLogRotation(): void {
  * Idempotent — safe to call multiple times.
  */
 export function closeLogRotation(): void {
-  if (rotationTimer !== null) {
-    rotationTimer();
-    rotationTimer = null;
+  const state = getLogRotationState();
+  if (state.stopTimer) {
+    state.stopTimer();
+    state.stopTimer = null;
   }
 }

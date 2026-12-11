@@ -128,7 +128,12 @@ const clean = (props: Rec) =>
   );
   const g = clean({ on: true, slot: { type: "array", items: false }, v: "number" });
   check("Gemini: boolean property -> string schema", g.on.type === "string");
-  check("Gemini: boolean items dropped", g.slot.items === undefined);
+  // The boolean is dropped; Gemini needs an items schema on an array, so the default one follows.
+  check(
+    "Gemini: boolean items dropped",
+    g.slot.items !== false && g.slot.items?.type === "string",
+    JSON.stringify(g.slot)
+  );
   check("Gemini: bare type name works", g.v.type === "number");
   let deep: Rec = { type: "string" };
   for (let i = 0; i < 3000; i++) deep = { type: "object", properties: { n: deep } };

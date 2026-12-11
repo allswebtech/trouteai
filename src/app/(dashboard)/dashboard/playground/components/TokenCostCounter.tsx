@@ -10,7 +10,7 @@ interface TokenCostCounterProps {
 
 /**
  * Displays token counts and estimated cost.
- * Cost is labeled "(estimated)" to reflect client-side calculation.
+ * D13: Cost is labeled "(estimated)" to reflect client-side calculation.
  */
 export default function TokenCostCounter({ tokensIn, tokensOut, costUsd }: TokenCostCounterProps) {
   if (tokensIn === 0 && tokensOut === 0 && costUsd === null) {
@@ -18,7 +18,7 @@ export default function TokenCostCounter({ tokensIn, tokensOut, costUsd }: Token
   }
 
   return (
-    <span className="text-xs text-text-muted flex items-center gap-1 font-mono tabular-nums">
+    <span className="text-xs text-text-muted flex items-center gap-1 font-mono">
       {tokensIn > 0 && <span>{tokensIn}↑</span>}
       {tokensOut > 0 && <span>{tokensOut}↓</span>}
       {costUsd !== null && costUsd > 0 && <span>· ${costUsd.toFixed(4)} (estimated)</span>}

@@ -1,10 +1,14 @@
-// Auto-extracted from open-sse/handlers/imageGeneration.ts in PR-#4582-batch
+// Auto-extracted from open-sse/handlers/imageGeneration.ts -batch
 // Family: ideogram | Module: ideogram | Lines: 3559-3669 (111 LOC)
 // Ref: see open-sse/handlers/imageGeneration.ts top-of-file comment for split rationale
 
-import { saveCallLog } from "@/lib/usageDb";
-import { fetchRemoteImage } from "@/shared/network/remoteImageFetch";
+import { saveCallLog } from "../../imageResult.ts";
 import { sanitizeErrorMessage } from "../../../utils/error.ts";
+import {
+  UPSTREAM_MEDIA_LIMITS,
+  downloadUpstreamMedia,
+  upstreamMediaErrorText,
+} from "../../../utils/remoteMediaFetch.ts";
 
 export async function handleIdeogramImageGeneration({
   model,
@@ -42,12 +46,19 @@ export async function handleIdeogramImageGeneration({
     const data = await res.json();
     if (data.data && data.data.length > 0) {
       const imgUrl = data.data[0].url;
-      // The URL comes from the answer: downloaded through the outbound guard (public
-      // addresses only, every redirect checked, size capped); a failure lands in the catch.
-      const image = await fetchRemoteImage(imgUrl, {
-        maxBytes: 50 * 1024 * 1024,
-        timeoutMs: 60_000,
-      });
+      let buf: Buffer;
+      try {
+        ({ buffer: buf } = await downloadUpstreamMedia(imgUrl, {
+              ...UPSTREAM_MEDIA_LIMITS.image,
+              maxBytes: 50 * 1024 * 1024,
+            }));
+      } catch (err) {
+        return {
+          success: false,
+          status: 502,
+          error: `Failed to download image: ${sanitizeErrorMessage(upstreamMediaErrorText(err))}`,
+        };
+      }
       saveCallLog({
         method: "POST",
         path: "/v1/images/generations",
@@ -60,7 +71,7 @@ export async function handleIdeogramImageGeneration({
         success: true,
         data: {
           created: Math.floor(Date.now() / 1000),
-          data: [{ b64_json: image.buffer.toString("base64") }],
+          data: [{ b64_json: buf.toString("base64") }],
         },
       };
     }

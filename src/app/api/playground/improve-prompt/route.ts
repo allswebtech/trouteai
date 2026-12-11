@@ -2,28 +2,31 @@
  * POST /api/playground/improve-prompt
  *
  * Improves a user-supplied system prompt and/or user prompt by calling
- * /v1/chat/completions internally with a meta-prompt (uses the model
+ * /v1/chat/completions internally with a meta-prompt (D8 — uses the model
  * chosen by the user, never forces a cheap model).
  *
  * Request:  ImprovePromptRequestSchema  { system?, prompt?, model, tone? }
  * Response: { improvedSystem?, improvedPrompt?, tokensIn, tokensOut }
  *
- * Auth: optional (mirrors /v1/web/fetch pattern — required only when
- *       REQUIRE_API_KEY=true; always validated when supplied).
+ * Auth: a presented key is always validated. Without one, a signed-in dashboard
+ *       session passes (the Playground sends only its session); anyone
+ *       else needs a key while REQUIRE_API_KEY=true.
  *
- * ALL error paths route through buildErrorBody.
+ * Hard Rule: ALL error paths route through buildErrorBody.
  */
 
 import { buildErrorBody, sanitizeErrorMessage } from "@trouteai/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import { extractApiKey, isValidApiKey } from "@/sse/services/auth";
-import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import {
   ImprovePromptRequestSchema,
   buildImproveChatBody,
   parseImprovedContent,
 } from "@/lib/playground/promptImprover";
 import { isRequireApiKeyEnabled } from "@/shared/utils/featureFlags";
+import { isDashboardSessionAuthenticated } from "@/shared/utils/apiAuth";
+import { resolveSelfLoopBearer } from "@/shared/middleware/chatAdmissionIdentity";
+import { mayForwardSelfLoopCredential } from "./selfLoopTarget";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
@@ -53,7 +56,7 @@ export async function POST(request: Request): Promise<Response> {
     return errorResp(HTTP_STATUS.BAD_REQUEST, "Invalid JSON body");
   }
 
-  // 2. Validate via Zod
+  // 2. Validate via Zod (Hard Rule #7)
   const parsed = ImprovePromptRequestSchema.safeParse(rawBody);
   if (!parsed.success) {
     const firstIssue = parsed.error.issues[0];
@@ -64,35 +67,40 @@ export async function POST(request: Request): Promise<Response> {
   }
   const body = parsed.data;
 
-  // 3. Optional auth (mirrors /v1/web/fetch pattern)
-  // Without a key, the Playground page's dashboard session is accepted in place of one (as in
-  // ../presets/route.ts); the call to our own /v1 below then carries that session.
+  // 3. Auth: a key, or (without one) a dashboard session verified against JWT_SECRET.
   const apiKeyRaw = extractApiKey(request);
+  const viaDashboardSession = !apiKeyRaw && (await isDashboardSessionAuthenticated(request));
+  if (isRequireApiKeyEnabled() && !apiKeyRaw && !viaDashboardSession) {
+    return errorResp(HTTP_STATUS.UNAUTHORIZED, "Authentication required");
+  }
   if (apiKeyRaw && !(await isValidApiKey(apiKeyRaw))) {
     return errorResp(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
   }
-  if (!apiKeyRaw && isRequireApiKeyEnabled() && (await requireManagementAuth(request))) {
-    return errorResp(HTTP_STATUS.UNAUTHORIZED, "Authentication required");
-  }
-  const sessionCookie = apiKeyRaw ? null : request.headers.get("cookie");
 
   // 4. Build the meta-prompt chat body
   const chatBody = buildImproveChatBody(body);
 
-  // 5. Call /v1/chat/completions on ourselves
-  const port = process.env.PORT ?? "20017";
+  // 5. Call /v1/chat/completions on ourselves (D8)
+  const port = process.env.API_PORT ?? process.env.PORT ?? "20017";
   const baseUrl = process.env.TROUTEAI_BASE_URL ?? `http://127.0.0.1:${port}`;
   const upstreamUrl = `${baseUrl}/v1/chat/completions`;
+
+  // A session caller has no key to forward, and /v1/chat/completions does not see the
+  // session cookie, so under REQUIRE_API_KEY=true the self-loop presents the per-process
+  // self-loop bearer (same as the dashboard model test). It never goes to a base URL that
+  // would carry it in cleartext off the private network.
+  const useSelfLoopBearer =
+    viaDashboardSession && isRequireApiKeyEnabled() && mayForwardSelfLoopCredential(baseUrl);
+  const upstreamHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${useSelfLoopBearer ? resolveSelfLoopBearer() : (apiKeyRaw ?? "")}`,
+  };
 
   let upstreamResponse: Response;
   try {
     upstreamResponse = await fetch(upstreamUrl, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKeyRaw ?? ""}`,
-        ...(sessionCookie ? { Cookie: sessionCookie } : {}),
-      },
+      headers: upstreamHeaders,
       body: JSON.stringify(chatBody),
     });
   } catch (err: unknown) {

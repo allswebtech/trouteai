@@ -1,17 +1,50 @@
 "use client";
 
-import { confirmDialog } from "@/shared/components/ConfirmDialog";
-
 import { useState, useEffect, useCallback, useMemo } from "react";
-import { Button } from "@/shared/components";
-import { Fold, GroupHead, Row, Rows, Stat, StatGrid } from "@/shared/components/easy";
-import ProviderIcon from "@/shared/components/ProviderIcon";
 import { useTranslations } from "next-intl";
+import { EmptyState } from "@trouteai/ui-kit/empty-state";
+import { Progress } from "@trouteai/ui-kit/progress";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
+import { Badge, Card, Button, Input, NumberInput, whenNumber } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import ProviderIcon from "@/shared/components/ProviderIcon";
+import InfoTooltip from "@/shared/components/InfoTooltip";
+import Notice from "@/shared/components/Notice";
 import { compareTr, matchesSearch } from "@/shared/utils/turkishText";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
+import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
+import { useResetTimeout } from "@/shared/hooks/useResetTimeout";
+import { FilterSelect, HeroStat, SyncMini } from "./PricingTabHelpers";
+import {
+  fetchPricingBundle,
+  hasPricingConfiguration,
+  type PricingBundle,
+  type PricingCatalogModel,
+  type PricingCatalogProvider,
+  type PricingSource,
+  type SyncStatus,
+} from "./pricingBundle";
+import {
+  isPricingProviderConfigured,
+  modelsMatchingSearch,
+  pricingDisplayModeOptions,
+  providersForComparison,
+  type PricingDisplayMode,
+} from "./pricingTabFilters";
+import { buildModelComparison } from "./pricingCompare";
+import PricingCompareView from "./PricingCompareView";
 
 type CoverageFilter = "all" | "lt50" | "gte50lt100" | "full";
 type AuthFilter = "all" | "oauth" | "apikey" | "unknown";
 type SortKey = "modelsDesc" | "coverageDesc" | "coverageAsc" | "nameAsc";
+type ViewMode = "providers" | "compare";
 
 const INITIAL_VISIBLE = 20;
 const VISIBLE_INCREMENT = 30;
@@ -26,44 +59,13 @@ const FIELD_LABEL_KEYS: Record<(typeof PRICING_FIELDS)[number], string> = {
 };
 
 type PricingField = (typeof PRICING_FIELDS)[number];
-type PricingSource = "default" | "litellm" | "modelsDev" | "user";
 
-interface SyncStatus {
-  enabled: boolean;
-  lastSync: string | null;
-  lastSyncModelCount: number;
-  nextSync: string | null;
-  intervalMs: number;
-  sources: string[];
-}
-
-interface PricingCatalogModel {
-  id: string;
-  name: string;
-  custom?: boolean;
-}
-
-interface PricingCatalogProvider {
-  id: string;
-  alias: string;
-  authType: string;
-  format: string;
-  modelCount: number;
-  models: PricingCatalogModel[];
-}
-
-function getSourceTone(source: PricingSource): string {
-  switch (source) {
-    case "user":
-      return "bg-warning/15 text-warning border border-warning/25";
-    case "modelsDev":
-      return "bg-primary/15 text-primary-text border border-primary/25";
-    case "litellm":
-      return "bg-success/15 text-success border border-success/25";
-    default:
-      return "bg-bg-subtle text-text-muted border border-border/40";
-  }
-}
+// Badge variant that names where a price came from; anything else is the neutral badge.
+const SOURCE_BADGE_VARIANT: Partial<Record<PricingSource, "warning" | "info" | "success">> = {
+  user: "warning",
+  modelsDev: "info",
+  litellm: "success",
+};
 
 export default function PricingTab() {
   const [catalog, setCatalog] = useState<Record<string, PricingCatalogProvider>>({});
@@ -74,6 +76,10 @@ export default function PricingTab() {
     Record<string, Record<string, PricingSource>>
   >({});
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [connectedProviderIds, setConnectedProviderIds] = useState<Set<string>>(new Set());
+  const [blockedProviders, setBlockedProviders] = useState<string[]>([]);
+  // Stays true once the Configured inputs have loaded; a later failed reload keeps them.
+  const [configurationLoaded, setConfigurationLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -82,6 +88,8 @@ export default function PricingTab() {
   const [searchQuery, setSearchQuery] = useState("");
   const [coverageFilter, setCoverageFilter] = useState<CoverageFilter>("all");
   const [authFilter, setAuthFilter] = useState<AuthFilter>("all");
+  const [displayMode, setDisplayMode] = useState<PricingDisplayMode>("all");
+  const [viewMode, setViewMode] = useState<ViewMode>("providers");
   const [sortKey, setSortKey] = useState<SortKey>("modelsDesc");
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE);
   const [editedProviders, setEditedProviders] = useState<Set<string>>(new Set());
@@ -90,56 +98,70 @@ export default function PricingTab() {
     message: string;
   } | null>(null);
   const t = useTranslations("settings");
+  const tGlobal = useTranslations();
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const { schedule } = useResetTimeout();
 
-  const showStatus = useCallback((tone: "success" | "error" | "info", message: string) => {
-    setStatusMessage({ tone, message });
-    window.setTimeout(() => setStatusMessage(null), 4000);
+  const showStatus = useCallback(
+    (tone: "success" | "error" | "info", message: string) => {
+      setStatusMessage({ tone, message });
+      schedule(() => setStatusMessage(null), 4000);
+    },
+    [schedule]
+  );
+
+  const applyPricingBundle = useCallback((bundle: PricingBundle) => {
+    if (bundle.catalog) setCatalog(bundle.catalog);
+    if (bundle.pricing) setPricingData(bundle.pricing);
+    if (bundle.sources) setPricingSources(bundle.sources);
+    if (bundle.sync) setSyncStatus(bundle.sync);
+    if (bundle.connectedProviderIds) setConnectedProviderIds(bundle.connectedProviderIds);
+    if (bundle.blockedProviders) setBlockedProviders(bundle.blockedProviders);
+    if (hasPricingConfiguration(bundle)) setConfigurationLoaded(true);
+    setLoading(false);
   }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [catalogRes, pricingRes, syncRes] = await Promise.all([
-        fetch("/api/pricing/models"),
-        fetch("/api/pricing?includeSources=1"),
-        fetch("/api/pricing/sync"),
-      ]);
-
-      if (catalogRes.ok) {
-        setCatalog((await catalogRes.json()) as Record<string, PricingCatalogProvider>);
-      }
-
-      if (pricingRes.ok) {
-        const pricingPayload = (await pricingRes.json()) as {
-          pricing?: Record<string, Record<string, Record<string, number>>>;
-          sourceMap?: Record<string, Record<string, PricingSource>>;
-        };
-        setPricingData(pricingPayload.pricing || {});
-        setPricingSources(pricingPayload.sourceMap || {});
-      }
-
-      if (syncRes.ok) {
-        setSyncStatus((await syncRes.json()) as SyncStatus);
-      }
+      applyPricingBundle(await fetchPricingBundle());
     } catch (error) {
       console.error("Failed to load pricing data:", error);
       showStatus("error", t("pricingLoadFailed"));
-    } finally {
       setLoading(false);
     }
-  }, [showStatus, t]);
+  }, [applyPricingBundle, showStatus, t]);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const bundle = await fetchPricingBundle();
+        if (!cancelled) applyPricingBundle(bundle);
+      } catch (error) {
+        console.error("Failed to load pricing data:", error);
+        if (!cancelled) {
+          showStatus("error", t("pricingLoadFailed"));
+          setLoading(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyPricingBundle, showStatus, t]);
 
   const allProviders = useMemo(() => {
     return Object.entries(catalog)
-      .map(([alias, info]) => ({
-        ...info,
-        alias,
-        pricedModels: pricingData[alias] ? Object.keys(pricingData[alias]).length : 0,
-      }))
+      .map(([alias, info]) => {
+        const pricingKey = info.pricingKey || alias;
+        return {
+          ...info,
+          alias,
+          pricingKey,
+          pricedModels: pricingData[pricingKey] ? Object.keys(pricingData[pricingKey]).length : 0,
+        };
+      })
       .sort((left, right) => right.modelCount - left.modelCount);
   }, [catalog, pricingData]);
 
@@ -171,8 +193,13 @@ export default function PricingTab() {
       );
     };
 
+    const matchesDisplayMode = (p: (typeof allProviders)[number]) =>
+      displayMode === "all" ||
+      isPricingProviderConfigured(p, connectedProviderIds, blockedProviders);
+
     const filtered = allProviders.filter(
-      (p) => providerMatchesSearch(p) && matchesCoverage(p) && matchesAuth(p)
+      (p) =>
+        providerMatchesSearch(p) && matchesCoverage(p) && matchesAuth(p) && matchesDisplayMode(p)
     );
 
     // Sort
@@ -192,7 +219,41 @@ export default function PricingTab() {
         break;
     }
     return sorted;
-  }, [allProviders, searchQuery, coverageFilter, authFilter, sortKey]);
+  }, [
+    allProviders,
+    searchQuery,
+    coverageFilter,
+    authFilter,
+    displayMode,
+    connectedProviderIds,
+    blockedProviders,
+    sortKey,
+  ]);
+
+  // model-centric view — the providers the auth and Configured filters keep,
+  // grouped by model with each offer's price, cheapest first.
+  const { compareGroups, compareProviderCount } = useMemo(() => {
+    if (viewMode !== "compare") return { compareGroups: [], compareProviderCount: 0 };
+    const providers = providersForComparison(allProviders, {
+      authFilter,
+      displayMode,
+      connectedProviderIds,
+      blockedProviders,
+    });
+    return {
+      compareGroups: buildModelComparison(providers, pricingData, { searchQuery }),
+      compareProviderCount: providers.length,
+    };
+  }, [
+    viewMode,
+    allProviders,
+    authFilter,
+    displayMode,
+    connectedProviderIds,
+    blockedProviders,
+    pricingData,
+    searchQuery,
+  ]);
 
   const authCounts = useMemo(() => {
     const counts = { oauth: 0, apikey: 0, unknown: 0 };
@@ -205,15 +266,26 @@ export default function PricingTab() {
     return counts;
   }, [allProviders]);
 
+  const configuredCount = useMemo(
+    () =>
+      allProviders.filter((p) =>
+        isPricingProviderConfigured(p, connectedProviderIds, blockedProviders)
+      ).length,
+    [allProviders, connectedProviderIds, blockedProviders]
+  );
+
   const coverageGapCount = useMemo(
     () => allProviders.filter((p) => p.modelCount > 0 && p.pricedModels / p.modelCount < 1).length,
     [allProviders]
   );
 
-  // Reset visible count when filters change
-  useEffect(() => {
+  // Reset visible count when filters change (state adjustment during render)
+  const filtersKey = `${viewMode}|${searchQuery}|${coverageFilter}|${authFilter}|${displayMode}|${sortKey}`;
+  const [prevFiltersKey, setPrevFiltersKey] = useState(filtersKey);
+  if (prevFiltersKey !== filtersKey) {
+    setPrevFiltersKey(filtersKey);
     setVisibleCount(INITIAL_VISIBLE);
-  }, [searchQuery, coverageFilter, authFilter, sortKey]);
+  }
 
   const stats = useMemo(() => {
     const totalModels = allProviders.reduce((sum, provider) => sum + provider.modelCount, 0);
@@ -314,35 +386,24 @@ export default function PricingTab() {
   );
 
   const saveProvider = useCallback(
-    async (providerAlias: string) => {
+    async (providerAlias: string, pricingKey?: string) => {
       setSaving(true);
       try {
-        // A synced entry can carry more than the token prices (`mode`, per-image prices); the
-        // save route accepts the five token prices only, so only those are sent.
-        const models = Object.fromEntries(
-          Object.entries(pricingData[providerAlias] || {}).map(([model, entry]) => [
-            model,
-            Object.fromEntries(
-              Object.entries(entry).filter(([field]) =>
-                (PRICING_FIELDS as readonly string[]).includes(field)
-              )
-            ),
-          ])
-        );
+        const writeKey = pricingKey || providerAlias;
         const response = await fetch("/api/pricing", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ [providerAlias]: models }),
+          body: JSON.stringify({ [writeKey]: pricingData[writeKey] || {} }),
         });
 
         if (!response.ok) {
-          const errorPayload = (await response.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errorPayload.error || t("saveFailed"));
+          const errorPayload = await response.json().catch(() => null);
+          throw new Error(extractApiErrorMessage(errorPayload, t("saveFailed")));
         }
 
         setEditedProviders((previous) => {
           const next = new Set(previous);
-          next.delete(providerAlias);
+          next.delete(writeKey);
           return next;
         });
         await loadData();
@@ -362,27 +423,27 @@ export default function PricingTab() {
   );
 
   const resetProvider = useCallback(
-    async (providerAlias: string) => {
-      if (
-        !(await confirmDialog({
-          message: t("resetPricingConfirm", { provider: providerAlias.toUpperCase() }),
-        }))
-      )
-        return;
+    async (providerAlias: string, pricingKey?: string) => {
+      const confirmed = await requestConfirm(
+        t("resetPricingConfirm", { provider: providerAlias.toUpperCase() })
+      );
+      if (!confirmed) return;
 
       try {
-        const response = await fetch(`/api/pricing?provider=${providerAlias}`, {
+        const writeKey = pricingKey || providerAlias;
+        const params = new URLSearchParams({ provider: writeKey });
+        const response = await fetch(`/api/pricing?${params.toString()}`, {
           method: "DELETE",
         });
 
         if (!response.ok) {
-          const errorPayload = (await response.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errorPayload.error || t("resetFailed"));
+          const errorPayload = await response.json().catch(() => null);
+          throw new Error(extractApiErrorMessage(errorPayload, t("resetFailed")));
         }
 
         setEditedProviders((previous) => {
           const next = new Set(previous);
-          next.delete(providerAlias);
+          next.delete(writeKey);
           return next;
         });
         await loadData();
@@ -396,7 +457,7 @@ export default function PricingTab() {
         );
       }
     },
-    [loadData, showStatus, t]
+    [loadData, showStatus, t, requestConfirm]
   );
 
   const triggerSync = useCallback(async () => {
@@ -414,7 +475,7 @@ export default function PricingTab() {
       };
 
       if (!response.ok || payload.success === false) {
-        throw new Error(payload.error || t("pricingSyncFailed"));
+        throw new Error(extractApiErrorMessage(payload, t("pricingSyncFailed")));
       }
 
       await loadData();
@@ -432,14 +493,14 @@ export default function PricingTab() {
   }, [loadData, showStatus, t]);
 
   const clearSyncedPricing = useCallback(async () => {
-    if (!(await confirmDialog({ message: t("clearSyncedPricingConfirm") }))) return;
+    if (!(await requestConfirm(t("clearSyncedPricingConfirm")))) return;
 
     setSyncing(true);
     try {
       const response = await fetch("/api/pricing/sync", { method: "DELETE" });
       if (!response.ok) {
         const payload = (await response.json().catch(() => ({}))) as { error?: string };
-        throw new Error(payload.error || t("clearSyncedPricingFailed"));
+        throw new Error(extractApiErrorMessage(payload, t("clearSyncedPricingFailed")));
       }
 
       await loadData();
@@ -454,7 +515,7 @@ export default function PricingTab() {
     } finally {
       setSyncing(false);
     }
-  }, [loadData, showStatus, t]);
+  }, [loadData, showStatus, t, requestConfirm]);
 
   if (loading) {
     return (
@@ -469,120 +530,161 @@ export default function PricingTab() {
 
   return (
     <div className="flex flex-col gap-4">
-      <p className="text-sm text-text-muted">{t("modelPricingDesc")}</p>
-
-      <StatGrid>
-        <Stat label={t("providers")} value={stats.providers} />
-        <Stat label={t("registry")} value={stats.totalModels} />
-        <Stat label={t("priced")} value={stats.pricedCount} />
-        <Stat label={t("pricingSourceUser")} value={stats.overriddenCount} />
-      </StatGrid>
-
-      <div className="rounded-card bg-surface px-4 py-3 shadow-[var(--shadow-1)]">
-        <div className="mb-1 flex items-center justify-between text-xs text-text-muted">
-          <span className="font-medium">
-            {t("priced")} / {t("registry")}
-          </span>
-          <span className="tabular-nums font-semibold">{coveragePct}%</span>
-        </div>
-        <div className="h-2 overflow-hidden rounded-sm bg-surface-2">
-          <div
-            className={`h-full transition-[width] duration-300 ${
-              coveragePct >= 90 ? "bg-success" : coveragePct >= 60 ? "bg-warning" : "bg-error"
-            }`}
-            style={{ width: `${Math.min(coveragePct, 100)}%` }}
+      {/* Hero — combined header (stats + sync + how-it-works tooltip) */}
+      <Card className="p-5">
+        {/* The page title lives in the PageHeader of costs/pricing. */}
+        <div className="flex items-center gap-2 mb-4">
+          <p className="text-text-muted text-xs">{t("modelPricingDesc")}</p>
+          <InfoTooltip
+            text={`${t("pricingDescInput")} · ${t("pricingDescOutput")} · ${t("pricingDescCached")} · ${t("pricingDescReasoning")} · ${t("pricingDescCacheWrite")} · ${t("pricingDescFormula")}`}
           />
         </div>
-      </div>
 
-      <section>
-        <GroupHead title={t("pricingSyncTitle")} />
-        <Rows>
-          <Row
-            icon="sync"
-            title={syncStatus?.enabled ? t("pricingAutoSyncEnabled") : t("pricingAutoSyncDisabled")}
-            pill={{ kind: syncStatus?.enabled ? "ok" : "off", label: syncStatus?.enabled ? t("pricingSyncOn") : t("pricingSyncOff") }}
-          />
-          {(
-            [
-              [t("lastSync"), formatSyncDate(syncStatus?.lastSync || null)],
-              [t("syncedModels"), String(syncStatus?.lastSyncModelCount || 0)],
-              [t("nextSync"), formatSyncDate(syncStatus?.nextSync || null)],
-            ] as const
-          ).map(([label, value]) => (
-            <div key={label} className="flex items-start justify-between gap-4 px-4 py-3 text-sm">
-              <span className="text-text-muted">{label}</span>
-              <span className="min-w-0 break-words text-right font-medium text-text-main">{value}</span>
+        <div className="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-4">
+          {/* Stats panel with coverage bar */}
+          <Card.Section>
+            <div className="grid grid-cols-4 gap-3 mb-3">
+              <HeroStat label={t("providers")} value={stats.providers} />
+              <HeroStat label={t("registry")} value={stats.totalModels} />
+              <HeroStat label={t("priced")} value={stats.pricedCount} accent="text-success" />
+              <HeroStat
+                label={t("pricingSourceUser")}
+                value={stats.overriddenCount}
+                accent="text-warning"
+              />
             </div>
-          ))}
-          <div className="flex flex-wrap gap-2 px-4 py-3">
-            <Button variant="secondary" size="md" onClick={() => void clearSyncedPricing()} loading={syncing}>
-              {t("clearSyncedPricing")}
-            </Button>
-            <Button variant="primary" size="md" onClick={() => void triggerSync()} loading={syncing}>
-              {syncing ? t("syncing") : t("syncNow")}
-            </Button>
-          </div>
-        </Rows>
-      </section>
+            <div>
+              <div className="flex items-center justify-between text-2xs text-text-muted mb-1">
+                <span className="ci-eyebrow" data-size="2xs" data-weight="medium">
+                  {t("priced")} / {t("registry")}
+                </span>
+                <span className="tabular-nums font-semibold">{coveragePct}%</span>
+              </div>
+              <Progress
+                aria-label={`${t("priced")} / ${t("registry")}`}
+                aria-valuetext={`${coveragePct}%`}
+                value={coveragePct}
+                tone={coveragePct >= 90 ? "success" : coveragePct >= 60 ? "warning" : "danger"}
+                animate={false}
+              />
+            </div>
+          </Card.Section>
 
-      <Fold title={t("pricingHowCounted")}>
-        <ul className="flex flex-col gap-1.5 text-sm text-text-muted">
-          {(
-            [
-              "pricingDescInput",
-              "pricingDescOutput",
-              "pricingDescCached",
-              "pricingDescReasoning",
-              "pricingDescCacheWrite",
-              "pricingDescFormula",
-            ] as const
-          ).map((key) => (
-            <li key={key}>{t(key)}</li>
-          ))}
-        </ul>
-      </Fold>
+          {/* Sync panel */}
+          <Card.Section className="flex flex-col gap-3">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="ci-eyebrow">{t("pricingSyncTitle")}</h3>
+                <div className="flex items-center gap-1.5 mt-1">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      syncStatus?.enabled ? "bg-success animate-pulse" : "bg-text-muted"
+                    }`}
+                  />
+                  <span className="text-xs text-text-main font-medium">
+                    {syncStatus?.enabled
+                      ? t("pricingAutoSyncEnabled")
+                      : t("pricingAutoSyncDisabled")}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void clearSyncedPricing()}
+                  loading={syncing}
+                >
+                  {t("clearSyncedPricing")}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => void triggerSync()}
+                  loading={syncing}
+                >
+                  {syncing ? t("syncing") : t("syncNow")}
+                </Button>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-2xs">
+              <SyncMini
+                label={t("lastSync")}
+                value={formatSyncDate(syncStatus?.lastSync || null)}
+              />
+              <SyncMini
+                label={t("syncedModels")}
+                value={String(syncStatus?.lastSyncModelCount || 0)}
+              />
+              <SyncMini
+                label={t("nextSync")}
+                value={formatSyncDate(syncStatus?.nextSync || null)}
+              />
+            </div>
+          </Card.Section>
+        </div>
+      </Card>
 
       {statusMessage && (
-        <div
-          className={`px-3 py-2 rounded-lg border text-sm ${
+        <Notice
+          variant={
             statusMessage.tone === "success"
-              ? "bg-success/10 border-success/20 text-success"
+              ? "success"
               : statusMessage.tone === "error"
-                ? "bg-error/10 border-error/20 text-error"
-                : "bg-primary/10 border-primary/20 text-primary-text"
-          }`}
+                ? "critical"
+                : "info"
+          }
         >
           {statusMessage.message}
-        </div>
+        </Notice>
       )}
 
       {/* Search + Filters */}
       <div className="flex flex-col gap-2">
         <div className="flex gap-2 items-center flex-wrap">
-          <div className="relative flex-1 min-w-[260px]">
-            <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-text-muted text-lg">
-              search
-            </span>
-            <input
-              type="text"
-              placeholder={t("searchProvidersModels")}
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              className="w-full pl-10 pr-3 py-2 bg-bg-base border border-border rounded-lg focus:outline-none focus:border-primary text-sm"
-            />
-          </div>
+          <Input
+            type="search"
+            icon="search"
+            aria-label={t("searchProvidersModels")}
+            placeholder={t("searchProvidersModels")}
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            className="flex-1 min-w-[260px]"
+          />
 
           <FilterSelect
-            label={t("pricingCoverage")}
-            value={coverageFilter}
-            onChange={(v) => setCoverageFilter(v as CoverageFilter)}
+            label={t("pricingView")}
+            value={viewMode}
+            onChange={(v) => setViewMode(v as ViewMode)}
             options={[
-              { value: "all", label: `${t("pricingAll")} (${allProviders.length})` },
-              { value: "lt50", label: "<50%" },
-              { value: "gte50lt100", label: "50–99%" },
-              { value: "full", label: "100%" },
+              { value: "providers", label: t("pricingViewByProvider") },
+              { value: "compare", label: t("pricingViewCompare") },
             ]}
+          />
+
+          {viewMode === "providers" && (
+            <FilterSelect
+              label={t("pricingCoverage")}
+              value={coverageFilter}
+              onChange={(v) => setCoverageFilter(v as CoverageFilter)}
+              options={[
+                { value: "all", label: `${t("pricingAll")} (${allProviders.length})` },
+                { value: "lt50", label: "<50%" },
+                { value: "gte50lt100", label: "50–99%" },
+                { value: "full", label: "100%" },
+              ]}
+            />
+          )}
+
+          <FilterSelect
+            label={t("providers")}
+            value={displayMode}
+            onChange={(v) => setDisplayMode(v as PricingDisplayMode)}
+            options={pricingDisplayModeOptions(
+              `${t("pricingAll")} (${allProviders.length})`,
+              `${tGlobal("providers.showConfiguredOnly")} (${configuredCount})`,
+              configurationLoaded
+            )}
           />
 
           <FilterSelect
@@ -600,138 +702,169 @@ export default function PricingTab() {
             ]}
           />
 
-          <FilterSelect
-            label={t("pricingSort")}
-            value={sortKey}
-            onChange={(v) => setSortKey(v as SortKey)}
-            options={[
-              { value: "modelsDesc", label: t("pricingMostModels") },
-              { value: "coverageDesc", label: t("pricingHighestCoverage") },
-              { value: "coverageAsc", label: t("pricingLowestCoverage") },
-              { value: "nameAsc", label: t("pricingNameAscending") },
-            ]}
-          />
+          {viewMode === "providers" && (
+            <FilterSelect
+              label={t("pricingSort")}
+              value={sortKey}
+              onChange={(v) => setSortKey(v as SortKey)}
+              options={[
+                { value: "modelsDesc", label: t("pricingMostModels") },
+                { value: "coverageDesc", label: t("pricingHighestCoverage") },
+                { value: "coverageAsc", label: t("pricingLowestCoverage") },
+                { value: "nameAsc", label: t("pricingNameAscending") },
+              ]}
+            />
+          )}
         </div>
 
         {/* Quick shortcuts */}
-        <div className="flex items-center gap-2 flex-wrap text-[11px]">
-          <button
-            type="button"
-            onClick={() => setCoverageFilter(coverageFilter === "lt50" ? "all" : "lt50")}
-            className={`inline-flex min-h-11 items-center gap-1 px-3 rounded-md border text-xs transition-colors cursor-pointer ${
-              coverageFilter === "lt50"
-                ? "bg-warning/15 border-warning/30 text-warning"
-                : "bg-bg-subtle border-border text-text-muted hover:text-text-main"
-            }`}
-          >
-            <span className="material-symbols-outlined text-[14px]">warning</span>
-            {t("pricingCoverageGaps")} ({coverageGapCount})
-          </button>
+        <div className="flex items-center gap-2 flex-wrap text-2xs">
+          {viewMode === "providers" && (
+            <Button
+              variant={coverageFilter === "lt50" ? "warning" : "outline"}
+              size="sm"
+              icon="warning"
+              aria-pressed={coverageFilter === "lt50"}
+              onClick={() => setCoverageFilter(coverageFilter === "lt50" ? "all" : "lt50")}
+            >
+              {t("pricingCoverageGaps")} ({coverageGapCount})
+            </Button>
+          )}
           {(searchQuery ||
             coverageFilter !== "all" ||
             authFilter !== "all" ||
+            displayMode !== "all" ||
             sortKey !== "modelsDesc" ||
             selectedProvider) && (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
+              icon="close"
               onClick={() => {
                 setSearchQuery("");
                 setCoverageFilter("all");
                 setAuthFilter("all");
+                setDisplayMode("all");
                 setSortKey("modelsDesc");
                 setSelectedProvider(null);
               }}
-              className="inline-flex min-h-11 items-center gap-1 px-3 rounded-md border border-border bg-bg-subtle text-xs text-text-muted hover:text-text-main cursor-pointer"
             >
-              <span className="material-symbols-outlined text-[14px]">close</span>
               {t("pricingClearFilters")}
-            </button>
+            </Button>
           )}
-          <span className="text-text-muted ml-auto">
-            {t("pricingShowingProviders", {
-              visible: displayProviders.length,
-              total: totalFiltered,
-            })}
-            {totalFiltered !== allProviders.length &&
-              ` ${t("pricingFilteredFrom", { count: allProviders.length })}`}
-          </span>
+          <ShowingCount
+            viewMode={viewMode}
+            compareTotal={compareGroups.length}
+            visibleCount={visibleCount}
+            displayedProviders={displayProviders.length}
+            filteredProviders={totalFiltered}
+            allProviders={allProviders.length}
+          />
         </div>
       </div>
 
+      {viewMode === "compare" && (
+        <PricingCompareView
+          groups={compareGroups}
+          searchQuery={searchQuery}
+          providerCount={compareProviderCount}
+          visibleCount={visibleCount}
+          onShowMore={() => setVisibleCount((c) => c + VISIBLE_INCREMENT)}
+          showMoreIncrement={VISIBLE_INCREMENT}
+        />
+      )}
+
       {/* Provider list */}
-      <div className="flex flex-col gap-2">
-        {displayProviders.map((provider) => (
-          <ProviderSection
-            key={provider.alias}
-            provider={provider}
-            pricingData={pricingData[provider.alias] || {}}
-            sourceMap={pricingSources[provider.alias] || {}}
-            isExpanded={expandedProviders.has(provider.alias)}
-            isEdited={editedProviders.has(provider.alias)}
-            onToggle={() => toggleProvider(provider.alias)}
-            onPricingChange={(model, field, value) =>
-              handlePricingChange(provider.alias, model, field, value)
-            }
-            onSave={() => void saveProvider(provider.alias)}
-            onReset={() => void resetProvider(provider.alias)}
-            saving={saving}
-            getSourceLabel={getSourceLabel}
-          />
-        ))}
+      {viewMode === "providers" && (
+        <div className="flex flex-col gap-2">
+          {displayProviders.map((provider) => (
+            <ProviderSection
+              key={provider.alias}
+              provider={provider}
+              visibleModels={modelsMatchingSearch(provider, provider.models, searchQuery)}
+              pricingData={pricingData[provider.pricingKey || provider.alias] || {}}
+              sourceMap={pricingSources[provider.pricingKey || provider.alias] || {}}
+              isExpanded={expandedProviders.has(provider.alias)}
+              isEdited={editedProviders.has(provider.pricingKey || provider.alias)}
+              onToggle={() => toggleProvider(provider.alias)}
+              onPricingChange={(model, field, value) =>
+                handlePricingChange(provider.pricingKey || provider.alias, model, field, value)
+              }
+              onSave={() => void saveProvider(provider.alias, provider.pricingKey)}
+              onReset={() => void resetProvider(provider.alias, provider.pricingKey)}
+              saving={saving}
+              getSourceLabel={getSourceLabel}
+            />
+          ))}
 
-        {displayProviders.length === 0 && (
-          <div className="text-center py-12 text-text-muted">{t("noProvidersMatch")}</div>
-        )}
+          {displayProviders.length === 0 && (
+            <EmptyState
+              compact
+              icon={<Icon name="search_off" size={24} />}
+              title={t("noProvidersMatch")}
+            />
+          )}
 
-        {visibleCount < totalFiltered && (
-          <button
-            type="button"
-            onClick={() => setVisibleCount((c) => c + VISIBLE_INCREMENT)}
-            className="mt-2 mx-auto min-h-11 px-4 rounded-md border border-border bg-bg-subtle hover:bg-surface-2 text-sm text-text-main cursor-pointer flex items-center gap-1.5"
-          >
-            <span className="material-symbols-outlined text-[16px]">expand_more</span>
-            {t("pricingShowMoreProviders", {
-              count: Math.min(VISIBLE_INCREMENT, totalFiltered - visibleCount),
-              remaining: totalFiltered - visibleCount,
-            })}
-          </button>
-        )}
-      </div>
+          {visibleCount < totalFiltered && (
+            <Button
+              variant="outline"
+              size="sm"
+              icon="expand_more"
+              onClick={() => setVisibleCount((c) => c + VISIBLE_INCREMENT)}
+              className="mt-2 mx-auto"
+            >
+              {t("pricingShowMoreProviders", {
+                count: Math.min(VISIBLE_INCREMENT, totalFiltered - visibleCount),
+                remaining: totalFiltered - visibleCount,
+              })}
+            </Button>
+          )}
+        </div>
+      )}
+      {confirmDialog}
     </div>
   );
 }
 
-function FilterSelect({
-  label,
-  value,
-  onChange,
-  options,
+/** "Showing N of M": model cards in Compare models, providers (and the unfiltered total) otherwise. */
+function ShowingCount({
+  viewMode,
+  compareTotal,
+  visibleCount,
+  displayedProviders,
+  filteredProviders,
+  allProviders,
 }: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  options: Array<{ value: string; label: string }>;
+  viewMode: ViewMode;
+  compareTotal: number;
+  visibleCount: number;
+  displayedProviders: number;
+  filteredProviders: number;
+  allProviders: number;
 }) {
+  const t = useTranslations("settings");
+  if (viewMode === "compare") {
+    return (
+      <span className="text-text-muted ml-auto">
+        {t("pricingShowingProviders", {
+          visible: Math.min(visibleCount, compareTotal),
+          total: compareTotal,
+        })}
+      </span>
+    );
+  }
   return (
-    <label className="flex items-center gap-1.5 text-xs text-text-muted">
-      <span className="font-medium">{label}:</span>
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="bg-bg-base border border-border rounded-md px-2 py-1.5 text-xs text-text-main cursor-pointer focus:outline-none focus:border-primary"
-      >
-        {options.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
-    </label>
+    <span className="text-text-muted ml-auto">
+      {t("pricingShowingProviders", { visible: displayedProviders, total: filteredProviders })}
+      {filteredProviders !== allProviders &&
+        ` ${t("pricingFilteredFrom", { count: allProviders })}`}
+    </span>
   );
 }
 
 function ProviderSection({
   provider,
+  visibleModels,
   pricingData,
   sourceMap,
   isExpanded,
@@ -744,6 +877,8 @@ function ProviderSection({
   getSourceLabel,
 }: {
   provider: PricingCatalogProvider;
+  /** The provider's models narrowed to the current search. */
+  visibleModels: PricingCatalogModel[];
   pricingData: Record<string, Record<string, number>>;
   sourceMap: Record<string, PricingSource>;
   isExpanded: boolean;
@@ -774,145 +909,156 @@ function ProviderSection({
 
   return (
     <div
-      className={`overflow-hidden rounded-card shadow-[var(--shadow-1)] transition-colors ${
-        isEdited ? "bg-warning-soft" : "bg-surface"
+      className={`border rounded-lg overflow-hidden transition-colors ${
+        isEdited ? "border-warning/40 bg-warning/5" : "border-border"
       }`}
     >
-      <button
+      <Button
+        variant="ghost"
         onClick={onToggle}
-        className="flex min-h-11 w-full flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3 text-left transition-colors hover:bg-surface-2"
+        aria-expanded={isExpanded}
+        className="h-auto w-full justify-between gap-3 rounded-none px-4 py-3 text-left"
       >
-        <div className="flex min-w-0 flex-1 basis-56 flex-wrap items-center gap-x-3 gap-y-1.5">
-          <span
-            className={`material-symbols-outlined text-lg text-text-muted transition-transform shrink-0 ${
-              isExpanded ? "rotate-90" : ""
-            }`}
-          >
-            chevron_right
-          </span>
+        <div className="flex items-center gap-3 min-w-0 flex-1">
+          <Icon
+            name="chevron_right"
+            size={18}
+            className={`text-text-muted transition-transform ${isExpanded ? "rotate-90" : ""}`}
+          />
           <div className="w-7 h-7 rounded-md flex items-center justify-center overflow-hidden shrink-0 bg-bg-subtle">
             <ProviderIcon providerId={provider.id} size={28} type="color" />
           </div>
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="break-words text-sm font-semibold">
+          <div className="min-w-0 flex items-center gap-2">
+            <span className="font-semibold text-sm truncate">
               {provider.id.charAt(0).toUpperCase() + provider.id.slice(1)}
             </span>
-            <span className="text-text-muted text-[11px] truncate">
+            <span className="text-text-muted text-2xs truncate">
               ({provider.alias.toUpperCase()})
             </span>
           </div>
-          <span
-            className={`px-1.5 py-0.5 text-[11px] rounded font-medium shrink-0 ${
+          <Badge
+            size="sm"
+            variant={
               provider.authType === "oauth"
-                ? "bg-primary/10 text-primary-text border border-primary/30"
+                ? "info"
                 : provider.authType === "apikey"
-                  ? "bg-primary/10 text-primary-text border border-primary/30"
-                  : "bg-bg-subtle text-text-muted border border-border/40"
-            }`}
+                  ? "primary"
+                  : "default"
+            }
+            className="shrink-0 uppercase"
           >
             {authBadge}
-          </span>
-          <span className="px-1.5 py-0.5 bg-bg-subtle text-text-muted text-[11px] rounded font-medium shrink-0">
+          </Badge>
+          <Badge size="sm" className="shrink-0 uppercase">
             {provider.format}
-          </span>
+          </Badge>
         </div>
-        <div className="flex shrink-0 items-center gap-3 pl-[26px] wide:pl-0">
+        <div className="flex items-center gap-3 shrink-0">
           {sourceCounts.user > 0 && (
             <span
-              className="inline-flex items-center gap-1 text-[10px] font-semibold text-warning"
+              className="inline-flex items-center gap-1 text-3xs font-semibold text-warning"
               title={`${sourceCounts.user} ${getSourceLabel("user")}`}
             >
-              💎 {sourceCounts.user}
+              <Icon name="diamond" size={12} />
+              {sourceCounts.user}
             </span>
           )}
-          {isEdited && (
-            <span className="text-warning text-[11px] font-semibold">{t("unsaved")}</span>
-          )}
-          <span className="text-text-muted text-[11px] tabular-nums hidden sm:inline">
+          {isEdited && <span className="text-warning text-2xs font-semibold">{t("unsaved")}</span>}
+          <span className="text-text-muted text-2xs tabular-nums hidden sm:inline">
             {pricedCount}/{provider.modelCount}
           </span>
           {(() => {
             const pct =
               provider.modelCount > 0 ? Math.round((pricedCount / provider.modelCount) * 100) : 0;
-            const barColor = pct >= 100 ? "bg-success" : pct >= 50 ? "bg-warning" : "bg-error";
+            const barTone = pct >= 100 ? "success" : pct >= 50 ? "warning" : "danger";
             const textColor =
               pct >= 100 ? "text-success" : pct >= 50 ? "text-warning" : "text-error";
-            const icon = pct >= 100 ? "✓" : pct >= 50 ? "◐" : "⚠";
+            const icon = pct >= 100 ? "check_circle" : pct >= 50 ? "contrast" : "warning";
             return (
               <>
-                <div className="w-20 h-1.5 bg-bg-subtle rounded-full overflow-hidden">
-                  <div
-                    className={`h-full ${barColor} rounded-full transition-all`}
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
+                <Progress
+                  semantics="meter"
+                  size="sm"
+                  tone={barTone}
+                  animate={false}
+                  value={pct}
+                  aria-label={`${provider.id}: ${t("withPricing")}`}
+                  aria-valuetext={`${pct}%`}
+                  className="w-20"
+                />
                 <span
-                  className={`text-[11px] font-bold tabular-nums w-10 text-right ${textColor}`}
+                  className={`inline-flex items-center justify-end gap-0.5 text-2xs font-semibold tabular-nums w-12 ${textColor}`}
                   title={`${pricedCount}/${provider.modelCount} ${t("withPricing")}`}
                 >
-                  {pct}% {icon}
+                  {pct}%
+                  <Icon name={icon} size={12} />
                 </span>
               </>
             );
           })()}
         </div>
-      </button>
+      </Button>
 
       {isExpanded && (
         <div className="border-t border-border">
-          <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-2 px-4 py-2">
+          <div className="flex items-center justify-between px-4 py-2 bg-bg-subtle/50">
             <span className="text-xs text-text-muted">
               {provider.modelCount} {t("models")} • {pricedCount} {t("withPricing")}
             </span>
             <div className="flex items-center gap-2">
-              <button
+              <Button
+                variant="danger"
+                size="sm"
                 onClick={(event) => {
                   event.stopPropagation();
                   onReset();
                 }}
-                className="min-h-11 cursor-pointer rounded-control border border-error/20 px-3 text-xs text-error transition-colors hover:bg-error/10"
               >
                 {t("resetDefaults")}
-              </button>
-              <button
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
                 onClick={(event) => {
                   event.stopPropagation();
                   onSave();
                 }}
                 disabled={saving || !isEdited}
-                className="min-h-11 cursor-pointer rounded-control bg-primary px-3 text-xs text-on-primary transition-colors hover:bg-primary/90 disabled:opacity-40"
               >
                 {saving ? t("saving") : t("saveProvider")}
-              </button>
+              </Button>
             </div>
           </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="text-xs text-text-muted bg-bg-subtle/30">
-                <tr>
-                  <th className="px-4 py-2 text-left font-semibold">{t("model")}</th>
-                  {PRICING_FIELDS.map((field) => (
-                    <th key={field} className="px-2 py-2 text-right font-semibold w-24">
-                      {t(FIELD_LABEL_KEYS[field])}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/50">
-                {provider.models.map((model) => (
-                  <ModelRow
-                    key={model.id}
-                    model={model}
-                    pricing={pricingData[model.id]}
-                    source={sourceMap[model.id] || "default"}
-                    getSourceLabel={getSourceLabel}
-                    onPricingChange={(field, value) => onPricingChange(model.id, field, value)}
-                  />
+          <Table
+            scrollbarLabel={t("modelPricing")}
+            scrollLabel={t("modelPricing")}
+            variant="plain"
+            density="compact"
+          >
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t("model")}</TableHead>
+                {PRICING_FIELDS.map((field) => (
+                  <TableHead key={field} numeric className="w-24">
+                    {t(FIELD_LABEL_KEYS[field])}
+                  </TableHead>
                 ))}
-              </tbody>
-            </table>
-          </div>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {visibleModels.map((model) => (
+                <ModelRow
+                  key={model.id}
+                  model={model}
+                  pricing={pricingData[model.id]}
+                  source={sourceMap[model.id] || "default"}
+                  getSourceLabel={getSourceLabel}
+                  onPricingChange={(field, value) => onPricingChange(model.id, field, value)}
+                />
+              ))}
+            </TableBody>
+          </Table>
         </div>
       )}
     </div>
@@ -936,38 +1082,40 @@ function ModelRow({
   const hasPricing = Boolean(pricing && Object.values(pricing).some((value) => Number(value) > 0));
 
   return (
-    <tr className="hover:bg-bg-hover/30 group">
-      <td className="px-4 py-1.5">
+    <TableRow className="group">
+      <TableCell>
         <div className="flex items-center gap-2">
           <span
             className={`w-1.5 h-1.5 rounded-full ${hasPricing ? "bg-success" : "bg-text-muted/30"}`}
           />
           <span className="font-medium text-xs">{model.name}</span>
           {model.custom && (
-            <span className="px-1 py-0.5 text-[11px] font-medium bg-primary/10 text-primary-text border border-primary/30 rounded">
+            <Badge size="sm" variant="info" className="uppercase">
               {t("custom")}
-            </span>
+            </Badge>
           )}
-          <span className={`px-1.5 py-0.5 rounded text-[10px] ${getSourceTone(source)}`}>
+          <Badge size="sm" variant={SOURCE_BADGE_VARIANT[source] ?? "default"}>
             {getSourceLabel(source)}
-          </span>
-          <span className="text-text-muted text-[10px] opacity-0 group-hover:opacity-100 transition-opacity">
+          </Badge>
+          <span className="text-text-muted text-3xs opacity-0 group-hover:opacity-100 transition-opacity">
             {model.id}
           </span>
         </div>
-      </td>
+      </TableCell>
       {PRICING_FIELDS.map((field) => (
-        <td key={field} className="px-2 py-1.5">
-          <input
-            type="number"
-            step="0.01"
-            min="0"
+        <TableCell key={field}>
+          <NumberInput
+            step={0.01}
+            precision={6}
+            min={0}
+            aria-label={`${model.name} ${t(FIELD_LABEL_KEYS[field])}`}
             value={pricing?.[field] || 0}
-            onChange={(event) => onPricingChange(field, event.target.value)}
-            className="w-full px-2 py-1 text-right text-xs bg-transparent border border-transparent hover:border-border focus:border-primary focus:bg-bg-base rounded transition-colors outline-none tabular-nums"
+            onValueChange={whenNumber((value) => onPricingChange(field, String(value)))}
+            size="xs"
+            inputClassName="text-right tabular-nums"
           />
-        </td>
+        </TableCell>
       ))}
-    </tr>
+    </TableRow>
   );
 }

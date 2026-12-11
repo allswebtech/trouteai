@@ -1,7 +1,14 @@
 "use client";
 
 import { useState } from "react";
-import { cn } from "@/shared/utils/cn";
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "@trouteai/ui-kit/accordion";
+// F1: swap for the Badge adapter once track C merges
+import { Badge as KitBadge } from "@trouteai/ui-kit/badge";
 
 interface CollapsibleSectionProps {
   title: string;
@@ -12,6 +19,9 @@ interface CollapsibleSectionProps {
   className?: string;
 }
 
+const ITEM = "section";
+
+/** Titled, collapsible section over the kit `Accordion`; open by default. */
 export default function CollapsibleSection({
   title,
   description,
@@ -20,48 +30,33 @@ export default function CollapsibleSection({
   children,
   className,
 }: CollapsibleSectionProps) {
-  const [open, setOpen] = useState(defaultOpen);
-
+  const [value, setValue] = useState(defaultOpen ? ITEM : "");
+  const open = value === ITEM;
   return (
-    <div className={cn("rounded-card bg-surface shadow-[var(--shadow-1)]", className)}>
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className={cn(
-          "flex min-h-11 items-center justify-between gap-3 w-full px-4 py-3 text-start",
-          "hover:bg-surface-2 transition-colors",
-          "focus-visible:outline-none",
-          "rounded-t-card",
-          !open && "rounded-b-card"
-        )}
-        aria-expanded={open}
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-[15px] font-[650] text-text-main truncate">{title}</span>
-          {count != null && (
-            <span className="inline-flex h-5 min-w-[22px] justify-center items-center px-2 text-[11px] font-bold tabular-nums rounded-full bg-surface-2 text-text-muted">
-              {count}
-            </span>
-          )}
-          {description && (
-            <span className="text-xs text-text-muted truncate hidden sm:inline">{description}</span>
-          )}
-        </div>
-        <span
-          className="material-symbols-outlined text-[18px] text-text-muted transition-transform duration-200 shrink-0"
-          style={{ transform: open ? "rotate(0deg)" : "rotate(-90deg)" }}
-        >
-          expand_more
-        </span>
-      </button>
-      <div
-        className={cn(
-          "overflow-hidden transition-[max-height] duration-200 ease-in-out",
-          open ? "max-h-[2000px]" : "max-h-0"
-        )}
-      >
-        <div className="px-4 pb-4 pt-1">{children}</div>
-      </div>
-    </div>
+    <Accordion
+      type="single"
+      collapsible
+      value={value}
+      onValueChange={(next) => setValue(typeof next === "string" ? next : (next[0] ?? ""))}
+      variant="bordered"
+      className={className}
+    >
+      <AccordionItem value={ITEM}>
+        <AccordionTrigger className="[&>span:first-child]:min-w-0">
+          <span className="flex min-w-0 items-center gap-3 text-start">
+            <span className="truncate text-sm font-semibold text-text-main">{title}</span>
+            {count != null && <KitBadge variant="secondary">{count}</KitBadge>}
+            {description && (
+              <span className="hidden truncate text-xs text-text-muted sm:inline">
+                {description}
+              </span>
+            )}
+          </span>
+        </AccordionTrigger>
+        {/* Closed content stays mounted (legacy) but is aria-hidden by the kit: keep it out of
+            the tab order too. */}
+        <AccordionContent inert={!open || undefined}>{children}</AccordionContent>
+      </AccordionItem>
+    </Accordion>
   );
 }

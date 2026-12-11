@@ -9,18 +9,33 @@
  */
 import { TROUTEAI_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { buildStreamingResponseHeaders as defaultBuildStreaming } from "./responseHeaders.ts";
+import {
+  shouldStripAnthropicAccountHeaders,
+  type AnthropicAccountHeaderPolicyKeyInfo,
+} from "./upstreamAccountHeaders.ts";
 
 export function assembleStreamingResponseHeaders(
   args: {
     providerHeaders: Headers;
     provider: string | null | undefined;
     model: string | null | undefined;
+    contextWindow?: number;
     requestedModel?: string | null | undefined;
     fallback?: string | null | undefined;
     fallbackAttempts?: number;
     pendingRequestId: string;
     compressionResponseMeta?: string | null | undefined;
     comboStrategy?: string | null | undefined;
+    // combo/pool account-identity triple, forwarded straight into
+    // buildStreamingResponseHeaders so a foreign-combo-account response never
+    // leaks that account's Codex quota headers to the caller. All optional —
+    // omitting them preserves today's unconditional-forwarding behavior.
+    isCombo?: boolean;
+    requestedConnectionId?: string | null;
+    selectedConnectionId?: string | null;
+    // The requesting key's upstream anthropic-ratelimit-* / anthropic-organization-id
+    // header policy (see upstreamAccountHeaders.ts). Omitted = forward as before.
+    apiKeyInfo?: AnthropicAccountHeaderPolicyKeyInfo | null;
   },
   buildStreamingResponseHeaders: typeof defaultBuildStreaming = defaultBuildStreaming
 ): Record<string, string> {
@@ -28,6 +43,7 @@ export function assembleStreamingResponseHeaders(
     ...buildStreamingResponseHeaders(args.providerHeaders, {
       provider: args.provider,
       model: args.model,
+      contextWindow: args.contextWindow,
       requestedModel: args.requestedModel,
       fallback: args.fallback,
       fallbackAttempts: args.fallbackAttempts,
@@ -36,6 +52,13 @@ export function assembleStreamingResponseHeaders(
       usage: null,
       costUsd: 0,
       strategy: args.comboStrategy ?? "single",
+      isCombo: args.isCombo,
+      requestedConnectionId: args.requestedConnectionId,
+      selectedConnectionId: args.selectedConnectionId,
+      stripAnthropicAccountHeaders: shouldStripAnthropicAccountHeaders(
+        args.apiKeyInfo,
+        args.provider
+      ),
     }),
     "x-trouteai-request-id": args.pendingRequestId,
   };

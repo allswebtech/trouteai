@@ -17,8 +17,7 @@
  *    so two concurrent callers can never both pass a nearly-exhausted budget.
  *  - Because the real completion-token total is not known until a (possibly
  *    streaming) response finishes, we reserve an ESTIMATE of the PROMPT tokens
- *    up front and do NOT reconcile the actual total afterwards (by design — see
- *    below). This makes the budget deliberately CONSERVATIVE: it counts input
+ *    up front and do NOT reconcile the actual total afterwards. This makes the budget deliberately CONSERVATIVE: it counts input
  *    tokens only, so it under-counts total usage and is therefore slightly more
  *    permissive than a token-exact limiter. It never OVER-counts, so it can
  *    never fabricate a false 429 or throttle a request that was within budget.

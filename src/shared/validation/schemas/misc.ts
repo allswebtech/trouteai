@@ -32,7 +32,13 @@ export const CODEX_REASONING_EFFORT_VALUES = new Set([
   "max",
 ]);
 
-export const REQUEST_DEFAULT_SERVICE_TIER_VALUES = new Set(["default", "priority", "fast", "flex"]);
+export const REQUEST_DEFAULT_SERVICE_TIER_VALUES = new Set([
+  "default",
+  "priority",
+  "fast",
+  "flex",
+  "ultrafast",
+]);
 
 // ──── Auth Schemas ────
 
@@ -108,7 +114,7 @@ export const resetStatsActionSchema = z.object({
   action: z.literal("reset-stats"),
 });
 
-export const ipFilterModeSchema = z.enum(["blacklist", "whitelist"]);
+export const ipFilterModeSchema = z.enum(["blacklist", "whitelist", "whitelist-priority"]);
 
 export const tempBanSchema = z.object({
   ip: z.string().trim().min(1),
@@ -140,6 +146,13 @@ export const updateIpFilterSchema = z
     }
   });
 
+export const jsonRecordSchema = z.record(z.string(), z.unknown());
+
+export const nonEmptyJsonRecordSchema = jsonRecordSchema.refine(
+  (value) => Object.keys(value).length > 0,
+  "Body must be a non-empty object"
+);
+
 export const dbBackupRestoreSchema = z.object({
   backupId: z.string().trim().min(1, "backupId is required"),
 });
@@ -166,6 +179,22 @@ export const customHeadersSchema = upstreamHeadersRecordSchema
   })
   .nullable()
   .optional();
+
+export const codexProfileNameSchema = z.object({
+  name: z.string().trim().min(1, "Profile name is required"),
+});
+
+export const codexProfileIdSchema = z.object({
+  // profileId is interpolated into a filesystem path (`<PROFILES_DIR>/<id>.json`).
+  // Constrain to a safe slug charset so request bodies cannot smuggle path
+  // separators or `..` segments and escape PROFILES_DIR (path traversal).
+  profileId: z
+    .string()
+    .trim()
+    .min(1, "profileId is required")
+    .regex(/^[a-zA-Z0-9._-]+$/, "profileId contains invalid characters")
+    .refine((v) => v !== "." && v !== "..", "profileId is invalid"),
+});
 
 // ── Zed Credential Import Flow ──────────────────────────────────────────────────
 

@@ -1,10 +1,24 @@
 // Re-export from open-sse with local logger
 import * as log from "../utils/logger";
+import * as passive from "@trouteai/open-sse/services/tokenRefresh/passiveCodex.ts";
+import { stripTrailingSlashes } from "@trouteai/open-sse/utils/urlSanitize.ts";
+import { isTransientRefreshError } from "@trouteai/open-sse/services/tokenRefresh/transientError.ts";
+import { registerCredentialRefresher } from "@trouteai/open-sse/utils/registeredCredentialRefresher.ts";
+import { registerCodexRefreshPersistence } from "@trouteai/open-sse/services/codexAccount/refreshPersistence.ts";
+import { updateProviderConnection } from "@/lib/db/providers";
 import {
-  updateProviderConnection,
-  resolveProxyForConnection,
-  resolveProxyForProvider,
-} from "@/lib/localDb";
+  captureCodexConnectionFence,
+  captureCodexConnectionOwnerFence,
+  adoptCodexConnectionFence,
+  runWithCodexConnectionFence,
+  getCodexOperationFence,
+  isCodexConnectionFenceCurrent,
+  StaleCodexOperationError,
+  type CodexConnectionFence,
+} from "@/lib/db/codexConnectionFences";
+import { parseTokenExpiryMs } from "@/lib/tokenHealthCheckExpiry";
+import { resolveProxyForConnection } from "@/lib/db/settings";
+import { resolveProxyForProvider, hasBlockingProxyAssignment } from "@/lib/db/proxies";
 import {
   TOKEN_EXPIRY_BUFFER_MS as BUFFER_MS,
   getRefreshLeadMs as _getRefreshLeadMs,
@@ -26,15 +40,53 @@ import {
 // passing an `onPersist` callback to `getAccessToken`, which runs the DB write
 // INSIDE the mutex closure (atomic [network + persist]). The old src/sse-side
 // mutex Map was redundant and created the illusion of two locks when there was
-// actually only one. Removing it eliminates the dual-Map confusion.
+// actually only one. Removing it eliminates the dual-Map confusion. See
+// docs/architecture/SSE_BOUNDARY.md and tests/unit/token-refresh-race-comprehensive.test.ts.
 
 export const TOKEN_EXPIRY_BUFFER_MS = BUFFER_MS;
 
-async function resolveProxyForCredentials(provider: string, credentials?: any) {
+/**
+ * mirrors the fail-closed policy (`src/sse/handlers/chatHelpers.ts`
+ * ::safeResolveProxy / decideProxyResolutionFailure) for the background
+ * token-refresh path. Duplicated verbatim here — importing decideProxyResolutionFailure
+ * from chatHelpers.ts would create an import cycle (chatHelpers.ts already imports
+ * updateProviderCredentials from this module).
+ */
+function decideTokenRefreshProxyFailure(err: unknown): null {
+  if ((process.env.PROXY_FAIL_OPEN ?? "").trim().toLowerCase() === "true") {
+    log.warn(
+      "PROXY",
+      `Token-refresh proxy resolution failed — PROXY_FAIL_OPEN=true, falling back to DIRECT: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+    return null;
+  }
+  throw err instanceof Error ? err : new Error(String(err));
+}
+
+/**
+ * a connection whose assigned proxy pool has gone fully dead must not
+ * silently fall through to direct/env-proxy egress for its background refresh-token
+ * exchange — that is the same class of IP-provenance leak closed for the
+ * interactive chat/executor path (`safeResolveProxy`), on a more sensitive
+ * payload (the refresh token itself). Exported for direct testing.
+ */
+export async function resolveProxyForCredentials(provider: string, credentials?: any) {
   if (credentials?.connectionId) {
     const resolved = await resolveProxyForConnection(credentials.connectionId);
     if (resolved?.proxy) {
       return resolved.proxy;
+    }
+    if (hasBlockingProxyAssignment(credentials.connectionId, provider)) {
+      return decideTokenRefreshProxyFailure(
+        Object.assign(
+          new Error(
+            "PROXY_ASSIGNED_UNAVAILABLE: assigned proxy is inactive/unreachable; refusing to egress background token refresh on a direct connection"
+          ),
+          { code: "PROXY_ASSIGNED_UNAVAILABLE" }
+        )
+      );
     }
   }
 
@@ -46,7 +98,9 @@ export const refreshAccessToken = async (
   refreshToken: string,
   credentials: any
 ) => {
-  const proxy = await resolveProxyForCredentials(provider, credentials);
+  const proxy = passive.isPassiveCodex(provider)
+    ? null
+    : await resolveProxyForCredentials(provider, credentials);
   return _refreshAccessToken(provider, refreshToken, credentials, log, proxy);
 };
 
@@ -67,6 +121,7 @@ export const refreshGoogleToken = async (
 };
 
 export const refreshCodexToken = async (refreshToken: string, credentials?: any) => {
+  if (passive.isPassiveCodex("codex")) return passive.resolvePassiveCodex(credentials);
   const proxy = await resolveProxyForCredentials("codex", credentials);
   return _refreshCodexToken(refreshToken, log, proxy);
 };
@@ -81,38 +136,150 @@ export const refreshGitHubToken = async (refreshToken: string, credentials?: any
   return _refreshGitHubToken(refreshToken, log, proxy);
 };
 
-export const refreshCopilotToken = async (githubAccessToken: string, credentials?: any) => {
+export const refreshCopilotToken = async (
+  githubAccessToken: string,
+  credentials?: any,
+  baseUrl?: string
+) => {
   const proxy = await resolveProxyForCredentials("github", credentials);
-  return _refreshCopilotToken(githubAccessToken, log, proxy);
+  return baseUrl
+    ? _refreshCopilotToken(githubAccessToken, log, proxy, baseUrl)
+    : _refreshCopilotToken(githubAccessToken, log, proxy);
 };
+
+/**
+ * Resolve the Copilot token endpoint base URL for a provider/credentials pair.
+ * github.com Copilot always uses api.github.com; GHE Copilot uses its own
+ * per-enterprise host stored in providerSpecificData.gheUrl at connect time.
+ */
+export function resolveCopilotTokenBaseUrl(
+  provider: string,
+  credentials?: any
+): string | undefined {
+  if (provider !== "ghe-copilot") return undefined;
+  const gheUrl = credentials?.providerSpecificData?.gheUrl;
+  if (typeof gheUrl === "string" && gheUrl.trim().length > 0) {
+    return `${stripTrailingSlashes(gheUrl.trim())}/api/v3`;
+  }
+  return undefined;
+}
 
 export const getAccessToken = async (
   provider: string,
   credentials: any,
   onPersist?: (result: any) => Promise<void>
 ) => {
-  const proxy = await resolveProxyForCredentials(provider, credentials);
+  const proxy = passive.isPassiveCodex(provider)
+    ? null
+    : await resolveProxyForCredentials(provider, credentials);
   return _getAccessToken(provider, credentials, log, proxy, onPersist);
 };
 
 export const refreshTokenByProvider = async (provider: string, credentials: any) => {
-  const proxy = await resolveProxyForCredentials(provider, credentials);
+  const proxy = passive.isPassiveCodex(provider)
+    ? null
+    : await resolveProxyForCredentials(provider, credentials);
   return _refreshTokenByProvider(provider, credentials, log, proxy);
 };
 
 export const formatProviderCredentials = (provider: string, credentials: any) =>
   _formatProviderCredentials(provider, credentials, log);
 
-export const getAllAccessTokens = (userInfo: any) => _getAllAccessTokens(userInfo, log);
+export const getAllAccessTokens = (userInfo: any) =>
+  _getAllAccessTokens(userInfo, log, {
+    // Per-connection proxy parity with the single-connection refresh path
+    // a connection with an assigned proxy pool must not egress its
+    // refresh directly. Resolution failure fails closed (the connection
+    // counts as failed, never refreshed on a direct connection).
+    resolveProxy: (provider: string, connectionId: string | null) =>
+      resolveProxyForCredentials(provider, { connectionId: connectionId ?? undefined }),
+    // Rotated tokens are persisted by the caller (open-sse stays free of
+    // `@/lib/db` imports); the write is atomic with the refresh inside the
+    // per-connection mutex.
+    onPersist: (connectionId: string, result: any) =>
+      updateProviderCredentials(connectionId, result),
+  });
+
+// A shared refresh result can be reused only with the exact durable version its
+// successful write committed. Weak keys do not extend the token object's lifetime.
+const committedCodexRefreshes = new WeakMap<object, CodexConnectionFence>();
+
+/** Reuse a shared rotation only while its committed owner/version is still current. */
+export function adoptCommittedCodexRefresh(
+  result: object,
+  expected: CodexConnectionFence | null
+): CodexConnectionFence | null {
+  const committed = committedCodexRefreshes.get(result);
+  if (!expected || !committed) return null;
+  if (
+    committed.connectionId !== expected.connectionId ||
+    committed.ownerEpoch !== expected.ownerEpoch ||
+    !isCodexConnectionFenceCurrent(committed)
+  ) {
+    throw new StaleCodexOperationError();
+  }
+  return committed;
+}
+
+/** Called inside getAccessToken's connection mutex, before its result reaches waiters. */
+export async function persistCodexRefresh(
+  result: Record<string, unknown>,
+  expected: CodexConnectionFence
+): Promise<void> {
+  if (adoptCommittedCodexRefresh(result, expected)) return;
+  const applied = await runWithCodexConnectionFence(expected, () =>
+    updateProviderCredentials(expected.connectionId, result, (committed) => {
+      committedCodexRefreshes.set(result, committed);
+    })
+  );
+  if (!applied) throw new StaleCodexOperationError();
+}
+
+function preserveNewerRefreshFailure(
+  updates: Record<string, unknown>,
+  fence: CodexConnectionFence | null
+): void {
+  if (!fence || isCodexConnectionFenceCurrent(fence, true)) return;
+  // A valid rotation persists only tokens; never clear a newer health state.
+  for (const key of [
+    "testStatus",
+    "isActive",
+    "lastError",
+    "lastErrorAt",
+    "lastErrorType",
+    "lastErrorSource",
+    "errorCode",
+  ])
+    delete updates[key];
+}
+
+function applyRefreshedExpiry(updates: Record<string, any>, newCredentials: any) {
+  if (newCredentials.expiresIn) {
+    const expiresAt = new Date(Date.now() + newCredentials.expiresIn * 1000).toISOString();
+    updates.expiresAt = expiresAt;
+    updates.tokenExpiresAt = expiresAt;
+    updates.expiresIn = newCredentials.expiresIn;
+  } else if (newCredentials.expiresAt) {
+    updates.expiresAt = newCredentials.expiresAt;
+    updates.tokenExpiresAt = newCredentials.expiresAt;
+  } else if (newCredentials.accessToken && newCredentials.expiresAt === null) {
+    updates.expiresAt = null;
+    updates.tokenExpiresAt = null;
+  }
+}
 
 // Local-specific: Update credentials in localDb
-export async function updateProviderCredentials(connectionId: string, newCredentials: any) {
+export async function updateProviderCredentials(
+  connectionId: string,
+  newCredentials: any,
+  onCodexFenceCommitted?: (fence: CodexConnectionFence) => void
+) {
   try {
     const updates: Record<string, any> = {};
 
     if (newCredentials.accessToken) {
       updates.accessToken = newCredentials.accessToken;
-      // A successful refresh proves the connection is reachable and its
+      // a successful refresh proves the connection is reachable and its
       // refresh_token is valid again — clear any stale auth-failure state
       // (testStatus/lastError*) left over from a prior expired/invalid refresh
       // token or an upstream 401/403. Without this, a genuinely successful
@@ -134,19 +301,11 @@ export async function updateProviderCredentials(connectionId: string, newCredent
     if (newCredentials.refreshToken) {
       updates.refreshToken = newCredentials.refreshToken;
     }
-    if (newCredentials.expiresIn) {
-      const expiresAt = new Date(Date.now() + newCredentials.expiresIn * 1000).toISOString();
-      updates.expiresAt = expiresAt;
-      updates.tokenExpiresAt = expiresAt;
-      updates.expiresIn = newCredentials.expiresIn;
-    } else if (newCredentials.expiresAt) {
-      updates.expiresAt = newCredentials.expiresAt;
-      updates.tokenExpiresAt = newCredentials.expiresAt;
-    }
+    applyRefreshedExpiry(updates, newCredentials);
     if (newCredentials.providerSpecificData) {
       updates.providerSpecificData = newCredentials.providerSpecificData;
     }
-    // Cookie/session providers (chatgpt-web, ...) refresh by rotating the
+    // Cookie/session providers (Perplexity Web, etc.) refresh by rotating the
     // stored apiKey blob — propagate that here too so DB credentials don't
     // go stale after Set-Cookie rotation.
     if (newCredentials.apiKey) {
@@ -159,7 +318,20 @@ export async function updateProviderCredentials(connectionId: string, newCredent
       updates.isActive = newCredentials.isActive;
     }
 
-    const result = await updateProviderConnection(connectionId, updates);
+    // a token rotation touches only credential/health fields — the
+    // model catalog builder never reads them, and OAuth refreshes fire
+    // continuously on a live instance (Copilot/Kiro/Claude proactive
+    // refreshes), so a full bust here cold-rebuilds /v1/models on nearly
+    // every dashboard hit. `isActive` and `providerSpecificData` CAN change
+    // catalog-relevant state, so those updates keep the default invalidation.
+    const catalogRelevant =
+      updates.isActive !== undefined || updates.providerSpecificData !== undefined;
+    const fence = getCodexOperationFence(connectionId);
+    preserveNewerRefreshFailure(updates, fence);
+    const result = await updateProviderConnection(connectionId, updates, {
+      ...(catalogRelevant ? {} : { skipModelCatalog: true }),
+      ...(fence ? { expectedCodexFence: fence, onCodexFenceCommitted } : {}),
+    });
     log.info("TOKEN_REFRESH", "Credentials updated in localDb", {
       connectionId,
       success: !!result,
@@ -174,64 +346,108 @@ export async function updateProviderCredentials(connectionId: string, newCredent
   }
 }
 
-// Local-specific: Check and refresh token proactively
-export async function checkAndRefreshToken(provider: string, credentials: any) {
-  let updatedCredentials = { ...credentials };
+// A transient Muse remint failure says nothing about the credential: keep it, as a null refresh does.
+function keepsMuseCredentialsAfterRefreshError(provider: string, error: unknown) {
+  return provider === "muse-code" && isTransientRefreshError(error);
+}
 
-  // Check regular token expiry. Use the provider-specific lead time so rotating-
-  // token providers (Codex/OpenAI) refresh FAR ahead of access_token expiry. This
-  // keeps the refresh_token "warm" — refreshed regularly enough that Auth0 doesn't
-  // mark it as stale and revoke the token family on first use after long idle.
-  if (updatedCredentials.expiresAt) {
-    const expiresAt = new Date(updatedCredentials.expiresAt).getTime();
-    const now = Date.now();
-    const refreshLead = _getRefreshLeadMs(provider, updatedCredentials.providerSpecificData);
-
-    if (expiresAt - now < refreshLead) {
-      log.info("TOKEN_REFRESH", "Token expiring soon, refreshing proactively", {
-        provider,
-        expiresIn: Math.round((expiresAt - now) / 1000),
-        refreshLeadMs: refreshLead,
-      });
-
-      const connectionId: string | undefined = updatedCredentials.connectionId;
-
-      // Pass onPersist so the DB write happens INSIDE the open-sse per-connection
-      // mutex, making [network call + DB write] one atomic step. This eliminates the
-      // race where a concurrent request reads stale DB credentials before the write
-      // and re-uses a rotated refresh token (refresh_token_reused on Codex/OpenAI).
-      // The separate withConnectionRefreshMutex wrapper is no longer needed here.
-      const persistCallback = connectionId
-        ? async (result: any) => {
-            await updateProviderCredentials(connectionId, result);
-          }
-        : undefined;
-
-      const newCredentials = await getAccessToken(provider, updatedCredentials, persistCallback);
-
-      if (newCredentials && newCredentials.accessToken) {
-        // For the no-connectionId path (no mutex, no onPersist), persist here as before.
-        if (!connectionId) {
-          await updateProviderCredentials(updatedCredentials.connectionId, newCredentials);
-        }
-
-        updatedCredentials = {
-          ...updatedCredentials,
-          accessToken: newCredentials.accessToken,
-          refreshToken: newCredentials.refreshToken || updatedCredentials.refreshToken,
-          expiresAt: newCredentials.expiresAt
-            ? newCredentials.expiresAt
-            : newCredentials.expiresIn
-              ? new Date(Date.now() + newCredentials.expiresIn * 1000).toISOString()
-              : updatedCredentials.expiresAt,
-        };
-      }
-    }
+function resolveExpiryWithoutAbsolute(newCredentials: any, currentExpiresAt: unknown) {
+  if (newCredentials.expiresIn) {
+    return new Date(Date.now() + newCredentials.expiresIn * 1000).toISOString();
   }
+  return newCredentials.expiresAt === null ? null : currentExpiresAt;
+}
 
-  // Check GitHub copilot token expiry
-  if (provider === "github" && updatedCredentials.providerSpecificData?.copilotTokenExpiresAt) {
-    const copilotExpiresAt = updatedCredentials.providerSpecificData.copilotTokenExpiresAt * 1000;
+// Local-specific: Check and refresh token proactively
+export async function checkAndRefreshToken(
+  provider: string,
+  credentials: any,
+  { force = false }: { force?: boolean } = {}
+) {
+  const fence =
+    provider === "codex"
+      ? (passive.isPassiveCodex(provider)
+          ? captureCodexConnectionOwnerFence
+          : captureCodexConnectionFence)(credentials)
+      : null;
+  return runWithCodexConnectionFence(fence, () =>
+    checkAndRefreshTokenInner(provider, credentials, force)
+  );
+}
+function validateRefreshedCodexFence(
+  fence: CodexConnectionFence | null,
+  credentials: Record<string, unknown>
+): void {
+  if (!fence) return;
+  if (!isCodexConnectionFenceCurrent(fence)) throw new StaleCodexOperationError();
+  // A mutex/cache hit can bypass persistence. Never hand another owner's token to a waiter.
+  captureCodexConnectionFence(credentials);
+}
+
+function adoptProactiveRefresh(
+  provider: string,
+  fence: CodexConnectionFence | null,
+  credentials: Record<string, unknown>,
+  refreshed: Record<string, unknown>,
+  adoptCommitted: (result: object) => boolean
+): CodexConnectionFence | null {
+  if (!passive.isPassiveCodex(provider)) {
+    adoptCommitted(refreshed);
+    return fence;
+  }
+  return adoptCodexConnectionFence(fence, credentials, { ...credentials, ...refreshed });
+}
+
+function createRefreshPersistCallback(
+  connectionId: string | undefined,
+  getFence: () => CodexConnectionFence | null,
+  adoptCommittedRefresh: (result: object) => boolean
+) {
+  if (!connectionId) return undefined;
+  return async (result: Record<string, unknown>) => {
+    if (adoptCommittedRefresh(result)) return;
+    const fence = getFence();
+    if (fence) {
+      await persistCodexRefresh(result, fence);
+      adoptCommittedRefresh(result);
+      return;
+    }
+    const applied = await updateProviderCredentials(connectionId, result);
+    if (!applied && getCodexOperationFence(connectionId)) throw new StaleCodexOperationError();
+  };
+}
+
+function mergeProactiveRefreshCredentials(
+  credentials: Record<string, unknown>,
+  refreshed: Record<string, unknown> & { expiresIn?: number },
+  isPassive: boolean
+): Record<string, unknown> {
+  return {
+    ...credentials,
+    ...(isPassive ? refreshed : {}),
+    accessToken: refreshed.accessToken,
+    refreshToken: refreshed.refreshToken || credentials.refreshToken,
+    expiresAt: refreshed.expiresAt
+      ? refreshed.expiresAt
+      : resolveExpiryWithoutAbsolute(refreshed, credentials.expiresAt),
+  };
+}
+
+async function refreshExpiringCopilotToken(
+  provider: string,
+  credentials: {
+    connectionId: string;
+    accessToken: string;
+    copilotToken?: string;
+    providerSpecificData?: Record<string, unknown> & { copilotTokenExpiresAt?: number };
+  }
+): Promise<void> {
+  // GitHub and GHE share expiry semantics, but use their own token endpoint hosts.
+  if (
+    (provider === "github" || provider === "ghe-copilot") &&
+    credentials.providerSpecificData?.copilotTokenExpiresAt
+  ) {
+    const copilotExpiresAt = credentials.providerSpecificData.copilotTokenExpiresAt * 1000;
     const now = Date.now();
 
     if (copilotExpiresAt - now < TOKEN_EXPIRY_BUFFER_MS) {
@@ -241,28 +457,130 @@ export async function checkAndRefreshToken(provider: string, credentials: any) {
       });
 
       const copilotToken = await refreshCopilotToken(
-        updatedCredentials.accessToken,
-        updatedCredentials
+        credentials.accessToken,
+        credentials,
+        resolveCopilotTokenBaseUrl(provider, credentials)
       );
-      if (copilotToken) {
-        await updateProviderCredentials(updatedCredentials.connectionId, {
+      if (copilotToken?.token) {
+        await updateProviderCredentials(credentials.connectionId, {
           providerSpecificData: {
-            ...updatedCredentials.providerSpecificData,
+            ...credentials.providerSpecificData,
             copilotToken: copilotToken.token,
             copilotTokenExpiresAt: copilotToken.expiresAt,
           },
         });
 
-        updatedCredentials.providerSpecificData = {
-          ...updatedCredentials.providerSpecificData,
+        credentials.providerSpecificData = {
+          ...credentials.providerSpecificData,
           copilotToken: copilotToken.token,
           copilotTokenExpiresAt: copilotToken.expiresAt,
         };
-        // Sync to top-level so buildHeaders() picks up the fresh token
-        updatedCredentials.copilotToken = copilotToken.token;
+        // Sync to top-level so buildHeaders() picks up the fresh token.
+        credentials.copilotToken = copilotToken.token;
+      }
+    }
+  }
+}
+
+async function checkAndRefreshTokenInner(provider: string, credentials: any, force: boolean) {
+  let resultFence = getCodexOperationFence(String(credentials.connectionId || ""));
+  const adoptCommittedRefresh = (result: object): boolean => {
+    const committed = adoptCommittedCodexRefresh(result, resultFence);
+    if (!committed) return false;
+    resultFence = committed;
+    return true;
+  };
+  let updatedCredentials = { ...credentials };
+
+  // Check regular token expiry. Use the provider-specific lead time so rotating-
+  // token providers (Codex/OpenAI) refresh FAR ahead of access_token expiry. This
+  // keeps the refresh_token "warm" — refreshed regularly enough that Auth0 doesn't
+  // mark it as stale and revoke the token family on first use after long idle.
+  // parseTokenExpiryMs accepts numeric epochs (s/ms, number or TEXT-column
+  // string) as well as ISO; 0 means "no usable expiry" and never triggers.
+  const expiresAt = parseTokenExpiryMs(updatedCredentials.expiresAt);
+  if (force || expiresAt > 0) {
+    const now = Date.now();
+    const refreshLead = _getRefreshLeadMs(provider, updatedCredentials.providerSpecificData);
+
+    if (force || expiresAt - now < refreshLead) {
+      log.info(
+        "TOKEN_REFRESH",
+        force ? "Refreshing rejected token" : "Token expiring soon, refreshing proactively",
+        {
+          provider,
+          expiresIn: Math.round((expiresAt - now) / 1000),
+          refreshLeadMs: refreshLead,
+        }
+      );
+
+      const connectionId: string | undefined = updatedCredentials.connectionId;
+
+      // Pass onPersist so the DB write happens INSIDE the open-sse per-connection
+      // mutex, making [network call + DB write] one atomic step. This eliminates the
+      // race where a concurrent request reads stale DB credentials before the write
+      // and re-uses a rotated refresh token (refresh_token_reused on Codex/OpenAI).
+      // The separate withConnectionRefreshMutex wrapper is no longer needed here.
+      const persistCallback = createRefreshPersistCallback(
+        connectionId,
+        () => resultFence,
+        adoptCommittedRefresh
+      );
+
+      let newCredentials;
+      try {
+        newCredentials = await getAccessToken(provider, updatedCredentials, persistCallback);
+      } catch (error) {
+        if (!keepsMuseCredentialsAfterRefreshError(provider, error)) throw error;
+        return { ...credentials };
+      }
+
+      if (newCredentials && newCredentials.accessToken) {
+        const adoptedFence = adoptProactiveRefresh(
+          provider,
+          resultFence,
+          updatedCredentials,
+          newCredentials,
+          adoptCommittedRefresh
+        );
+        if (passive.isPassiveCodex(provider)) resultFence = adoptedFence;
+        // For the no-connectionId path (no mutex, no onPersist), persist here as before.
+        if (!connectionId) {
+          await updateProviderCredentials(updatedCredentials.connectionId, newCredentials);
+        }
+
+        updatedCredentials = mergeProactiveRefreshCredentials(
+          updatedCredentials,
+          newCredentials,
+          passive.isPassiveCodex(provider)
+        );
       }
     }
   }
 
+  await refreshExpiringCopilotToken(provider, updatedCredentials);
+  validateRefreshedCodexFence(resultFence, updatedCredentials);
   return updatedCredentials;
+}
+
+// Local-specific: Refresh GitHub and Copilot tokens together
+registerCredentialRefresher(checkAndRefreshToken);
+// The engine persists and adopts fenced Codex rotations through this seam (no open-sse -> src import).
+registerCodexRefreshPersistence({ adoptCommittedCodexRefresh, persistCodexRefresh });
+
+export async function refreshGitHubAndCopilotTokens(credentials: any) {
+  const newGitHubCredentials = await refreshGitHubToken(credentials.refreshToken, credentials);
+  if (newGitHubCredentials?.accessToken) {
+    const copilotToken = await refreshCopilotToken(newGitHubCredentials.accessToken, credentials);
+    if (copilotToken?.token) {
+      return {
+        ...newGitHubCredentials,
+        providerSpecificData: {
+          copilotToken: copilotToken.token,
+          copilotTokenExpiresAt: copilotToken.expiresAt,
+        },
+      };
+    }
+  }
+  return newGitHubCredentials;
 }

@@ -98,8 +98,9 @@ export const kimiCoding = {
       }),
     });
 
-    // Read the body once: after a failed response.json() the body is used up and
-    // response.text() throws, so a non-JSON answer ended the poll with a 500.
+    // Read the body once: after a failed response.json() the stream is already
+    // consumed, so a fallback response.text() would throw "Body is unusable"
+    // and reject pollToken instead of surfacing the upstream error page.
     const text = await response.text();
     let data;
     try {

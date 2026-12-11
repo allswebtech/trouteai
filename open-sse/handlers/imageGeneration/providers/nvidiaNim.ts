@@ -13,7 +13,7 @@
 // — normalizeNvidiaNimImages() accepts every variant so a NIM response-shape change
 // degrades to "no images" rather than throwing.
 
-import { saveCallLog } from "@/lib/usageDb";
+import { saveCallLog } from "../../imageResult.ts";
 import { sanitizeErrorMessage } from "../../../utils/error.ts";
 
 const FLUX_1_DEV = "black-forest-labs/flux.1-dev";

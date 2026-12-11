@@ -243,11 +243,12 @@ const shape = (messages: Rec[]) =>
     { type: "agent_message", content: [{ type: "output_text", text: "sub-agent says" }] },
     { role: "agent_message", content: "role form" },
   ]);
+  // Assistant messages in a row are one assistant turn (as a message and the calls after it).
   const roles = plain.messages.map((m: Rec) => m.role).join(",");
+  const said = JSON.stringify(plain.messages[1]?.content);
   check(
     "plaintext agent_message -> assistant",
-    roles === "user,assistant,assistant" &&
-      JSON.stringify(plain.messages[1].content).includes("sub-agent says"),
+    roles === "user,assistant" && said.includes("sub-agent says") && said.includes("role form"),
     roles
   );
   let threw = false;

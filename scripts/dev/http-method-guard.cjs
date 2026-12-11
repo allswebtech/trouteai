@@ -6,8 +6,12 @@ const HIGH_RISK_METHOD_RULES = [
   [/^\/api\/auth\/login\/?$/, ["POST"]],
   [/^\/api\/auth\/logout\/?$/, ["POST"]],
   [/^\/api\/keys\/?$/, ["GET", "POST"]],
-  // The key group list shares the shape of a single key's path: its own rule comes first.
-  [/^\/api\/keys\/groups\/?$/, ["GET", "POST"]],
+  // Before the rule for one key: "groups" and "import" are fixed path parts, not key ids.
+  [/^\/api\/keys\/groups\/?$/, ["GET", "HEAD", "POST"]],
+  [/^\/api\/keys\/groups\/[^/]+\/?$/, ["GET", "HEAD", "PUT", "DELETE"]],
+  [/^\/api\/keys\/groups\/[^/]+\/keys\/?$/, ["GET", "HEAD", "POST", "DELETE"]],
+  [/^\/api\/keys\/groups\/[^/]+\/permissions\/?$/, ["GET", "HEAD", "POST", "DELETE"]],
+  [/^\/api\/keys\/import\/?$/, ["POST"]],
   [/^\/api\/keys\/[^/]+\/?$/, ["GET", "PATCH", "DELETE"]],
   [/^\/api\/keys\/[^/]+\/devices\/?$/, ["GET"]],
 ];

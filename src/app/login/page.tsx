@@ -1,76 +1,163 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
+import Icon from "@/shared/components/Icon";
+import { TRouteAILockup } from "@/shared/components/TRouteAILogo";
+
 import { useTranslations } from "next-intl";
-import { Button } from "@/shared/components";
-import BrandCredit from "@/shared/components/BrandCredit";
-import AuthLayout from "@/shared/components/layouts/AuthLayout";
+
+import { useState, useEffect } from "react";
+// Direct module imports, not the "@/shared/components" barrel: the barrel
+// re-exports Sidebar/Header/composites (and transitively the whole dashboard
+// shell) which would otherwise ship in the /login page chunks.
+import Button from "@/shared/components/Button";
+import Card from "@/shared/components/Card";
+import Input from "@/shared/components/Input";
+import { Spinner } from "@/shared/components/Loading";
+import { Alert } from "@trouteai/ui-kit/alert";
+import { useRouter } from "next/navigation";
+import { withBasePath } from "@/shared/utils/basePath";
+import { readLoginError, signInWithPasskey } from "./passkeyLogin";
+import { PasskeySignIn } from "./PasskeySignIn";
 
 export default function LoginPage() {
   const t = useTranslations("auth");
-  const router = useRouter();
   const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [hasPassword, setHasPassword] = useState<boolean | null>(null);
-  const [oidcEnabled, setOidcEnabled] = useState(false);
+  const [setupComplete, setSetupComplete] = useState<boolean | null>(null);
+  const [oidcEnabled, setOidcEnabled] = useState<boolean | null>(null);
+  const [oidcDisablePasswordLogin, setOidcDisablePasswordLogin] = useState<boolean | null>(null);
+  // Missing flags keep today's password form. The passkey button waits for an explicit true.
+  const [passwordLoginAllowed, setPasswordLoginAllowed] = useState(true);
+  const [passkeyAvailable, setPasskeyAvailable] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  // Opt-in TOTP: set when the password step answers `mfaRequired`.
+  const [mfaStep, setMfaStep] = useState(false);
+  const [mfaCode, setMfaCode] = useState("");
+  const [nodeVersion, setNodeVersion] = useState(null);
   const [nodeCompatible, setNodeCompatible] = useState(true);
+  const router = useRouter();
 
   useEffect(() => {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    const raf = requestAnimationFrame(() => setMounted(true));
+    async function checkAuth() {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
 
-    (async () => {
       try {
-        const res = await fetch("/api/settings/require-login", { signal: controller.signal });
-        if (!res.ok) throw new Error(String(res.status));
-        const data = await res.json();
-        if (data.nodeCompatible === false) setNodeCompatible(false);
-        if (data.requireLogin === false) {
-          router.push("/dashboard");
-          router.refresh();
-          return;
-        }
-        setHasPassword(!!data.hasPassword);
-        setOidcEnabled(!!data.oidcEnabled);
-      } catch {
-        // Fail closed: show the normal sign-in form.
-        setHasPassword(true);
-      } finally {
+        const res = await fetch("/api/settings/require-login", {
+          signal: controller.signal,
+        });
         clearTimeout(timeoutId);
-      }
-    })();
 
-    return () => {
-      clearTimeout(timeoutId);
-      controller.abort();
-    };
+        if (res.ok) {
+          const data = await res.json();
+          if (data.nodeVersion) setNodeVersion(data.nodeVersion);
+          if (data.nodeCompatible === false) setNodeCompatible(false);
+          if (data.authenticated === true || data.requireLogin === false) {
+            window.location.href = withBasePath("/dashboard");
+            return;
+          }
+          setHasPassword(!!data.hasPassword);
+          setSetupComplete(!!data.setupComplete);
+          setOidcEnabled(!!data.oidcEnabled);
+          setOidcDisablePasswordLogin(!!data.oidcDisablePasswordLogin);
+          setPasswordLoginAllowed(data.passwordLoginAllowed !== false);
+          setPasskeyAvailable(data.passkeyAvailable === true);
+        } else {
+          setHasPassword(true);
+          setSetupComplete(true);
+          setOidcEnabled(false);
+          setOidcDisablePasswordLogin(false);
+        }
+      } catch (err) {
+        clearTimeout(timeoutId);
+        setHasPassword(true);
+        setSetupComplete(true);
+        setOidcEnabled(false);
+        setOidcDisablePasswordLogin(false);
+      }
+    }
+    checkAuth();
   }, [router]);
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleLogin = async (e) => {
     e.preventDefault();
     setLoading(true);
     setError("");
+
     try {
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password }),
       });
+
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data?.mfaRequired) {
+          setMfaCode("");
+          setMfaStep(true);
+          return;
+        }
+        sessionStorage.setItem("trouteai_login_time", String(Date.now()));
+        window.location.href = withBasePath("/dashboard");
+      } else {
+        const data = await res.json();
+        // If no password is set, redirect to onboarding instead of showing an error
+        if (data.needsSetup) {
+          window.location.href = withBasePath("/dashboard/onboarding");
+          return;
+        }
+        setError(readLoginError(data, t("invalidPassword")));
+      }
+    } catch (err) {
+      setError(t("errorOccurredRetry"));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePasskeyLogin = () =>
+    void signInWithPasskey({
+      text: { unavailable: t("passkeyUnavailable"), cancelled: t("passkeyCancelled") },
+      setLoading,
+      setError,
+      onMfa: () => {
+        setMfaCode("");
+        setMfaStep(true);
+      },
+      onSuccess: () => {
+        sessionStorage.setItem("trouteai_login_time", String(Date.now()));
+        window.location.href = withBasePath("/dashboard");
+      },
+    });
+
+  const handleMfaVerify = async (e) => {
+    e.preventDefault();
+    setLoading(true);
+    setError("");
+
+    try {
+      const res = await fetch("/api/auth/mfa/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: mfaCode }),
+      });
+
       if (res.ok) {
         sessionStorage.setItem("trouteai_login_time", String(Date.now()));
-        router.push("/dashboard");
-        router.refresh();
+        window.location.href = withBasePath("/dashboard");
         return;
       }
       const data = await res.json().catch(() => ({}));
-      if (data.needsSetup) {
-        setHasPassword(false);
-        return;
+      if (data?.mfaExpired) {
+        // The pending sign-in expired (5 min): start over from the password.
+        setMfaStep(false);
+        setPassword("");
       }
-      setError(typeof data.error === "string" ? data.error : t("invalidPassword"));
+      setError(data?.error?.message || t("errorOccurredRetry"));
     } catch {
       setError(t("errorOccurredRetry"));
     } finally {
@@ -78,118 +165,319 @@ export default function LoginPage() {
     }
   };
 
-  const nodeWarning = !nodeCompatible ? (
-    <div className="mb-4 flex items-start gap-2.5 rounded-card border border-error/30 bg-error/10 p-3 text-sm">
-      <span className="material-symbols-outlined text-[18px] text-error" aria-hidden="true">
-        error
-      </span>
-      <div className="min-w-0">
-        <p className="font-medium text-error">{t("nodeIncompatibleTitle")}</p>
-        <p className="mt-0.5 break-words text-text-muted">
-          <code className="font-mono">nvm install 26 && nvm use 26</code>
-        </p>
+  const nodeWarningBanner =
+    !nodeCompatible && nodeVersion ? (
+      <div className="w-full max-w-lg mx-auto mb-6 animate-in fade-in slide-in-from-top-2 duration-500">
+        {/* The Node warning is a permanent banner: nothing on this page can resolve it. */}
+        <Alert
+          variant="critical"
+          dismissible={false}
+          icon={<Icon name="error" size={20} />}
+          title={t("nodeIncompatibleTitle")}
+          description={
+            <>
+              <p className="mb-3">{t("nodeIncompatibleDesc", { version: nodeVersion })}</p>
+              <div className="rounded-control border border-border bg-bg-subtle px-4 py-3 font-mono text-sm">
+                <div className="mb-1 flex items-center gap-2 text-text-muted">
+                  <Icon name="terminal" size={14} />
+                  <span className="text-xs">{t("nodeIncompatibleFixLabel")}</span>
+                </div>
+                <code className="text-text-main">nvm install 26 && nvm use 26</code>
+              </div>
+              <p className="mt-3 flex items-center gap-1.5 text-xs text-text-muted">
+                <Icon name="info" size={14} />
+                {t("nodeIncompatibleHint")}
+              </p>
+            </>
+          }
+        />
       </div>
-    </div>
-  ) : null;
+    ) : null;
+  // One element for every screen below: brand-pages-static.test.ts allows one lockup per file.
+  const brandLockup = <TRouteAILockup />;
+
+  if (
+    hasPassword === null ||
+    setupComplete === null ||
+    oidcEnabled === null ||
+    (oidcEnabled && oidcDisablePasswordLogin === null)
+  ) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center p-6">
+        {nodeWarningBanner}
+        <div className="flex flex-col items-center gap-3">
+          <Spinner size="lg" label={t("loading")} />
+          <span className="text-sm text-text-muted" aria-hidden="true">
+            {t("loading")}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!hasPassword && !setupComplete) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center p-6">
+        {nodeWarningBanner}
+        <div
+          className={`w-full max-w-md transition-all duration-700 ease-out ${mounted ? "opacity-100 translate-y-0" : "opacity-0 translate-y-4"}`}
+        >
+          <div className="flex justify-center mb-8">{brandLockup}</div>
+          <div className="text-center mb-10">
+            <div className="inline-flex items-center justify-center w-20 h-20 rounded-card bg-bg-subtle border border-border mb-6">
+              <Icon name="rocket_launch" size={40} className="text-text-muted" />
+            </div>
+            <h1 className="ci-heading text-3xl">{t("welcome")}</h1>
+            <p className="text-text-muted mt-2">{t("configureInstance")}</p>
+          </div>
+
+          <Card padding="lg">
+            <div className="text-center">
+              <p className="text-text-muted leading-relaxed mb-6">{t("runOnboardingWizard")}</p>
+              <Button
+                variant="primary"
+                className="w-full h-11 text-sm"
+                onClick={() => router.push("/dashboard/onboarding")}
+              >
+                {t("startOnboarding")}
+              </Button>
+            </div>
+          </Card>
+
+          <p className="text-center text-xs text-text-muted mt-8">
+            TRouteAI — {t("unifiedProxy")}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!hasPassword && setupComplete) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center p-6">
+        {nodeWarningBanner}
+        <div
+          className={`w-full max-w-md transition-all duration-700 ease-out ${mounted ? "opacity-100 translate-y-0" : "opacity-0 translate-y-4"}`}
+        >
+          <div className="flex justify-center mb-8">{brandLockup}</div>
+          <div className="text-center mb-10">
+            <div className="inline-flex items-center justify-center w-20 h-20 rounded-card bg-warning-bg border border-border mb-6">
+              <Icon name="shield_person" size={40} className="text-warning" />
+            </div>
+            <h1 className="ci-heading text-3xl">{t("secureYourInstance")}</h1>
+            <p className="text-text-muted mt-2">{t("passwordNotEnabled")}</p>
+          </div>
+
+          <Card padding="lg">
+            <div className="text-center">
+              <p className="text-text-muted leading-relaxed mb-6">{t("setPasswordDescription")}</p>
+              <Button
+                variant="primary"
+                className="w-full h-11 text-sm"
+                onClick={() => router.push("/dashboard/onboarding")}
+              >
+                {t("configurePassword")}
+              </Button>
+            </div>
+          </Card>
+
+          <p className="text-center text-xs text-text-muted mt-8">
+            TRouteAI — {t("unifiedAiApiProxy")}
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <AuthLayout>
-      <div>
-        {nodeWarning}
-
-        {hasPassword === null ? (
-          <div className="flex items-center justify-center gap-2.5 py-4 text-sm text-text-muted">
-            <span className="size-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
-            {t("loading")}
-          </div>
-        ) : hasPassword === false ? (
-          <div>
-            <div className="mb-3 flex size-9 items-center justify-center rounded-md bg-warning/10 text-warning">
-              <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
-                shield_person
-              </span>
-            </div>
-            <h1 className="text-xl font-semibold tracking-tight text-text-main">
-              {t("noPasswordTitle")}
-            </h1>
-            <p className="mt-1.5 text-sm leading-relaxed text-text-muted">{t("noPasswordDesc")}</p>
-            <code className="mt-4 block break-all rounded-control border border-border bg-surface-2 px-3 py-2 font-mono text-xs text-text-main">
-              INITIAL_PASSWORD=your-strong-password
-            </code>
-          </div>
-        ) : (
-          <div>
-            <h1 className="text-xl font-bold tracking-tight text-text-main">
-              {t("welcomeBack")}
-            </h1>
-
-            <form onSubmit={handleLogin} className="mt-5 space-y-4">
-              <div className="space-y-1.5">
-                <label htmlFor="password" className="text-xs font-medium text-text-muted">
-                  {t("password")}
-                </label>
-                <div className="relative">
-                  <input
-                    id="password"
-                    type={showPassword ? "text" : "password"}
-                    autoComplete="current-password"
-                    placeholder={t("enterPassword")}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    required
-                    autoFocus
-                    className="min-h-[var(--tap)] w-full rounded-control border border-border-strong bg-surface px-3 pe-12 text-[16px] text-text-main outline-none transition-colors placeholder:text-text-muted focus:border-primary focus:shadow-[var(--focus-ring)] sm:text-sm"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((v) => !v)}
-                    aria-label={showPassword ? t("hidePassword") : t("showPassword")}
-                    className="absolute inset-y-0 end-0 flex w-11 items-center justify-center rounded-e-control text-text-muted transition-colors hover:text-text-main focus-visible:outline-none"
-                  >
-                    <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                      {showPassword ? "visibility_off" : "visibility"}
-                    </span>
-                  </button>
-                </div>
-                {error && (
-                  <p role="alert" className="flex items-start gap-1.5 pt-0.5 text-xs text-error">
-                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                      error
-                    </span>
-                    <span className="min-w-0 break-words">{error}</span>
-                  </p>
-                )}
+    <div className="min-h-screen flex flex-col">
+      {nodeWarningBanner && (
+        <div className="flex justify-center pt-6 px-6">{nodeWarningBanner}</div>
+      )}
+      <div className="flex-1 flex">
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div
+            className={`w-full max-w-sm transition-all duration-700 ease-out ${mounted ? "opacity-100 translate-y-0" : "opacity-0 translate-y-4"}`}
+          >
+            <Card padding="lg">
+              <div className="mb-8">
+                <div className="mb-8">{brandLockup}</div>
+                <h1 className="ci-heading text-2xl">{t("signIn")}</h1>
+                <p className="text-text-muted mt-1.5">
+                  {mfaStep
+                    ? t("mfaPrompt")
+                    : oidcEnabled && oidcDisablePasswordLogin
+                      ? t("continueWithOidc")
+                      : t("enterPassword")}
+                </p>
               </div>
 
-              <Button type="submit" variant="primary" className="w-full" size="lg" loading={loading}>
-                {t("continue")}
-              </Button>
-            </form>
+              {mfaStep ? (
+                <form onSubmit={handleMfaVerify} className="space-y-5 w-full">
+                  <Input
+                    type="text"
+                    inputMode="text"
+                    autoComplete="one-time-code"
+                    label={t("mfaCodeLabel")}
+                    placeholder={t("mfaCodePlaceholder")}
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    required
+                    autoFocus
+                    maxLength={64}
+                    inputClassName="tracking-widest"
+                    error={error || undefined}
+                    hint={t("mfaBackupCodeHint")}
+                  />
 
-            {oidcEnabled && (
-              <Button
-                type="button"
-                variant="secondary"
-                className="mt-2 w-full" size="lg"
-                onClick={() => (window.location.href = "/api/auth/oidc/login")}
-              >
-                {t("continueWithOidc") || "Continue with OIDC"}
-              </Button>
-            )}
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    className="w-full h-11 text-sm"
+                    loading={loading}
+                  >
+                    {t("continue")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="w-full h-11 text-sm"
+                    onClick={() => {
+                      setMfaStep(false);
+                      setMfaCode("");
+                      setError("");
+                    }}
+                  >
+                    {t("backToLogin")}
+                  </Button>
+                </form>
+              ) : oidcEnabled && oidcDisablePasswordLogin ? (
+                <div className="space-y-4">
+                  <Button
+                    type="button"
+                    variant="primary"
+                    icon="login"
+                    className="w-full h-11 text-sm"
+                    onClick={() => (window.location.href = withBasePath("/api/auth/oidc/login"))}
+                  >
+                    {t("continueWithOidc")}
+                  </Button>
+                </div>
+              ) : (
+                <>
+                  {passwordLoginAllowed ? (
+                    <form onSubmit={handleLogin} className="space-y-5 w-full">
+                      <Input
+                        type="password"
+                        label={t("password")}
+                        placeholder={t("enterPassword")}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        required
+                        autoFocus
+                        error={error || undefined}
+                        hint={t("defaultPasswordHint")}
+                      />
 
-            <div className="mt-5 border-t border-border pt-4 text-center">
-              <a
-                href="/forgot-password"
-                className="inline-flex min-h-11 items-center rounded-sm px-2 text-xs text-text-muted transition-colors hover:text-text-main focus-visible:outline-none"
-              >
-                {t("forgotPassword")}
-              </a>
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        className="w-full h-11 text-sm"
+                        loading={loading}
+                      >
+                        {t("continue")}
+                      </Button>
+                    </form>
+                  ) : (
+                    <p className="text-sm text-text-muted">{t("passwordLoginDisabledRemote")}</p>
+                  )}
+
+                  <PasskeySignIn
+                    available={passkeyAvailable}
+                    passwordAllowed={passwordLoginAllowed}
+                    loading={loading}
+                    onSignIn={handlePasskeyLogin}
+                    t={t}
+                  />
+
+                  {oidcEnabled && (
+                    <div className="mt-4">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        icon="login"
+                        className="w-full h-11 text-sm"
+                        onClick={() =>
+                          (window.location.href = withBasePath("/api/auth/oidc/login"))
+                        }
+                      >
+                        {t("continueWithOidc")}
+                      </Button>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {!oidcEnabled && (
+                <div className="mt-6 pt-6 border-t border-border">
+                  <a
+                    href="/forgot-password"
+                    className="text-sm text-text-muted hover:text-primary transition-colors"
+                  >
+                    {t("forgotPassword")}
+                  </a>
+                </div>
+              )}
+            </Card>
+          </div>
+        </div>
+
+        <div className="hidden lg:flex lg:w-1/2 bg-bg-subtle border-l border-border items-center justify-center p-12">
+          <div
+            className={`max-w-md transition-all duration-700 delay-200 ease-out ${mounted ? "opacity-100 translate-y-0" : "opacity-0 translate-y-4"}`}
+          >
+            <div className="space-y-8">
+              <div>
+                <h2 className="ci-heading text-2xl mb-3">{t("unifiedAiApiProxy")}</h2>
+                <p className="text-text-muted leading-relaxed">{t("unifiedAiApiProxyDesc")}</p>
+              </div>
+
+              <div className="space-y-4">
+                {[
+                  {
+                    icon: "swap_horiz",
+                    title: t("featureMultiProviderTitle"),
+                    desc: t("featureMultiProviderDesc"),
+                  },
+                  {
+                    icon: "speed",
+                    title: t("featureLoadBalancingTitle"),
+                    desc: t("featureLoadBalancingDesc"),
+                  },
+                  {
+                    icon: "analytics",
+                    title: t("featureUsageTrackingTitle"),
+                    desc: t("featureUsageTrackingDesc"),
+                  },
+                ].map((item) => (
+                  <div
+                    key={item.icon}
+                    className="flex items-start gap-4 p-4 rounded-card bg-surface border border-border"
+                  >
+                    <div className="w-10 h-10 rounded-control bg-bg-subtle flex items-center justify-center flex-shrink-0">
+                      <Icon name={item.icon} size={20} className="text-text-muted" />
+                    </div>
+                    <div>
+                      <h3 className="text-text-main">{item.title}</h3>
+                      <p className="text-sm text-text-muted">{item.desc}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
-        )}
-
-        <BrandCredit className="mt-6 text-center" />
+        </div>
       </div>
-    </AuthLayout>
+    </div>
   );
 }

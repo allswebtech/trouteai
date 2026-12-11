@@ -1,15 +1,12 @@
 "use client";
 
 import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { flowColorAlpha } from "@/shared/components/flow/edgeStyles";
+import { strategyColorVar } from "../../strategyPalette";
 
-// ── Strategy color map ────────────────────────────────────────────────────
-
-// One accent color for every strategy (the strategy name is shown as text).
-const STRATEGY_COLORS: Record<string, string> = {};
-
-function getStrategyColor(strategy: string): string {
-  return STRATEGY_COLORS[strategy] ?? "var(--color-primary-text)";
-}
+// ── Strategy colour ───────────────────────────────────────────────────────
+// Shared combos strategy palette on the kit chart tokens (strategyPalette.ts):
+// the token paints the pill border/glow and the count chip tint; the text stays neutral ink.
 
 // ── Node data shape ───────────────────────────────────────────────────────
 
@@ -29,15 +26,16 @@ export interface StrategyNodeData {
  */
 export function StrategyNode({ data }: NodeProps) {
   const { strategy, targetCount } = data as StrategyNodeData;
-  const color = getStrategyColor(strategy as string);
+  const color = strategyColorVar(strategy as string);
   const label = (strategy as string) || "combo";
   const count = targetCount as number;
 
   return (
     <div
-      className="flex flex-col items-center gap-1 px-3 py-2 rounded-full border bg-surface transition-all duration-300"
+      className="flex flex-col items-center gap-1 px-3 py-2 rounded-full border-2 bg-bg transition-all duration-300"
       style={{
         borderColor: color,
+        boxShadow: `0 0 10px ${flowColorAlpha(color, 19)}`,
         minWidth: "110px",
       }}
       data-testid="strategy-node"
@@ -54,16 +52,16 @@ export function StrategyNode({ data }: NodeProps) {
       />
 
       <span
-        className="text-xs font-semibold truncate"
-        style={{ color }}
+        className="ci-eyebrow truncate text-text-main"
+        data-weight="medium"
         data-testid="strategy-label"
       >
         {label}
       </span>
       {count > 0 && (
         <span
-          className="text-[10px] font-mono px-1.5 rounded-full"
-          style={{ backgroundColor: `color-mix(in srgb, ${color} 12%, transparent)`, color }}
+          className="text-3xs font-mono px-1.5 rounded-full text-text-muted"
+          style={{ backgroundColor: flowColorAlpha(color, 13) }}
           data-testid="strategy-target-count"
         >
           {count} target{count !== 1 ? "s" : ""}

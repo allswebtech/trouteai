@@ -4,10 +4,14 @@ import { ensureSettingsSchema, hashManagementPassword, updateSettings } from "./
 
 async function loadSqlite() {
   if (process.versions.bun) {
-    return { Database: (await import("bun:sqlite")).Database };
+    try {
+      return { Database: (await import("bun:sqlite")).Database, driver: "bun:sqlite" };
+    } catch {
+      // fall through to better-sqlite3 if bun:sqlite fails
+    }
   }
   try {
-    return { Database: (await import("better-sqlite3")).default };
+    return { Database: (await import("better-sqlite3")).default, driver: "better-sqlite3" };
   } catch (error) {
     return { error };
   }
@@ -107,11 +111,13 @@ export function normalizeBunSqliteParams(params) {
 
 export function createSqliteNativeError(error) {
   const message = error instanceof Error ? error.message : String(error);
+  const isBun = Boolean(process.versions.bun);
+  const rebuildCmd = isBun ? "bun add better-sqlite3 --trust" : "npm rebuild better-sqlite3";
   if (message.includes("NODE_MODULE_VERSION") || message.includes("ERR_DLOPEN_FAILED")) {
     return new Error(
-      "better-sqlite3 native binding is incompatible with this Node.js runtime. " +
-        "Reinstall TRouteAI with the Node.js version you run it with (npm install -g trouteai), " +
-        "or run `npm rebuild better-sqlite3` in a project checkout."
+      "better-sqlite3 native binding is incompatible with this runtime. " +
+        "Reinstall TRouteAI with the runtime you run it with (npm install -g trouteai), " +
+        `or run \`${rebuildCmd}\` in a project checkout.`
     );
   }
   if (
@@ -130,7 +136,7 @@ export function createSqliteNativeError(error) {
 
 async function openSqliteDatabase(dbPath, options = {}) {
   const loaded = await loadSqlite();
-  if (process.versions.bun) {
+  if (loaded.driver === "bun:sqlite" || (process.versions.bun && !loaded.Database)) {
     if (options.fileMustExist && !fs.existsSync(dbPath)) {
       throw new Error(`SQLite file does not exist: ${dbPath}`);
     }
@@ -149,7 +155,7 @@ async function openSqliteDatabase(dbPath, options = {}) {
   try {
     return new loaded.Database(dbPath, options);
   } catch (error) {
-    throw createSqliteNativeError(error);
+    return openWithSyncDriverFallback(dbPath, options, error);
   }
 }
 
@@ -203,7 +209,22 @@ export async function resetManagementPassword(
     db.pragma("journal_mode = WAL");
     ensureSettingsSchema(db);
     const hashedPassword = await hashManagementPassword(password);
-    updateSettings(db, { password: hashedPassword, requireLogin: true, setupComplete: true });
+    const updates = { password: hashedPassword, requireLogin: true, setupComplete: true };
+    // A stored passkey-only mode would keep rejecting the password this command
+    // just set, on any non-loopback dashboard. Step it down to "on". Passkeys stay.
+    const modeRow = db
+      .prepare("SELECT value FROM key_value WHERE namespace = 'settings' AND key = ?")
+      .get("passkeyMode");
+    let passkeyMode = modeRow?.value;
+    if (typeof passkeyMode === "string") {
+      try {
+        passkeyMode = JSON.parse(passkeyMode);
+      } catch {
+        // Leave a non-JSON value alone; only the exact stored mode "only" steps down.
+      }
+    }
+    if (passkeyMode === "only") updates.passkeyMode = "on";
+    updateSettings(db, updates);
     // Sign out every dashboard browser: bump the session epoch the server checks.
     const row = db
       .prepare("SELECT value FROM key_value WHERE namespace = 'auth' AND key = 'sessionEpoch'")

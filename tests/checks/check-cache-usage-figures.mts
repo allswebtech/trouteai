@@ -7,6 +7,9 @@
 // - The cache-usage log meta treats a key set to undefined/null as not reported.
 // - Ollama's prompt_eval_cached_count becomes cached prompt tokens (capped at the prompt count).
 // - The [USAGE] line stays green to its end, prints a reported 0 and says "unknown" otherwise.
+// - The guard against impossible input counts keeps the provider's usage (cache figures too) when
+//   the service fetched context itself: a URL document or image, an uploaded file, MCP servers,
+//   a Gemini fileData URI. A bare `url` in a tool schema keeps the guard on.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-cache-usage-figures.mts
 process.on("warning", () => {});
@@ -15,7 +18,7 @@ const acc = await import("../../src/lib/usage/tokenAccounting.ts");
 const { readCacheFigures, claudeCacheFields } = await import("../../open-sse/utils/cacheReport.ts");
 const { buildCacheUsageLogMeta } =
   await import("../../open-sse/handlers/chatCore/cacheUsageMeta.ts");
-const { extractUsage, normalizeUsage, logUsage, COLORS } =
+const { extractUsage, normalizeUsage, logUsage, COLORS, sanitizeProviderUsageForRequest } =
   await import("../../open-sse/utils/usageTracking.ts");
 const { extractUsageFromResponse } = await import("../../open-sse/handlers/usageExtractor.ts");
 
@@ -286,6 +289,83 @@ const responsesShape = {
     /cache_read=4 \| cache_create=6 \| reasoning=3\x1b\[0m$/.test(b),
     j(b)
   );
+}
+
+// ── Usage guard: context the service fetched itself keeps the provider's counts ──
+{
+  const real = () => ({ input_tokens: 40000, cache_read_input_tokens: 5000, output_tokens: 20 });
+  const kept = (name: string, body: unknown, format = "claude") => {
+    const usage = real();
+    const out = sanitizeProviderUsageForRequest(usage, body, format) as Record<string, unknown>;
+    check(
+      `guard: ${name} keeps the usage`,
+      out.input_tokens === 40000 && out.cache_read_input_tokens === 5000 && !out.estimated,
+      j(out)
+    );
+  };
+  const user = (content: unknown) => ({
+    model: "claude-sonnet-4-5",
+    max_tokens: 64,
+    messages: [{ role: "user", content }],
+  });
+  kept(
+    "a URL document",
+    user([
+      { type: "document", source: { type: "url", url: "https://example.com/a.pdf" } },
+      { type: "text", text: "Summarise it." },
+    ])
+  );
+  kept(
+    "a URL image",
+    user([
+      { type: "image", source: { type: "url", url: "https://example.com/a.png" } },
+      { type: "text", text: "What is this?" },
+    ])
+  );
+  kept(
+    "an uploaded file source",
+    user([{ type: "document", source: { type: "file", file_id: "file_1" } }])
+  );
+  kept("mcp_servers", {
+    ...user("Hi"),
+    mcp_servers: [{ type: "url", url: "https://mcp.example.com/sse", name: "x" }],
+  });
+  kept(
+    "a Gemini fileData URI",
+    {
+      contents: [
+        {
+          role: "user",
+          parts: [{ fileData: { mimeType: "video/mp4", fileUri: "gs://b/v.mp4" } }],
+        },
+      ],
+    },
+    "gemini"
+  );
+  // The guard stays on for a small body whose tool schema has a url parameter, a base64 image
+  // and an empty mcp_servers.
+  const estimated = (name: string, body: unknown) => {
+    const out = sanitizeProviderUsageForRequest(real(), body, "claude") as Record<string, unknown>;
+    check(
+      `guard: ${name} is still estimated`,
+      out.estimated === true && out.cache_read_input_tokens === undefined,
+      j(out)
+    );
+  };
+  estimated("a tool schema with a url parameter", {
+    ...user("Fetch it."),
+    tools: [
+      {
+        name: "fetch",
+        input_schema: { type: "object", properties: { url: { type: "string" } } },
+      },
+    ],
+  });
+  estimated(
+    "a base64 image",
+    user([{ type: "image", source: { type: "base64", media_type: "image/png", data: "iVBOR" } }])
+  );
+  estimated("an empty mcp_servers", { ...user("Hi"), mcp_servers: [] });
 }
 
 console.log(failed === 0 ? "PASS  check-cache-usage-figures" : `FAIL  ${failed} case(s)`);

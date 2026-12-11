@@ -1,15 +1,52 @@
 import { NextResponse } from "next/server";
-import { getSettings, updateSettings } from "@/lib/localDb";
-import { revokeAllDashboardSessions } from "@/server/auth/dashboardSession";
+import { cookies } from "next/headers";
+import { getSettings, updateSettings } from "@/lib/db/settings";
+import { isOidcPasswordLoginDisabled } from "@/lib/auth/oidcPasswordGate";
+import { getPasskeyLoginState } from "@/lib/auth/passkeyMode";
+import { isHostOperatorRequest } from "@/server/auth/loginPeer";
 import {
+  ensurePersistentManagementPasswordHash,
+  getStoredManagementPassword,
   hasManagementPasswordConfigured,
   hashManagementPassword,
+  verifyManagementPassword,
 } from "@/lib/auth/managementPassword";
-import { isAuthenticated, isTrustedLoopbackRequest } from "@/shared/utils/apiAuth";
-import { getNodeRuntimeSupport } from "@/shared/utils/nodeRuntimeSupport.ts";
+import { createErrorResponse } from "@/lib/api/errorResponse";
+import {
+  requireOperatorCredential,
+  type OperatorCredentialKind,
+} from "@/lib/api/operatorCredential";
+import { deriveSettingsAuditActor, emitSettingsFailureAudit } from "@/lib/api/settingsAudit";
+import {
+  getDashboardJwtSecret,
+  verifyDashboardSessionToken,
+  DASHBOARD_SESSION_COOKIE,
+  SESSIONS_VALID_AFTER_SETTING,
+} from "@/shared/utils/dashboardSessionToken";
+import { revokeAllDashboardSessions } from "@/server/auth/dashboardSession";
+import { isTrustedLoopbackRequest } from "@/shared/utils/apiAuth";
 import { getBrandCredit } from "@/lib/branding";
+import { getNodeRuntimeSupport } from "@/shared/utils/nodeRuntimeSupport.ts";
 import { updateRequireLoginSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
+
+/**
+ * 403 for API keys of any scope and `oma_` access tokens. Whoever sets the password owns the
+ * dashboard — and a dashboard session passes every operator-only boundary (sync tokens,
+ * credential export) that refuses the same machine credential directly.
+ */
+const LOGIN_SETTINGS_FORBIDDEN_MESSAGE =
+  "Changing login settings requires a signed-in dashboard session or the local CLI; API keys and access tokens cannot set the management password or toggle the login requirement.";
+
+async function checkSessionAuthenticated(): Promise<boolean> {
+  try {
+    const cookieStore = await cookies();
+    const token = cookieStore.get(DASHBOARD_SESSION_COOKIE)?.value;
+    return (await verifyDashboardSessionToken(token, getDashboardJwtSecret())) !== null;
+  } catch {
+    return false;
+  }
+}
 
 // Node.js compatibility check — reflect the supported secure runtime floors used by CLI/CI.
 function getNodeCompatibility() {
@@ -30,21 +67,51 @@ function isBootstrapSecurityWindow(settings: Record<string, unknown>) {
   return !hasConfiguredPassword(settings);
 }
 
-export async function GET() {
+/**
+ * GET /api/settings/require-login — login state for the login page and the onboarding wizard.
+ *
+ * When settings cannot be read it still answers 200 with fail-closed values (`requireLogin` and
+ * `hasPassword` true) and sets `settingsUnavailable: true`, so a caller can tell that this
+ * `hasPassword` is not a real reading.
+ *
+ * @returns the login-settings JSON response
+ */
+export async function GET(request?: Request) {
   const nodeInfo = getNodeCompatibility();
   // Public on purpose: the optional credit line is shown on the login page.
   const brandCredit = getBrandCredit();
   try {
     const settings = await getSettings();
     const requireLogin = settings.requireLogin !== false;
+    const authenticated = await checkSessionAuthenticated();
     const hasPassword = hasManagementPasswordConfigured(settings);
     const setupComplete = !!settings.setupComplete;
     const oidcEnabled = !!settings.oidcEnabled;
+    const oidcDisablePasswordLogin = isOidcPasswordLoginDisabled(settings);
+    // Booleans only. No passkey count and no credential id. A missing request
+    // cannot be proved loopback, so passkey-only hides the password form.
+    let passkeyAvailable = false;
+    let passwordLoginAllowed = true;
+    try {
+      const passkeyState = await getPasskeyLoginState();
+      passkeyAvailable = passkeyState.available;
+      const hostRecovery = Boolean(request && isHostOperatorRequest(request));
+      passwordLoginAllowed = !(passkeyState.effectiveMode === "only" && !hostRecovery);
+    } catch (error) {
+      console.error(
+        "[API] Passkey login state unavailable:",
+        error instanceof Error ? error.name : "unknown"
+      );
+    }
     return NextResponse.json({
+      authenticated,
       requireLogin,
       hasPassword,
       setupComplete,
       oidcEnabled,
+      oidcDisablePasswordLogin,
+      passkeyAvailable,
+      passwordLoginAllowed,
       brandCredit,
       // Public on purpose: the sign-in page shows the custom name and logo to anyone anyway.
       instanceName: stringOrNull(settings.instanceName),
@@ -55,10 +122,17 @@ export async function GET() {
     console.error("[API] Error fetching require-login settings:", error);
     return NextResponse.json(
       {
+        authenticated: false,
         requireLogin: true,
         hasPassword: true,
+        // The fail-safe values above are not a real reading; the onboarding wizard must not
+        // treat this `hasPassword` as a configured password.
+        settingsUnavailable: true,
         setupComplete: true,
         oidcEnabled: false,
+        oidcDisablePasswordLogin: false,
+        passkeyAvailable: false,
+        passwordLoginAllowed: true,
         brandCredit,
         instanceName: null,
         customLogo: null,
@@ -69,32 +143,109 @@ export async function GET() {
   }
 }
 
+type LoginSettingsWriter = { operator: OperatorCredentialKind | null } | { response: Response };
+
 /**
- * POST /api/settings/require-login — Set password and/or toggle requireLogin.
- * Unauthenticated writes are only allowed during the initial bootstrap window.
+ * Who may write. Inside the bootstrap window (no password configured yet) the first-run path
+ * stays open exactly as before (`operator: null`). Outside it, only an operator credential —
+ * dashboard session, local CLI, open instance — may change login settings; machine
+ * credentials get 403 and an audit row, and a missing credential keeps the historical 401.
  */
-export async function POST(request: Request) {
-  const settings = await getSettings();
+async function authorizeLoginSettingsWrite(
+  request: Request,
+  settings: Record<string, unknown>
+): Promise<LoginSettingsWriter> {
   if (isBootstrapSecurityWindow(settings)) {
     // First-password setup is only allowed from the machine itself.
     if (!isTrustedLoopbackRequest(request)) {
-      return NextResponse.json(
-        { error: "Set INITIAL_PASSWORD in the .env file and restart the app, then sign in." },
-        { status: 403 }
-      );
+      return {
+        response: NextResponse.json(
+          { error: "Set INITIAL_PASSWORD in the .env file and restart the app, then sign in." },
+          { status: 403 }
+        ),
+      };
     }
-  } else if (!(await isAuthenticated(request))) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  } else if (settings.setupComplete === true) {
-    // After onboarding, password/login changes need re-auth via PATCH /api/settings.
-    return NextResponse.json(
-      {
-        error: "Use Settings > Security to change login settings",
-        code: "USE_SECURITY_SETTINGS",
-      },
-      { status: 403 }
-    );
+    return { operator: null };
   }
+
+  const verdict = await requireOperatorCredential(request, {
+    forbiddenMessage: LOGIN_SETTINGS_FORBIDDEN_MESSAGE,
+  });
+  if (verdict.ok === false) {
+    if (verdict.response.status === 401) {
+      return { response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }) };
+    }
+    if (verdict.response.status === 403) {
+      const actor = await deriveSettingsAuditActor(request);
+      emitSettingsFailureAudit(request, actor, "OPERATOR_REQUIRED", []);
+    }
+    return { response: verdict.response };
+  }
+  if (settings.setupComplete === true) {
+    // After onboarding, password and login changes go through PATCH /api/settings, which asks
+    // for the current password for each of them (this route would let a session turn login off
+    // without it).
+    return {
+      response: NextResponse.json(
+        {
+          error: "Use Settings > Security to change login settings",
+          code: "USE_SECURITY_SETTINGS",
+        },
+        { status: 403 }
+      ),
+    };
+  }
+  return { operator: verdict.operator };
+}
+
+/**
+ * A dashboard session must prove it knows the current password before replacing it, so a
+ * copied cookie cannot lock the operator out. Recovery path, deliberately without
+ * `currentPassword`: (1) the bootstrap window — no password exists yet (`operator` is null);
+ * (2) the machine-bound local CLI and an instance with login disabled — both are bound to the
+ * host that already owns the data directory, which is how a forgotten password is reset.
+ */
+async function rejectPasswordChangeWithoutReauth(
+  request: Request,
+  operator: OperatorCredentialKind | null,
+  settings: Record<string, unknown>,
+  currentPassword: string | undefined
+): Promise<Response | null> {
+  if (operator !== "dashboard_session") return null;
+
+  // Lazy-hash a plaintext / INITIAL_PASSWORD bootstrap value before verifying against it.
+  const passwordState = await ensurePersistentManagementPasswordHash({
+    settings,
+    source: "settings.require_login_password_change",
+  });
+  const storedHash = getStoredManagementPassword(passwordState.settings);
+  const reason = !currentPassword
+    ? "PASSWORD_REQUIRED"
+    : (await verifyManagementPassword(currentPassword, storedHash))
+      ? null
+      : "PASSWORD_MISMATCH";
+  if (!reason) return null;
+
+  emitSettingsFailureAudit(request, "dashboard", reason, ["password"]);
+  return createErrorResponse({
+    status: 403,
+    message:
+      reason === "PASSWORD_REQUIRED"
+        ? "currentPassword is required to change the management password"
+        : "Invalid current password",
+    type: "invalid_request",
+  });
+}
+
+/**
+ * POST /api/settings/require-login — Set password and/or toggle requireLogin.
+ * Unauthenticated writes are only allowed during the initial bootstrap window; afterwards the
+ * write is operator-only and a dashboard session needs `currentPassword` to replace the password.
+ */
+export async function POST(request: Request) {
+  const settings = await getSettings();
+  const writer = await authorizeLoginSettingsWrite(request, settings);
+  if ("response" in writer) return writer.response;
 
   let rawBody;
   try {
@@ -117,7 +268,17 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: validation.error }, { status: 400 });
     }
     const body = validation.data;
-    const { requireLogin, password } = body;
+    const { requireLogin, password, currentPassword } = body;
+
+    if (password) {
+      const denied = await rejectPasswordChangeWithoutReauth(
+        request,
+        writer.operator,
+        settings,
+        currentPassword
+      );
+      if (denied) return denied;
+    }
 
     const updates: Record<string, any> = {};
 
@@ -128,6 +289,8 @@ export async function POST(request: Request) {
     if (password) {
       const hashedPassword = await hashManagementPassword(password);
       updates.password = hashedPassword;
+      // A new password ends every dashboard session issued before it.
+      updates[SESSIONS_VALID_AFTER_SETTING] = Math.floor(Date.now() / 1000);
     }
 
     await updateSettings(updates);

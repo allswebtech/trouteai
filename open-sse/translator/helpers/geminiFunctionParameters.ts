@@ -17,3 +17,14 @@ export function geminiFunctionParameters(declaration: unknown): unknown {
   };
   return parameters ?? parametersJsonSchema ?? undefined;
 }
+
+// The same split for structured output: `generationConfig.responseSchema` (OpenAPI subset) or
+// `generationConfig.responseJsonSchema` (plain JSON Schema), with the same precedence.
+export function geminiResponseSchema(generationConfig: unknown): unknown {
+  if (!generationConfig || typeof generationConfig !== "object") return undefined;
+  const { responseSchema, responseJsonSchema } = generationConfig as {
+    responseSchema?: unknown;
+    responseJsonSchema?: unknown;
+  };
+  return responseSchema ?? responseJsonSchema ?? undefined;
+}

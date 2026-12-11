@@ -1,9 +1,11 @@
 import { getComboForecastUsageRows, type ComboForecastUsageRow } from "@/lib/db/comboForecast";
 import { getCombos, getComboById } from "@/lib/db/combos";
 import { getPricingForModel } from "@/lib/db/settings";
-import { getQuotaSnapshots } from "@/lib/db/quotaSnapshots";
+import { getQuotaSnapshots, isUnreportedQuotaSnapshot } from "@/lib/db/quotaSnapshots";
+import { isCreditMeteredProvider } from "@/lib/usage/creditMeteredProviders";
 import { computeCostFromPricing, normalizeModelName } from "@/lib/usage/costCalculator";
 import { resolveNestedComboTargets } from "@trouteai/open-sse/services/combo.ts";
+import type { ComboLike } from "@trouteai/open-sse/services/combo/types.ts";
 import type {
   ComboRecord,
   ComboForecastHorizon,
@@ -17,6 +19,22 @@ import type {
 } from "@/shared/types/utilization";
 
 type JsonRecord = Record<string, unknown>;
+
+function isJsonRecord(value: unknown): value is JsonRecord {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+// The stored row types its optional fields loosely; the resolver needs a name, a model list
+// and object-shaped configs.
+function toComboLike(combo: ComboRecord, name: string): ComboLike {
+  return {
+    ...combo,
+    name,
+    models: Array.isArray(combo.models) ? combo.models : [],
+    config: isJsonRecord(combo.config) ? combo.config : undefined,
+    autoConfig: isJsonRecord(combo.autoConfig) ? combo.autoConfig : undefined,
+  };
+}
 
 type ResolvedComboTargetView = {
   stepId: string;
@@ -109,7 +127,14 @@ async function attachCosts(rows: ComboForecastUsageRow[]): Promise<CostedUsageRo
       },
       { provider: row.provider, model: row.model, serviceTier: "standard" }
     );
-    costed.push({ ...row, costUsd, pricingCovered: Boolean(pricing) });
+    // A credit-metered provider is billed by the credits the upstream reports, and
+    // `call_logs` does not carry them: there is no token tariff to forecast from. The
+    // row counts as unpriced, so coverage reports the gap instead of a misleading $0.
+    costed.push({
+      ...row,
+      costUsd,
+      pricingCovered: Boolean(pricing) && !isCreditMeteredProvider(row.provider),
+    });
   }
   return costed;
 }
@@ -124,10 +149,12 @@ function snapshotTime(snapshot: QuotaSnapshotRow): string {
 }
 
 function buildQuotaForecast(
-  snapshots: QuotaSnapshotRow[],
+  allSnapshots: QuotaSnapshotRow[],
   rangeDays: number,
   horizonDays: number
 ): ComboForecastTarget["quota"] {
+  // a window the upstream did not report is a 0% placeholder, not a reading.
+  const snapshots = allSnapshots.filter((snapshot) => !isUnreportedQuotaSnapshot(snapshot));
   if (snapshots.length === 0) {
     return {
       scope: "none",
@@ -265,7 +292,13 @@ async function buildComboForecast(
   const comboName = typeof combo.name === "string" ? combo.name : "";
   if (!comboId || !comboName) return null;
 
-  const targets = resolveNestedComboTargets(combo, allCombos) as ResolvedComboTargetView[];
+  const comboViews = allCombos.flatMap((entry) =>
+    typeof entry.name === "string" && entry.name ? [toComboLike(entry, entry.name)] : []
+  );
+  const targets = resolveNestedComboTargets(
+    toComboLike(combo, comboName),
+    comboViews
+  ) as ResolvedComboTargetView[];
   const rowsByTarget = groupRowsByExecutionKey(rows);
   const totalRequests = rows.reduce((sum, row) => sum + row.requests, 0);
   const totalCostUsd = rows.reduce((sum, row) => sum + row.costUsd, 0);

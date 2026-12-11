@@ -20,12 +20,19 @@ import {
   handleWebFetch,
   type WebFetchCredentials,
   type WebFetchResult,
+  WEB_FETCH_PROVIDERS as SHARED_WEB_FETCH_PROVIDERS,
+  EXPLICIT_ONLY_WEB_FETCH_PROVIDERS,
+  ANONYMOUS_CAPABLE_WEB_FETCH_PROVIDERS,
+  type WebFetchProviderId,
 } from "@trouteai/open-sse/handlers/webFetch.ts";
 import * as log from "@/sse/utils/logger";
 import { getProviderCredentialsWithQuotaPreflight } from "@/sse/services/auth";
-import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
-import { keyAllowedConnections } from "@/app/api/v1/_helpers/apiKeyScope";
 import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
+import { enforceApiKeyPolicyWithScope } from "@/app/api/v1/_shared/keyScopedRoute";
+import {
+  keyAdmitsKeylessProviders,
+  withoutKeyScopeBlocked,
+} from "@/sse/services/keyConnectionScope";
 import { v1WebFetchSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import {
@@ -34,24 +41,39 @@ import {
   type RateLimitedCredentials,
 } from "@/app/api/v1/_shared/rateLimit";
 
+import { runWebEndpointCombo } from "@/lib/combos/webEndpointCombo";
+import { recordUnpricedSpecialtyRequest } from "@/lib/usage/specialtyRequestAccounting";
+import type { ApiKeyPolicyResult } from "@/shared/utils/apiKeyPolicy";
+import { getSettings } from "@/lib/db/settings";
+import type { z } from "zod";
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
   "Access-Control-Allow-Headers": "*",
 };
 
-const WEB_FETCH_PROVIDERS = ["firecrawl", "jina-reader", "tavily-search", "tinyfish"] as const;
-type WebFetchProviderId = (typeof WEB_FETCH_PROVIDERS)[number];
+const WEB_FETCH_PROVIDERS = SHARED_WEB_FETCH_PROVIDERS;
+
+// Providers that only understand their own URL shape (context7 takes a library
+// reference like context7.com/reactjs/react.dev, not a generic web URL). They
+// must be requested explicitly and never win auto-selection for arbitrary URLs.
+const EXPLICIT_ONLY_PROVIDERS = EXPLICIT_ONLY_WEB_FETCH_PROVIDERS;
+
+// Providers whose upstream serves an anonymous tier without a key. When no
+// connection is configured they resolve to empty credentials instead of a 400.
+const ANONYMOUS_CAPABLE_PROVIDERS = ANONYMOUS_CAPABLE_WEB_FETCH_PROVIDERS;
 
 // Providers whose free/low tiers surface quota exhaustion as 402/403 instead
-// of (or in addition to) 429. jina-reader has no such quota-status signal —
-// a 402/403 there is a real auth/bad-request failure, not exhaustion.
+// of (or in addition to) 429. Jina uses 402 for insufficient balance, but
+// its 403 remains an authorization failure and must not trigger fallback.
 const QUOTA_STATUS_PROVIDERS = new Set<WebFetchProviderId>([
   "firecrawl",
   "tavily-search",
   "tinyfish",
 ]);
 
-type CredentialsLookup = WebFetchCredentials | RateLimitedCredentials | null;
+type RouteCredentials = WebFetchCredentials & { connectionId?: string };
+type CredentialsLookup = RouteCredentials | RateLimitedCredentials | null;
 
 export async function OPTIONS() {
   return new Response(null, { headers: CORS_HEADERS });
@@ -59,17 +81,19 @@ export async function OPTIONS() {
 
 /**
  * Resolve credentials for a web-fetch provider (may be a rate-limited stub,
- * real credentials, or null when unconfigured).
+ * real credentials, or null when unconfigured). GHSA-3w2r: bounded by the
+ * caller key's connection scope (`allowedConnections`, null = unscoped); a
+ * provider whose connections are all outside it counts as unconfigured.
  */
 async function resolveCredentials(
   providerId: WebFetchProviderId,
   allowedConnections: string[] | null
 ): Promise<CredentialsLookup> {
   try {
-    const creds = await getProviderCredentialsWithQuotaPreflight(
-      providerId,
-      null,
-      allowedConnections
+    const creds = withoutKeyScopeBlocked(
+      await getProviderCredentialsWithQuotaPreflight(providerId, null, allowedConnections, null, {
+        serviceKind: "webFetch",
+      })
     );
     return (creds as CredentialsLookup) ?? null;
   } catch {
@@ -80,6 +104,7 @@ async function resolveCredentials(
 /** A request-time upstream status that means "try the next provider" instead of giving up. */
 function isRetryableWebFetchStatus(providerId: WebFetchProviderId, status?: number): boolean {
   if (status === HTTP_STATUS.RATE_LIMITED) return true;
+  if (providerId === "jina-reader" && status === HTTP_STATUS.PAYMENT_REQUIRED) return true;
   if (status === HTTP_STATUS.PAYMENT_REQUIRED || status === HTTP_STATUS.FORBIDDEN) {
     return QUOTA_STATUS_PROVIDERS.has(providerId);
   }
@@ -90,8 +115,9 @@ function isRetryableWebFetchStatus(providerId: WebFetchProviderId, status?: numb
 async function findNextFallbackProvider(
   tried: Set<WebFetchProviderId>,
   allowedConnections: string[] | null
-): Promise<{ providerId: WebFetchProviderId; credentials: WebFetchCredentials } | null> {
+): Promise<{ providerId: WebFetchProviderId; credentials: RouteCredentials } | null> {
   for (const pid of WEB_FETCH_PROVIDERS) {
+    if (EXPLICIT_ONLY_PROVIDERS.has(pid)) continue;
     if (tried.has(pid)) continue;
     const creds = await resolveCredentials(pid, allowedConnections);
     tried.add(pid);
@@ -114,6 +140,7 @@ interface WebFetchExecutionResult {
   result: WebFetchResult;
   provider: WebFetchProviderId;
   poolExhausted: boolean;
+  connectionId?: string;
 }
 
 /**
@@ -124,7 +151,7 @@ interface WebFetchExecutionResult {
 async function executeWithFallback(
   reqBody: WebFetchExecutionInput,
   startProvider: WebFetchProviderId,
-  startCredentials: WebFetchCredentials,
+  startCredentials: RouteCredentials,
   allowFallback: boolean,
   triedProviders: Set<WebFetchProviderId>,
   allowedConnections: string[] | null
@@ -134,27 +161,27 @@ async function executeWithFallback(
   let result = await handleWebFetch(reqBody, credentials, provider);
 
   if (!allowFallback) {
-    return { result, provider, poolExhausted: false };
+    return { result, provider, poolExhausted: false, connectionId: credentials.connectionId };
   }
 
   while (!result.success && isRetryableWebFetchStatus(provider, result.status)) {
     const next = await findNextFallbackProvider(triedProviders, allowedConnections);
     if (!next) {
-      return { result, provider, poolExhausted: true };
+      return { result, provider, poolExhausted: true, connectionId: credentials.connectionId };
     }
     provider = next.providerId;
     credentials = next.credentials;
     result = await handleWebFetch(reqBody, credentials, provider);
   }
 
-  return { result, provider, poolExhausted: false };
+  return { result, provider, poolExhausted: false, connectionId: credentials.connectionId };
 }
 
 type ResolvedWebFetchTarget =
   | {
       ok: true;
       provider: WebFetchProviderId;
-      credentials: WebFetchCredentials;
+      credentials: RouteCredentials;
       tried: Set<WebFetchProviderId>;
       isExplicit: boolean;
     }
@@ -166,6 +193,25 @@ async function resolveExplicitTarget(
   allowedConnections: string[] | null
 ): Promise<ResolvedWebFetchTarget> {
   const creds = await resolveCredentials(providerId, allowedConnections);
+  // Anonymous-capable providers never hard-fail on credential problems: the
+  // anonymous tier does not consume key quota, so a rate-limited (or absent)
+  // key degrades to an anonymous attempt instead of a 429/400.
+  // GHSA-3w2r: the anonymous tier sends the URL to a party the key's
+  // connection allowlist did not approve, so a connection-scoped key uses it
+  // only when the allowlist names `noauth` (chat's rule).
+  if (
+    ANONYMOUS_CAPABLE_PROVIDERS.has(providerId) &&
+    (keyAdmitsKeylessProviders(allowedConnections) ||
+      (creds && !isAllRateLimitedCredentials(creds)))
+  ) {
+    return {
+      ok: true,
+      provider: providerId,
+      credentials: creds && !isAllRateLimitedCredentials(creds) ? creds : {},
+      tried: new Set([providerId]),
+      isExplicit: true,
+    };
+  }
   if (isAllRateLimitedCredentials(creds)) {
     return { ok: false, response: rateLimitedProviderResponse(providerId, creds) };
   }
@@ -201,6 +247,7 @@ async function resolveAutoSelectTarget(
   } | null = null;
 
   for (const pid of WEB_FETCH_PROVIDERS) {
+    if (EXPLICIT_ONLY_PROVIDERS.has(pid)) continue;
     const creds = await resolveCredentials(pid, allowedConnections);
     if (isAllRateLimitedCredentials(creds)) {
       firstRateLimited ??= { providerId: pid, credentials: creds };
@@ -262,19 +309,48 @@ export async function POST(request: Request) {
   }
   const body = validation.data;
 
-  // A valid key, or the dashboard session (the Media page card), as the other client APIs.
-  const authRejection = await enforceClientApiRouteAuth(request);
-  if (authRejection) return authRejection;
+  // Route-level auth, the same rule clientApiPolicy applies: a valid key or a
+  // signed-in dashboard session passes; with REQUIRE_API_KEY=false an invalid
+  // key degrades to anonymous and the Scrape tab's session is no longer
+  // refused.
+  const authError = await enforceClientApiRouteAuth(request);
+  if (authError) return authError;
 
-  // Enforce API key policies
-  const policy = await enforceApiKeyPolicy(request, "web-fetch");
-  if (policy.rejection) return policy.rejection;
+  // Enforce API key policies. GHSA-3w2r: provider credentials (and the
+  // fallback walk) stay inside the key's connection scope, as in chat.
+  const scope = await enforceApiKeyPolicyWithScope(request, body.model || "web-fetch");
+  if (scope.rejection) return scope.rejection;
 
-  // Resolve provider + credentials (explicit provider never falls back), from the accounts the
-  // API key may use
-  const allowedConnections = keyAllowedConnections(policy.apiKeyInfo);
+  if (body.model) {
+    return runWebEndpointCombo({
+      name: body.model,
+      endpoint: "web-fetch",
+      request,
+      body,
+      policy: scope.policy,
+      allowedConnections: scope.allowedConnections,
+      settings: await getSettings(),
+      dispatch: (provider, allowedConnections) =>
+        executeWebFetchBody(
+          { ...body, model: undefined, provider: provider as WebFetchProviderId },
+          allowedConnections,
+          scope.policy.apiKeyInfo
+        ),
+    });
+  }
+  return executeWebFetchBody(body, scope.allowedConnections, scope.policy.apiKeyInfo);
+}
+
+/** Execute a validated page-fetch body through a direct provider or named combo. */
+async function executeWebFetchBody(
+  body: z.infer<typeof v1WebFetchSchema>,
+  allowedConnections: string[] | null,
+  apiKeyInfo: ApiKeyPolicyResult["apiKeyInfo"]
+): Promise<Response> {
+  const startTime = Date.now();
+  // Resolve provider + credentials (explicit provider never falls back)
   const target = await resolveWebFetchTarget(body.provider, allowedConnections);
-  if (!target.ok) return target.response;
+  if (target.ok === false) return target.response;
 
   log.info("WEB_FETCH", `${target.provider} | ${body.url} | format=${body.format}`);
 
@@ -282,6 +358,7 @@ export async function POST(request: Request) {
     result,
     provider: finalProvider,
     poolExhausted,
+    connectionId,
   } = await executeWithFallback(
     {
       url: body.url,
@@ -320,6 +397,15 @@ export async function POST(request: Request) {
     log.info("WEB_FETCH", `Fell back from ${target.provider} to ${finalProvider}`);
   }
 
+  await recordUnpricedSpecialtyRequest({
+    endpoint: "/v1/web/fetch",
+    provider: finalProvider,
+    model: finalProvider,
+    startTime,
+    apiKeyId: apiKeyInfo?.id,
+    apiKeyName: apiKeyInfo?.name,
+    connectionId,
+  });
   return new Response(JSON.stringify(result.data), {
     status: 200,
     headers: { "Content-Type": "application/json", ...CORS_HEADERS },

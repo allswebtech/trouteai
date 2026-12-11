@@ -2,6 +2,7 @@ import {
   isDeepSeekReasoningModel,
   requiresReasoningReplay,
 } from "../../services/reasoningCache.ts";
+import { coerceContainsCount, CONTAINS_COUNT_KEYWORDS } from "./schemaValueShapes.ts";
 
 /**
  * Shared sanitizers for tool payloads that arrive from IDEs/SDKs with
@@ -10,17 +11,21 @@ import {
 
 type JsonRecord = Record<string, unknown>;
 
-const NUMERIC_SCHEMA_FIELDS = [
-  "minimum",
-  "maximum",
-  "exclusiveMinimum",
-  "exclusiveMaximum",
+export const SCHEMA_SIZE_LIMIT_FIELDS: ReadonlySet<string> = new Set([
   "minLength",
   "maxLength",
   "minItems",
   "maxItems",
   "minProperties",
   "maxProperties",
+]);
+
+const NUMERIC_SCHEMA_FIELDS = [
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  ...SCHEMA_SIZE_LIMIT_FIELDS,
   "multipleOf",
 ] as const;
 
@@ -32,8 +37,17 @@ const NUMERIC_SCHEMA_FIELDS = [
 // before the schema reaches the Codex/OpenAI upstream.
 const REGEX_LOOKAROUND_PATTERN = /\(\?<?[=!]/;
 
-function hasUnsupportedRegexLookaround(pattern: unknown): boolean {
-  return typeof pattern === "string" && REGEX_LOOKAROUND_PATTERN.test(pattern);
+// Fix: the Codex backend also rejects Unicode property escapes
+// (`\p{...}` / `\P{...}`, e.g. `^\p{Cc}$` from the Codex CLI `Artifact` tool) with
+// "'^\\p{Cc}$' is not a 'regex'.". Match only an unescaped backslash (odd run).
+const REGEX_UNICODE_PROPERTY_ESCAPE = /(?<!\\)(?:\\\\)*\\[pP]\{/;
+
+const UNSUPPORTED_REGEX_SYNTAX = [REGEX_LOOKAROUND_PATTERN, REGEX_UNICODE_PROPERTY_ESCAPE];
+
+function hasUnsupportedRegexSyntax(pattern: unknown): boolean {
+  return (
+    typeof pattern === "string" && UNSUPPORTED_REGEX_SYNTAX.some((regex) => regex.test(pattern))
+  );
 }
 
 function isPlainObject(value: unknown): value is JsonRecord {
@@ -59,13 +73,32 @@ function keepOpaqueObjectSchemasOpen(schema: JsonRecord): void {
   }
 }
 
-function coerceNumericString(value: unknown): unknown {
+function coerceNumericString(field: string, value: unknown): unknown {
   if (typeof value !== "string") return value;
   const trimmed = value.trim();
   if (trimmed.length === 0) return value;
 
   const parsed = Number(trimmed);
-  return Number.isFinite(parsed) ? parsed : value;
+  if (!Number.isFinite(parsed)) return value;
+  // Size limits are integer counts. Preserve the original value if converting
+  // a string would take it outside JavaScript's safe integer range.
+  if (SCHEMA_SIZE_LIMIT_FIELDS.has(field) && Math.abs(parsed) > Number.MAX_SAFE_INTEGER) {
+    return value;
+  }
+  return parsed;
+}
+
+function coerceNumericConstraints(schema: JsonRecord): void {
+  for (const field of NUMERIC_SCHEMA_FIELDS) {
+    if (field in schema) {
+      schema[field] = coerceNumericString(field, schema[field]);
+    }
+  }
+  for (const field of CONTAINS_COUNT_KEYWORDS) {
+    if (field in schema) {
+      schema[field] = coerceContainsCount(schema[field]);
+    }
+  }
 }
 
 function mapRecordValues(record: JsonRecord): JsonRecord {
@@ -93,16 +126,12 @@ export function coerceSchemaNumericFields(schema: unknown): unknown {
     delete result.default;
   }
 
-  // Fix: drop unsupported regex lookaround from `pattern`.
-  if (hasUnsupportedRegexLookaround(result.pattern)) {
+  // Fix: drop unsupported regex syntax from `pattern`.
+  if (hasUnsupportedRegexSyntax(result.pattern)) {
     delete result.pattern;
   }
 
-  for (const field of NUMERIC_SCHEMA_FIELDS) {
-    if (field in result) {
-      result[field] = coerceNumericString(result[field]);
-    }
-  }
+  coerceNumericConstraints(result);
 
   if (isPlainObject(result.properties)) {
     result.properties = mapRecordValues(result.properties);
@@ -122,6 +151,9 @@ export function coerceSchemaNumericFields(schema: unknown): unknown {
 
   if (result.items !== undefined) {
     result.items = coerceSchemaNumericFields(result.items);
+  }
+  if (isPlainObject(result.contains)) {
+    result.contains = coerceSchemaNumericFields(result.contains);
   }
   if (result.additionalProperties && typeof result.additionalProperties === "object") {
     result.additionalProperties = coerceSchemaNumericFields(result.additionalProperties);
@@ -170,10 +202,15 @@ const REGEX_STRIP_OBJECT_MAP_FIELDS = [
 // Sub-schema lists (each entry is itself walked recursively).
 const REGEX_STRIP_ARRAY_MAP_FIELDS = ["prefixItems", "anyOf", "oneOf", "allOf"] as const;
 
-/** Recursively strips unsupported regex lookaround from every value of an object map field. */
-function stripRegexFromObjectMap(record: JsonRecord): JsonRecord {
+type RegexPatternPredicate = (pattern: unknown) => boolean;
+
+/** Recursively strips matching regex patterns from every value of an object map field. */
+function stripRegexFromObjectMap(
+  record: JsonRecord,
+  shouldStrip: RegexPatternPredicate
+): JsonRecord {
   return Object.fromEntries(
-    Object.entries(record).map(([key, value]) => [key, stripUnsupportedRegexPatterns(value)])
+    Object.entries(record).map(([key, value]) => [key, stripRegexPatternsWhere(value, shouldStrip)])
   );
 }
 
@@ -185,39 +222,75 @@ function stripRegexFromObjectMap(record: JsonRecord): JsonRecord {
  * anyOf/oneOf/allOf, $defs/definitions, etc.).
  */
 export function stripUnsupportedRegexPatterns(schema: unknown): unknown {
+  return stripRegexPatternsWhere(schema, hasUnsupportedRegexSyntax);
+}
+
+// Upper bound on a `pattern` we are willing to compile for validation. The
+// value comes from the client's tool schema; only the syntax is checked (the
+// compiled regex is never executed against input), and an oversized value is
+// left untouched rather than judged.
+const MAX_VALIDATED_PATTERN_LENGTH = 4096;
+
+function isMalformedRegex(pattern: unknown): boolean {
+  if (typeof pattern !== "string" || pattern.length > MAX_VALIDATED_PATTERN_LENGTH) return false;
+  try {
+    // Syntax check only — the compiled RegExp is discarded, never run.
+    void new RegExp(pattern);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Strip `pattern` constraints that are not valid regexes at all (e.g. `"["`).
+ * OpenRouter-routed upstreams (Cohere) reject the whole request with
+ * "pattern must be a valid regex" when any tool carries one. Walks the same
+ * schema shape as `stripUnsupportedRegexPatterns`; `stats.removed` counts the
+ * dropped constraints. Never mutates the input.
+ */
+export function stripInvalidRegexPatterns(schema: unknown, stats?: { removed: number }): unknown {
+  return stripRegexPatternsWhere(schema, (pattern) => {
+    if (!isMalformedRegex(pattern)) return false;
+    if (stats) stats.removed += 1;
+    return true;
+  });
+}
+
+function stripRegexPatternsWhere(schema: unknown, shouldStrip: RegexPatternPredicate): unknown {
   if (Array.isArray(schema)) {
-    return schema.map((entry) => stripUnsupportedRegexPatterns(entry));
+    return schema.map((entry) => stripRegexPatternsWhere(entry, shouldStrip));
   }
   if (!isPlainObject(schema)) return schema;
 
   const result: JsonRecord = { ...schema };
 
-  if (hasUnsupportedRegexLookaround(result.pattern)) {
+  if (shouldStrip(result.pattern)) {
     delete result.pattern;
   }
 
   for (const field of REGEX_STRIP_OBJECT_MAP_FIELDS) {
     if (isPlainObject(result[field])) {
-      result[field] = stripRegexFromObjectMap(result[field]);
+      result[field] = stripRegexFromObjectMap(result[field], shouldStrip);
     }
   }
 
   for (const field of REGEX_STRIP_ARRAY_MAP_FIELDS) {
     if (Array.isArray(result[field])) {
       result[field] = (result[field] as unknown[]).map((entry) =>
-        stripUnsupportedRegexPatterns(entry)
+        stripRegexPatternsWhere(entry, shouldStrip)
       );
     }
   }
 
   if (result.items !== undefined) {
-    result.items = stripUnsupportedRegexPatterns(result.items);
+    result.items = stripRegexPatternsWhere(result.items, shouldStrip);
   }
   if (result.additionalProperties && typeof result.additionalProperties === "object") {
-    result.additionalProperties = stripUnsupportedRegexPatterns(result.additionalProperties);
+    result.additionalProperties = stripRegexPatternsWhere(result.additionalProperties, shouldStrip);
   }
   if (isPlainObject(result.not)) {
-    result.not = stripUnsupportedRegexPatterns(result.not);
+    result.not = stripRegexPatternsWhere(result.not, shouldStrip);
   }
 
   return result;
@@ -290,6 +363,31 @@ export function coerceToolSchemas(tools: unknown): unknown {
   });
 }
 
+const NULL_OMISSION_NOTE = "null = omit this parameter";
+
+function schemaTypeIncludes(type: unknown, wanted: string): boolean {
+  return type === wanted || (Array.isArray(type) && type.includes(wanted));
+}
+
+function isPlainStringType(type: unknown): boolean {
+  return type === "string" || (Array.isArray(type) && type.length === 1 && type[0] === "string");
+}
+
+function appendNullOmissionMarker(description: unknown): string {
+  if (typeof description === "string" && description.length > 0) {
+    return description.includes(NULL_OMISSION_NOTE)
+      ? description
+      : `${description} (${NULL_OMISSION_NOTE})`;
+  }
+  return NULL_OMISSION_NOTE;
+}
+
+function widenTypeWithNull(type: unknown): unknown {
+  if (typeof type === "string") return [type, "null"];
+  if (Array.isArray(type) && !type.includes("null")) return [...type, "null"];
+  return type;
+}
+
 // Responses API strict mode forces every "optional" tool property into
 // `required`, so a model that intends to OMIT an optional enum property (no declared
 // `default`) must still emit a concrete value (e.g. Agent.isolation:"remote"). Neither
@@ -316,17 +414,36 @@ function widenPropertyForNullOmission(propSchema: JsonRecord): JsonRecord {
   const widened: JsonRecord = { ...propSchema };
   const enumValues = propSchema.enum as unknown[];
   widened.enum = enumValues.includes(null) ? enumValues : [...enumValues, null];
-  if (typeof propSchema.type === "string") {
-    widened.type = [propSchema.type, "null"];
-  } else if (Array.isArray(propSchema.type) && !propSchema.type.includes("null")) {
-    widened.type = [...propSchema.type, "null"];
-  }
-  const note = "null = omit this parameter";
-  widened.description =
-    typeof propSchema.description === "string" && propSchema.description.length > 0
-      ? `${propSchema.description} (${note})`
-      : note;
+  widened.type = widenTypeWithNull(propSchema.type);
+  widened.description = appendNullOmissionMarker(propSchema.description);
   return widened;
+}
+
+// OpenCode `subagent.sessionID` (and any other optional default-less plain string) has
+// the same strict-mode omission problem as enums, but no enum to widen. Inject
+// the same nullable-union sentinel on top-level `properties[key]` only — do not recurse
+// into `items`/`anyOf`/`$defs`, and do not touch enums (owned by the helper above).
+function shouldInjectStringNullOmission(
+  key: string,
+  propSchema: unknown,
+  required: Set<string>
+): boolean {
+  return (
+    isPlainObject(propSchema) &&
+    !Array.isArray(propSchema.enum) &&
+    isPlainStringType(propSchema.type) &&
+    !schemaTypeIncludes(propSchema.type, "null") &&
+    !required.has(key) &&
+    !hasOwn(propSchema, "default")
+  );
+}
+
+function widenStringPropertyForNullOmission(propSchema: JsonRecord): JsonRecord {
+  return {
+    ...propSchema,
+    type: widenTypeWithNull(propSchema.type),
+    description: appendNullOmissionMarker(propSchema.description),
+  };
 }
 
 export function injectOptionalEnumOmissionSentinel(schema: unknown): unknown {
@@ -355,6 +472,43 @@ export function injectOptionalEnumOmissionForTools(tools: unknown): unknown {
     const result: JsonRecord = { ...tool };
     if ("parameters" in result && !isPlainObject(result.function)) {
       result.parameters = injectOptionalEnumOmissionSentinel(result.parameters);
+    }
+    return result;
+  });
+}
+
+export function injectOptionalStringOmissionSentinel(schema: unknown): unknown {
+  if (!isPlainObject(schema) || !isPlainObject(schema.properties)) return schema;
+
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  let changed = false;
+  const nextProperties: JsonRecord = { ...schema.properties };
+
+  for (const [key, propSchema] of Object.entries(schema.properties)) {
+    if (!shouldInjectStringNullOmission(key, propSchema, required)) continue;
+    nextProperties[key] = widenStringPropertyForNullOmission(propSchema as JsonRecord);
+    changed = true;
+  }
+
+  if (!changed) return schema;
+  return { ...schema, properties: nextProperties };
+}
+
+export function injectOptionalStringOmissionForTools(tools: unknown): unknown {
+  if (!Array.isArray(tools)) return tools;
+
+  return tools.map((tool) => {
+    if (!isPlainObject(tool)) return tool;
+
+    const result: JsonRecord = { ...tool };
+    if (isPlainObject(result.function) && "parameters" in result.function) {
+      result.function = {
+        ...result.function,
+        parameters: injectOptionalStringOmissionSentinel(result.function.parameters),
+      };
+    }
+    if ("parameters" in result && !isPlainObject(result.function)) {
+      result.parameters = injectOptionalStringOmissionSentinel(result.parameters);
     }
     return result;
   });
@@ -413,11 +567,13 @@ export function injectEmptyReasoningContentForToolCalls(
  * `"[MaxDepth]"`, or an index-keyed object (`{"0":"a","1":"b"}`) where an array
  * is expected. Anthropic rejects these with
  * `tools.N.custom.input_schema: JSON schema is invalid` (surfaced as a
- * misleading `400 out of extra usage` placeholder when streaming). Non-Anthropic
+ * misleading `400 out of extra usage` placeholder when streaming). Lenient
  * targets (OpenAI/Codex) tolerate them, which is why the same request succeeds
- * on a fallback provider. This sanitizer coerces or drops the invalid
- * constructs so legitimate native-Claude-OAuth traffic is not spuriously
- * rejected. See Spec E (Claude Code OAuth wire compatibility).
+ * on a fallback provider, but strict OpenAI-compatible validators do not
+ * (Ollama Cloud), so the Responses -> Chat translator runs it too.
+ * This sanitizer coerces or drops the invalid constructs so legitimate
+ * traffic is not spuriously rejected. See Spec E (Claude Code OAuth wire
+ * compatibility).
  */
 const SCHEMA_PLACEHOLDER_PATTERN = /^\[(?:MaxDepth|Truncated|Circular|Object|Array)\]$/;
 const ARRAY_SCHEMA_KEYS = ["enum", "required", "anyOf", "oneOf", "allOf", "prefixItems"];
@@ -433,8 +589,11 @@ const SCHEMA_SLOT_KEYS = [
   "else",
   "unevaluatedProperties",
   "additionalItems",
-  // Draft 2020-12 applicators whose value is a schema too: without them a placeholder in
-  // either position falls through to the scalar branch and is forwarded as a string.
+  // draft 2020-12 applicators whose value is a schema too. Without them a
+  // placeholder in either position falls through to the scalar branch at the
+  // bottom of the walker and is forwarded as a string, which is the shape this
+  // sanitizer exists to remove. The opencode plugin's own walker
+  // (@trouteai/opencode-plugin-v2/src/shared/gemini.ts) lists both.
   "contentSchema",
   "unevaluatedItems",
 ];
@@ -466,10 +625,10 @@ export function stripInvalidSchemaConstructs(schema: unknown): unknown {
   for (const [key, value] of Object.entries(schema)) {
     // Coerce string-encoded numeric constraints (e.g. minimum: "5") to numbers —
     // Anthropic rejects the string form. Done here so the Claude sanitizer covers
-    // every slot this function recurses into (incl. contains / propertyNames /
+    // every slot this function recurses into (incl. propertyNames /
     // additionalItems, which coerceSchemaNumericFields does not visit).
     if ((NUMERIC_SCHEMA_FIELDS as readonly string[]).includes(key)) {
-      result[key] = coerceNumericString(value);
+      result[key] = coerceNumericString(key, value);
       continue;
     }
     if (ARRAY_SCHEMA_KEYS.includes(key)) {
@@ -545,20 +704,24 @@ export function stripInvalidSchemaConstructs(schema: unknown): unknown {
   return result;
 }
 
-// Composition keywords Anthropic refuses at the root of a tool input_schema ("input_schema does
-// not support oneOf, allOf, or anyOf at the top level"). Nested ones are valid and stay.
+/**
+ * JSON Schema composition keywords Anthropic refuses at the *root* of a tool
+ * `input_schema`. Nested occurrences (inside `properties`, `items`, `$defs`, …)
+ * are valid and must be preserved.
+ */
 const CLAUDE_ROOT_UNION_KEYWORDS = ["anyOf", "oneOf", "allOf"] as const;
 
-/** Whether a union branch can add object properties to the flattened root. */
-function unionBranchCanBeObject(branch: JsonRecord): boolean {
+/** Whether a union branch may contribute object properties to the flattened root. */
+function claudeUnionBranchCanBeObject(branch: JsonRecord): boolean {
   const type = branch.type;
   if (type === undefined) return true;
   if (typeof type === "string") return type === "object";
-  return Array.isArray(type) && type.includes("object");
+  if (Array.isArray(type)) return type.includes("object");
+  return false;
 }
 
-/** Append the string names of `branchRequired` not seen yet. */
-function mergeRequiredNames(target: string[], seen: Set<string>, branchRequired: unknown): void {
+/** Append the string entries of `branchRequired` that are not recorded yet. */
+function mergeClaudeRequired(target: string[], seen: Set<string>, branchRequired: unknown): void {
   if (!Array.isArray(branchRequired)) return;
   for (const name of branchRequired) {
     if (typeof name !== "string" || seen.has(name)) continue;
@@ -567,18 +730,39 @@ function mergeRequiredNames(target: string[], seen: Set<string>, branchRequired:
   }
 }
 
-/** Whether a tool schema has anyOf / oneOf / allOf at its root. */
+/**
+ * Whether a tool schema carries a root-level `anyOf` / `oneOf` / `allOf`.
+ *
+ * @param schema - Candidate tool `input_schema` / `parameters` value.
+ * @returns `true` when Anthropic would reject the schema's root shape.
+ */
 export function hasRootLevelSchemaUnion(schema: unknown): boolean {
-  return isPlainObject(schema) && CLAUDE_ROOT_UNION_KEYWORDS.some((key) => hasOwn(schema, key));
+  if (!isPlainObject(schema)) return false;
+  return CLAUDE_ROOT_UNION_KEYWORDS.some((keyword) => hasOwn(schema, keyword));
 }
 
 /**
- * Flatten a root-level anyOf / oneOf / allOf into a plain object schema, which Anthropic accepts.
- * Without this one such tool (common from MCP servers) fails every request that carries the tool
- * list, and a fallback to another account cannot help. Object-like branches give their
- * properties (the first branch wins on a name clash), the root becomes `type: "object"`, and only
- * allOf adds `required`: anyOf / oneOf branches are alternatives, so their requirements would
- * refuse calls the original schema accepts. A schema without a root union is returned as is.
+ * Flatten a root-level `anyOf` / `oneOf` / `allOf` into a plain object schema.
+ *
+ * Anthropic's Messages API rejects a tool whose `input_schema` root carries a
+ * composition keyword with
+ * `tools.N.custom.input_schema: input_schema does not support oneOf, allOf, or
+ * anyOf at the top level`. The request is refused *before* inference,
+ * so a single such tool from an MCP/agent client fails every request that
+ * carries the catalog — combo failover cannot recover from it either.
+ *
+ * The flattening mirrors the union handling CLIProxyAPI applies on the same
+ * wire hop: object-compatible branches contribute their `properties` (first
+ * branch wins on a name collision), the root is pinned to `type: "object"`, and
+ * only `allOf` — whose branches all apply at once — contributes `required`.
+ * `anyOf` / `oneOf` branch requirements are alternatives, so promoting them
+ * would refuse calls the original schema accepts.
+ *
+ * Schemas without a root union are returned untouched, and nested unions are
+ * never rewritten.
+ *
+ * @param schema - Tool `input_schema` as received from the client.
+ * @returns An Anthropic-compatible schema, or the input when nothing to do.
  */
 export function normalizeClaudeToolInputSchema(schema: unknown): unknown {
   if (!hasRootLevelSchemaUnion(schema)) return schema;
@@ -588,7 +772,7 @@ export function normalizeClaudeToolInputSchema(schema: unknown): unknown {
   const properties: JsonRecord = isPlainObject(source.properties) ? { ...source.properties } : {};
   const required: string[] = [];
   const requiredSeen = new Set<string>();
-  mergeRequiredNames(required, requiredSeen, source.required);
+  mergeClaudeRequired(required, requiredSeen, source.required);
 
   for (const keyword of CLAUDE_ROOT_UNION_KEYWORDS) {
     if (!hasOwn(result, keyword)) continue;
@@ -596,8 +780,9 @@ export function normalizeClaudeToolInputSchema(schema: unknown): unknown {
     // Dropped even when malformed: the keyword itself is what Anthropic refuses.
     delete result[keyword];
     if (!Array.isArray(branches)) continue;
+
     for (const branch of branches) {
-      if (!isPlainObject(branch) || !unionBranchCanBeObject(branch)) continue;
+      if (!isPlainObject(branch) || !claudeUnionBranchCanBeObject(branch)) continue;
       if (isPlainObject(branch.properties)) {
         for (const [name, propertySchema] of Object.entries(branch.properties)) {
           if (hasOwn(properties, name)) continue;
@@ -610,7 +795,7 @@ export function normalizeClaudeToolInputSchema(schema: unknown): unknown {
           });
         }
       }
-      if (keyword === "allOf") mergeRequiredNames(required, requiredSeen, branch.required);
+      if (keyword === "allOf") mergeClaudeRequired(required, requiredSeen, branch.required);
     }
   }
 
@@ -627,8 +812,9 @@ export function sanitizeClaudeToolSchema(schema: unknown): unknown {
   // coerceSchemaNumericFields: it strips the valid `default` keyword (
   // a translator concern) which on the native / passthrough surface would
   // silently alter tool schemas that were previously forwarded verbatim.
-  // The root-union flattening runs last, on the already repaired shape (an index-keyed anyOf
-  // object is an array again by then).
+  //
+  // The root-union flattening runs last so it sees the already-repaired shape
+  // (e.g. an index-keyed `anyOf` object coerced back into an array).
   return normalizeClaudeToolInputSchema(stripInvalidSchemaConstructs(schema));
 }
 

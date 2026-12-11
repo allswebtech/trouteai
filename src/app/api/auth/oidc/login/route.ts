@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getCachedSettings } from "@/lib/localDb";
 import { shouldUseSecureCookie } from "@/server/origin/publicOrigin";
+import { PKCE_CHALLENGE_METHOD } from "@/lib/oauth/utils/pkce";
 
 /**
  * GET /api/auth/oidc/login
@@ -86,7 +87,7 @@ export async function GET(request: Request) {
     "code_challenge",
     createHash("sha256").update(codeVerifier).digest("base64url")
   );
-  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("code_challenge_method", PKCE_CHALLENGE_METHOD);
   // Cookie Secure flag via the shared helper (trusts X-Forwarded-Proto only
   // behind a configured proxy hop). The redirect_uri scheme above is OIDC flow
   // construction, a separate concern, and keeps using `scheme`.

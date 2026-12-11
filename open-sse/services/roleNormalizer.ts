@@ -23,6 +23,11 @@ const PROVIDERS_WITHOUT_SYSTEM_ROLE = new Set([
   // Known to reject system role (from troubleshooting report)
   // GLM uses Claude format, so this is handled through claude translator
   // But if accessed through OpenAI-format providers like nvidia, it needs this:
+  // DuckDuckGo duck.ai (duckchat/v1/chat) accepts only user/assistant roles — a
+  // system/developer message yields 400 ERR_BAD_REQUEST (#ddgw). Registry id +
+  // alias are both listed because either may arrive as the routing provider id.
+  "duckduckgo-web",
+  "ddgw",
 ]);
 
 /**
@@ -37,8 +42,8 @@ const PROVIDERS_WITHOUT_SYSTEM_ROLE = new Set([
  */
 const PROVIDERS_PRESERVING_DEVELOPER_ROLE = new Set(["openai", "azure-openai", "azure"]);
 
-// Custom OpenAI-compatible nodes point at arbitrary gateways that often reject `developer`, so
-// they keep `system` unless the per-model compat toggle opts in.
+// Custom OpenAI-compatible nodes point at arbitrary gateways (MiniMax, DeepSeek, …)
+// that commonly reject `developer`; they must opt in via the compat toggle.
 const CUSTOM_OPENAI_COMPATIBLE_PREFIX = "openai-compatible-";
 
 function defaultPreserveDeveloperForProvider(provider: string): boolean {
@@ -53,9 +58,10 @@ function defaultPreserveDeveloperForProvider(provider: string): boolean {
 }
 
 /**
- * Whether an OpenAI-format target keeps the `developer` role: an explicit per-model compat
- * value wins, otherwise the provider default. normalizeDeveloperRole and the final
- * filterToOpenAIFormat pass both use it, so they never disagree.
+ * Single source of truth for "does an OpenAI-format target keep the `developer` role?".
+ * An explicit per-model compat value wins; otherwise the provider default applies.
+ * Shared by {@link normalizeDeveloperRole} and the final `filterToOpenAIFormat` pass so
+ * the two can never disagree.
  */
 export function resolvePreserveDeveloperRole(
   preserveDeveloperRole: boolean | undefined,
@@ -112,7 +118,7 @@ interface NormalizedMessage {
   [key: string]: unknown;
 }
 
-function extractTextFromContent(content: unknown): string {
+function extractTextFromContent(content: unknown, renderNonText = false): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content
@@ -121,9 +127,24 @@ function extractTextFromContent(content: unknown): string {
         !!part &&
         typeof part === "object" &&
         "type" in part &&
-        (part as MessageContentPart).type === "text"
+        (renderNonText || (part as MessageContentPart).type === "text")
     )
-    .map((part) => (typeof part.text === "string" ? part.text : ""))
+    .map((part) => {
+      if (part.type === "text") return typeof part.text === "string" ? part.text : "";
+      // Keep a readable trace of a non-text part when the target cannot carry it.
+      const type = typeof part.type === "string" && part.type ? part.type : "unknown";
+      if (type !== "image_url" && type !== "input_image") return `[${type}]`;
+      const field = part.image_url;
+      const url =
+        typeof field === "string"
+          ? field
+          : field && typeof field === "object" && "url" in field && typeof field.url === "string"
+            ? field.url
+            : "";
+      // An inline data: URI would copy the whole base64 payload into the prompt text.
+      if (!url || /^data:/i.test(url.trim())) return "[Image]";
+      return `[Image: ${url}]`;
+    })
     .join("\n");
 }
 
@@ -230,7 +251,7 @@ export function normalizeSystemRole(
 
   // Build system content string
   const systemContent = systemMessages
-    .map((message: NormalizedMessage) => extractTextFromContent(message.content))
+    .map((message: NormalizedMessage) => extractTextFromContent(message.content, true))
     .filter(Boolean)
     .join("\n\n");
 
@@ -251,19 +272,24 @@ export function normalizeSystemRole(
   );
   if (firstUserIdx >= 0) {
     const userMsg = nonSystemMessages[firstUserIdx];
-    // Flattening a first user message that carries images or other non-text parts would drop
-    // them, on exactly the vision models that need this fold. Prepend the instructions as a
-    // leading text part instead. String and text-only turns keep the flat fold.
+    // Structure-preserving fold: when the first user message carries non-text
+    // content parts (images, tool payloads), flattening it to a text string
+    // would silently destroy every non-text part — on exactly the
+    // vision-capable models that need the fold. Prepend the system
+    // instructions as a leading text part instead of re-serializing the
+    // message. String-content and text-only array turns keep the historical
+    // flat fold (their wire shape is unchanged for string-only upstreams).
     if (
       Array.isArray(userMsg.content) &&
-      userMsg.content.some(
-        (part: unknown) => (part as { type?: unknown } | null | undefined)?.type !== "text"
-      )
+      userMsg.content.some((part: { type?: string } | null | undefined) => part?.type !== "text")
     ) {
       nonSystemMessages[firstUserIdx] = {
         ...userMsg,
         content: [
-          { type: "text", text: `[System Instructions]\n${systemContent}\n\n[User Message]` },
+          {
+            type: "text",
+            text: `[System Instructions]\n${systemContent}\n\n[User Message]`,
+          },
           ...userMsg.content,
         ],
       };

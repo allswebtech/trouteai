@@ -8,6 +8,12 @@ import { POST as messagesPost } from "../../src/app/api/v1/messages/route.ts";
 import { createProviderConnection } from "../../src/lib/db/providers.ts";
 import { createCombo } from "../../src/lib/db/combos.ts";
 import { crc32 } from "../../open-sse/executors/kiro/eventstream.ts";
+import { createApiKey } from "../../src/lib/db/apiKeys.ts";
+
+// The /v1 routes check the client's key themselves (an in-process call has no authz proxy
+// in front), so the requests carry a real key of the throwaway database.
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+const CLIENT_KEY = ((await createApiKey("check client", "check-machine")) as { key: string }).key;
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -115,7 +121,7 @@ async function send(combo: string, conv: string, turn: number, session = true) {
     headers: {
       "content-type": "application/json",
       "anthropic-version": "2023-06-01",
-      authorization: "Bearer gateway-client-key",
+      authorization: `Bearer ${CLIENT_KEY}`,
       "user-agent": "claude-cli/2.1.333 (external, cli)",
       ...(session ? { "x-claude-code-session-id": sid } : {}),
     },

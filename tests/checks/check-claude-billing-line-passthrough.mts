@@ -1,7 +1,7 @@
 // A Claude Code client sends a per-turn `x-anthropic-billing-header: ...` line at the top of its
-// own system prompt. On the Claude-to-Claude passthrough to a non-Anthropic host (MiniMax here)
-// that line is dropped, so the host's prompt-cache prefix stays the same between turns; the
-// rest of the system prompt arrives unchanged and the client's body is not changed. A
+// own system prompt. On the Claude-to-Claude passthrough to a non-Anthropic host (wafer here, with
+// a MiniMax model) that line is dropped, so the host's prompt-cache prefix stays the same between
+// turns; the rest of the system prompt arrives unchanged and the client's body is not changed. A
 // first-party Anthropic provider and a model named "claude..." keep it.
 // Through handleChatCore itself, with fetch answering in place of the provider. Fake data only;
 // no network. Run from the repository root:
@@ -69,7 +69,7 @@ const systemText = (sent: any): string =>
     : String(sent?.system ?? "");
 
 const body = () => ({
-  model: "MiniMax-M2",
+  model: "MiniMax-M2.7",
   max_tokens: 100,
   stream: false,
   system: [
@@ -83,37 +83,37 @@ const body = () => ({
 {
   const clientBody = body();
   const before = JSON.stringify(clientBody);
-  const sent = await send("minimax", "MiniMax-M2", clientBody);
-  check("minimax: the request reached the provider", sent !== null);
+  const sent = await send("wafer", "MiniMax-M2.7", clientBody);
+  check("wafer: the request reached the provider", sent !== null);
   check(
-    "minimax: the client's billing line is not sent",
+    "wafer: the client's billing line is not sent",
     !systemText(sent).includes("x-anthropic-billing-header"),
     systemText(sent).slice(0, 120)
   );
   check(
-    "minimax: the rest of the system prompt and its cache_control arrive",
+    "wafer: the rest of the system prompt and its cache_control arrive",
     Array.isArray(sent?.system) &&
       sent.system.some(
         (b: any) => b?.text === "You are a coding agent." && b?.cache_control?.type === "ephemeral"
       ),
     JSON.stringify(sent?.system)
   );
-  check("minimax: the client's own body is not changed", JSON.stringify(clientBody) === before);
+  check("wafer: the client's own body is not changed", JSON.stringify(clientBody) === before);
 
   // Two turns with different billing values send the same system prompt (stable cache prefix).
   const second = body();
   (second.system[0] as any).text = BILLING.replace("1a2b3", "9f8e7");
-  const sent2 = await send("minimax", "MiniMax-M2", second);
+  const sent2 = await send("wafer", "MiniMax-M2.7", second);
   check(
-    "minimax: two turns send the same system prompt",
+    "wafer: two turns send the same system prompt",
     JSON.stringify(sent?.system) === JSON.stringify(sent2?.system)
   );
 
   // A string system prompt that starts with the line keeps the text after it.
   const stringBody = { ...body(), system: `${BILLING}\nBe brief.` };
-  const sent3 = await send("minimax", "MiniMax-M2", stringBody);
+  const sent3 = await send("wafer", "MiniMax-M2.7", stringBody);
   check(
-    "minimax: a string system prompt loses only the billing line",
+    "wafer: a string system prompt loses only the billing line",
     systemText(sent3) === "Be brief." ||
       (Array.isArray(sent3?.system) && systemText(sent3).trim() === "Be brief."),
     JSON.stringify(sent3?.system)

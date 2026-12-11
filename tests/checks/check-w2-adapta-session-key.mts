@@ -16,8 +16,11 @@ const b64url = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("
 // Made-up Clerk-shaped tokens: same header, different payloads.
 const header = b64url({ alg: "RS256", kid: "ins_example", typ: "JWT" });
 const clientJwt = (sub: string) => `${header}.${b64url({ sub })}.${"sig-" + sub}`;
+// One expiry for the whole run, so the token the fake Clerk issues and the one a comparison
+// expects are the same string even when a second ticks over between them.
+const sessionExp = Math.floor(Date.now() / 1000) + 3600;
 const sessionJwtFor = (sub: string) =>
-  `${header}.${b64url({ sub, exp: Math.floor(Date.now() / 1000) + 3600 })}.${"sig-session-" + sub}`;
+  `${header}.${b64url({ sub, exp: sessionExp })}.${"sig-session-" + sub}`;
 
 const streamAuth: string[] = [];
 let clerkCalls = 0;

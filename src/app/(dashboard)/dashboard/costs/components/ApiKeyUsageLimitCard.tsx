@@ -1,8 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Card } from "@/shared/components";
+import Badge from "@/shared/components/Badge";
+import { Button, Toggle } from "@/shared/components";
+import Card from "@/shared/components/Card";
+import Icon from "@/shared/components/Icon";
+import NumberInput from "@/shared/components/NumberInput";
 
 export interface ApiKeyUsageLimitPayload {
   key: {
@@ -63,12 +67,12 @@ function formatResetHint(resetAtIso: string | null, t: ReturnType<typeof useTran
 
 function UsageQuotaMetric({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-card border border-border bg-surface p-4">
-      <p className="text-xs font-medium text-text-muted">{label}</p>
-      <p className="mt-1 text-2xl font-semibold tracking-tight text-text-main tabular-nums">
-        {value}
+    <Card.Section>
+      <p className="ci-eyebrow" data-weight="medium">
+        {label}
       </p>
-    </div>
+      <p className="text-lg font-semibold text-text-main mt-1">{value}</p>
+    </Card.Section>
   );
 }
 
@@ -90,8 +94,11 @@ export function ApiKeyUsageLimitCard({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!payload) return;
+  // Reset the form when a new payload arrives — state adjustment during render
+  // (react-hooks/set-state-in-effect; see react.dev "adjusting state when a prop changes").
+  const [prevPayload, setPrevPayload] = useState<typeof payload>(null);
+  if (payload && payload !== prevPayload) {
+    setPrevPayload(payload);
     setEnabled(payload.key.usageLimitEnabled);
     setDailyLimit(
       typeof payload.key.dailyUsageLimitUsd === "number"
@@ -104,7 +111,7 @@ export function ApiKeyUsageLimitCard({
         : ""
     );
     setError(null);
-  }, [payload]);
+  }
 
   const formatter = useMemo(() => createCurrencyFormatter(locale), [locale]);
   const status = payload?.status;
@@ -126,38 +133,29 @@ export function ApiKeyUsageLimitCard({
   };
 
   return (
-    <Card className="p-5">
+    <Card className="p-5 border-success/20">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <span className="material-symbols-outlined text-text-muted text-[18px]">paid</span>
-            <h3 className="text-sm font-semibold text-text-main">{t("apiKeyUsdQuota")}</h3>
+            <Icon name="paid" size={18} className="text-success" />
+            <h3 className="ci-heading" data-size="sm">
+              {t("apiKeyUsdQuota")}
+            </h3>
             {payload?.key.name && (
-              <span
-                className="truncate rounded-control bg-surface-2 px-2 py-0.5 text-xs text-text-muted"
-                title={payload.key.name}
-              >
+              <Badge size="sm" className="min-w-0 truncate">
                 {payload.key.name}
-              </span>
+              </Badge>
             )}
           </div>
           <p className="mt-1 text-xs text-text-muted">{t("apiKeyUsdQuotaDescription")}</p>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
+        <Toggle
+          checked={enabled}
+          onChange={(next) => setEnabled(next)}
           disabled={loading || !payload}
-          onClick={() => setEnabled((prev) => !prev)}
-          className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control border px-3 py-2 text-xs font-semibold transition-colors ${
-            enabled
-              ? "border-primary/30 bg-primary/10 text-primary-text"
-              : "border-border bg-surface-2 text-text-muted"
-          } ${loading || !payload ? "opacity-50" : ""}`}
-        >
-          <span className="material-symbols-outlined text-[14px]">paid</span>
-          {enabled ? t("enabled") : t("disabled")}
-        </button>
+          label={enabled ? t("enabled") : t("disabled")}
+          className="shrink-0"
+        />
       </div>
 
       <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
@@ -169,48 +167,44 @@ export function ApiKeyUsageLimitCard({
           label={t("weeklySpend")}
           value={loading || !status ? "..." : formatter.format(status.weeklySpentUsd)}
         />
-        <div className="rounded-card border border-border bg-surface p-4">
-          <label className="text-xs font-medium text-text-muted">{t("dailyQuota")}</label>
-          <input
-            type="number"
+        <Card.Section>
+          <NumberInput
             min={0}
-            step="0.01"
-            value={dailyLimit}
-            onChange={(event) => setDailyLimit(event.target.value)}
-            className="mt-2 w-full rounded-control border border-border bg-surface px-2 py-1.5 text-sm text-text-main"
+            step={0.01}
+            label={t("dailyQuota")}
+            value={dailyLimit === "" ? null : Number(dailyLimit)}
+            onValueChange={(value) => setDailyLimit(value === null ? "" : String(value))}
             placeholder="0.00"
           />
-        </div>
-        <div className="rounded-card border border-border bg-surface p-4">
-          <label className="text-xs font-medium text-text-muted">{t("weeklyQuota")}</label>
-          <input
-            type="number"
+        </Card.Section>
+        <Card.Section>
+          <NumberInput
             min={0}
-            step="0.01"
-            value={weeklyLimit}
-            onChange={(event) => setWeeklyLimit(event.target.value)}
-            className="mt-2 w-full rounded-control border border-border bg-surface px-2 py-1.5 text-sm text-text-main"
+            step={0.01}
+            label={t("weeklyQuota")}
+            value={weeklyLimit === "" ? null : Number(weeklyLimit)}
+            onValueChange={(value) => setWeeklyLimit(value === null ? "" : String(value))}
             placeholder="0.00"
+            hint={formatResetHint(status?.weeklyResetAtIso ?? null, t)}
           />
-          <p className="mt-1 text-[10px] text-text-muted">
-            {formatResetHint(status?.weeklyResetAtIso ?? null, t)}
-          </p>
-        </div>
+        </Card.Section>
       </div>
 
-      {error && <p className="mt-3 text-xs text-error">{error}</p>}
+      {error && (
+        <p className="mt-3 text-xs text-error" role="alert">
+          {error}
+        </p>
+      )}
       <div className="mt-4 flex justify-end">
-        <button
-          type="button"
+        <Button
+          size="sm"
+          icon="save"
           onClick={handleSave}
+          loading={saving}
           disabled={saving || loading || !payload}
-          className="inline-flex items-center gap-1.5 rounded-control bg-primary px-3 py-2 text-xs font-semibold text-on-primary transition-colors hover:bg-primary/90 disabled:opacity-50"
         >
-          <span className="material-symbols-outlined text-[14px]">
-            {saving ? "hourglass_empty" : "save"}
-          </span>
           {saving ? t("saving") : t("saveQuota")}
-        </button>
+        </Button>
       </div>
     </Card>
   );

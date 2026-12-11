@@ -1,6 +1,8 @@
 // Claude -> Claude passthrough history hygiene for Anthropic's first-party API, which validates
 // fields that third-party Claude-shape providers accept as they are.
 
+import { redactPassthroughThinkingSignatures } from "./passthroughHelpers.ts";
+
 type AnthropicMessage = { role?: unknown; content?: unknown };
 
 // The id pattern Anthropic validates `server_tool_use.id` against.
@@ -60,4 +62,12 @@ export function dropForeignServerToolUseBlocks(messages: unknown): unknown {
     if (content.length > 0) kept.push({ ...message, content });
   }
   return changed ? kept : messages;
+}
+
+/**
+ * Sanitize the history of a pure Claude passthrough request bound for Anthropic's first-party
+ * API: unsigned thinking blocks and foreign `server_tool_use` ids.
+ */
+export function sanitizeAnthropicPassthroughHistory(messages: unknown): unknown {
+  return dropForeignServerToolUseBlocks(redactPassthroughThinkingSignatures(messages));
 }

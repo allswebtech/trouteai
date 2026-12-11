@@ -4,14 +4,30 @@
  * the Compression Studio (Tela A) so all three flow graphs speak the same
  * color language: green = active, red = error, amber = last-used, muted = idle.
  */
-import { STATUS_HEX } from "@/shared/constants/statusColors";
+import { ciTokenReferences } from "@trouteai/ui-kit/tokens";
 
+/**
+ * The kit's flow-edge tokens (`--ci-flow-edge-*`): the stroke of a connector per state, 3:1 or
+ * better on the canvas and on every content surface in the four themes. `last` is the kit's
+ * `warning` edge (the most recently routed path). A `var()` resolves in an SVG `stroke`
+ * (ReactFlow renders edge `style` onto a real `<path>`).
+ */
 export const FLOW_EDGE_COLORS = {
-  active: STATUS_HEX.success,
-  error: STATUS_HEX.error,
-  last: STATUS_HEX.warning,
-  idle: "var(--color-text-muted)",
+  active: ciTokenReferences.flowEdge.active,
+  error: ciTokenReferences.flowEdge.error,
+  last: ciTokenReferences.flowEdge.warning,
+  idle: ciTokenReferences.flowEdge.idle,
 } as const;
+
+/**
+ * Translucent variant of a flow color. The palette values are `var()` now, so the old
+ * `${hex}30` suffix trick no longer resolves; `color-mix` is the theme-aware equivalent
+ * (same precedent as `orchStateBadgeBg` in the orchestration model). Percentages mirror
+ * the previous 8-bit alpha suffixes: `20` -> 13%, `30` -> 19%, `40` -> 25%.
+ */
+export function flowColorAlpha(color: string, percent: number): string {
+  return `color-mix(in srgb, ${color} ${percent}%, transparent)`;
+}
 
 export interface FlowEdgeStyle {
   stroke: string;
@@ -38,5 +54,6 @@ export function edgeStyle(
   if (active) return { stroke: FLOW_EDGE_COLORS.active, strokeWidth: 2.5, opacity: 1 };
   if (last) return { stroke: FLOW_EDGE_COLORS.last, strokeWidth: 1.5, opacity: 0.6 };
   if (healthy) return { stroke: FLOW_EDGE_COLORS.active, strokeWidth: 1.5, opacity: 0.4 };
-  return { stroke: FLOW_EDGE_COLORS.idle, strokeWidth: 1, opacity: 0.3 };
+  // The idle token meets 3:1 by itself: the edge is opaque, not a dimmed text colour.
+  return { stroke: FLOW_EDGE_COLORS.idle, strokeWidth: 1, opacity: 1 };
 }

@@ -25,7 +25,9 @@ import {
 
 /** The pin; what goes on the wire is getClaudeCodeVersion() (setting, environment, pin). */
 export const CLAUDE_CODE_VERSION = CLAUDE_CODE_CLIENT_VERSION;
-export const getClaudeCodeVersion = getClaudeCodeClientVersion;
+export function getClaudeCodeVersion(): string {
+  return getClaudeCodeClientVersion();
+}
 /** Bundled @anthropic-ai/sdk version for the pinned CLI release. */
 export const CLAUDE_CODE_STAINLESS_VERSION = CLAUDE_CODE_SDK_PACKAGE_VERSION;
 
@@ -152,6 +154,13 @@ export type ClaudeBootstrap = {
   organization_name: string | null;
   organization_type: string | null;
   organization_rate_limit_tier: string | null;
+  /** The account's own tier inside its org (a Team seat's tier), e.g. `default_claude_max_5x`. */
+  user_rate_limit_tier: string | null;
+  /**
+   * Team seat, e.g. `team_standard` or `team_*_premium`. A member with no seat never
+   * sees it here: the bootstrap itself answers 403 oauth_not_allowed_for_organization.
+   */
+  seat_tier: string | null;
 };
 
 /** GET /api/claude_cli/bootstrap with the same headers real CLI uses. */
@@ -183,6 +192,8 @@ export async function fetchClaudeBootstrap(accessToken: string): Promise<ClaudeB
       organization_name: stringOrNull(account.organization_name),
       organization_type: stringOrNull(account.organization_type),
       organization_rate_limit_tier: stringOrNull(account.organization_rate_limit_tier),
+      user_rate_limit_tier: stringOrNull(account.user_rate_limit_tier),
+      seat_tier: stringOrNull(account.seat_tier),
     };
   } catch {
     return null;
@@ -313,6 +324,12 @@ const HEAVY_AGENT_BETA_MODEL_PREFIXES = ["claude-opus", "claude-sonnet"];
  */
 const CONTEXT_1M_BETA_MODEL_PREFIXES = ["claude-opus"];
 const CONTEXT_1M_NATIVE_MODEL_PREFIXES = ["claude-opus-5"];
+const MID_CONVERSATION_SYSTEM_MODEL_PREFIXES = [
+  "claude-opus",
+  "claude-fable",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5",
+];
 
 function matchesModelPrefix(model: unknown, prefixes: string[]): boolean {
   if (typeof model !== "string") return false;
@@ -328,6 +345,25 @@ function isContext1mModel(model: unknown): boolean {
   return (
     matchesModelPrefix(model, CONTEXT_1M_BETA_MODEL_PREFIXES) &&
     !matchesModelPrefix(model, CONTEXT_1M_NATIVE_MODEL_PREFIXES)
+  );
+}
+
+export function shouldUseMidConversationSystem(
+  body: Record<string, unknown> | null | undefined,
+  model?: string | null
+): boolean {
+  const payload = body || {};
+  const hasSystem =
+    !!payload.system &&
+    (typeof payload.system === "string" ||
+      (Array.isArray(payload.system) && payload.system.length > 0));
+  const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
+  const effectiveModel = model ?? (typeof payload.model === "string" ? payload.model : "");
+
+  return (
+    hasSystem &&
+    hasTools &&
+    matchesModelPrefix(effectiveModel, MID_CONVERSATION_SYSTEM_MODEL_PREFIXES)
   );
 }
 
@@ -365,10 +401,11 @@ export function selectBetaFlags(
   // betas it actually asked for. Opaque clients (clientBetaSet === null) keep them all.
   const allowThinking =
     clientBetaSet === null || clientBetaSet.has("interleaved-thinking-2025-05-14");
-  const allowHeavy =
-    clientBetaSet === null ||
-    clientBetaSet.has("advanced-tool-use-2025-11-20") ||
-    clientBetaSet.has("effort-2025-11-24");
+  // effort-2025-11-24 must NOT imply advanced-tool-use-2025-11-20: Claude
+  // Code sends effort on every request and never sends ATU, so treating effort as
+  // a proxy for ATU force-injects the heavy-agent pair the client never negotiated —
+  // the same class of mutation closed. Opaque clients keep the full set.
+  const allowHeavy = clientBetaSet === null || clientBetaSet.has("advanced-tool-use-2025-11-20");
   const hasSystem =
     !!b.system &&
     (typeof b.system === "string" || (Array.isArray(b.system) && b.system.length > 0));
@@ -384,12 +421,20 @@ export function selectBetaFlags(
   // The models that keep a `role: "system"` turn inside messages (claudeSystemRole.ts) get the
   // beta that accepts it, Opus as before and Fable, Mythos, Sonnet 5.5 and Haiku 5.5 too.
   const isOpusAgent =
-    isFullAgent &&
-    (matchesModelPrefix(effectiveModel, CONTEXT_1M_BETA_MODEL_PREFIXES) ||
-      keepsMidConversationSystem("claude", effectiveModel));
+    shouldUseMidConversationSystem(b, effectiveModel) ||
+    (isFullAgent && keepsMidConversationSystem("claude", effectiveModel));
   const isContext1m = isFullAgent && isContext1mModel(effectiveModel);
-  // Top-level `speed` (fast mode) is refused with 400 unless its beta is on the same request.
-  // Claude Code sends the field for fast mode on and off; a body without it never gets the beta.
+  // Message-level output_config (per-message effort directive): Anthropic
+  // rejects it with 400 `messages.N.output_config: Extra inputs are not permitted`
+  // unless its gating beta ships on the same request.
+  const hasMessageOutputConfig = Array.isArray(b.messages)
+    ? (b.messages as unknown[]).some(
+        (m) => !!m && typeof m === "object" && "output_config" in (m as Record<string, unknown>)
+      )
+    : false;
+  // Top-level `speed` (Anthropic Fast Mode): Anthropic rejects it with 400 "To use the
+  // `speed` parameter with '<model>', send the `anthropic-beta: fast-mode-2026-02-01`
+  // header" unless its gating beta ships on the same request.
   const hasSpeed = b.speed !== undefined && b.speed !== null;
 
   const flags: string[] = [];
@@ -397,14 +442,28 @@ export function selectBetaFlags(
   flags.push("oauth-2025-04-20");
   if (isContext1m) flags.push("context-1m-2025-08-07");
   if (isOpusAgent) flags.push("mid-conversation-system-2026-04-07");
+  // Derive the per-message effort beta from the body shape — same rule as
+  // mid-conversation-system above — so a directive-carrying body is valid even
+  // when the client negotiated no anthropic-beta of its own. The
+  // token is Anthropic's documented beta for the feature ("requires the beta
+  // header mid-conversation-output-config-2026-07-01",
+  // https://platform.claude.com/docs/en/build-with-claude/effort); a body
+  // without the field never gains it (fingerprint: shape-matched sets only).
+  if (hasMessageOutputConfig) flags.push("mid-conversation-output-config-2026-07-01");
+  // Same rule for the Fast Mode beta: Claude Code sends `speed` on both `/fast on` and
+  // `/fast off`, and the field is valid only with its beta. A body without the field
+  // never gains it (fingerprint: shape-matched sets only).
   if (hasSpeed) flags.push("fast-mode-2026-02-01");
   // Thinking betas: gated on the client header. interleaved-thinking forces
   // interleaved-thinking semantics that conflict with a tool_choice-forced turn,
   // producing malformed opus tool_use streams when the client never asked for it.
   if (allowThinking) {
     flags.push("interleaved-thinking-2025-05-14");
-    // The redact beta is part of the Claude Code wire image, so a request that asks for
-    // summarized (readable) thinking keeps it unless the operator opted in to drop it.
+    // A client that explicitly asks for summarized (readable) thinking must not
+    // have it blanked by a redact beta it never negotiated. This shape-derived set
+    // is the Claude Code (OAuth) fingerprint, so the redact beta is only dropped
+    // here behind the default-off CLAUDE_OAUTH_SUMMARIZED_THINKING_UNREDACTED flag;
+    // non-OAuth requests are cleaned at dispatch (stripRedactThinkingBetaForVisibleThinking).
     if (!(
       isClaudeOAuthSummarizedThinkingUnredacted() && shouldSuppressRedactThinking(b, clientBeta)
     )) {

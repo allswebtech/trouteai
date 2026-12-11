@@ -20,8 +20,11 @@ import {
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error";
 import { validateProviderApiKey } from "@/lib/providers/validation";
-import { getProxyForLevel, resolveProxyForProvider } from "@/lib/localDb";
+import { getRequestPeerLocality } from "@/shared/utils/apiAuth";
+import { getProxyForLevel } from "@/lib/db/settings";
+import { resolveProxyForProvider } from "@/lib/db/proxies";
 import { runWithProxyContext } from "@trouteai/open-sse/utils/proxyFetch.ts";
+import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
 
 type ImportEntry = {
   provider: string;
@@ -51,6 +54,7 @@ async function resolveProviderSpecificData(
       nodeName: node.name,
       ...(node.chatPath ? { chatPath: node.chatPath } : {}),
       ...(node.modelsPath ? { modelsPath: node.modelsPath } : {}),
+      ...(node.customJsonConfig ? { customJson: node.customJsonConfig } : {}),
     };
   } else if (entry.baseUrl) {
     base = { baseUrl: entry.baseUrl };
@@ -72,7 +76,8 @@ function isKnownImportProvider(provider: string): boolean {
 
 async function importOneEntry(
   entry: ImportEntry,
-  validateKeys: boolean
+  validateKeys: boolean,
+  allowLocalSpawn: boolean
 ): Promise<{ created: Record<string, unknown> } | { error: string }> {
   // Reject unknown providers per-row, preserving the partial-failure contract of /bulk.
   if (!isKnownImportProvider(entry.provider)) {
@@ -101,6 +106,8 @@ async function importOneEntry(
         provider: entry.provider,
         apiKey: entry.apiKey,
         providerSpecificData: providerSpecificData || undefined,
+        // S-01 (shape): devin CLI-spawn fallback is loopback/LAN-only.
+        allowLocalSpawn,
       })
     );
     testStatus = probe?.valid ? "active" : "failed";
@@ -193,6 +200,10 @@ export async function POST(request: Request) {
   }
 
   const { entries, validateKeys } = validation.data;
+  for (const entry of entries) {
+    const retirementResponse = rejectRetiredCommonChatGptWebProvider(entry.provider);
+    if (retirementResponse) return retirementResponse;
+  }
   const resolvedEntries = await resolveImportNameCollisions(entries);
 
   const created: Array<Record<string, unknown>> = [];
@@ -201,7 +212,12 @@ export async function POST(request: Request) {
   for (let i = 0; i < resolvedEntries.length; i++) {
     const entry = resolvedEntries[i];
     try {
-      const result = await importOneEntry(entry, !!validateKeys);
+      const result = await importOneEntry(
+        entry,
+        !!validateKeys,
+        // S-01 (shape): devin CLI-spawn fallback is loopback/LAN-only.
+        getRequestPeerLocality(request) !== "remote"
+      );
       if ("error" in result) {
         errors.push({
           index: i,

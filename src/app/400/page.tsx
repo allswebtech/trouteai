@@ -1,18 +1,25 @@
 import ErrorPageScaffold from "@/shared/components/ErrorPageScaffold";
+import { useTranslations } from "next-intl";
 
 export default function BadRequestPage() {
+  const t = useTranslations("publicSystem");
+
   return (
     <ErrorPageScaffold
       code="400"
       icon="rule"
-      title="Bad Request"
-      description="The request payload is invalid or incomplete."
+      title={t("statusPages.400.title")}
+      description={t("statusPages.400.description")}
       suggestions={[
-        "Review required fields and payload format before retrying.",
-        "If you are using the API, validate the JSON schema locally.",
-        "Check the request logs in the dashboard for the exact validation error.",
+        t("statusPages.400.suggestion1"),
+        t("statusPages.400.suggestion2"),
+        t("statusPages.400.suggestion3"),
       ]}
-      primaryAction={{ href: "/home", label: "Go to Home" }}
+      primaryAction={{ href: "/home", label: t("statusPages.400.primaryAction") }}
+      secondaryAction={{
+        href: "/dashboard/translator",
+        label: t("statusPages.400.secondaryAction"),
+      }}
     />
   );
 }

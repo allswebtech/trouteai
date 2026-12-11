@@ -5,8 +5,19 @@
 import { GITLAB_DUO_OAUTH_SETUP_MESSAGE } from "@/shared/constants/gitlabDuoSetupMessage";
 
 export const OAUTH_PROVIDERS = {
+  chatgpt: {
+    id: "chatgpt",
+    alias: "chatgpt",
+    name: "ChatGPT",
+    serviceKinds: ["llm"],
+    icon: "chat",
+    color: "#10A37F",
+    authHint:
+      "Sign in with ChatGPT to authorize eligible requests using your ChatGPT plan. Separate from Codex and ChatGPT Web. Preview limitations apply.",
+  },
   "ghe-copilot": {
     id: "ghe-copilot",
+    serviceKinds: ["llm"],
     alias: "ghe-copilot",
     name: "GitHub Enterprise Copilot",
     icon: "code",
@@ -18,6 +29,7 @@ export const OAUTH_PROVIDERS = {
   },
   "xai-oauth": {
     id: "xai-oauth",
+    serviceKinds: ["llm"],
     alias: "xao",
     name: "xAI OAuth (Grok)",
     icon: "auto_awesome",
@@ -26,11 +38,41 @@ export const OAUTH_PROVIDERS = {
     website: "https://x.ai",
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
+    // Render xAI OAuth through the unified xAI dashboard card. Keep this
+    // catalog entry addressable for existing routes and stored connections.
+    hiddenFromDashboard: true,
     authHint:
       "Sign in with xAI to use api.x.ai models such as Grok 4.5. This is separate from Grok Build JWT sessions, which use cli-chat-proxy.grok.com and grok-build model aliases.",
   },
+  openference: {
+    id: "openference",
+    serviceKinds: ["llm"],
+    alias: "of",
+    name: "Openference",
+    icon: "openference",
+    color: "#6366F1",
+    textIcon: "OF",
+    website: "https://openference.com",
+    hasFree: true,
+    freeNote:
+      "Free tier: includes Qwen3.8 27b and Llama 3.2 3B — see openference.com/pricing for current terms",
+    authHint:
+      "Sign in with your Openference account to route requests through api.openference.com. Includes free-tier access to Qwen3.8 27b and Llama 3.2 3B — see openference.com/pricing for current plan terms.",
+  },
+  renderhour: {
+    id: "renderhour",
+    serviceKinds: ["image", "video", "tts"],
+    name: "RenderHour",
+    icon: "movie",
+    color: "#FF5A1F",
+    textIcon: "RH",
+    website: "https://renderhour.com",
+    authHint:
+      "Sign in with your RenderHour account to spend its subscription credits on images (Nano Banana Pro, GPT Image 2, Seedream), video (Seedance, Kling, Veo) and speech, or paste an rh_… API key from renderhour.com/developers to pay from the API's dollar balance. Address models as renderhour/<model>.",
+  },
   "grok-cli": {
     id: "grok-cli",
+    serviceKinds: ["llm", "image", "video", "tts", "stt"],
     alias: "gc",
     name: "Grok Build",
     icon: "bolt",
@@ -38,20 +80,46 @@ export const OAUTH_PROVIDERS = {
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
     authHint:
-      "Sign in with your browser, or paste your ~/.grok/auth.json (or the JWT access token) from the Grok Build CLI; refresh_token is rotated automatically either way.",
+      "Sign in with your browser, or paste your ~/.grok/auth.json (or the JWT access token) from the Grok Build CLI; refresh_token is rotated automatically either way. Imagine image/video and TTS/STT reuse this login where your account is entitled.",
+  },
+  qwenwork: {
+    id: "qwenwork",
+    alias: "qww",
+    name: "QwenWork",
+    serviceKinds: ["llm"],
+    icon: "grid_view",
+    color: "#8B5CF6",
+    website: "https://qwenwork.cn",
+  },
+  "qwenwork-enterprise": {
+    id: "qwenwork-enterprise",
+    alias: "qwwe",
+    name: "QwenWork Enterprise",
+    serviceKinds: ["llm"],
+    icon: "business",
+    color: "#6D28D9",
+    website: "https://qwenwork.cn",
   },
   qoder: {
     id: "qoder",
+    serviceKinds: ["llm", "image"],
     alias: "if",
     name: "Qoder",
+    authHint:
+      "PAT (pt-): supports ImageGen via Qoder Cloud Agents. PAT chat requires local qodercli, with buffered streaming, no caller tools and a 45-second limit. HTTP keys use DashScope. Browser OAuth requires administrator configuration.",
     icon: "water_drop",
     color: "#6366F1",
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
     hasFree: true,
+    freeNote:
+      "Eligible Qoder client accounts get 300 tool credits for 14 days. Qoder verifies eligibility for each account.",
+    apiHint:
+      "A PAT (pt-) uses the local CLI for plain chat with buffered streaming and a 45-second limit. HTTP keys use DashScope. Browser OAuth requires administrator configuration. Trial credits apply to eligible Qoder client accounts.",
   },
   agy: {
     id: "agy",
+    serviceKinds: ["llm"],
     alias: "agy",
     name: "Antigravity CLI",
     icon: "terminal",
@@ -62,10 +130,13 @@ export const OAUTH_PROVIDERS = {
     riskNoticeVariant: "oauth",
     hasFree: true,
     authHint:
-      "Import your Antigravity CLI (`agy`) login (paste/upload its token file), auto-detect a local CLI login, or sign in with Google. Shares the Antigravity backend (incl. Claude models).",
+      "Import your Antigravity CLI login, use a detected local login, or sign in with Google. Review the Antigravity terms before connecting.",
+    freeNote:
+      "The official Antigravity client includes a weekly baseline quota. Antigravity restricts where you can use its credentials.",
   },
   kiro: {
     id: "kiro",
+    serviceKinds: ["llm"],
     alias: "kr",
     name: "Kiro AI",
     icon: "psychology_alt",
@@ -78,18 +149,22 @@ export const OAUTH_PROVIDERS = {
   },
   "amazon-q": {
     id: "amazon-q",
+    serviceKinds: ["llm"],
     alias: "aq",
     name: "Amazon Q",
     icon: "cloud",
     color: "#FF9900",
     textIcon: "AQ",
     website: "https://aws.amazon.com/q/developer/",
-    hasFree: true,
+    hasFree: false,
+    freeNote:
+      "No new Free Tier sign-ups since 2026-05-15; the IDE plugins reach end of support on 2027-04-30 (checked 2026-11-23).",
     authHint:
       "Uses the same AWS Builder ID or imported refresh-token flow as Kiro, but keeps Amazon Q connections separate.",
   },
   claude: {
     id: "claude",
+    serviceKinds: ["llm"],
     alias: "cc",
     name: "Claude Code",
     icon: "smart_toy",
@@ -99,15 +174,19 @@ export const OAUTH_PROVIDERS = {
   },
   antigravity: {
     id: "antigravity",
+    serviceKinds: ["llm"],
     alias: undefined,
     name: "Antigravity",
     icon: "rocket_launch",
     color: "#F59E0B",
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
+    hasFree: false,
+    freeNote: "Same Antigravity integration as agy",
   },
   codex: {
     id: "codex",
+    serviceKinds: ["llm"],
     alias: "cx",
     name: "OpenAI Codex",
     icon: "code",
@@ -115,20 +194,29 @@ export const OAUTH_PROVIDERS = {
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
   },
-  github: { id: "github", alias: "gh", name: "GitHub Copilot", icon: "code", color: "#333333" },
+  github: {
+    id: "github",
+    serviceKinds: ["llm"],
+    alias: "gh",
+    name: "GitHub Copilot",
+    icon: "code",
+    color: "#333333",
+  },
   "gitlab-duo": {
     id: "gitlab-duo",
+    serviceKinds: ["llm"],
     alias: "gitlab-duo",
     name: "GitLab Duo",
     icon: "hub",
     color: "#FC6D26",
     textIcon: "GL",
     website: "https://docs.gitlab.com/user/duo_agent_platform/code_suggestions/",
-    // Full actionable recipe (same string as authorize error + OAuthModal setup step)
+    // full actionable recipe (same string as authorize error + OAuthModal setup step)
     authHint: GITLAB_DUO_OAUTH_SETUP_MESSAGE,
   },
   cursor: {
     id: "cursor",
+    serviceKinds: ["llm"],
     alias: "cu",
     name: "Cursor IDE",
     icon: "edit_note",
@@ -138,6 +226,7 @@ export const OAUTH_PROVIDERS = {
   },
   zed: {
     id: "zed",
+    serviceKinds: ["llm"],
     alias: "zd",
     name: "Zed IDE",
     icon: "code",
@@ -149,12 +238,16 @@ export const OAUTH_PROVIDERS = {
   },
   "zed-hosted": {
     id: "zed-hosted",
+    serviceKinds: ["llm"],
     alias: undefined,
     name: "Zed Hosted Models",
     icon: "code_blocks",
     color: "#101010",
     textIcon: "ZH",
     website: "https://zed.dev",
+    hasFree: true,
+    freeNote:
+      "Hosted models are not part of the free Personal plan; new users get a Pro trial with $5 of tokens included, once (https://zed.dev/pricing, checked 2026-12-07).",
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
     authHint:
@@ -162,23 +255,28 @@ export const OAUTH_PROVIDERS = {
   },
   trae: {
     id: "trae",
+    serviceKinds: ["llm"],
     alias: "tr",
     name: "Trae",
     icon: "edit_square",
     color: "#FF7849",
     textIcon: "TR",
     website: "https://trae.ai",
+    hasFree: true,
+    freeNote:
+      "The Free plan allows limited usage in Auto mode only, with limited autocomplete; the amount is not published (https://www.trae.ai/pricing, checked 2026-12-07).",
     authHint:
       "Trae is an AI-native IDE by ByteDance (SOLO remote agent). Authorize via trae.ai in the popup, or sign in at solo.trae.ai and paste the Cloud-IDE-JWT (sent as 'Authorization: Cloud-IDE-JWT <token>', ~14-day lifetime) as the access token; web_id/biz_user_id/user_unique_id/scope/tenant/region propagate via providerSpecificData. No headless refresh for pasted tokens — re-paste on expiry.",
   },
   "kimi-coding": {
     id: "kimi-coding",
+    serviceKinds: ["llm"],
     alias: "kmc",
     name: "Kimi Code CLI",
     icon: "psychology",
     color: "#1E40AF",
     textIcon: "KC",
-    website: "https://www.kimi.com/code",
+    website: "https://www.kimi.ai/code",
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
     authHint:
@@ -186,20 +284,39 @@ export const OAUTH_PROVIDERS = {
   },
   kilocode: {
     id: "kilocode",
+    serviceKinds: ["llm"],
     alias: "kc",
     name: "Kilo Code",
     icon: "code",
     color: "#FF6B35",
     textIcon: "KC",
+    hasFree: true,
+    freeNote:
+      "Kilo Code offers free models for coding and background tasks; availability and limits change with the live catalog (kilo.ai docs, checked 2026-12-07).",
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
-    // Serve Kilo's free models without signup. With no account connected,
+    // serve Kilo's free models without signup. With no account connected,
     // getProviderCredentials synthesizes a noauth credential and the executor
     // sends `Bearer anonymous` (see the kilocode registry `anonymousApiKey`).
     anonymousFallback: true,
+    authHint:
+      "Sign in with your Kilo Code account (device-code OAuth), or paste a direct API key from app.kilo.ai → Settings → API Keys. Multiple API keys are supported and rotated automatically — add each as a separate connection. Without any connection, free anonymous models are available via the anonymousFallback.",
+  },
+  megabrain: {
+    id: "megabrain",
+    serviceKinds: ["llm"],
+    alias: "mb",
+    name: "MegaBrain",
+    icon: "psychology",
+    color: "#6D5DF6",
+    textIcon: "MB",
+    website: "https://getmegabrain.com",
+    authHint:
+      "Sign in with your MegaBrain account (device code), or paste an mb-v1-… MegaBrain API key (add each key as a separate connection to rotate them). A paid plan covers the included models (Auto, GLM, Kimi, MiniMax, Grok, DeepSeek, Qwen) within its session and weekly limits; Claude, GPT and Gemini are paid from the account's credits, from Pro up or with Extra Usage turned on. Address models as mb/<model> or megabrain/<model>.",
   },
   cline: {
     id: "cline",
+    serviceKinds: ["llm"],
     alias: "cl",
     name: "Cline",
     icon: "smart_toy",
@@ -207,9 +324,12 @@ export const OAUTH_PROVIDERS = {
     textIcon: "CL",
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
+    authHint:
+      "Sign in with your Cline account (OAuth), or paste a direct API key from app.cline.bot → Settings → API Keys. Multiple API keys are supported and rotated automatically — add each as a separate connection.",
   },
   clinepass: {
     id: "clinepass",
+    serviceKinds: ["llm"],
     alias: "cp",
     name: "ClinePass",
     icon: "smart_toy",
@@ -221,23 +341,25 @@ export const OAUTH_PROVIDERS = {
     authHint:
       "ClinePass is Cline's $9.99/mo subscription bundling 10 open coding models. Sign in with your Cline account (same login as the Cline CLI/IDE), or paste a direct ClinePass API key (app.cline.bot → Settings → API Keys). A ClinePass subscription unlocks the cline-pass/* models. Reuses the Cline WorkOS OAuth flow.",
   },
-  windsurf: {
-    id: "windsurf",
-    alias: "ws",
-    name: "Windsurf (Devin CLI)",
-    icon: "air",
-    color: "#00C5A0",
-    textIcon: "WS",
+  "devin-desktop": {
+    id: "devin-desktop",
+    serviceKinds: ["llm"],
+    alias: undefined,
+    name: "Devin Desktop",
+    icon: "terminal",
+    color: "#6366F1",
+    textIcon: "DD",
     subscriptionRisk: true,
     riskNoticeVariant: "oauth",
     authHint:
-      'In the Windsurf / VS Code IDE, open the command palette and run `Windsurf: Provide Auth Token` (or click the Jupyter "Get Windsurf Authentication Token" button), then copy the shown token and paste it here. Note: opening windsurf.com/show-auth-token directly only renders a "Redirecting" page — the IDE must initiate the flow (it adds a `?state=...` param) for the token to appear.',
-    website: "https://windsurf.com",
+      "Paste an existing Devin API key from an authenticated Devin session. Key export availability and steps vary by Devin version and account.",
+    website: "https://devin.ai",
   },
   "devin-cli": {
     id: "devin-cli",
+    serviceKinds: ["llm"],
     alias: "dv",
-    name: "Devin CLI (Official)",
+    name: "Devin CLI",
     icon: "terminal",
     color: "#6366F1",
     textIcon: "DV",
@@ -247,6 +369,7 @@ export const OAUTH_PROVIDERS = {
   },
   "codebuddy-cn": {
     id: "codebuddy-cn",
+    serviceKinds: ["llm"],
     alias: "cbcn",
     name: "CodeBuddy CN",
     icon: "smart_toy",
@@ -257,5 +380,75 @@ export const OAUTH_PROVIDERS = {
     riskNoticeVariant: "oauth",
     authHint:
       "Tencent CodeBuddy CN (copilot.tencent.com). Sign in via the official CLI device-code flow, or paste a direct API key (sent as Authorization: Bearer). Catalog: GLM / Kimi / MiniMax / DeepSeek / Hunyuan.",
+  },
+  "codebuddy-intl": {
+    id: "codebuddy-intl",
+    serviceKinds: ["llm"],
+    alias: "cbai",
+    name: "CodeBuddy Intl",
+    icon: "smart_toy",
+    color: "#006EFF",
+    textIcon: "CB",
+    website: "https://www.codebuddy.ai",
+    hasFree: true,
+    freeNote:
+      "The Free plan includes 100 credits per month in the CodeBuddy client, plus a limited-time daily promotional bonus (codebuddy.ai pricing docs, checked 2026-12-07). Credits are CodeBuddy's own unit, not tokens.",
+    subscriptionRisk: true,
+    riskNoticeVariant: "oauth",
+    authHint:
+      "CodeBuddy International (codebuddy.ai). Sign in via the device-code flow, or paste a direct API key (sent as Authorization: Bearer). Catalog: GLM / Kimi / MiniMax / DeepSeek / Hunyuan.",
+  },
+  workbuddy: {
+    id: "workbuddy",
+    serviceKinds: ["llm"],
+    alias: "wb",
+    name: "WorkBuddy",
+    icon: "smart_toy",
+    color: "#1A73E8",
+    textIcon: "WB",
+    website: "https://www.workbuddy.ai",
+    hasFree: true,
+    freeNote:
+      "The Free plan includes 100 credits per month in the WorkBuddy client, plus a limited-time daily promotional bonus (workbuddy.ai pricing docs, checked 2026-12-07). Credits are WorkBuddy's own unit, not tokens.",
+    subscriptionRisk: true,
+    riskNoticeVariant: "oauth",
+    // Not to be confused with CodeBuddy CN above: WorkBuddy is a separate
+    // Tencent agent platform on its own host and account system, and a
+    // CodeBuddy account does not work here.
+    authHint:
+      "Tencent WorkBuddy (www.workbuddy.ai). Authorize the CLI device flow in the popup; TRouteAI then polls for the token and attaches the required X-Product: SaaS header. The model roster is served by the authenticated catalogue, so it is discovered live rather than listed here. WorkBuddy only accepts streaming requests, which TRouteAI accumulates back into a JSON response for non-streaming callers.",
+  },
+  "muse-code": {
+    id: "muse-code",
+    serviceKinds: ["llm"],
+    alias: "mc",
+    name: "Muse Code (Meta)",
+    icon: "auto_awesome",
+    color: "#0866FF",
+    textIcon: "MC",
+    website: "https://ai.developer.meta.com/docs/muse-code/auth",
+    subscriptionRisk: true,
+    riskNoticeVariant: "oauth",
+    passthroughModels: true,
+    authHint:
+      "Sign in with the Muse Code device flow (same as `muse login` / CLIProxyAPI `-meta-login`) to use a Muse subscription, or paste a META_API_KEY. Device login keeps the durable dca token and mints the inference key; a 401 remints that key. Wire format is OpenAI Responses (POST /responses).",
+  },
+  freebuff: {
+    id: "freebuff",
+    serviceKinds: ["llm"],
+    alias: "freebuff",
+    name: "Freebuff",
+    icon: "terminal",
+    color: "#10B981",
+    textIcon: "FB",
+    website: "https://freebuff.com",
+    hasFree: true,
+    // the upstream suspends free-mode accounts used outside its official clients.
+    subscriptionRisk: true,
+    riskNoticeVariant: "official-client-only",
+    freeNote: "Free Freebuff models (official client only); paid API: freebuff.com/account/api.",
+    passthroughModels: true,
+    authHint:
+      "Sign in with the Freebuff browser login (same as `freebuff login`), or paste an existing Freebuff / Codebuff auth token. The token has no refresh grant — when it expires, sign in again.",
   },
 };

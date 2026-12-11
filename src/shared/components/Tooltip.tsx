@@ -1,39 +1,30 @@
 "use client";
 
 /**
- * Tooltip — Lightweight hover/focus tooltip component
+ * Tooltip — adapter over the kit Tooltip (Radix).
  *
- * Renders a positioned tooltip on hover/focus with delayed reveal.
- * Associates trigger and tooltip through aria-describedby for a11y.
+ * Hover/focus reveal after `delayMs`, Escape to dismiss, `role="tooltip"` and the
+ * trigger's `aria-describedby` wiring, the body portal, the fixed,
+ * collision-aware placement and the viewport clamping are all Radix's now.
  *
  * @module shared/components/Tooltip
  */
 
-import type { ReactElement, ReactNode } from "react";
-import {
-  cloneElement,
-  isValidElement,
-  useCallback,
-  useEffect,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
-import { createPortal } from "react-dom";
+import { isValidElement, type ReactNode } from "react";
+import { Tooltip as KitTooltip, TooltipContent, TooltipTrigger } from "@trouteai/ui-kit/tooltip";
+import { cn } from "@/shared/utils/cn";
 
 interface TooltipProps {
   children: ReactNode;
-  content?: string;
+  content?: ReactNode;
   position?: "top" | "bottom" | "left" | "right";
+  /** Applied to the inline wrapper around the trigger (the legacy `relative inline-flex` span). */
   className?: string;
+  tooltipClassName?: string;
   delayMs?: number;
   /**
-   * Render the tooltip in a React portal so it escapes the
-   * stacking context of any ancestor with `overflow:hidden` / `overflow:auto`
-   * (modals, scroll containers). Without this, long labels next to a modal
-   * edge are clipped. Defaults to `true` because the previous absolute
-   * positioning has been the cause of every "tooltip cut off" report.
+   * kept for API compatibility: the kit (Radix) always portals the
+   * content to document.body, so it escapes `overflow: hidden` ancestors.
    */
   usePortal?: boolean;
   /**
@@ -41,154 +32,68 @@ interface TooltipProps {
    * single-line `whitespace-nowrap` layout. Use when the label is long.
    */
   multiline?: boolean;
+  /** Controlled open state (Radix). Omit both to let hover/focus drive the tooltip. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
-interface AriaDescribedElement {
-  "aria-describedby"?: string;
+function isInactiveControl(props: unknown): boolean {
+  if (!props || typeof props !== "object") return false;
+  const p = props as { disabled?: unknown; "aria-disabled"?: unknown };
+  const ariaDisabled = p["aria-disabled"];
+  return Boolean(p.disabled) || ariaDisabled === true || ariaDisabled === "true";
 }
 
 export default function Tooltip({
   children,
   content,
   position = "top",
-  className = "",
-  delayMs = 200,
-  usePortal = true,
+  className,
+  tooltipClassName,
+  delayMs = 300,
   multiline = false,
+  open,
+  onOpenChange,
 }: TooltipProps) {
-  const [visible, setVisible] = useState(false);
-  const tooltipId = useId();
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wrapperRef = useRef<HTMLSpanElement | null>(null);
-  const tooltipRef = useRef<HTMLSpanElement | null>(null);
-
-  const show = useCallback(() => {
-    clearTimeout(timeoutRef.current);
-    timeoutRef.current = setTimeout(() => setVisible(true), delayMs);
-  }, [delayMs]);
-
-  const hide = useCallback(() => {
-    clearTimeout(timeoutRef.current);
-    setVisible(false);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      clearTimeout(timeoutRef.current);
-    };
-  }, []);
-
-  // Position the portal-rendered tooltip relative to the trigger by writing
-  // directly to the DOM ref instead of round-tripping through React state.
-  // Touching .style here is the canonical React-portal positioning pattern
-  // and avoids the cascading-render warning we'd get from setCoords inside
-  // a layout effect.
-  useLayoutEffect(() => {
-    if (!visible || !usePortal) return;
-    const wrap = wrapperRef.current;
-    const tt = tooltipRef.current;
-    if (!wrap || !tt) return;
-    // The tooltip is position: fixed, so its top and left are window coordinates, the same
-    // ones getBoundingClientRect gives. Adding the page scroll would push it away from its
-    // trigger on every scrolled page.
-    const rect = wrap.getBoundingClientRect();
-    const tRect = tt.getBoundingClientRect();
-    let top = 0;
-    let left = 0;
-    switch (position) {
-      case "bottom":
-        top = rect.bottom + 8;
-        left = rect.left + rect.width / 2 - tRect.width / 2;
-        break;
-      case "left":
-        top = rect.top + rect.height / 2 - tRect.height / 2;
-        left = rect.left - tRect.width - 8;
-        break;
-      case "right":
-        top = rect.top + rect.height / 2 - tRect.height / 2;
-        left = rect.right + 8;
-        break;
-      case "top":
-      default:
-        top = rect.top - tRect.height - 8;
-        left = rect.left + rect.width / 2 - tRect.width / 2;
-        break;
-    }
-    // Clamp horizontally inside the viewport so a trigger near the right
-    // edge does not produce a tooltip that bleeds off the screen.
-    const margin = 8;
-    const maxLeft = window.innerWidth - tRect.width - margin;
-    const minLeft = margin;
-    if (left > maxLeft) left = maxLeft;
-    if (left < minLeft) left = minLeft;
-    tt.style.top = `${top}px`;
-    tt.style.left = `${left}px`;
-    tt.style.visibility = "visible";
-  }, [visible, usePortal, position, content]);
-
-  const positionClasses = {
-    top: "bottom-full left-1/2 -translate-x-1/2 mb-2",
-    bottom: "top-full left-1/2 -translate-x-1/2 mt-2",
-    left: "right-full top-1/2 -translate-y-1/2 mr-2",
-    right: "left-full top-1/2 -translate-y-1/2 ml-2",
-  };
-
-  const describedById = content ? tooltipId : undefined;
-  const trigger = isValidElement(children) ? (
-    (() => {
-      const child = children as ReactElement<AriaDescribedElement>;
-      const existingDescribedBy = child.props["aria-describedby"];
-      const mergedDescribedBy = [existingDescribedBy, describedById].filter(Boolean).join(" ");
-      return cloneElement(child, {
-        "aria-describedby": mergedDescribedBy || undefined,
-      });
-    })()
-  ) : (
-    <span tabIndex={0} aria-describedby={describedById}>
-      {children}
-    </span>
-  );
-
-  const widthClass = multiline ? "max-w-xs whitespace-normal break-words" : "whitespace-nowrap";
-  const baseTooltipClass =
-    "always-dark z-50 px-2 py-1 text-xs font-medium text-white bg-zinc-900 rounded-md shadow-elevated pointer-events-none animate-in fade-in duration-150 motion-reduce:transition-none motion-reduce:animate-none border border-white/10";
-
-  const portalEnabled = usePortal && typeof window !== "undefined";
-
-  const tooltipEl =
-    visible && content ? (
+  if (content == null || content === "") return <>{children}</>;
+  // A non-element child (text, numbers) gets a focusable span so keyboard users reach it.
+  // So does an inactive control: browsers deliver no pointer/focus events to a disabled one,
+  // and the kit gives disabled/aria-disabled buttons `pointer-events: none`, so the tooltip
+  // explaining why would never open. Radix's documented pattern: the span is the trigger
+  // and the control inside it takes no pointer events. A Button's transient `loading` is
+  // deliberately not treated as inactive: flipping it would swap the trigger structure and
+  // remount a focused button mid-action (review).
+  const isDisabledElement = isValidElement(children) && isInactiveControl(children.props);
+  const trigger =
+    isValidElement(children) && !isDisabledElement ? (
+      children
+    ) : (
       <span
-        ref={tooltipRef}
-        id={tooltipId}
-        role="tooltip"
-        className={
-          portalEnabled
-            ? `fixed ${baseTooltipClass} ${widthClass}`
-            : `absolute ${baseTooltipClass} ${widthClass} ${positionClasses[position] || positionClasses.top}`
-        }
-        // For portal-rendered tooltips, mount off-screen + hidden so the
-        // layout effect can measure dimensions before the user sees a flash.
-        // The useLayoutEffect above promotes visibility once coords are set.
-        style={portalEnabled ? { top: -9999, left: -9999, visibility: "hidden" } : undefined}
+        tabIndex={0}
+        className={isDisabledElement ? "inline-flex [&>*]:pointer-events-none" : undefined}
+      >
+        {children}
+      </span>
+    );
+  return (
+    <KitTooltip
+      delayDuration={delayMs}
+      className={className}
+      open={open}
+      onOpenChange={onOpenChange}
+    >
+      <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+      <TooltipContent
+        side={position}
+        className={cn(
+          multiline ? "max-w-xs whitespace-normal break-words" : "whitespace-nowrap",
+          // The kit caps the content at 16rem; a single-line label must not overflow it.
+          !multiline && "max-w-none",
+          tooltipClassName
+        )}
       >
         {content}
-      </span>
-    ) : null;
-
-  return (
-    <span
-      ref={wrapperRef}
-      className={`relative inline-flex ${className}`}
-      onMouseEnter={show}
-      onMouseLeave={hide}
-      onFocus={show}
-      onBlur={hide}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") hide();
-      }}
-    >
-      {trigger}
-      {portalEnabled && tooltipEl ? createPortal(tooltipEl, document.body) : tooltipEl}
-    </span>
+      </TooltipContent>
+    </KitTooltip>
   );
 }

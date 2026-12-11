@@ -2,18 +2,37 @@ import {
   copyOpenAICompatibleReasoningFields,
   getReadableReasoningValue,
 } from "../utils/reasoningFields.ts";
+import {
+  hasDotsToolCalls,
+  parseDotsToolCalls,
+  stripDotsToolCallBlocks,
+} from "../utils/dotsToolCalls.ts";
 import { stripInternalReasoningPlaceholder } from "../utils/reasoningPlaceholder.ts";
-import { normalizeOpenAICompatibleFinishReason } from "../utils/finishReason.ts";
+import {
+  isIncompleteFinishReason,
+  normalizeOpenAICompatibleFinishReason,
+} from "../utils/finishReason.ts";
 import {
   collapseExcessiveNewlines,
   extractThinkingFromContent,
 } from "./responseSanitizer/reasoning.ts";
-import { normalizeResponsesContextUsage } from "../utils/normalizeResponsesContextUsage.ts";
+import {
+  applyCacheHitTokensToUsage,
+  applyCacheHitTokensToResponsesUsage,
+} from "./responseSanitizer/cacheHitTokens.ts";
+import {
+  ALLOWED_USAGE_FIELDS,
+  ALLOWED_RESPONSES_USAGE_FIELDS,
+} from "./responseSanitizer/usageFields.ts";
 import { stripObfuscationZeroWidth } from "../utils/zeroWidth.ts";
 import {
   normalizeArrayContentChunk,
   normalizeArrayContentMessage,
 } from "../utils/arrayContentDelta.ts";
+import { assignAliasCacheWrite } from "../utils/pickCacheCreationTokens.ts";
+import { findBalancedJsonEnd } from "./responseSanitizer/balancedJson.ts";
+import { copyUrlCitationAnnotations } from "./responseSanitizer/urlCitations.ts";
+import { normalizeResponsesContextUsage } from "../utils/normalizeResponsesContextUsage.ts";
 export {
   extractThinkingFromContent,
   shouldParseTextualReasoningTags,
@@ -30,25 +49,15 @@ export {
  * 4. Converts developer role → system for non-OpenAI providers
  */
 
-const ALLOWED_USAGE_FIELDS = new Set([
-  "prompt_tokens",
-  "completion_tokens",
-  "total_tokens",
-  "cached_tokens",
-  "prompt_tokens_details",
-  "completion_tokens_details",
-  // Keep through sanitize → applyClientUsageBuffer so heuristic web usage is
-  // not inflated by the default USAGE_TOKEN_BUFFER (2000).
-  "estimated",
-]);
-const ALLOWED_RESPONSES_USAGE_FIELDS = new Set([
-  "input_tokens",
-  "output_tokens",
-  "total_tokens",
-  "input_tokens_details",
-  "output_tokens_details",
-  "estimated",
-]);
+const RESPONSES_EXTRA_TOP_LEVEL_FIELDS = [
+  "server_side_tool_usage_details",
+  "server_side_tool_usage",
+  "cost_in_usd_ticks",
+  // Why the response stopped early. Dropping it leaves status:"incomplete"
+  // with no reason, so a client (and rememberResponseState) cannot tell a
+  // max_output_tokens truncation from a content_filter stop.
+  "incomplete_details",
+] as const;
 
 type JsonRecord = Record<string, unknown>;
 type ParseOptions = { parseTextualReasoningTags?: boolean };
@@ -59,7 +68,6 @@ function toRecord(value: unknown): JsonRecord | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   return value as JsonRecord;
 }
-
 function toString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
@@ -85,12 +93,18 @@ function stripZeroWidthToolArgumentJson(value: unknown): string {
 
 function stripZeroWidthFunctionArguments(functionCall: unknown): unknown {
   const fn = toRecord(functionCall);
-  if (!fn || typeof fn.arguments !== "string") return functionCall;
-  const stripped = stripZeroWidthText(fn.arguments);
-  // Fast path: return the original reference when there is nothing to strip, so
-  // hot streaming paths avoid a per-chunk shallow clone of every tool call.
-  if (stripped === fn.arguments) return functionCall;
-  return { ...fn, arguments: stripped };
+  if (!fn) return functionCall;
+  if (typeof fn.arguments === "string") {
+    const stripped = stripZeroWidthText(fn.arguments);
+    // Fast path: return the original reference when there is nothing to strip, so
+    // hot streaming paths avoid a per-chunk shallow clone of every tool call.
+    if (stripped === fn.arguments) return functionCall;
+    return { ...fn, arguments: stripped };
+  }
+  if (fn.arguments === null || typeof fn.arguments !== "object") return functionCall;
+  const serialized = JSON.stringify(fn.arguments);
+  if (typeof serialized !== "string") return functionCall;
+  return { ...fn, arguments: stripZeroWidthText(serialized) };
 }
 
 function stripZeroWidthToolCallArguments(toolCall: unknown): unknown {
@@ -110,50 +124,6 @@ function stripZeroWidthValue(value: unknown): unknown {
     );
   }
   return value;
-}
-
-function findBalancedJsonEnd(text: string, startIndex: number): number {
-  if (startIndex < 0 || startIndex >= text.length || text[startIndex] !== "{") return -1;
-
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-
-  for (let index = startIndex; index < text.length; index += 1) {
-    const char = text[index];
-
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (char === "\\") {
-        escaped = true;
-        continue;
-      }
-      if (char === '"') {
-        inString = false;
-      }
-      continue;
-    }
-
-    if (char === '"') {
-      inString = true;
-      continue;
-    }
-
-    if (char === "{") {
-      depth += 1;
-      continue;
-    }
-
-    if (char === "}") {
-      depth -= 1;
-      if (depth === 0) return index;
-    }
-  }
-
-  return -1;
 }
 
 function stripInternalToolEnvelopeText(content: string): string {
@@ -298,6 +268,14 @@ export interface SanitizeOpenAIResponseOptions {
 }
 
 export function sanitizeOpenAIResponse(
+  body: JsonRecord,
+  options?: SanitizeOpenAIResponseOptions
+): JsonRecord;
+export function sanitizeOpenAIResponse(
+  body: unknown,
+  options?: SanitizeOpenAIResponseOptions
+): unknown;
+export function sanitizeOpenAIResponse(
   body: unknown,
   options: SanitizeOpenAIResponseOptions = {}
 ): unknown {
@@ -324,7 +302,8 @@ export function sanitizeOpenAIResponse(
         message &&
         Array.isArray(message.tool_calls) &&
         message.tool_calls.length > 0 &&
-        sanitizedChoice.finish_reason !== "tool_calls"
+        sanitizedChoice.finish_reason !== "tool_calls" &&
+        !isIncompleteFinishReason(sanitizedChoice.finish_reason)
       ) {
         sanitizedChoice.finish_reason = "tool_calls";
       }
@@ -350,6 +329,8 @@ export function sanitizeOpenAIResponse(
   return sanitized;
 }
 
+export function sanitizeResponsesApiResponse(body: JsonRecord): JsonRecord;
+export function sanitizeResponsesApiResponse(body: unknown): unknown;
 export function sanitizeResponsesApiResponse(body: unknown): unknown {
   const bodyRecord = toRecord(body);
   if (!bodyRecord) return body;
@@ -403,6 +384,10 @@ export function sanitizeResponsesApiResponse(body: unknown): unknown {
 
   if (responseRoot.usage !== undefined) {
     sanitized.usage = sanitizeResponsesUsage(responseRoot.usage);
+  }
+
+  for (const key of RESPONSES_EXTRA_TOP_LEVEL_FIELDS) {
+    if (responseRoot[key] !== undefined) sanitized[key] = responseRoot[key];
   }
 
   return sanitized;
@@ -481,6 +466,33 @@ function applyTextualToolCallSanitization(sanitized: JsonRecord, msgRecord: Json
   }
 }
 
+/** Dots Studio `<dots_function_call>` markup in content (OpenAI leg) becomes structured tool_calls. */
+function applyDotsToolCallSanitization(sanitized: JsonRecord, msgRecord: JsonRecord): void {
+  if (typeof sanitized.content !== "string" || !hasDotsToolCalls(sanitized.content)) return;
+  // Non-streaming body only: a whole message, so nothing is held back for a later chunk.
+  // sanitizeOpenAIResponse normalizes the choice's finish_reason after parsing the calls.
+  const dotsResult = parseDotsToolCalls(sanitized.content, { final: true });
+  if (dotsResult.toolCalls.length > 0 && !msgRecord.tool_calls && !sanitized.tool_calls) {
+    sanitized.content = dotsResult.content || null;
+    sanitized.tool_calls = dotsResult.toolCalls;
+  } else if (dotsResult.content !== sanitized.content) {
+    sanitized.content = dotsResult.content || null;
+  }
+}
+
+/**
+ * Scrub dots blocks from reasoning fields if present. Reasoning without a block stays byte for
+ * byte (the strip trims, and a model's thinking may end in a space or a newline).
+ */
+function scrubDotsFromReasoning(sanitized: JsonRecord): void {
+  for (const key of ["reasoning_content", "reasoning"]) {
+    const value = sanitized[key];
+    if (typeof value === "string" && hasDotsToolCalls(value)) {
+      sanitized[key] = stripDotsToolCallBlocks(value);
+    }
+  }
+}
+
 function sanitizeMessage(msg: unknown, options: ParseOptions = {}): unknown {
   const original = toRecord(msg);
   if (!original) return msg;
@@ -500,7 +512,10 @@ function sanitizeMessage(msg: unknown, options: ParseOptions = {}): unknown {
 
   Object.assign(sanitized, sanitizeMessageContent(msgRecord, options));
 
+  applyDotsToolCallSanitization(sanitized, msgRecord);
   copyOpenAICompatibleReasoningFields(msgRecord, sanitized);
+  scrubDotsFromReasoning(sanitized);
+  copyUrlCitationAnnotations(msgRecord, sanitized);
   applyTextualToolCallSanitization(sanitized, msgRecord);
 
   if (msgRecord.tool_calls) {
@@ -517,26 +532,16 @@ function sanitizeMessage(msg: unknown, options: ParseOptions = {}): unknown {
 }
 
 /**
- * A cache read some providers report only in a flat field (DeepSeek `prompt_cache_hit_tokens`,
- * MiniMax `cache_read_input_tokens`), written as `prompt_tokens_details.cached_tokens` so an
- * OpenAI client sees it. Only when the details have no figure, and only a count that fits in
- * the prompt count (a larger one means that field does not count the prompt the same way).
+ * Sanitize usage object — keep only standard fields.
  */
-function applyFlatCacheReadToDetails(usageRecord: JsonRecord, sanitized: JsonRecord): void {
-  const details = toRecord(sanitized.prompt_tokens_details);
-  if (details && details.cached_tokens !== undefined) return;
-  const prompt = toNumber(sanitized.prompt_tokens);
-  for (const value of [usageRecord.prompt_cache_hit_tokens, usageRecord.cache_read_input_tokens]) {
-    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
-    if (prompt === undefined || value > prompt) continue;
-    sanitized.prompt_tokens_details = { ...(details || {}), cached_tokens: value };
-    return;
+/** Keep DigitalOcean's cache-write alias under the standard internal counter. */
+function applyCacheCreatedAliasToUsage(usageRecord: JsonRecord, sanitized: JsonRecord): void {
+  const cacheCreated = toNumber(usageRecord.cache_created_input_tokens);
+  if (cacheCreated !== undefined && cacheCreated >= 0) {
+    sanitized.cache_creation_input_tokens ??= cacheCreated;
   }
 }
 
-/**
- * Sanitize usage object — keep only standard fields.
- */
 function sanitizeUsage(usage: unknown): unknown {
   const usageRecord = toRecord(usage);
   if (!usageRecord) return usage;
@@ -558,8 +563,13 @@ function sanitizeUsage(usage: unknown): unknown {
       sanitized[key] = usageRecord[key];
     }
   }
-  applyFlatCacheReadToDetails(usageRecord, sanitized);
-
+  applyCacheHitTokensToUsage(usageRecord, sanitized);
+  applyCacheCreatedAliasToUsage(usageRecord, sanitized);
+  // OpenRouter's provider-billed USD cost: keep it only as a finite bare number.
+  const reportedCost = usageRecord.cost;
+  if (typeof reportedCost === "number" && Number.isFinite(reportedCost) && reportedCost >= 0) {
+    sanitized.cost = reportedCost;
+  }
   // Ensure required fields
   const promptTokens = toNumber(sanitized.prompt_tokens) ?? 0;
   const completionTokens = toNumber(sanitized.completion_tokens) ?? 0;
@@ -597,6 +607,29 @@ function sanitizeResponsesUsage(usage: unknown): unknown {
     normalized.output_tokens_details = normalized.completion_tokens_details;
   }
 
+  // DeepSeek native API: map flat prompt_cache_hit_tokens into input_tokens_details
+  if (
+    normalized.prompt_cache_hit_tokens !== undefined &&
+    !(toRecord(normalized.input_tokens_details) ?? {}).cached_tokens
+  ) {
+    normalized.input_tokens_details = {
+      ...((normalized.input_tokens_details as Record<string, unknown>) || {}),
+      cached_tokens: normalized.prompt_cache_hit_tokens,
+    };
+  }
+
+  // MiniMax / Bedrock: flat cache_read_input_tokens → input_tokens_details.cached_tokens
+  if (
+    normalized.cache_read_input_tokens !== undefined &&
+    normalized.cache_read_input_tokens !== 0 &&
+    !(toRecord(normalized.input_tokens_details) ?? {}).cached_tokens
+  ) {
+    normalized.input_tokens_details = {
+      ...((normalized.input_tokens_details as Record<string, unknown>) || {}),
+      cached_tokens: normalized.cache_read_input_tokens,
+    };
+  }
+
   const inputDetails = toRecord(normalized.input_tokens_details) || {};
   const cachedTokens =
     normalized.cached_tokens ??
@@ -611,9 +644,7 @@ function sanitizeResponsesUsage(usage: unknown): unknown {
   ) {
     inputDetails.cache_creation_tokens = normalized.cache_creation_input_tokens;
   }
-  if (Object.keys(inputDetails).length > 0) {
-    normalized.input_tokens_details = inputDetails;
-  }
+  assignAliasCacheWrite(normalized, inputDetails);
 
   const outputDetails = toRecord(normalized.output_tokens_details) || {};
   if (normalized.reasoning_tokens !== undefined && outputDetails.reasoning_tokens === undefined) {
@@ -638,20 +669,26 @@ function sanitizeResponsesUsage(usage: unknown): unknown {
   sanitized.output_tokens = outputTokens;
   sanitized.total_tokens = totalTokens;
 
-  return sanitized;
+  return normalizeResponsesContextUsage(sanitized, sanitized);
 }
 
 /**
  * Normalize response ID to use chatcmpl- prefix.
+ * Preserves numeric/short custom ids as their string form rather than
+ * regenerating them — a passthrough numeric id (e.g. `123`) must stay `"123"`
+ * so streaming clients can correlate chunks. Only a genuinely
+ * missing/empty id gets a fresh `chatcmpl-` token.
  */
 function normalizeResponseId(id: unknown): string {
-  if (!id || typeof id !== "string") {
+  if (!id || (typeof id !== "string" && typeof id !== "number")) {
     return `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 29)}`;
   }
-  // Already correct format
-  if (id.startsWith("chatcmpl-")) return id;
-  // Keep custom IDs but don't break them
-  return id;
+  const str = String(id);
+  if (str === "") {
+    return `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 29)}`;
+  }
+  // Already correct format, or a custom/numeric id — keep it.
+  return str;
 }
 
 function normalizeResponsesId(id: unknown): string {
@@ -660,6 +697,24 @@ function normalizeResponsesId(id: unknown): string {
   }
   if (id.startsWith("resp_")) return id;
   return `resp_${id}`;
+}
+
+const TOOL_CALL_BASE_KEYS = new Set(["index", "id", "type", "function"]);
+
+/**
+ * False for a streamed tool_call placeholder that carries nothing: no id, name,
+ * argument text, non-function type or extension key. Such items made the stream
+ * count a phantom call, mint an id for it and rewrite the finish to tool_calls.
+ */
+function isNonEmptyToolCallDelta(tc: unknown): boolean {
+  const t = toRecord(tc);
+  if (!t) return true;
+  if (t.id != null && t.id !== "") return true;
+  if (t.type != null && t.type !== "function") return true;
+  const fn = toRecord(t.function);
+  if (fn?.name) return true;
+  if (fn?.arguments != null && fn.arguments !== "") return true;
+  return Object.entries(t).some(([key, value]) => value != null && !TOOL_CALL_BASE_KEYS.has(key));
 }
 
 /**
@@ -844,6 +899,10 @@ function sanitizeResponsesStreamingEvent(parsedRecord: JsonRecord): JsonRecord {
     } else {
       delete sanitizedResponse.output_text;
     }
+    const responseUsage = toRecord(responseRecord.usage);
+    if (responseUsage) {
+      sanitizedResponse.usage = normalizeResponsesContextUsage(responseUsage, responseUsage);
+    }
     sanitized.response = sanitizedResponse;
   }
 
@@ -857,7 +916,6 @@ function sanitizeResponsesOutput(output: unknown): JsonRecord[] {
     .map((item, index) => sanitizeResponsesOutputItem(item, index))
     .filter((item): item is JsonRecord => item !== null);
 }
-
 function sanitizeResponsesOutputItem(item: unknown, index: number): JsonRecord | null {
   const itemRecord = toRecord(item);
   if (!itemRecord) return null;
@@ -866,11 +924,12 @@ function sanitizeResponsesOutputItem(item: unknown, index: number): JsonRecord |
 
   if (type === "message") {
     const content = sanitizeResponsesMessageContent(itemRecord.content);
+    // prettier-ignore
     const sanitized: JsonRecord = {
       id: toString(itemRecord.id) || `msg_${index}`,
       type: "message",
       role: toString(itemRecord.role) || "assistant",
-      content,
+      content, ...(itemRecord.phase ? { phase: toString(itemRecord.phase) } : {}),
     };
     return sanitized;
   }
@@ -890,6 +949,7 @@ function sanitizeResponsesOutputItem(item: unknown, index: number): JsonRecord |
       : [];
 
     return {
+      ...itemRecord,
       id: toString(itemRecord.id) || `rs_${index}`,
       type: "reasoning",
       summary,
@@ -898,12 +958,18 @@ function sanitizeResponsesOutputItem(item: unknown, index: number): JsonRecord |
 
   if (type === "function_call") {
     const callId = toString(itemRecord.call_id) || toString(itemRecord.id) || `call_${index}`;
+    const namespace = toString(itemRecord.namespace);
     return {
       id: toString(itemRecord.id) || `fc_${callId}`,
       type: "function_call",
       call_id: callId,
       name: toString(itemRecord.name) || "",
       arguments: stripZeroWidthToolArgumentJson(itemRecord.arguments),
+      ...(namespace ? { namespace } : {}),
+      ...(itemRecord.status !== undefined ? { status: itemRecord.status } : {}),
+      ...(itemRecord.encrypted_function_args !== undefined
+        ? { encrypted_function_args: itemRecord.encrypted_function_args }
+        : {}),
     };
   }
 
@@ -995,6 +1061,41 @@ function extractResponsesOutputText(output: JsonRecord[]): string {
   return parts.join("");
 }
 
+/** Responses `incomplete_details.reason` for a Chat Completions finish_reason, or null. */
+function incompleteReasonForFinish(finishReason: unknown): string | null {
+  if (finishReason === "length") return "max_output_tokens";
+  return finishReason === "content_filter" ? "content_filter" : null;
+}
+
+/** Chat Completions tool_calls (or the legacy function_call) as Responses function_call items. */
+function buildFunctionCallOutputs(message: JsonRecord, choice: JsonRecord): JsonRecord[] {
+  const toolCalls = Array.isArray(message.tool_calls)
+    ? message.tool_calls
+    : message.function_call
+      ? [
+          {
+            id: toString(choice.id) || "call_0",
+            type: "function",
+            function: message.function_call,
+          },
+        ]
+      : [];
+  const items: JsonRecord[] = [];
+  for (let index = 0; index < toolCalls.length; index += 1) {
+    const toolCall = toRecord(toolCalls[index]) || {};
+    const fn = toRecord(toolCall.function) || {};
+    const callId = toString(toolCall.id) || `call_${index}`;
+    items.push({
+      id: `fc_${callId}`,
+      type: "function_call",
+      call_id: callId,
+      name: toString(fn.name) || "",
+      arguments: stripZeroWidthToolArgumentJson(fn.arguments),
+    });
+  }
+  return items;
+}
+
 function convertOpenAIResponseToResponses(openaiResponse: JsonRecord): JsonRecord {
   const responseId = normalizeResponsesId(openaiResponse.id);
   const createdAt = toNumber(openaiResponse.created) ?? Math.floor(Date.now() / 1000);
@@ -1003,6 +1104,7 @@ function convertOpenAIResponseToResponses(openaiResponse: JsonRecord): JsonRecor
     ? (toRecord(openaiResponse.choices[0]) ?? {})
     : {};
   const message = toRecord(choice.message) || {};
+  const incompleteReason = incompleteReasonForFinish(choice.finish_reason);
   const output: JsonRecord[] = [];
 
   const reasoningContent =
@@ -1023,6 +1125,7 @@ function convertOpenAIResponseToResponses(openaiResponse: JsonRecord): JsonRecor
       id: `msg_${responseId}_0`,
       type: "message",
       role: toString(message.role) || "assistant",
+      ...(incompleteReason ? { status: "incomplete" } : {}),
       content:
         messageContent.length > 0
           ? messageContent
@@ -1030,37 +1133,15 @@ function convertOpenAIResponseToResponses(openaiResponse: JsonRecord): JsonRecor
     });
   }
 
-  const toolCalls = Array.isArray(message.tool_calls)
-    ? message.tool_calls
-    : message.function_call
-      ? [
-          {
-            id: toString(choice.id) || "call_0",
-            type: "function",
-            function: message.function_call,
-          },
-        ]
-      : [];
-
-  for (let index = 0; index < toolCalls.length; index += 1) {
-    const toolCall = toRecord(toolCalls[index]) || {};
-    const fn = toRecord(toolCall.function) || {};
-    const callId = toString(toolCall.id) || `call_${index}`;
-    output.push({
-      id: `fc_${callId}`,
-      type: "function_call",
-      call_id: callId,
-      name: toString(fn.name) || "",
-      arguments: stripZeroWidthToolArgumentJson(fn.arguments),
-    });
-  }
+  output.push(...buildFunctionCallOutputs(message, choice));
 
   const sanitized: JsonRecord = {
     id: responseId,
     object: "response",
     created_at: createdAt,
     model,
-    status: "completed",
+    status: incompleteReason ? "incomplete" : "completed",
+    ...(incompleteReason ? { incomplete_details: { reason: incompleteReason } } : {}),
     background: false,
     error: null,
     output,
@@ -1072,12 +1153,9 @@ function convertOpenAIResponseToResponses(openaiResponse: JsonRecord): JsonRecor
   }
 
   if (openaiResponse.usage !== undefined) {
-    const responsesUsage = sanitizeResponsesUsage(openaiResponse.usage);
-    // Cache writes the Chat usage left out of its prompt count belong to the context size here.
-    sanitized.usage =
-      responsesUsage && typeof responsesUsage === "object" && !Array.isArray(responsesUsage)
-        ? normalizeResponsesContextUsage(responsesUsage as JsonRecord, openaiResponse.usage)
-        : responsesUsage;
+    // Cache writes the Chat usage left out of its prompt count are added back to the context
+    // size inside sanitizeResponsesUsage, once.
+    sanitized.usage = sanitizeResponsesUsage(openaiResponse.usage);
   }
 
   return sanitized;
@@ -1086,6 +1164,7 @@ function convertOpenAIResponseToResponses(openaiResponse: JsonRecord): JsonRecor
 /**
  * Sanitize a streaming SSE chunk for passthrough mode.
  * Lighter than full sanitization — only strips problematic extra fields.
+ * Fast-path: returns original when no mutations are needed.
  */
 export function sanitizeStreamingChunk(parsed: unknown): unknown {
   const parsedRecord = toRecord(parsed);
@@ -1103,14 +1182,36 @@ export function sanitizeStreamingChunk(parsed: unknown): unknown {
   if (eventType === "content_block_delta") {
     const deltaRecord = toRecord(parsedRecord.delta);
     if (deltaRecord) {
+      let mutated = false;
       if (typeof deltaRecord.text === "string") {
         deltaRecord.text = stripZeroWidthText(deltaRecord.text);
+        mutated = true;
       }
       if (typeof deltaRecord.thinking === "string") {
         deltaRecord.thinking = stripZeroWidthText(deltaRecord.thinking);
+        mutated = true;
       }
+      return mutated ? parsedRecord : parsed;
     }
-    return parsedRecord;
+    return parsed;
+  }
+
+  // Fold typed content-part arrays (Mistral thinking chunks) into the string
+  // `content` / `reasoning_content` the chat-chunk contract requires.
+  normalizeArrayContentChunk(parsedRecord);
+
+  // Fast-path: check if any mutations would actually be needed
+  // Most passthrough chunks (content deltas) need no sanitization
+  const needsIdNormalization =
+    parsedRecord.id !== undefined &&
+    parsedRecord.id !== null &&
+    typeof parsedRecord.id !== "string";
+  const hasChoices = Array.isArray(parsedRecord.choices) && parsedRecord.choices.length > 0;
+  const hasUsage = parsedRecord.usage !== undefined;
+  const hasSystemFingerprint = parsedRecord.system_fingerprint !== undefined;
+  if (!needsIdNormalization && !hasChoices && !hasUsage && !hasSystemFingerprint) {
+    // Nothing to sanitize — forward original
+    return parsed;
   }
 
   // Fold typed content-part arrays (reasoning models' thinking chunks) and numeric content into
@@ -1143,11 +1244,12 @@ export function sanitizeStreamingChunk(parsed: unknown): unknown {
         const deltaRecord = toRecord(choiceRecord.delta);
         if (deltaRecord) {
           const delta: JsonRecord = {};
-          if (deltaRecord.role !== undefined) delta.role = deltaRecord.role;
+          // prettier-ignore
+          { if (deltaRecord.role !== undefined) delta.role = deltaRecord.role; if (typeof deltaRecord.refusal === "string") delta.refusal = deltaRecord.refusal; }
           if (deltaRecord.content !== undefined) {
             delta.content =
               typeof deltaRecord.content === "string"
-                ? collapseExcessiveNewlines(stripZeroWidthText(deltaRecord.content))
+                ? stripZeroWidthText(deltaRecord.content)
                 : deltaRecord.content;
           }
           copyOpenAICompatibleReasoningFields(deltaRecord, delta);
@@ -1160,21 +1262,28 @@ export function sanitizeStreamingChunk(parsed: unknown): unknown {
             }
           }
           if (deltaRecord.tool_calls !== undefined) {
-            delta.tool_calls = Array.isArray(deltaRecord.tool_calls)
-              ? deltaRecord.tool_calls.map((tc) => {
-                  const t = toRecord(tc);
-                  if (!t) return tc;
-                  const strippedToolCall = stripZeroWidthToolCallArguments(t);
-                  const strippedRecord = toRecord(strippedToolCall) || t;
-                  if (t.id !== undefined && t.id !== null && typeof t.id !== "string") {
-                    return { ...strippedRecord, id: String(t.id) };
-                  }
-                  return strippedRecord;
-                })
-              : deltaRecord.tool_calls;
+            if (!Array.isArray(deltaRecord.tool_calls)) {
+              delta.tool_calls = deltaRecord.tool_calls;
+            } else {
+              const toolCalls = deltaRecord.tool_calls.filter(isNonEmptyToolCallDelta).map((tc) => {
+                const t = toRecord(tc);
+                if (!t) return tc;
+                const strippedToolCall = stripZeroWidthToolCallArguments(t);
+                const strippedRecord = toRecord(strippedToolCall) || t;
+                if (t.id !== undefined && t.id !== null && typeof t.id !== "string") {
+                  return { ...strippedRecord, id: String(t.id) };
+                }
+                return strippedRecord;
+              });
+              if (toolCalls.length > 0) delta.tool_calls = toolCalls;
+            }
           }
           if (deltaRecord.function_call !== undefined)
             delta.function_call = stripZeroWidthFunctionArguments(deltaRecord.function_call);
+          // Generated-image deltas (gemini-to-openai inlineData) must survive the allow-list.
+          if (Array.isArray(deltaRecord.images)) delta.images = deltaRecord.images;
+          // So must the sources a web-grounded answer cites.
+          copyUrlCitationAnnotations(deltaRecord, delta);
           c.delta = delta;
         } else {
           c.delta = choiceRecord.delta;

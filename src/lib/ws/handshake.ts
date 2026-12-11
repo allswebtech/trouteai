@@ -1,5 +1,6 @@
+import { DASHBOARD_SESSION_COOKIE } from "@/shared/utils/dashboardSessionToken";
 import { isDashboardSessionTokenValid } from "@/server/auth/dashboardSession";
-import { getSettings } from "@/lib/localDb";
+import { getSettings } from "@/lib/db/settings";
 import { validateApiKey } from "@/lib/db/apiKeys";
 import { isRequireApiKeyEnabled } from "@/shared/utils/featureFlags";
 
@@ -37,14 +38,10 @@ function getCookieValue(cookieHeader: string | null, cookieName: string): string
 }
 
 async function hasValidSessionCookie(request: Request): Promise<boolean> {
-  const secretValue = process.env.JWT_SECRET;
-  if (typeof secretValue !== "string" || secretValue.trim().length === 0) {
-    return false;
-  }
-
-  const token = getCookieValue(request.headers.get("cookie"), "auth_token");
+  const token = getCookieValue(request.headers.get("cookie"), DASHBOARD_SESSION_COOKIE);
   if (!token) return false;
 
+  // Signature, session epoch and sign-out list: the same check as the dashboard's own pages.
   return isDashboardSessionTokenValid(token);
 }
 
@@ -70,24 +67,34 @@ export function extractWsTokenFromRequest(request: Request): string | null {
 }
 
 export async function getWsRuntimeConfig(): Promise<WsRuntimeConfig> {
-  const settings = await getSettings().catch(() => ({}));
+  const settings = await getSettings().catch((): Record<string, unknown> => ({}));
   return {
     wsAuth: settings.wsAuth === true,
     wsPath: DEFAULT_WS_PATH,
   };
 }
 
+export interface WsHandshakeAuthOptions {
+  /**
+   * Require a valid API key or dashboard session even when the `wsAuth` setting is off.
+   * WebSocket transports that serve inference pass `isRequireApiKeyEnabled()` here so they
+   * honour `REQUIRE_API_KEY` like the HTTP `clientApiPolicy` does.
+   */
+  requireAuth?: boolean;
+}
+
 export async function authorizeWebSocketHandshake(
-  request: Request
+  request: Request,
+  options: WsHandshakeAuthOptions = {}
 ): Promise<WsHandshakeAuthResult> {
   const config = await getWsRuntimeConfig();
   const token = extractWsTokenFromRequest(request);
   const hasCredential = typeof token === "string" && token.length > 0;
   const validApiKey = hasCredential ? await validateApiKey(token) : false;
-  // REQUIRE_API_KEY applies to WebSocket clients too, not only the wsAuth setting.
-  const mustAuth = config.wsAuth || isRequireApiKeyEnabled();
-  const result = { ...config, wsAuth: mustAuth };
 
+  // REQUIRE_API_KEY (on by default) covers the WebSocket too, not only the wsAuth setting.
+  const mustAuth = config.wsAuth || options.requireAuth === true || isRequireApiKeyEnabled();
+  const result = { ...config, wsAuth: mustAuth };
   if (!mustAuth) {
     return {
       ...result,

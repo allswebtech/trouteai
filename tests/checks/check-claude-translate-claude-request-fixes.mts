@@ -213,7 +213,7 @@ const effortOf = (body: Record<string, unknown>, credentials: unknown = null) =>
   (
     claudeToOpenAIRequest(
       "m",
-      { max_tokens: 100, messages: [], ...body },
+      { max_tokens: 100, messages: [{ role: "user", content: "hi" }], ...body },
       false,
       credentials
     ) as any
@@ -228,9 +228,9 @@ check(
   effortOf({ output_config: { effort: "max" } }, { _targetFormat: "kiro" }) === "max"
 );
 check(
-  "thinking off still gives none only for Kiro",
+  "thinking off gives none for Kiro and for other targets",
   effortOf({ thinking: { type: "disabled" } }, { _targetFormat: "kiro" }) === "none" &&
-    effortOf({ thinking: { type: "disabled" } }) === undefined
+    effortOf({ thinking: { type: "disabled" } }) === "none"
 );
 check(
   "a huge thinking budget is still xhigh",

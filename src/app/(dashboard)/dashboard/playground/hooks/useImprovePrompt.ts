@@ -22,7 +22,7 @@ export interface UseImprovePrompt extends UseImprovePromptState {
  * Hook for calling /api/playground/improve-prompt.
  *
  * Manages loading / error state; returns the parsed result on success.
- * Warning: each call consumes model quota (uses the model selected by user).
+ * Warning: each call consumes model quota (D8 — uses the model selected by user).
  */
 export function useImprovePrompt(): UseImprovePrompt {
   const [loading, setLoading] = useState(false);

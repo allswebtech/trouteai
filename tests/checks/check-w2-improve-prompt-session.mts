@@ -1,10 +1,11 @@
 // The Playground's "Improve prompt" button posts to /api/playground/improve-prompt with the
 // dashboard sign-in cookie only (hooks/useImprovePrompt.ts sends no API key). The route asks the
 // gateway's own /v1/chat/completions for the improved text. Under the default REQUIRE_API_KEY=true
-// the route must accept the dashboard session, as /api/playground/presets does, and its own /v1
-// call must carry that session, since /v1 accepts a session in place of a key. A caller with an
-// API key keeps its old request; a caller without a session or a key, or with a wrong key, stays
-// refused. In-process (the route handler), fetch replaced after the imports, no network.
+// the route must accept the dashboard session, as /api/playground/presets does. Its own /v1 call
+// then carries the per-process self-loop key (which /v1 accepts), never the session cookie, and
+// only to an address on this computer or the private network (or https). A caller with an API key
+// keeps its old request; a caller without a session or a key, or with a wrong key, stays refused.
+// In-process (the route handler), fetch replaced after the imports, no network.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-improve-prompt-session.mts
 import { randomUUID } from "node:crypto";
@@ -30,7 +31,10 @@ delete process.env.REQUIRE_API_KEY;
   const { port } = probe.address() as { port: number };
   await new Promise<void>((done) => probe.close(() => done()));
   process.env.DASHBOARD_PORT = String(port);
+  // The route's own /v1 call is built from API_PORT (default 20017): the same free port.
+  process.env.API_PORT = String(port);
   delete process.env.TROUTEAI_PORT;
+  delete process.env.TROUTEAI_BASE_URL;
 }
 
 const { POST } = await import("../../src/app/api/playground/improve-prompt/route.ts");
@@ -39,7 +43,8 @@ const { updateSettings } = await import("../../src/lib/db/settings.ts");
 const { hashManagementPassword } = await import("../../src/lib/auth/managementPassword.ts");
 const { createApiKey } = await import("../../src/lib/db/apiKeys.ts");
 const { isRequireApiKeyEnabled } = await import("../../src/shared/utils/featureFlags.ts");
-const { isDashboardSessionAuthenticated } = await import("../../src/shared/utils/apiAuth.ts");
+const { resolveSelfLoopBearer } =
+  await import("../../src/shared/middleware/chatAdmissionIdentity.ts");
 
 // The stand-in goes in before the settings write, so the readiness probe it starts is caught
 // here too; it is kept apart from the route's own call.
@@ -105,14 +110,24 @@ check(
 );
 const own = seen[0];
 check(
-  "the call to the gateway's own /v1 carries the dashboard session",
+  "the call to the gateway's own /v1 carries the self-loop key, not the session",
   Boolean(own) &&
     own.url.endsWith("/v1/chat/completions") &&
-    (await isDashboardSessionAuthenticated(
-      new Request(own.url, { method: "POST", headers: own.headers })
-    )),
+    own.headers.get("authorization") === `Bearer ${resolveSelfLoopBearer()}` &&
+    !own.headers.has("cookie"),
   own ? own.url : "no call"
 );
+
+process.env.TROUTEAI_BASE_URL = "http://203.0.113.7:20340";
+r = await ask({ cookie: true });
+check(
+  "a plain-http base URL off the private network never gets the self-loop key",
+  seen.length === 1 &&
+    seen[0].headers.get("authorization") !== `Bearer ${resolveSelfLoopBearer()}` &&
+    !seen[0].headers.has("cookie"),
+  `${seen.length} calls`
+);
+delete process.env.TROUTEAI_BASE_URL;
 
 r = await ask({});
 check(

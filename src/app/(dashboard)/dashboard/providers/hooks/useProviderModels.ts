@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { useTranslations } from "next-intl";
 
 export interface ProviderModel {
   id: string;
@@ -12,12 +13,16 @@ export interface ProviderModel {
   type?: string;
   /** Audio subtype, e.g. "transcription" or "speech". */
   subtype?: string;
+  /** Provider-qualified id for speech requests. */
+  qualifiedId?: string;
 }
 
 interface UseProviderModelsResult {
   models: ProviderModel[];
   loading: boolean;
   error: string | null;
+  /** Re-runs the model fetch for the current provider. Useful for a Retry action. */
+  retry: () => void;
 }
 
 /**
@@ -28,28 +33,29 @@ interface UseProviderModelsResult {
  * The hook is stable for the lifetime of the component (only re-fetches if
  * `providerId` changes).
  */
-export function useProviderModels(providerId: string): UseProviderModelsResult {
+export function useProviderModels(providerId: string, subtype?: "speech"): UseProviderModelsResult {
+  const t = useTranslations("providers");
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  // Cancels any in-flight load (component unmount or a retry superseding the
+  // previous request) so a stale response never overwrites a newer one.
+  const cleanupRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
-    if (!providerId) {
-      setLoading(false);
-      return;
-    }
-
+  const load = useCallback(() => {
+    cleanupRef.current?.();
     let cancelled = false;
-    const load = async () => {
+    const catalogUrl = `/api/v1/providers/${encodeURIComponent(providerId)}/models${subtype ? "?subtype=speech" : ""}`;
+    const run = async () => {
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(`/api/v1/providers/${encodeURIComponent(providerId)}/models`);
+        const res = await fetch(catalogUrl);
         if (!res.ok) {
           const body = (await res.json().catch(() => null)) as {
             error?: { message?: string };
           } | null;
-          const msg = body?.error?.message ?? `HTTP ${res.status}`;
+          const msg = body?.error?.message ?? `${t("providerTestFailed")} (HTTP ${res.status})`;
           if (!cancelled) setError(msg);
           return;
         }
@@ -59,30 +65,40 @@ export function useProviderModels(providerId: string): UseProviderModelsResult {
         let list = data.data ?? [];
 
         // Auto-sync from upstream if local catalog is empty
-        if (list.length === 0) {
+        if (!subtype && list.length === 0) {
           setTimeout(async () => {
             try {
               if (cancelled) return;
               const connRes = await fetch("/api/providers");
               if (!connRes.ok || cancelled) return;
               const connData = (await connRes.json()) as {
-                connections?: Array<{ id: string; provider: string; isActive?: boolean }>;
+                connections?: Array<{
+                  id: string;
+                  provider: string;
+                  isActive?: boolean;
+                  providerSpecificData?: { autoFetchModels?: boolean };
+                }>;
               };
               if (cancelled) return;
-              const providerConn = connData.connections?.find(
+              const providerConnections = connData.connections?.filter(
                 (c) => (c.provider === providerId || c.id === providerId) && c.isActive !== false
               );
+              const providerConn = providerConnections?.[0];
 
-              if (providerConn && !cancelled) {
+              if (
+                providerConn &&
+                providerConnections.every(
+                  (connection) => connection.providerSpecificData?.autoFetchModels === true
+                ) &&
+                !cancelled
+              ) {
                 const syncRes = await fetch(
                   `/api/providers/${encodeURIComponent(providerConn.id)}/sync-models?mode=sync`,
                   { method: "POST" }
                 );
 
                 if (syncRes.ok && !cancelled) {
-                  const refetchRes = await fetch(
-                    `/api/v1/providers/${encodeURIComponent(providerId)}/models`
-                  );
+                  const refetchRes = await fetch(catalogUrl);
                   if (refetchRes.ok && !cancelled) {
                     const refetchData = (await refetchRes.json()) as { data?: ProviderModel[] };
                     if (!cancelled) {
@@ -109,11 +125,32 @@ export function useProviderModels(providerId: string): UseProviderModelsResult {
         if (!cancelled) setLoading(false);
       }
     };
-    void load();
-    return () => {
+    void run();
+    const cleanup = () => {
       cancelled = true;
     };
-  }, [providerId]);
+    cleanupRef.current = cleanup;
+    return cleanup;
+  }, [providerId, subtype, t]);
 
-  return { models, loading, error };
+  useEffect(() => {
+    if (!providerId) return;
+    return load();
+  }, [providerId, load]);
+
+  // Release the current in-flight cleanup on unmount so no state updates leak.
+  useEffect(() => {
+    return () => {
+      cleanupRef.current?.();
+    };
+  }, []);
+
+  const retry = useCallback(() => {
+    if (!providerId) return;
+    load();
+  }, [providerId, load]);
+
+  // Without a providerId nothing ever loads, so the exposed loading flag is
+  // derived instead of being reset synchronously inside the effect above.
+  return { models, loading: providerId ? loading : false, error, retry };
 }

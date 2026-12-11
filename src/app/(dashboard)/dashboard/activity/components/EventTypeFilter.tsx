@@ -1,6 +1,7 @@
 "use client";
 
 import { useTranslations } from "next-intl";
+import FilterPills from "@/shared/components/FilterPills";
 
 export type EventCategory =
   "all" | "providers" | "combos" | "apikeys" | "settings" | "quota" | "auth" | "system";
@@ -53,28 +54,11 @@ export default function EventTypeFilter({ value, onChange }: EventTypeFilterProp
   };
 
   return (
-    <div
-      className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-control border border-border bg-surface-2 p-0.5"
-      role="group"
+    <FilterPills
       aria-label={t("filterAria")}
-    >
-      {CATEGORIES.map((cat) => (
-        <button
-          key={cat}
-          type="button"
-          onClick={() => onChange(cat)}
-          aria-pressed={value === cat}
-          className={[
-            "h-7 px-3 rounded-md text-sm font-medium whitespace-nowrap border transition-colors",
-            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30",
-            value === cat
-              ? "bg-surface text-text-main border-border dark:bg-white/10"
-              : "border-transparent text-text-muted hover:text-text-main",
-          ].join(" ")}
-        >
-          {t(labelKey[cat])}
-        </button>
-      ))}
-    </div>
+      options={CATEGORIES.map((cat) => ({ value: cat, label: t(labelKey[cat]) }))}
+      value={value}
+      onChange={(next) => onChange(next as EventCategory)}
+    />
   );
 }

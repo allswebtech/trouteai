@@ -2,7 +2,7 @@ import type { RegistryEntry } from "../../shared.ts";
 import {
   GPT_5_6_CODEX_CAPABILITIES,
   GPT_5_5_CODEX_CAPABILITIES,
-  getCodexDefaultHeaders,
+  getCodexRegistryHeaders,
   resolvePublicCred,
 } from "../../shared.ts";
 
@@ -11,11 +11,15 @@ export const codexProvider: RegistryEntry = {
   alias: "cx",
   format: "openai-responses",
   executor: "codex",
+  // Codex /responses is upstream-streaming even when the client requested stream:false.
+  // Mark it forceStream so chatCore drains terminal SSE into JSON instead of waiting for EOF.
+  forceStream: true,
   baseUrl: "https://chatgpt.com/backend-api/codex/responses",
+  reasoningTransport: "opaque",
   authType: "oauth",
   authHeader: "bearer",
   defaultContextLength: 400000,
-  headers: getCodexDefaultHeaders(),
+  headers: getCodexRegistryHeaders(),
   oauth: {
     clientIdEnv: "CODEX_OAUTH_CLIENT_ID",
     clientIdDefault: resolvePublicCred("codex_id"),
@@ -24,6 +28,111 @@ export const codexProvider: RegistryEntry = {
     tokenUrl: "https://auth.openai.com/oauth/token",
   },
   models: [
+    // Default Codex windows: https://learn.chatgpt.com/docs/models
+    {
+      id: "gpt-6.2-sol",
+      name: "GPT 6.2 Sol",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      contextLength: 500000,
+      maxInputTokens: 500000,
+      supportedThinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
+    },
+    {
+      id: "gpt-6.2-astra",
+      name: "GPT 6.2 Astra",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      contextLength: 272000,
+      maxInputTokens: 272000,
+      supportedThinkingEfforts: ["low", "medium", "high", "xhigh", "max"],
+    },
+    // Astra shares GPT-5.6's Codex limits: the live OAuth catalog reports
+    // max_context_window=872000 (context_window=272000 is the pricing tier).
+    { id: "gpt-6-astra", name: "GPT 6 Astra", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6-astra-ultra", name: "GPT 6 Astra (Ultra)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6-astra-max", name: "GPT 6 Astra (Max)", ...GPT_5_6_CODEX_CAPABILITIES },
+    {
+      id: "gpt-6-astra-xhigh",
+      name: "GPT 6 Astra (xHigh)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    {
+      id: "gpt-6-astra-high",
+      name: "GPT 6 Astra (High)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    { id: "gpt-6-astra-medium", name: "GPT 6 Astra (Medium)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6-astra-low", name: "GPT 6 Astra (Low)", ...GPT_5_6_CODEX_CAPABILITIES },
+    // Sol and Luna report the same windows as Astra; the live catalog offers Sol at
+    // low..ultra and Luna at low..max, like the GPT-5.6 Sol/Luna split.
+    { id: "gpt-6-sol", name: "GPT 6 Sol", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6-sol-ultra", name: "GPT 6 Sol (Ultra)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6-sol-max", name: "GPT 6 Sol (Max)", ...GPT_5_6_CODEX_CAPABILITIES },
+    {
+      id: "gpt-6-sol-xhigh",
+      name: "GPT 6 Sol (xHigh)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    {
+      id: "gpt-6-sol-high",
+      name: "GPT 6 Sol (High)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    { id: "gpt-6-sol-medium", name: "GPT 6 Sol (Medium)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6-sol-low", name: "GPT 6 Sol (Low)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6.1-sol", name: "GPT 6.1 Sol", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6.1-sol-ultra", name: "GPT 6.1 Sol (Ultra)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6.1-sol-max", name: "GPT 6.1 Sol (Max)", ...GPT_5_6_CODEX_CAPABILITIES },
+    {
+      id: "gpt-6.1-sol-xhigh",
+      name: "GPT 6.1 Sol (xHigh)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    {
+      id: "gpt-6.1-sol-high",
+      name: "GPT 6.1 Sol (High)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    { id: "gpt-6.1-sol-medium", name: "GPT 6.1 Sol (Medium)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6.1-sol-low", name: "GPT 6.1 Sol (Low)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6.1-terra", name: "GPT 6.1 Terra", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6.1-terra-ultra", name: "GPT 6.1 Terra (Ultra)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6.1-terra-max", name: "GPT 6.1 Terra (Max)", ...GPT_5_6_CODEX_CAPABILITIES },
+    {
+      id: "gpt-6.1-terra-xhigh",
+      name: "GPT 6.1 Terra (xHigh)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    {
+      id: "gpt-6.1-terra-high",
+      name: "GPT 6.1 Terra (High)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    { id: "gpt-6.1-terra-medium", name: "GPT 6.1 Terra (Medium)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6.1-terra-low", name: "GPT 6.1 Terra (Low)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6-luna", name: "GPT 6 Luna", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6-luna-max", name: "GPT 6 Luna (Max)", ...GPT_5_6_CODEX_CAPABILITIES },
+    {
+      id: "gpt-6-luna-xhigh",
+      name: "GPT 6 Luna (xHigh)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    {
+      id: "gpt-6-luna-high",
+      name: "GPT 6 Luna (High)",
+      ...GPT_5_6_CODEX_CAPABILITIES,
+      timeoutMs: 1200000,
+    },
+    { id: "gpt-6-luna-medium", name: "GPT 6 Luna (Medium)", ...GPT_5_6_CODEX_CAPABILITIES },
+    { id: "gpt-6-luna-low", name: "GPT 6 Luna (Low)", ...GPT_5_6_CODEX_CAPABILITIES },
     {
       id: "gpt-5.6-sol",
       name: "GPT 5.6 Sol",
@@ -193,6 +302,5 @@ export const codexProvider: RegistryEntry = {
       maxInputTokens: 272000,
       maxOutputTokens: 128000,
     },
-    { id: "gpt-5.3-codex-spark", name: "GPT 5.3 Codex Spark" },
   ],
 };

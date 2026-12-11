@@ -25,7 +25,14 @@
  */
 
 import { errorResponse } from "../../utils/error.ts";
+import type { PerTargetAdmissionHook } from "../admission/types.ts";
+import {
+  estimateCandidateInputTokens,
+  filterCandidatesByBudget,
+} from "../combo/candidateBudget.ts";
+import { costKey, resolvePoolCosts } from "../combo/candidateCost.ts";
 import type { ComboLogger, HandleSingleModel } from "../combo/types.ts";
+import { parseModel } from "../model.ts";
 
 export const CHAOS_DEFAULTS = {
   /** Absolute cap on wall time for the whole panel. */
@@ -53,16 +60,28 @@ export type ChaosPart = {
 };
 
 /**
- * Build the SSE comment/event wrapper for one chaos panel part.
- * We emit a custom event name `omni-chaos-part` so a protocol-aware IDE can
- * split it out; non-aware clients reading OpenAI-style SSE will simply ignore
- * the unknown event and use the final `data:` chunk below.
+ * Build the SSE wrapper for one chaos panel part.
+ *
+ * By DEFAULT only an SSE comment (`: chaos ...`) is emitted — comments are
+ * ignored by every SSE parser per spec, so OpenAI-compatible clients
+ * (openai-node, @ai-sdk/openai-compatible, …) never see a non-`choices`
+ * `data:` payload and their schema validation cannot fail with an
+ * `invalid_union` error.
+ *
+ * When `emitCustomEvent` is true (opt-in via
+ * `stream_options.include_chaos_parts`), the custom event name
+ * `omni-chaos-part` + metadata `data:` block is also emitted so a
+ * protocol-aware IDE can split panels out.
  *
  * The part's text is NOT included in the metadata event — it arrives in the
  * final `data:` chunk for the primary model. This keeps each broadcast event
  * small (metadata-only) so SSE buffering stays predictable.
  */
-export function serializeChaosPart(part: ChaosPart, isFinal: boolean): string {
+export function serializeChaosPart(
+  part: ChaosPart,
+  isFinal: boolean,
+  emitCustomEvent = false
+): string {
   const meta = {
     type: "omni-chaos-part",
     model: part.model,
@@ -71,11 +90,11 @@ export function serializeChaosPart(part: ChaosPart, isFinal: boolean): string {
     final: isFinal,
     ...(part.error ? { error: part.error } : {}),
   };
-  return (
-    `: chaos ${part.index} ${part.ok ? "ok" : "fail"} ${part.model}\n` +
-    `event: omni-chaos-part\n` +
-    `data: ${JSON.stringify(meta)}\n\n`
-  );
+  const comment = `: chaos ${part.index} ${part.ok ? "ok" : "fail"} ${part.model}\n`;
+  if (!emitCustomEvent) {
+    return comment + "\n";
+  }
+  return comment + `event: omni-chaos-part\n` + `data: ${JSON.stringify(meta)}\n\n`;
 }
 
 /**
@@ -133,9 +152,16 @@ function chatChunk(id: string, model: string, content: string, finishReason = "s
 }
 
 /**
- * Shared per-model dispatch: wraps a single chaos panel call with timeout + abort.
+ * Run the chaos panel. Returns the ordered parts plus a recommended "primary"
+ * part (highest index of a successful model, or the first success) that callers
+ * can use as the canonical response body for non-aware clients.
+ *
  * Each panel call gets its own AbortController; `withTimeout` aborts it on
  * timeout so the underlying request is cancelled, not merely superseded.
+ */
+/**
+ * Shared per-model dispatch: wraps a single chaos panel call with timeout + abort.
+ * Used by both runChaosPanel and handleChaosChat to avoid code duplication.
  */
 function dispatchOnePanelModel(opts: {
   body: Body;
@@ -160,10 +186,17 @@ function dispatchOnePanelModel(opts: {
         log?.info?.(
           `CHAOS panel ${index} (${model}) ok=${res.ok} status=${res.status} textLen=${text.length}`
         );
-        // An error answer is a failed part: its error text must never become the panel's answer.
-        const part: ChaosPart = res.ok
-          ? { model, index, ok: true, text }
-          : { model, index, ok: false, text: "", error: `HTTP ${res.status}` };
+        // G5b: honor the upstream response status — a 4xx/5xx is a panel FAILURE,
+        // not a success (previously ok:true was hardcoded, so an all-error panel
+        // never reached the all-failed branch and the error text was streamed as
+        // if it were a successful answer).
+        if (res.ok) {
+          const part: ChaosPart = { model, index, ok: true, text };
+          await onResult?.(part);
+          return part;
+        }
+        // Only the status: the upstream's error text must never reach the client as an answer.
+        const part: ChaosPart = { model, index, ok: false, text: "", error: `HTTP ${res.status}` };
         await onResult?.(part);
         return part;
       } catch (err) {
@@ -178,6 +211,47 @@ function dispatchOnePanelModel(opts: {
     { model, index, ok: false, text: "", error: "chaos-panel-timeout" } as ChaosPart,
     () => ctrl.abort()
   );
+}
+
+export async function runChaosPanel(opts: {
+  body: Body;
+  models: string[];
+  handleSingleModel: HandleSingleModel;
+  log?: { info?: (...a: unknown[]) => void; warn?: (...a: unknown[]) => void };
+  tuning?: ChaosTuning | null;
+}): Promise<{ parts: ChaosPart[]; primary: ChaosPart | null }> {
+  const { body, models, handleSingleModel, log, tuning } = opts;
+  const panel = Array.isArray(models) ? models.filter(Boolean) : [];
+  const hardTimeout = tuning?.panelHardTimeoutMs ?? CHAOS_DEFAULTS.panelHardTimeoutMs;
+
+  if (panel.length === 0) {
+    return { parts: [], primary: null };
+  }
+
+  const controllers = panel.map(() => new AbortController());
+  const calls = panel.map((model, index) =>
+    dispatchOnePanelModel({
+      body,
+      model,
+      index,
+      handleSingleModel,
+      ctrl: controllers[index],
+      hardTimeout,
+      log,
+    })
+  );
+
+  const parts = await Promise.all(calls);
+  // Release all abort controllers (those not already aborted by timeout).
+  for (const ac of controllers) {
+    if (!ac.signal.aborted) ac.abort();
+  }
+
+  const successes = parts.filter((p) => p.ok);
+  const primary = successes.length > 0 ? successes[successes.length - 1] : null;
+
+  log?.info?.(`CHAOS panel complete: ${successes.length}/${parts.length} succeeded`);
+  return { parts, primary };
 }
 
 /**
@@ -281,13 +355,76 @@ function concatSseText(sse: string): string {
 }
 
 /**
+ * Wave 2: per-target lane-aware admission probe — drop lane-full panel
+ * members before fan-out (strictly non-blocking; no-op when off).
+ */
+async function filterPanelByAdmission(
+  panel: string[],
+  body: Body,
+  perTargetAdmission: PerTargetAdmissionHook | null | undefined,
+  log?: { info?: (...a: unknown[]) => void }
+): Promise<string[]> {
+  if (!perTargetAdmission) return panel;
+  const gates = await Promise.all(
+    panel.map(async (model) => ({
+      model,
+      ok: await perTargetAdmission({ modelStr: model, executionKey: model, body }),
+    }))
+  );
+  const dropped = gates.filter((g) => !g.ok);
+  if (dropped.length > 0) {
+    log?.info?.(
+      "CHAOS",
+      `Skipping ${dropped.length} panel member(s) — admission lane full: ${dropped
+        .map((g) => g.model)
+        .join(", ")}`
+    );
+  }
+  return gates.filter((g) => g.ok).map((g) => g.model);
+}
+
+/**
+ * The primary is the explicit primaryModel if it succeeded, else the last
+ * successful part.
+ */
+function pickPrimaryPart(
+  allParts: ChaosPart[],
+  primaryModel?: string | null
+): ChaosPart | undefined {
+  return (
+    (primaryModel ? allParts.find((p) => p.model === primaryModel && p.ok) : undefined) ||
+    allParts.filter((p) => p.ok).slice(-1)[0]
+  );
+}
+
+/**
+ * G5 (silent-stop fix): make an all-panel failure visible server-side and
+ * build the client-facing error text with the per-model errors.
+ */
+function describeAllPanelFailed(
+  allParts: ChaosPart[],
+  comboName: string | undefined,
+  log?: { warn?: (...a: unknown[]) => void }
+): string {
+  const modelErrors = allParts.map((p) => `${p.model}: ${p.error ?? "unknown"}`).join(" | ");
+  log?.warn?.("CHAOS", `All chaos panel models failed for ${comboName ?? "panel"}: ${modelErrors}`);
+  // The per-model errors stay in the log; the client reads the plain line.
+  return "All chaos panel models failed";
+}
+
+/**
  * Top-level chaos dispatch entrypoint used by `handleComboChat` when a combo's
  * `config.chaos.enabled` flag is set (the `auto/chaos` virtual combo).
  *
- * Returns a single Response whose body is an SSE stream:
- *   - one `omni-chaos-part` event per panel model, enqueued PROGRESSIVELY as
- *     each model lands (so the client starts receiving answers immediately,
- *     without waiting for the whole panel to finish)
+ * A non-streaming request (body `stream` omitted or false) gets a JSON
+ * `chat.completion` carrying the primary model's answer (or a JSON 502 when the
+ * whole panel failed). A `stream: true` request gets a single Response whose
+ * body is an SSE stream:
+ *   - one SSE comment (`: chaos N ...`) per panel model, enqueued
+ *     PROGRESSIVELY as each model lands (comments are ignored by every SSE
+ *     parser, so OpenAI-compatible clients see only the final chunk)
+ *   - when `stream_options.include_chaos_parts: true` is set, the per-panel
+ *     `omni-chaos-part` custom event is emitted instead of the bare comment
  *   - a final `data:` OpenAI-style chunk carrying the primary model's answer
  *     (so non-aware clients / IDEs still get a usable completion)
  *   - a terminating `data: [DONE]`
@@ -304,11 +441,30 @@ export async function handleChaosChat(opts: {
   comboName?: string;
   primaryModel?: string | null;
   tuning?: ChaosTuning | null;
+  /** Wave 2: per-target lane-aware admission probe (see HandleComboChatOptions). */
+  perTargetAdmission?: PerTargetAdmissionHook | null;
 }): Promise<Response> {
-  const { body, models, handleSingleModel, log, comboName, primaryModel, tuning } = opts;
+  const {
+    body,
+    models,
+    handleSingleModel,
+    log,
+    comboName,
+    primaryModel,
+    tuning,
+    perTargetAdmission,
+  } = opts;
   const panel = Array.isArray(models) ? models.filter(Boolean) : [];
   const hardTimeout = tuning?.panelHardTimeoutMs ?? CHAOS_DEFAULTS.panelHardTimeoutMs;
   const minPanel = tuning?.minPanel ?? CHAOS_DEFAULTS.minPanel;
+  // Opt-in gate: only protocol-aware clients request the custom event. OpenAI
+  // SDK validators choke on any `data:` payload without `choices`/`error`, so
+  // the default MUST be comment-only output.
+  const streamOptions = (body as Record<string, unknown> | null | undefined)?.stream_options;
+  const emitCustomEvent =
+    typeof streamOptions === "object" &&
+    streamOptions !== null &&
+    (streamOptions as Record<string, unknown>).include_chaos_parts === true;
   if (panel.length === 0) {
     return errorResponse(400, "Chaos combo has no models");
   }
@@ -319,6 +475,61 @@ export async function handleChaosChat(opts: {
   }
 
   const chunkId = `chaos-${comboName ?? "panel"}`;
+
+  // A non-streaming client (body `stream` omitted or false — the OpenAI Chat
+  // Completions default) must receive a JSON `chat.completion`, never an SSE
+  // body it cannot parse. The progressive panel broadcast only exists for
+  // clients that asked for a stream; here the panel is collected and the
+  // primary answer is returned as one JSON object.
+  if (body?.stream !== true) {
+    const panelToDispatch = await filterPanelByAdmission(panel, body, perTargetAdmission, log);
+    const allParts = await Promise.all(
+      panelToDispatch.map((model, index) => {
+        const ctrl = new AbortController();
+        return dispatchOnePanelModel({
+          body,
+          model,
+          index,
+          handleSingleModel,
+          ctrl,
+          hardTimeout,
+          log,
+        }).finally(() => {
+          if (!ctrl.signal.aborted) ctrl.abort();
+        });
+      })
+    );
+    const chaosHeaders = {
+      "X-TRouteAI-Chaos": "true",
+      "X-TRouteAI-Chaos-Panel": String(panel.length),
+      "X-TRouteAI-Chaos-Primary": primaryModel ?? "",
+    };
+    if (!allParts.some((p) => p.ok)) {
+      const errResponse = errorResponse(502, describeAllPanelFailed(allParts, comboName, log));
+      for (const [key, value] of Object.entries(chaosHeaders)) {
+        errResponse.headers.set(key, value);
+      }
+      return errResponse;
+    }
+    const primaryPart = pickPrimaryPart(allParts, primaryModel);
+    const payload = {
+      id: chunkId,
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model: primaryPart?.model ?? panel[0],
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: primaryPart?.text ?? "" },
+          finish_reason: "stop",
+        },
+      ],
+    };
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { "Content-Type": "application/json", ...chaosHeaders },
+    });
+  }
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -339,7 +550,9 @@ export async function handleChaosChat(opts: {
 
       const abortControllers: AbortController[] = [];
 
-      const modelPromises = panel.map((model, index) => {
+      const panelToDispatch = await filterPanelByAdmission(panel, body, perTargetAdmission, log);
+
+      const modelPromises = panelToDispatch.map((model, index) => {
         const ctrl = new AbortController();
         abortControllers.push(ctrl);
         return dispatchOnePanelModel({
@@ -351,7 +564,7 @@ export async function handleChaosChat(opts: {
           hardTimeout,
           log,
           onResult: async (part) => {
-            await safeEnqueue(serializeChaosPart(part, false));
+            await safeEnqueue(serializeChaosPart(part, false, emitCustomEvent));
           },
         });
       });
@@ -365,8 +578,12 @@ export async function handleChaosChat(opts: {
       }
 
       if (successes.length === 0) {
-        const errText = "All chaos panel models failed";
-        await safeEnqueue(chatChunk(chunkId, panel[0], errText));
+        // G5 (silent-stop fix): make an all-panel failure visible server-side.
+        // The status stays 200 (SSE envelope must stay well-formed), but the
+        // failure is now logged with the per-model errors so operators can see
+        // why the chaos panel produced nothing.
+        const errText = describeAllPanelFailed(allParts, comboName, log);
+        await safeEnqueue(chatChunk(chunkId, panelToDispatch[0] ?? panel[0] ?? "", errText));
         await safeEnqueue(SSE_DONE);
         await enqueueChain;
         closed = true;
@@ -376,11 +593,8 @@ export async function handleChaosChat(opts: {
 
       // If fewer than minPanel succeeded, still return the best we have.
       // The primary is the explicit primaryModel if it succeeded, else the
-      // last successful part (by construction that's the top-scored stable model).
-      const primaryPart =
-        (primaryModel && allParts.find((p) => p.model === primaryModel && p.ok)) ||
-        allParts.filter((p) => p.ok).slice(-1)[0] ||
-        successes[0];
+      // last successful part.
+      const primaryPart = pickPrimaryPart(allParts, primaryModel);
 
       // Final canonical answer (non-aware clients consume this).
       await safeEnqueue(
@@ -406,6 +620,30 @@ export async function handleChaosChat(opts: {
   });
 }
 
+async function filterChaosPanelByBudget(models: string[], budgetCap: number, messages: unknown) {
+  const { getPricingForModel } = await import("@/lib/db/settings/pricing");
+  const entries = models.map((modelStr) => {
+    const parsed = parseModel(modelStr);
+    return {
+      modelStr,
+      provider: parsed.provider || parsed.providerAlias || "unknown",
+      model: parsed.model || modelStr,
+    };
+  });
+  const poolCosts = await resolvePoolCosts(entries, getPricingForModel);
+  const pricedPanel = entries.map(({ modelStr, provider, model }) => ({
+    modelStr,
+    costPer1MTokens: poolCosts.get(costKey(provider, model)) ?? 1,
+  }));
+  const affordable = filterCandidatesByBudget(
+    pricedPanel,
+    budgetCap,
+    true,
+    estimateCandidateInputTokens(messages)
+  );
+  return affordable instanceof Response ? affordable : affordable.map(({ modelStr }) => modelStr);
+}
+
 /**
  * Detect + dispatch chaos mode from `handleComboChat`'s combo config, mirroring
  * the fusion-strategy short-circuit right above it. Detected via
@@ -421,10 +659,22 @@ export function dispatchChaosFromCombo(args: {
   comboModels: unknown[];
   comboName: string;
   body: Body;
+  strictBudgetCap?: number;
   handleSingleModel: HandleSingleModel;
   log: ComboLogger;
+  /** Wave 2: per-target lane-aware admission probe (see HandleComboChatOptions). */
+  perTargetAdmission?: PerTargetAdmissionHook | null;
 }): Promise<Response> | null {
-  const { cfg, comboModels, comboName, body, handleSingleModel, log } = args;
+  const {
+    cfg,
+    comboModels,
+    comboName,
+    body,
+    strictBudgetCap,
+    handleSingleModel,
+    log,
+    perTargetAdmission,
+  } = args;
   if (
     !cfg.chaos ||
     typeof cfg.chaos !== "object" ||
@@ -443,17 +693,30 @@ export function dispatchChaosFromCombo(args: {
       return null;
     })
     .filter((m): m is string => Boolean(m));
-  // Enforce minPanel: if configured and pool < minPanel, degrades to single model.
-  const minPanel = chaosCfg.tuning?.minPanel ?? 1;
-  const effectiveModels = chaosModels.length >= minPanel ? chaosModels : chaosModels.slice(0, 1);
-  log.info("CHAOS", `dispatching parallel panel of ${effectiveModels.length} stable models`);
-  return handleChaosChat({
-    body,
-    models: effectiveModels,
-    handleSingleModel,
-    log,
-    comboName,
-    primaryModel: chaosCfg.judgeModel,
-    tuning: chaosCfg.tuning,
-  });
+  const dispatch = (models: string[], primaryModel = chaosCfg.judgeModel) => {
+    // Enforce minPanel: if configured and pool < minPanel, degrades to single model.
+    const minPanel = chaosCfg.tuning?.minPanel ?? 1;
+    const effectiveModels = models.length >= minPanel ? models : models.slice(0, 1);
+    log.info("CHAOS", `dispatching parallel panel of ${effectiveModels.length} stable models`);
+    return handleChaosChat({
+      body,
+      models: effectiveModels,
+      handleSingleModel,
+      log,
+      comboName,
+      primaryModel,
+      tuning: chaosCfg.tuning,
+      perTargetAdmission,
+    });
+  };
+  if (!strictBudgetCap || chaosModels.length === 0) return dispatch(chaosModels);
+  return filterChaosPanelByBudget(chaosModels, strictBudgetCap, body.messages).then(
+    (affordable) => {
+      if (affordable instanceof Response) return affordable;
+      const { judgeModel } = chaosCfg;
+      const primaryModel =
+        judgeModel && affordable.includes(judgeModel) ? judgeModel : affordable[0];
+      return dispatch(affordable, primaryModel);
+    }
+  );
 }

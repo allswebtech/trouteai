@@ -19,6 +19,9 @@ const check = (name: string, ok: boolean, detail = "") => {
   write(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 };
 
+// The health route gives its full view (lockouts, quota, secrets) only to a signed-in caller, even
+// with sign-in off: its requests carry a dashboard session made with a throwaway secret.
+process.env.JWT_SECRET = "made-up-" + crypto.randomUUID();
 const { lockModel, clearModelLocksForConnection } =
   await import("../../open-sse/services/accountFallback.ts");
 const { updateSettings } = await import("../../src/lib/db/settings.ts");
@@ -26,6 +29,12 @@ const healthRoute = await import("../../src/app/api/monitoring/health/route.ts")
 const clientRoute = await import("../../src/app/api/providers/client/route.ts");
 const providersRoute = await import("../../src/app/api/providers/route.ts");
 await updateSettings({ requireLogin: false });
+const { signDashboardSession } = await import("../../src/server/auth/dashboardSession.ts");
+const healthCookie = `auth_token=${await signDashboardSession()}`;
+const healthGet = () =>
+  healthRoute.GET(
+    new Request("http://localhost/api/monitoring/health", { headers: { cookie: healthCookie } })
+  );
 
 // The page's code: everything above the component, and the fetchAll callback inside it.
 const PAGE = "src/app/(dashboard)/dashboard/runtime/RuntimePageClient.tsx";
@@ -55,7 +64,7 @@ const { makeFetchAll } = await import(pathToFileURL(moduleFile).href);
 
 // The page's fetch, answered by the real routes.
 globalThis.fetch = (async (input: string) => {
-  if (input === "/api/monitoring/health") return healthRoute.GET();
+  if (input === "/api/monitoring/health") return healthGet();
   if (input === "/api/providers/client") return clientRoute.GET();
   if (input === "/api/providers")
     return providersRoute.GET(new Request(`http://localhost${input}`));
@@ -78,9 +87,10 @@ const fetchAll = makeFetchAll({
   prevSnapshotRef: { current: { health: null, conns: [] } },
   initialLoadRef: { current: true },
 });
-// The health route keeps its answer for one second.
+// The health route keeps its answer for 30 seconds and then rebuilds it in the background. The
+// check drops that cache before each poll, so the poll sees the state as it is now.
 const nextPoll = async () => {
-  await new Promise((r) => setTimeout(r, 1100));
+  healthRoute.__test_resetMonitoringHealthPayloadCache();
   await fetchAll();
 };
 // Layer 3 lists Object.entries(health.lockouts): the key is the name shown on each row.
@@ -95,7 +105,7 @@ check("first poll: no lockout, no feed event", shownNames().length === 0 && feed
 
 lockModel("openai", "conn-a", "gpt-4o", "rate_limit_exceeded", 120_000);
 await nextPoll();
-const raw = await (await healthRoute.GET()).json();
+const raw = await (await healthGet()).json();
 check(
   "the health route sends one lockout, as a list entry",
   Array.isArray(raw.lockouts) && raw.lockouts.length === 1 && raw.lockouts[0].model === "gpt-4o",

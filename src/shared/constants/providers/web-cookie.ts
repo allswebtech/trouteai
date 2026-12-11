@@ -1,23 +1,44 @@
+import { CHATPLAYGROUND_WEB_COOKIE_ENTRY } from "./web-cookie-chatplayground";
+
 /**
  * Provider catalog data — extracted from providers.ts (god-file decomposition).
  * Pure data literal; re-exported by the providers.ts barrel. No behavior change.
  */
+import { NOTRACK_WEB_COOKIE_ENTRY } from "./web-cookie-notrack";
 export const WEB_COOKIE_PROVIDERS = {
   "chatgpt-web": {
     id: "chatgpt-web",
-    alias: "cgpt-web",
-    name: "ChatGPT Web (Plus/Pro)",
+    serviceKinds: ["llm"],
+    name: "ChatGPT Web (Clean Room)",
     icon: "auto_awesome",
     color: "#10A37F",
     textIcon: "CG",
     website: "https://chatgpt.com",
-    authHint: "Paste your __Secure-next-auth.session-token cookie value from chatgpt.com",
+    authHint:
+      "Paste Playwright-compatible storage-state JSON exported from a logged-in chatgpt.com browser context. Cookie headers and individual token values are not accepted.",
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
+    // client tools are emulated through the `<tool>{json}</tool>` envelope.
     toolCalling: "emulated",
+  },
+  "chatgpt-web-codex": {
+    id: "chatgpt-web-codex",
+    serviceKinds: ["llm"],
+    alias: "cgpt-codex",
+    name: "ChatGPT Web (Codex)",
+    icon: "terminal",
+    color: "#10A37F",
+    textIcon: "CC",
+    website: "https://chatgpt.com",
+    authHint:
+      "Paste the full ChatGPT Cookie header. TRouteAI verifies it in an isolated headless browser profile.",
+    subscriptionRisk: true,
+    riskNoticeVariant: "webCookie",
+    toolCalling: "native",
   },
   "grok-web": {
     id: "grok-web",
+    serviceKinds: ["llm"],
     alias: "gw",
     name: "Grok Web (Subscription)",
     icon: "auto_awesome",
@@ -31,6 +52,7 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "gemini-web": {
     id: "gemini-web",
+    serviceKinds: ["llm"],
     alias: "gweb",
     name: "Gemini Web (Free)",
     icon: "auto_awesome",
@@ -38,7 +60,7 @@ export const WEB_COOKIE_PROVIDERS = {
     textIcon: "GWeb",
     website: "https://gemini.google.com",
     authHint:
-      "Paste your __Secure-1PSID cookie value from gemini.google.com. Optionally add __Secure-1PSIDTS separated by semicolon.",
+      "Paste the full cookie header, the __Secure-1PSID value, or the JSON export containing cookies from gemini.google.com. Include __Secure-1PSIDTS and __Secure-1PSIDCC when available.",
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
     // Level 2: tools[] is prompt-emulated via webTools.ts (parseToolCallsFromText).
@@ -46,19 +68,22 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "perplexity-web": {
     id: "perplexity-web",
+    serviceKinds: ["llm"],
     alias: "pplx-web",
     name: "Perplexity Web (Pro/Max)",
     icon: "search",
     color: "#20808D",
     textIcon: "PW",
     website: "https://www.perplexity.ai",
-    authHint: "Paste your __Secure-next-auth.session-token cookie value from perplexity.ai",
+    authHint:
+      "Paste the current Perplexity session cookie header (__Secure-pplx.session.<UUID> and pplx.session-id), or the legacy __Secure-next-auth.session-token, from perplexity.ai",
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
     toolCalling: "emulated",
   },
   "blackbox-web": {
     id: "blackbox-web",
+    serviceKinds: ["llm"],
     alias: "bb-web",
     name: "Blackbox Web (Subscription)",
     icon: "view_in_ar",
@@ -73,19 +98,27 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "muse-spark-web": {
     id: "muse-spark-web",
+    serviceKinds: ["llm"],
     alias: "ms-web",
     name: "Muse Spark Web (Meta AI)",
     icon: "auto_awesome",
     color: "#0866FF",
     textIcon: "MS",
     website: "https://www.meta.ai",
+    subscriptionRisk: true,
+    riskNoticeVariant: "unofficial-service",
     hasFree: true,
-    freeNote: "Free with login — Meta AI platform with Llama models.",
-    authHint: "Paste your ecto_1_sess value or full cookie header from meta.ai",
+    freeNote:
+      "Meta AI uses Muse Spark. A signed-in web session is required. Usage limits are unpublished.",
+    authHint:
+      "Paste your ecto_1_sess cookie AND the ecto1:... WS auth token from meta.ai. " +
+      "Capture the ecto1: token in DevTools → Network → WS → the clippy request's Authorization query param. " +
+      "Example: ecto_1_sess=4240a308...NVDg0; ecto1:ABCD...",
     toolCalling: "emulated",
   },
   "claude-web": {
     id: "claude-web",
+    serviceKinds: ["llm"],
     alias: "cw",
     name: "Claude Web",
     icon: "auto_awesome",
@@ -101,6 +134,7 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "deepseek-web": {
     id: "deepseek-web",
+    serviceKinds: ["llm"],
     alias: "ds-web",
     name: "DeepSeek Web",
     icon: "auto_awesome",
@@ -115,6 +149,7 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "copilot-web": {
     id: "copilot-web",
+    serviceKinds: ["llm"],
     alias: "copilot",
     name: "Microsoft Copilot Web",
     icon: "auto_awesome",
@@ -122,44 +157,36 @@ export const WEB_COOKIE_PROVIDERS = {
     textIcon: "CP",
     website: "https://copilot.microsoft.com",
     authHint:
-      "Paste your access_token from copilot.microsoft.com (or export a .har file from DevTools while logged in)",
+      "Paste the access_token from an authenticated copilot.microsoft.com request (DevTools → Network → Authorization), or export a HAR while logged in",
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
   },
   "copilot-m365-web": {
     id: "copilot-m365-web",
+    serviceKinds: ["llm"],
     alias: "m365copilot",
-    name: "Microsoft 365 Copilot (BizChat)",
+    name: "Microsoft 365 Copilot",
     icon: "business_center",
     color: "#0078D4",
     textIcon: "M365",
     website: "https://m365.cloud.microsoft/chat",
     authHint:
-      "Sign in at m365.cloud.microsoft/chat, then open DevTools → Network → filter 'WS' → click the Chathub WebSocket connection. Copy both the access_token query parameter AND the account-specific Chathub path segment from its request URL (wss://…/Chathub/<path>?…&access_token=…). It is NOT an Authorization: Bearer header on an XHR/Fetch request. The token is short-lived; this is an unofficial integration.",
-    subscriptionRisk: true,
-    riskNoticeVariant: "webCookie",
-  },
-  "microsoft-designer-web": {
-    id: "microsoft-designer-web",
-    alias: "msdesigner",
-    name: "Microsoft Designer (Image Generation)",
-    icon: "auto_awesome",
-    color: "#0078D4",
-    textIcon: "MSD",
-    website: "https://designer.microsoft.com",
-    authHint:
-      "Sign in at designer.microsoft.com, then open DevTools → Network, generate an image, and find the request to DallE.ashx?action=GetDallEImagesCogSci. Copy the value of its Authorization: Bearer header (the access_token — no 'Bearer ' prefix). The token is short-lived; this is an unofficial, reverse-engineered integration.",
+      "Use native Microsoft sign-in to connect your work or school account. Legacy HAR import remains available for captured Chathub sessions; manually imported credentials may expire. Model availability depends on your account and license. This is an unofficial integration.",
+    toolCalling: "emulated",
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
   },
   "t3-web": {
     id: "t3-web",
+    serviceKinds: ["llm"],
     alias: "t3chat",
     name: "t3.chat (Pro/Free)",
     icon: "auto_awesome",
     color: "#7C3AED",
     textIcon: "T3",
     website: "https://t3.chat",
+    subscriptionRisk: true,
+    riskNoticeVariant: "unofficial-service",
     hasFree: true,
     freeNote: "Free tier gives limited model access. Pro ($8/month) unlocks 50+ models.",
     authHint:
@@ -170,6 +197,7 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "inner-ai": {
     id: "inner-ai",
+    serviceKinds: ["llm"],
     alias: "in-ai",
     name: "Inner.ai (Subscription)",
     icon: "auto_awesome",
@@ -184,6 +212,7 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "adapta-web": {
     id: "adapta-web",
+    serviceKinds: ["llm"],
     alias: "adp-web",
     name: "Adapta.org (Adapta One Web)",
     icon: "auto_awesome",
@@ -200,6 +229,7 @@ export const WEB_COOKIE_PROVIDERS = {
     // Wire id stays `lmarena` for DB/combo/model-prefix back-compat.
     // Product rebranded LMArena → Arena (arena.ai) in Jan 2026.
     id: "lmarena",
+    serviceKinds: ["llm"],
     alias: "lma",
     name: "Arena (Free)",
     icon: "auto_awesome",
@@ -215,6 +245,7 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "yuanbao-web": {
     id: "yuanbao-web",
+    serviceKinds: ["llm"],
     alias: "ybw",
     name: "Tencent Yuanbao (Free)",
     icon: "auto_awesome",
@@ -228,23 +259,43 @@ export const WEB_COOKIE_PROVIDERS = {
       "Log in to yuanbao.tencent.com, then paste the full Cookie header (DevTools → Network → any /api request → Request Headers → Cookie). It must contain hy_user and hy_token.",
     riskNoticeVariant: "webCookie",
   },
+  "tencent-aistudio-web": {
+    id: "tencent-aistudio-web",
+    serviceKinds: ["llm"],
+    alias: "tasw",
+    name: "Tencent AI Studio (Free)",
+    icon: "auto_awesome",
+    color: "#0052D9",
+    textIcon: "TAS",
+    website: "https://aistudio.tencent.ai",
+    hasFree: true,
+    freeNote:
+      "Free web session on Tencent AI Studio (aistudio.tencent.ai) — Direct chat with Hunyuan models (hy3-g, HunyuanDefault, Hunyuan3D). Cookie authentication.",
+    authHint:
+      "Log in to aistudio.tencent.ai, open DevTools -> Network, copy any request Cookie header containing session tokens.",
+    riskNoticeVariant: "webCookie",
+  },
   huggingchat: {
     id: "huggingchat",
-    // "hc" belongs to the hackclub provider; huggingchat uses its own id as alias.
+    serviceKinds: ["llm"],
+    // huggingchat is addressed by its own id as alias (stable routing; the
+    // historical "hc" alias collided with another provider and was retired).
     alias: "huggingchat",
     name: "HuggingChat (Free)",
     icon: "auto_awesome",
     color: "#FFD21E",
     textIcon: "HC",
     website: "https://huggingface.co/chat",
-    hasFree: true,
-    freeNote: "Free LLM chat — no subscription required. Rate limits apply.",
+    hasFree: false,
+    freeNote:
+      "Hugging Face inference now needs purchased credits or a PRO plan (checked 2026-11-23).",
     authHint:
       "Paste the full Cookie header from huggingface.co/chat (DevTools → Network → /chat/conversation → Request Headers → Cookie). It should include hf-chat and may also include token / aws-waf-token.",
     riskNoticeVariant: "webCookie",
   },
   "poe-web": {
     id: "poe-web",
+    serviceKinds: ["llm"],
     // Not "poe": that is the id of the Poe API-key provider, whose accounts it then picked.
     alias: "poe-web",
     name: "Poe Web (Subscription)",
@@ -258,22 +309,25 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "venice-web": {
     id: "venice-web",
+    serviceKinds: ["llm"],
     alias: "ven",
     name: "Venice Web (Privacy)",
     icon: "auto_awesome",
     color: "#22C55E",
     textIcon: "VW",
     website: "https://venice.ai",
-    authHint: "Paste your session cookie from venice.ai (DevTools → Application → Cookies)",
+    authHint:
+      "Paste your __client cookie value from .clerk.venice.ai (DevTools → Application → Cookies)",
     riskNoticeVariant: "webCookie",
   },
   "v0-vercel-web": {
     id: "v0-vercel-web",
-    // Was "v0", colliding with the unrelated "v0-vercel" API-key provider's
+    serviceKinds: ["llm"],
+    // was "v0", colliding with the unrelated "v0-vercel" API-key provider's
     // alias. Aliases resolve 1:1 to a provider id, so the dashboard's model-string
     // routing always picked v0-vercel, silently hiding this provider's own
-    // credentials. Follows the established secondary-web-variant convention
-    // (as kimi-web / qwen-web / huggingchat do):
+    // credentials. Follows the established secondary-web-variant convention (see
+    // kimi-web / huggingchat in tests/unit/provider-alias-uniqueness.test.ts):
     // the web/secondary variant uses its own id as alias instead of a short prefix.
     alias: "v0-vercel-web",
     name: "v0 Vercel Web (Code Gen)",
@@ -286,20 +340,22 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "kimi-web": {
     id: "kimi-web",
+    serviceKinds: ["llm"],
     // Legacy "kimi" API provider keeps the short alias; web variant uses its own id.
     alias: "kimi-web",
     name: "Kimi Web",
     icon: "auto_awesome",
     color: "#2563EB",
     textIcon: "KW",
-    website: "https://www.kimi.com",
+    website: "https://www.kimi.ai",
     authHint:
-      "Paste access_token from www.kimi.com DevTools → Application → Local Storage. A legacy kimi-auth cookie is also accepted.",
+      "Paste access_token from www.kimi.ai DevTools → Application → Local Storage. A legacy kimi-auth cookie is also accepted.",
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
   },
   "doubao-web": {
     id: "doubao-web",
+    serviceKinds: ["llm"],
     alias: "db",
     name: "Dola Web (ByteDance)",
     icon: "auto_awesome",
@@ -311,84 +367,56 @@ export const WEB_COOKIE_PROVIDERS = {
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
   },
-  "hailuo-web": {
-    id: "hailuo-web",
-    // Distinct alias: avoid colliding with the existing API-key "minimax"/
-    // "minimax-cn" providers (src/shared/constants/providers/apikey/regional.ts).
-    alias: "hailuo-web",
-    name: "Hailuo Web (MiniMax)",
-    icon: "auto_awesome",
-    color: "#5B21B6",
-    textIcon: "HL",
-    website: "https://hailuo.ai",
-    authHint:
-      "Open hailuo.ai, log in, then open DevTools → Application → Local Storage → copy the " +
-      '"_token" value. device_id/uuid fingerprint fields are derived automatically; if ' +
-      "requests fail, re-capture _token (sessions can expire).",
-    subscriptionRisk: true,
-    riskNoticeVariant: "webCookie",
-  },
-  "qwen-web": {
-    id: "qwen-web",
-    // The web variant uses its own id; the retired `qw` alias is not reassigned.
-    alias: "qwen-web",
-    name: "Qwen Web (Free)",
-    icon: "auto_awesome",
-    color: "#10B981",
-    textIcon: "QW",
-    website: "https://chat.qwen.ai",
-    hasFree: true,
-    freeNote: "Free — Qwen models via chat.qwen.ai with login token. No subscription required.",
-    authHint:
-      "Open chat.qwen.ai, log in, then open DevTools → Application → Local Storage → " +
-      'copy the "token" value (or use tongyi_sso_ticket cookie as Bearer token).',
-    toolCalling: "emulated",
-  },
-  "gemini-business": {
-    id: "gemini-business",
-    alias: "gembiz",
-    name: "Gemini Business (Enterprise)",
-    icon: "business_center",
-    color: "#4285F4",
-    textIcon: "GB",
-    website: "https://business.gemini.google",
-    hasFree: true,
-    freeNote:
-      "Free for Google Workspace enterprise accounts — enterprise Gemini models (Pro, Flash, image, video) via direct StreamGenerate HTTP API. No subscription required, just enterprise SSO.",
-    authHint:
-      "From your enterprise account: open business.gemini.google/home/cid/{your-cid}, then copy __Secure-1PSID and __Secure-1PSIDTS cookies from DevTools → Application → Cookies. Paste as a cookie header below.",
-  },
   "zenmux-free": {
     id: "zenmux-free",
+    serviceKinds: ["llm"],
     alias: "zmf",
     name: "ZenMux Free (Web)",
     icon: "bolt",
     color: "#667eea",
     textIcon: "ZF",
     website: "https://zenmux.ai",
-    hasFree: true,
+    hasFree: false,
     freeNote:
-      "Free tier (5 Flows/5h, 38.64 Flows/week) — DeepSeek V3.2, GLM 4.7 Flash Free and more. No subscription required.",
+      "The ZenMux Free plan does not support API calls; it only works in Studio Chat on the web, about 5 conversations per 5 hours (https://zenmux.ai/docs/guide/subscription.html, checked 2026-12-07).",
     authHint:
       "Login at zenmux.ai, then export all cookies using EditThisCookie or Cookie-Editor and paste the full Cookie header string here. Refresh every ~30 days.",
   },
+  "tinycms-web": {
+    id: "tinycms-web",
+    serviceKinds: ["llm"],
+    alias: "tcw",
+    name: "TinyCMS Web (Free/Sub)",
+    icon: "layers",
+    color: "#ED8936",
+    textIcon: "TC",
+    website: "https://site.tinycms.xyz",
+    hasFree: true,
+    freeNote:
+      "Free tier has access to GPT 5.4, Gemini 3.5, and Grok 4.20 models. No login required. Subscription grants 300 requests/day for advanced models.",
+    authHint:
+      "Go to site.tinycms.xyz, open DevTools → Application → Local Storage, copy the value of 'app-config-uuid' (starts with 'R'), and paste it here.",
+  },
   "zai-web": {
     id: "zai-web",
+    serviceKinds: ["llm"],
     alias: "zw",
-    name: "Z.ai Web (Free)",
+    name: "Z.ai Web",
     icon: "auto_awesome",
     color: "#2563EB",
     textIcon: "ZW",
     website: "https://chat.z.ai",
     hasFree: true,
     freeNote:
-      "Free consumer web session — GLM chat models via chat.z.ai. Distinct from the API-key zai/glm providers. No subscription required.",
+      "Consumer web session for the four models currently visible in chat.z.ai. Distinct from the API-key zai/glm providers.",
     subscriptionRisk: true,
     riskNoticeVariant: "webCookie",
-    authHint: "Paste the full Cookie header from chat.z.ai (must include the token=<JWT> cookie)",
+    authHint:
+      'Copy the "token" value from chat.z.ai → DevTools → Application → Local Storage. Do not copy cookies; TRouteAI handles the per-request CAPTCHA through its browser transport.',
   },
   promptql: {
     id: "promptql",
+    serviceKinds: ["llm"],
     alias: "pql",
     name: "PromptQL (Unofficial/Experimental)",
     icon: "auto_awesome",
@@ -402,13 +430,14 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "notion-web": {
     id: "notion-web",
+    serviceKinds: ["llm"],
     alias: "nw",
     name: "Notion AI Web (Unofficial/Experimental)",
     icon: "auto_awesome",
     color: "#000000",
     textIcon: "NW",
     website: "https://www.notion.so",
-    // Notion has no public inference API — this
+    // Notion has no public inference API (see closed request) — this
     // reverse-engineers the same undocumented internal endpoint two independent
     // open-source projects already use. Undocumented endpoints can change without
     // notice; label clearly so operators understand the risk before pasting a
@@ -421,6 +450,7 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   "adobe-firefly": {
     id: "adobe-firefly",
+    serviceKinds: [],
     alias: "firefly",
     name: "Adobe Firefly (Image/Video)",
     icon: "auto_awesome",
@@ -434,6 +464,7 @@ export const WEB_COOKIE_PROVIDERS = {
   },
   hyperagent: {
     id: "hyperagent",
+    serviceKinds: ["llm"],
     alias: "ha",
     name: "HyperAgent (Unofficial/Experimental)",
     icon: "auto_awesome",
@@ -445,6 +476,92 @@ export const WEB_COOKIE_PROVIDERS = {
     authHint:
       "Paste the full Cookie header from hyperagent.com (DevTools → Network → any request → Request Headers → Cookie). Session cookies power chat + billing usage.",
   },
+  ...NOTRACK_WEB_COOKIE_ENTRY,
+  "conol-web": {
+    id: "conol-web",
+    serviceKinds: ["llm"],
+    alias: "cnl",
+    name: "Conol (Unofficial/Experimental)",
+    icon: "auto_awesome",
+    color: "#F6C945",
+    textIcon: "CO",
+    website: "https://conol.ai",
+    subscriptionRisk: true,
+    riskNoticeVariant: "webCookie",
+    authHint:
+      "Use browser sign-in, or paste the full Cookie header from conol.ai. The __Secure-better-auth.session_token cookie is required.",
+  },
+  twinmind: {
+    id: "twinmind",
+    serviceKinds: ["llm"],
+    alias: "tm",
+    name: "Twinmind (Unofficial/Experimental)",
+    icon: "auto_awesome",
+    color: "#4F46E5",
+    textIcon: "TM",
+    website: "https://app.twinmind.com",
+    subscriptionRisk: true,
+    riskNoticeVariant: "webCookie",
+    toolCalling: "emulated",
+    authHint:
+      "Paste the stsTokenManager JSON from app.twinmind.com IndexedDB (accessToken + refreshToken). Chat uses accessToken; refreshToken mints a new JWT when it expires.",
+  },
+  syntx: {
+    id: "syntx",
+    serviceKinds: ["llm"],
+    alias: "stx",
+    name: "SYNTX.ai (Unofficial/Experimental)",
+    icon: "auto_awesome",
+    color: "#FF4D00",
+    textIcon: "SX",
+    website: "https://syntx.ai",
+    subscriptionRisk: true,
+    riskNoticeVariant: "webCookie",
+    toolCalling: "emulated",
+    authHint:
+      "Paste the Authorization Bearer JWT from syntx.ai (DevTools → Network → api.syntx.ai → Request Headers). Chat, models, Limits, and media use this token.",
+  },
+  maxai: {
+    id: "maxai",
+    serviceKinds: ["llm"],
+    alias: "mx",
+    name: "MaxAI",
+    icon: "auto_awesome",
+    color: "#6D28D9",
+    textIcon: "MX",
+    website: "https://www.maxai.co",
+    // No subscriptionRisk / riskNoticeVariant / notice: MaxAI is TOKEN-authenticated
+    // (a bearer access token + a long-lived refresh token that TRouteAI refreshes
+    // browserlessly), NOT a fragile browser-cookie session, so the "webCookie"
+    // caveat ("may invalidate at any time, log in again, not for unattended use")
+    // and the "oauth" caveat ("official session not authorized for proxy use") are
+    // both inaccurate — MaxAI is a purpose-built aggregator whose token IS meant for
+    // API use. Treated like codex-app-server: no risk banner and no notice; the
+    // authHint carries the only guidance a connecting operator needs.
+    toolCalling: "emulated",
+    authHint:
+      "Sign in once (email code or browser) to mint a MaxAI access token. TRouteAI signs each request, routes it through residential egress, and refreshes the token browserlessly, so a connection stays valid for about a year without re-login.",
+  },
+  uc: {
+    id: "uc",
+    serviceKinds: ["llm"],
+    alias: "ucn",
+    name: "UC (uncensored.com)",
+    icon: "auto_awesome",
+    color: "#111827",
+    textIcon: "UC",
+    website: "https://uncensored.com",
+    // No subscriptionRisk / riskNoticeVariant / notice: UC is TOKEN-authenticated
+    // — a durable Clerk credential from which TRouteAI mints a fresh short-lived
+    // session token per request, browserlessly. It is not a fragile browser-cookie
+    // session, so the "webCookie" caveat is inaccurate. The un-metered subscription
+    // session renews automatically within its window; only the periodic re-login
+    // (email code) needs an operator, and the authHint covers that.
+    toolCalling: "emulated",
+    authHint:
+      "Sign in once with an email code to bootstrap a UC (uncensored.com) subscription session. TRouteAI mints a fresh short-lived token per request browserlessly, so the connection renews on its own; you only re-run the email login about once a month when the subscription session rolls over.",
+  },
+  ...CHATPLAYGROUND_WEB_COOKIE_ENTRY,
 };
 
 /** Resolved public site for a web-session provider (href + display host). */

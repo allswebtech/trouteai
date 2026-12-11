@@ -1,7 +1,7 @@
 "use client";
 
 import { Handle, Position, type NodeProps } from "@xyflow/react";
-import { FLOW_EDGE_COLORS } from "@/shared/components/flow/edgeStyles";
+import { FLOW_EDGE_COLORS, flowColorAlpha } from "@/shared/components/flow/edgeStyles";
 import type { ComboRunModel } from "../comboFlowModel";
 
 // ── Node data shape ───────────────────────────────────────────────────────
@@ -50,9 +50,10 @@ export function ResponseNode({ data }: NodeProps) {
 
   return (
     <div
-      className="flex flex-col items-center gap-1.5 px-3 py-2 rounded-card border bg-surface transition-all duration-300"
+      className="flex flex-col items-center gap-1.5 px-3 py-2 rounded-lg border-2 bg-bg transition-all duration-300"
       style={{
         borderColor: color,
+        boxShadow: `0 0 10px ${flowColorAlpha(color, 19)}`,
         minWidth: "100px",
       }}
       data-testid="response-node"
@@ -64,19 +65,27 @@ export function ResponseNode({ data }: NodeProps) {
       />
 
       {/* Outcome indicator */}
-      <span className="text-xs font-semibold" style={{ color }} data-testid="response-outcome">
+      <span
+        className="ci-eyebrow"
+        data-size="3xs"
+        data-weight="medium"
+        style={{ color }}
+        data-testid="response-outcome"
+      >
         {outcomeLabel}
       </span>
 
       {/* Finished timestamp */}
       {finishedAt != null && (
-        <span className="text-[11px] text-text-muted font-mono" data-testid="response-finished-at">
+        <span className="text-3xs text-text-muted font-mono" data-testid="response-finished-at">
           {new Date(finishedAt as number).toLocaleTimeString()}
         </span>
       )}
 
       {/* Response label */}
-      <span className="text-xs font-medium text-text-main">Response</span>
+      <span className="text-xs font-semibold" style={{ color }}>
+        Response
+      </span>
     </div>
   );
 }

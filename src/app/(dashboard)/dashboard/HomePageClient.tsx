@@ -2,31 +2,48 @@
 
 import { useTranslations } from "next-intl";
 
-import { useState, useEffect, useMemo, useCallback, useRef, Suspense } from "react";
-import dynamic from "next/dynamic";
+import { useState, useEffect, useMemo, useCallback, useRef, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { CardSkeleton } from "@/shared/components";
+import { SectionHeader } from "@trouteai/ui-kit/page-header";
+import { WorkflowGuide } from "@trouteai/ui-kit/workflow-guide";
+import EmptyState from "@/shared/components/EmptyState";
+import Icon from "@/shared/components/Icon";
+import { CardSkeleton, Button, Modal } from "@/shared/components";
+import ProviderIcon from "@/shared/components/ProviderIcon";
 import { AI_PROVIDERS, NOAUTH_PROVIDERS, OAUTH_PROVIDERS } from "@/shared/constants/providers";
-import { useDisplayBaseUrl } from "@/shared/hooks";
 import {
+  getProviderHealth,
   isProviderConnectionConnected,
   isProviderConnectionErrored,
+  type ProviderHealth,
 } from "@/shared/utils/providerConnectionStatus";
 import { useNotificationStore } from "@/store/notificationStore";
+import { copyToClipboard } from "@/shared/utils/clipboard";
 import { getProviderDisplayLabel } from "@/shared/utils/providerDisplayLabel";
 import { HomeProviderTopologySection } from "./HomeProviderTopologySection";
 import { shouldShowProviderTopologyOnHome } from "./homeAppearance";
-import { ConnectAppCard } from "./home-start/ConnectAppCard";
-import { LinkButton } from "./home-start/LinkButton";
-import { countNeedsAttention, pickHomeModel } from "./home-start/homeConnect";
-import { useHomeTr } from "./home-start/useHomeTr";
-import { EMPTY_SETUP_STATUS, fetchHomeSetupStatus } from "./home-start/setupStatus";
-
-const ProviderQuotaWidget = dynamic(() => import("../home/ProviderQuotaWidget"), { ssr: false });
+import HomeRecentRequests from "../home/HomeRecentRequests";
+import { isEnabledNoAuthProvider } from "../home/topologyUtils";
 
 type HomePageClientProps = {
   machineId?: string;
+};
+
+type ProviderSummaryItem = {
+  id: string;
+  provider: {
+    id: string;
+    name: string;
+    color?: string;
+    textIcon?: string;
+    alias?: string;
+  };
+  total: number;
+  connected: number;
+  errors: number;
+  modelCount: number;
+  authType: "free" | "oauth" | "apikey" | string;
 };
 
 type ProviderMetricSummary = {
@@ -38,6 +55,12 @@ type ProviderMetricSummary = {
   lastErrorAt?: string | null;
   lastStatus?: number | null;
   lastErrorStatus?: number | null;
+};
+
+type ProviderModelSummary = {
+  fullModel: string;
+  alias?: string;
+  model?: string;
 };
 
 const PROVIDER_ALIAS_TO_ID = new Map(
@@ -54,59 +77,72 @@ function normalizeProviderId(providerId?: string | null): string {
   return AI_PROVIDERS[normalized] ? normalized : PROVIDER_ALIAS_TO_ID.get(normalized) || normalized;
 }
 
-// The "Connect a coding tool" card lives in ./home-start/ — this file is size-frozen.
+// Quick-start link classes, extracted so each <Link> still fits on one line with
+// prefetch={false} — this file is size-frozen.
+const INLINE_LINK = "text-primary hover:underline";
+// The kit WorkflowGuide numbers its steps itself; the step titles carry a "1. " prefix.
+const stripStepNumber = (title: string) => title.replace(/^\s*\d+[.)]\s*/, "");
+
+// Stable no-op subscription for useSyncExternalStore reads of never-changing
+// browser globals (location.origin does not change without a full navigation).
+function emptySubscribe() {
+  return () => {};
+}
 
 export default function HomePageClient({ machineId }: HomePageClientProps) {
   const router = useRouter();
   const t = useTranslations("home");
   const tp = useTranslations("providers");
-  const { tr } = useHomeTr();
   const [providerConnections, setProviderConnections] = useState([]);
   const [models, setModels] = useState([]);
   const [loading, setLoading] = useState(true);
-  const displayBaseUrl = useDisplayBaseUrl();
-  const [setupStatus, setSetupStatus] = useState(EMPTY_SETUP_STATUS);
+  // useSyncExternalStore keeps SSR/hydration consistent ("/v1" on the server,
+  // the real origin after hydration) without a setState-in-effect round-trip.
+  const baseUrl = useSyncExternalStore(
+    emptySubscribe,
+    () => `${globalThis.location.origin}/v1`,
+    () => "/v1"
+  );
+  const [selectedProvider, setSelectedProvider] = useState(null);
   const [providerMetrics, setProviderMetrics] = useState<Record<string, ProviderMetricSummary>>({});
   const [providerTopology, setProviderTopology] = useState({ lastProvider: "", errorProvider: "" });
   const [providerNodes, setProviderNodes] = useState<
-    Array<{ id?: string; prefix?: string; name?: string }>
+    Array<{ id?: string; prefix?: string; name?: string; iconUrl?: string | null }>
   >([]);
 
   // The live in-flight request feed for the Provider Topology pulse animation is owned by
   // <HomeProviderTopologySection>, which subscribes to it (gated by the `enabled` prop)
   // only when the topology is actually shown. HomePageClient must NOT open its own
-  // unconditional live socket: the binding here was unused (ReferenceError in prod)
-  // and the socket opened even when topology was hidden.
+  // unconditional live socket: the binding here was unused (ReferenceError in prod,
+  // ) and the socket opened even when topology was hidden.
 
   // Appearance settings for home page pinning
-  const [pinProviderQuotaToHome, setPinProviderQuotaToHome] = useState(false);
-  // Default hidden until appearance settings load, so the live-WS
+  const [showQuickStartOnHome, setShowQuickStartOnHome] = useState(true); // default on
+  // default hidden until appearance settings load, so the live-WS
   // topology connection is never opened before we know the user wants it.
   const [showProviderTopologyOnHome, setShowProviderTopologyOnHome] = useState(false);
-  const [autoRefreshProviderQuota, setAutoRefreshProviderQuota] = useState(false);
-  const [autoRefreshProviderQuotaInterval, setAutoRefreshProviderQuotaInterval] = useState(180);
   const [appearanceSettingsLoaded, setAppearanceSettingsLoaded] = useState(false);
+  const [blockedProviders, setBlockedProviders] = useState<unknown>([]);
 
   useEffect(() => {
     // Fetch the pin settings (lightweight)
     fetch("/api/settings")
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r.ok ? r.json() : {}))
       .then((data: Record<string, unknown> | null) => {
         if (data) {
-          if (typeof data.pinProviderQuotaToHome === "boolean") {
-            setPinProviderQuotaToHome(data.pinProviderQuotaToHome);
+          setBlockedProviders(data.blockedProviders);
+          if (typeof data.showQuickStartOnHome === "boolean") {
+            setShowQuickStartOnHome(data.showQuickStartOnHome);
           }
-          // The provider map is off unless the Appearance switch is on (same rule as the
-          // switch). The live-WS connection is still gated by `appearanceSettingsLoaded`.
+          // regression fix: the topology card defaults ON (matches the
+          // AppearanceTab toggle's `!== false`). Honoring only an explicit boolean
+          // left the card hidden whenever the setting was never persisted
+          // (undefined), silently removing it for most installs. The live-WS
+          // connection is still gated by `appearanceSettingsLoaded` in the data
+          // effect, so it is never opened before settings load.
           setShowProviderTopologyOnHome(
             shouldShowProviderTopologyOnHome(data.showProviderTopologyOnHome)
           );
-          if (typeof data.autoRefreshProviderQuota === "boolean") {
-            setAutoRefreshProviderQuota(data.autoRefreshProviderQuota);
-          }
-          if (typeof data.autoRefreshProviderQuotaInterval === "number") {
-            setAutoRefreshProviderQuotaInterval(data.autoRefreshProviderQuotaInterval);
-          }
         }
       })
       .catch(() => {
@@ -119,12 +155,10 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
 
   const fetchData = useCallback(async () => {
     try {
-      const [provRes, modelsRes, setup] = await Promise.all([
+      const [provRes, modelsRes] = await Promise.all([
         fetch("/api/providers"),
         fetch("/api/models"),
-        fetchHomeSetupStatus(),
       ]);
-      setSetupStatus(setup);
       if (provRes.ok) {
         const provData = await provRes.json();
         setProviderConnections(provData.connections || []);
@@ -141,10 +175,12 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
   }, []);
 
   useEffect(() => {
-    fetchData();
+    void (async () => {
+      await fetchData();
+    })();
   }, [fetchData]);
 
-  // Fetch provider nodes for display labels (compat providers)
+  // Fetch compatible provider nodes for display labels and icons.
   useEffect(() => {
     fetch("/api/provider-nodes")
       .then((r) => (r.ok ? r.json() : { nodes: [] }))
@@ -152,13 +188,8 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
       .catch(() => {});
   }, []);
 
-  // The topology card is only shown once a provider is connected (an empty map is just a
-  // large blank box), so don't poll its activity before then either.
-  const hasProviderConnections = providerConnections.length > 0;
-  const showTopology = showProviderTopologyOnHome && hasProviderConnections;
-
   useEffect(() => {
-    if (!appearanceSettingsLoaded || !showTopology) {
+    if (!appearanceSettingsLoaded || !showProviderTopologyOnHome) {
       return;
     }
 
@@ -205,9 +236,9 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
       if (timeoutId) clearTimeout(timeoutId);
       controller?.abort();
     };
-  }, [appearanceSettingsLoaded, showTopology]);
+  }, [appearanceSettingsLoaded, showProviderTopologyOnHome]);
 
-  // Check for unhealthy API keys and show notification (once per session)
+  // T07: Check for unhealthy API keys and show notification (once per session)
   const notifiedUnhealthyKeys = useRef<Set<string>>(new Set());
   useEffect(() => {
     const checkApiKeyHealth = () => {
@@ -324,11 +355,18 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
     });
   }, [providerConnections, models]);
 
+  const selectedProviderModels = useMemo(() => {
+    if (!selectedProvider) return [];
+    const providerKeys = new Set(
+      [selectedProvider.id, selectedProvider.provider?.alias].filter(Boolean)
+    );
+    return models.filter((m) => providerKeys.has(m.provider));
+  }, [selectedProvider, models]);
+
   const topologyProviders = useMemo(() => {
-    type ProviderHealth = "active" | "error" | "idle";
     const byProvider = new Map<
       string,
-      { id: string; provider: string; name?: string; status: ProviderHealth }
+      { id: string; provider: string; name?: string; status: ProviderHealth; iconUrl?: string }
     >();
     const providerConfig = AI_PROVIDERS as Record<string, { name?: string }>;
 
@@ -336,15 +374,30 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
     // at rest (green healthy / red error) instead of going blank between requests. A
     // provider with ≥1 healthy connection is "active"; if none are healthy but some are
     // errored it is "error"; otherwise "idle". Live/recent traffic still overrides this.
+    //
+    // Health is derived from the actual connections, not from `providerStats`: that list
+    // only enumerates the static AI_PROVIDERS catalog, so custom provider nodes
+    // (`openai-compatible-chat-<uuid>`, `anthropic-compatible-<uuid>`, …) never got an
+    // entry and stayed "idle" forever — a grey border in the topology even though their
+    // connection was healthy.
     const healthByProvider = new Map<string, ProviderHealth>();
-    for (const stat of providerStats) {
-      const canonical = normalizeProviderId(stat.id);
-      if (!canonical) continue;
-      healthByProvider.set(
-        canonical,
-        stat.connected > 0 ? "active" : stat.errors > 0 ? "error" : "idle"
+    const noteProviderHealth = (providerId?: string | null) => {
+      const canonical = normalizeProviderId(providerId);
+      if (!canonical || healthByProvider.has(canonical)) return;
+
+      const connections = providerConnections.filter(
+        (connection) => normalizeProviderId(connection.provider) === canonical
       );
-    }
+      // An enabled no-auth provider has no connections to test and is always reachable.
+      const noAuthHealthy =
+        connections.length === 0 && isEnabledNoAuthProvider(canonical, blockedProviders)
+          ? "active"
+          : null;
+      healthByProvider.set(canonical, noAuthHealthy ?? getProviderHealth(connections));
+    };
+
+    providerStats.forEach((stat) => noteProviderHealth(stat.id));
+    providerConnections.forEach((connection) => noteProviderHealth(connection.provider));
 
     const addProvider = (providerId?: string | null, name?: string) => {
       const rawProviderId = typeof providerId === "string" ? providerId.trim() : "";
@@ -353,109 +406,329 @@ export default function HomePageClient({ machineId }: HomePageClientProps) {
       const canonicalProviderId = normalizeProviderId(rawProviderId);
       if (!canonicalProviderId || byProvider.has(canonicalProviderId)) return;
 
+      // Exclude providers with no active connections (or where all connections are deactivated).
+      // No-auth providers have none: they count unless blocked.
+      const hasActiveConn =
+        providerConnections.some(
+          (c) => normalizeProviderId(c.provider) === canonicalProviderId && c.isActive !== false
+        ) || isEnabledNoAuthProvider(canonicalProviderId, blockedProviders);
+      if (!hasActiveConn) return;
+
       const resolvedName =
         getProviderDisplayLabel(rawProviderId, providerNodes) ||
         name ||
         providerConfig[canonicalProviderId]?.name ||
         rawProviderId;
+      const node = providerNodes.find(({ id }) => id?.toLowerCase() === canonicalProviderId);
 
       byProvider.set(canonicalProviderId, {
         id: canonicalProviderId,
         provider: canonicalProviderId,
         name: resolvedName,
         status: healthByProvider.get(canonicalProviderId) ?? "idle",
+        iconUrl: node?.iconUrl ?? undefined,
       });
     };
 
     providerStats
       .filter((provider) => provider.total > 0)
       .forEach((provider) => addProvider(provider.id, provider.provider.name));
+    providerConnections.forEach((conn) => addProvider(conn.provider));
     Object.keys(providerMetrics).forEach((provider) => addProvider(provider));
 
     return Array.from(byProvider.values());
-  }, [providerStats, providerMetrics, providerNodes]);
+  }, [providerStats, providerMetrics, providerNodes, providerConnections, blockedProviders]);
 
   const { lastProvider, errorProvider } = providerTopology;
 
   if (loading) {
     return (
-      <div className="flex flex-col gap-6">
+      <div className="flex flex-col gap-8">
         <CardSkeleton />
         <CardSkeleton />
       </div>
     );
   }
 
-  // Home before any account: one title and one button.
-  if (providerConnections.length === 0) {
-    return (
-      <div className="flex flex-col items-start gap-4">
-        <h1 className="text-xl font-semibold tracking-tight text-text-main">
-          {tr("addFirstAccountTitle", "Add your first AI account")}
-        </h1>
-        <LinkButton href="/dashboard/providers/new" variant="primary" size="lg">
-          {tr("addAccount", "Add account")}
-        </LinkButton>
-      </div>
-    );
-  }
-
-  const accounts = providerConnections.map((connection) => ({
-    owners: [
-      connection.provider,
-      providerNodes.find((node) => node.id === connection.provider)?.prefix ?? "",
-    ],
-  }));
-  const model = pickHomeModel(setupStatus.comboName, accounts, setupStatus.listed);
-  const needsAttention = countNeedsAttention(providerConnections);
+  const currentEndpoint = baseUrl;
 
   return (
-    <div className="flex flex-col gap-6">
-      {pinProviderQuotaToHome && (
-        <Suspense fallback={<CardSkeleton />}>
-          <ProviderQuotaWidget
-            autoRefreshInterval={autoRefreshProviderQuota ? autoRefreshProviderQuotaInterval : 0}
+    <div className="flex flex-col gap-8">
+      {/* Quick Start (controlled by Appearance setting, default on) */}
+      {showQuickStartOnHome && (
+        <section className="flex flex-col gap-3">
+          <SectionHeader title={t("quickStart")} description={t("quickStartDesc")} />
+          <WorkflowGuide
+            label={t("quickStart")}
+            items={[
+              {
+                id: "step1",
+                icon: <Icon name="key" size={18} />,
+                title: stripStepNumber(t("step1Title")),
+                description: (
+                  <>
+                    {t.rich("step1Desc", {
+                      endpoint: (chunks) => (
+                        <Link
+                          href="/dashboard/api-manager"
+                          prefetch={false}
+                          className={INLINE_LINK}
+                        >
+                          {chunks}
+                        </Link>
+                      ),
+                    })}
+                  </>
+                ),
+              },
+              {
+                id: "step2",
+                icon: <Icon name="dns" size={18} />,
+                title: stripStepNumber(t("step2Title")),
+                description: (
+                  <>
+                    {t.rich("step2Desc", {
+                      providers: (chunks) => (
+                        <Link href="/dashboard/providers" prefetch={false} className={INLINE_LINK}>
+                          {chunks}
+                        </Link>
+                      ),
+                    })}
+                  </>
+                ),
+              },
+              {
+                id: "step3",
+                icon: <Icon name="link" size={18} />,
+                title: stripStepNumber(t("step3Title")),
+                description: <>{t("step3Desc", { url: currentEndpoint })}</>,
+              },
+              {
+                id: "step4",
+                icon: <Icon name="analytics" size={18} />,
+                title: stripStepNumber(t("step4Title")),
+                description: (
+                  <>
+                    {t.rich("step4Desc", {
+                      logs: (chunks) => (
+                        <Link href="/dashboard/logs" prefetch={false} className={INLINE_LINK}>
+                          {chunks}
+                        </Link>
+                      ),
+                      analytics: (chunks) => (
+                        <Link href="/dashboard/analytics" prefetch={false} className={INLINE_LINK}>
+                          {chunks}
+                        </Link>
+                      ),
+                    })}
+                  </>
+                ),
+              },
+            ]}
           />
-        </Suspense>
+        </section>
       )}
 
-      <ConnectAppCard
-        apiBaseUrl={`${displayBaseUrl}/v1`}
-        model={model}
-        keyCount={setupStatus.keyCount}
-        onKeyMade={fetchData}
-      />
-
-      {needsAttention > 0 && (
-        <Link
-          href="/dashboard/providers"
-          prefetch={false}
-          className="flex min-h-11 items-center gap-3 rounded-card border border-warning/30 bg-warning/10 px-4 py-2 text-sm font-medium text-text-main"
-        >
-          <span className="material-symbols-outlined text-[20px] text-warning" aria-hidden="true">
-            warning
-          </span>
-          <span className="min-w-0 flex-1">
-            {needsAttention === 1
-              ? tr("needsAttentionOne", "1 account needs attention")
-              : tr("needsAttentionMany", `${needsAttention} accounts need attention`, {
-                  n: needsAttention,
-                })}
-          </span>
-          <span className="material-symbols-outlined text-[20px] text-text-muted" aria-hidden="true">
-            chevron_right
-          </span>
-        </Link>
+      {showProviderTopologyOnHome && (
+        <div className="grid grid-cols-1 lg:grid-cols-[2fr_1fr] gap-3">
+          <HomeProviderTopologySection
+            providers={topologyProviders}
+            lastProvider={lastProvider}
+            errorProvider={errorProvider}
+            enabled={showProviderTopologyOnHome}
+          />
+          <HomeRecentRequests enabled={showProviderTopologyOnHome} />
+        </div>
       )}
 
-      {showTopology && (
-        <HomeProviderTopologySection
-          providers={topologyProviders}
-          lastProvider={lastProvider}
-          errorProvider={errorProvider}
-          enabled={showTopology}
+      {/* Provider Models Modal */}
+      {selectedProvider && (
+        <ProviderModelsModal
+          provider={selectedProvider}
+          models={selectedProviderModels}
+          onClose={() => setSelectedProvider(null)}
         />
       )}
     </div>
+  );
+}
+
+function ProviderOverviewCard({
+  item,
+  metrics,
+  onClick,
+}: {
+  item: ProviderSummaryItem;
+  metrics?: ProviderMetricSummary;
+  onClick: () => void;
+}) {
+  const t = useTranslations("home");
+  const tc = useTranslations("common");
+
+  const statusVariant =
+    item.errors > 0 ? "text-error" : item.connected > 0 ? "text-success" : "text-text-muted";
+
+  const authTypeConfig = {
+    "no-auth": { color: "bg-text-muted/30", label: t("noAuthLabel") },
+    free: { color: "bg-success", label: tc("free") },
+    oauth: { color: "bg-info", label: t("oauthLabel") },
+    apikey: { color: "bg-warning", label: t("apiKeyLabel") },
+  };
+  const authInfo = authTypeConfig[item.authType] || authTypeConfig.apikey;
+
+  return (
+    <Button
+      variant="outline"
+      onClick={onClick}
+      className="block h-auto min-h-0 w-full p-3 text-left"
+    >
+      <div className="flex items-center gap-2.5">
+        <div
+          className="size-8 rounded-lg flex items-center justify-center shrink-0"
+          style={{
+            backgroundColor: `color-mix(in srgb, ${item.provider.color || "var(--color-text-muted)"} 8%, transparent)`,
+          }}
+        >
+          <ProviderIcon providerId={item.provider.id} size={26} type="color" />
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <p className="text-sm font-semibold truncate">{item.provider.name}</p>
+            <span
+              className={`size-2 rounded-full ${authInfo.color} shrink-0`}
+              title={authInfo.label}
+            />
+          </div>
+          <p className={`text-xs ${statusVariant}`}>
+            {item.total === 0
+              ? tc("notConfigured")
+              : t("activeError", { active: item.connected, errors: item.errors })}
+          </p>
+          {metrics && metrics.totalRequests > 0 && (
+            <div className="flex items-center gap-2 mt-0.5">
+              <span className="text-[10px] text-text-muted">
+                <span className="text-success">{metrics.totalSuccesses}</span>/
+                {t("requestsShort", { count: metrics.totalRequests })}
+              </span>
+              <span className="text-[10px] text-text-muted">{metrics.successRate}%</span>
+              <span className="text-[10px] text-text-muted">~{metrics.avgLatencyMs}ms</span>
+            </div>
+          )}
+        </div>
+
+        <div className="text-right shrink-0">
+          <p className="text-xs font-medium text-text-main">{item.modelCount}</p>
+          <p className="text-[10px] text-text-muted">{tc("models")}</p>
+        </div>
+      </div>
+    </Button>
+  );
+}
+
+function ProviderModelsModal({
+  provider,
+  models,
+  onClose,
+}: {
+  provider: ProviderSummaryItem;
+  models: ProviderModelSummary[];
+  onClose: () => void;
+}) {
+  const [copiedModel, setCopiedModel] = useState(null);
+  const notify = useNotificationStore();
+  const router = useRouter();
+  const t = useTranslations("home");
+  const tc = useTranslations("common");
+  const ts = useTranslations("sidebar");
+
+  const navigateTo = (path) => {
+    onClose();
+    router.push(path);
+  };
+
+  const handleCopy = async (text) => {
+    await copyToClipboard(text);
+    setCopiedModel(text);
+    notify.success(t("copiedModel", { model: text }));
+    setTimeout(() => setCopiedModel(null), 2000);
+  };
+
+  return (
+    <Modal
+      isOpen={true}
+      title={t("providerModelsTitle", { provider: provider.provider.name })}
+      onClose={onClose}
+    >
+      <div className="flex flex-col gap-3">
+        {/* Summary */}
+        <div className="flex items-center gap-2 text-sm text-text-muted">
+          <Icon name="token" size={16} />
+          {models.length === 1
+            ? t("modelAvailable", { count: models.length })
+            : t("modelsAvailable", { count: models.length })}
+          {provider.total > 0 && (
+            <span className="ml-auto text-xs text-success">
+              ●{" "}
+              {provider.connected === 1
+                ? t("connectionsActive", { count: provider.connected })
+                : t("connectionsActivePlural", { count: provider.connected })}
+            </span>
+          )}
+        </div>
+
+        {models.length === 0 ? (
+          <EmptyState
+            icon="search_off"
+            title={t("noModelsAvailable")}
+            description={t("configureFirst", { providers: ts("providers") })}
+          />
+        ) : (
+          <div className="flex flex-col gap-1 max-h-[400px] overflow-y-auto">
+            {models.map((m) => (
+              <div
+                key={m.fullModel}
+                className="flex items-center justify-between px-3 py-2 rounded-lg hover:bg-surface/50 transition-colors group"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="font-mono text-sm text-text-main truncate">{m.fullModel}</p>
+                  {m.alias !== m.model && (
+                    <p className="text-[10px] text-text-muted">
+                      {t("aliasLabel")}: {m.alias}
+                    </p>
+                  )}
+                </div>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  icon={copiedModel === m.fullModel ? "check" : "content_copy"}
+                  onClick={() => handleCopy(m.fullModel)}
+                  title={t("copyModelName")}
+                  aria-label={t("copyModelName")}
+                  className="ml-2 shrink-0 text-text-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                />
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Actions */}
+        <div className="flex gap-2 pt-2 border-t border-border">
+          <Button
+            variant="secondary"
+            fullWidth
+            size="sm"
+            onClick={() => navigateTo(`/dashboard/providers/${provider.id}`)}
+            className="flex-1"
+          >
+            <Icon name="settings" size={14} />
+            {t("configureProvider")}
+          </Button>
+          <Button variant="ghost" size="sm" onClick={onClose}>
+            {tc("close")}
+          </Button>
+        </div>
+      </div>
+    </Modal>
   );
 }

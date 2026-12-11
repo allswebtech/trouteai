@@ -61,10 +61,35 @@ for (const [label, translate] of translators) {
   } catch {
     withSearch = null;
   }
+  // Gemini turns a declared google_search into Google Search. Antigravity does that only when
+  // google_search is the sole tool: its endpoint answers 400 when native Google Search is mixed
+  // with function declarations, so beside read_file google_search stays a declared function.
+  const declared = (out: any) =>
+    (out?.tools || []).flatMap((t: any) => (t.functionDeclarations || []).map((f: any) => f.name));
+  const searchOn = (out: any) => !!out?.tools?.some((t: any) => t.googleSearch);
+  if (label === "Gemini") {
+    check(
+      `${label}: a null entry beside google_search still turns on Google Search`,
+      searchOn(withSearch),
+      JSON.stringify(withSearch?.tools)
+    );
+  } else {
+    check(
+      `${label}: a null entry beside google_search and another tool keeps google_search declared`,
+      !searchOn(withSearch) && declared(withSearch).includes("google_search"),
+      JSON.stringify(withSearch?.tools)
+    );
+  }
+  let searchOnly: any = null;
+  try {
+    searchOnly = translate(body([null, SEARCH]));
+  } catch {
+    searchOnly = null;
+  }
   check(
-    `${label}: a null entry beside google_search still turns on Google Search`,
-    !!withSearch?.tools?.some((t: any) => t.googleSearch),
-    JSON.stringify(withSearch?.tools)
+    `${label}: a null entry beside a lone google_search turns on Google Search`,
+    searchOn(searchOnly),
+    JSON.stringify(searchOnly?.tools)
   );
 
   // Unchanged: the same request without the null entry gives the same translation.

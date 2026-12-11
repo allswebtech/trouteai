@@ -43,11 +43,18 @@ async function readPanel(res: Response) {
 }
 
 const quiet = { info() {}, warn() {} };
+// A streamed request that asks for the per-model part events (a plain request gets one JSON
+// answer, and a streamed one only SSE comments, which OpenAI-style clients ignore).
+const STREAMED = {
+  messages: [{ role: "user", content: "hello" }],
+  stream: true,
+  stream_options: { include_chaos_parts: true },
+};
 
 // 1. The primary model fails with a 500; the other one answers. The answer is the other one's.
 {
   const res = await handleChaosChat({
-    body: { messages: [{ role: "user", content: "hello" }] },
+    body: STREAMED,
     models: ["alpha/model-a", "bravo/model-b"],
     handleSingleModel: (async (_body: unknown, model: string) =>
       model === "alpha/model-a" ? failure(500) : answer("the answer of bravo")) as never,
@@ -72,7 +79,7 @@ const quiet = { info() {}, warn() {} };
 // 2. Every panel model answers with an error status: the panel says all failed.
 {
   const res = await handleChaosChat({
-    body: { messages: [{ role: "user", content: "hello" }] },
+    body: STREAMED,
     models: ["alpha/model-a", "bravo/model-b"],
     handleSingleModel: (async () => failure(503)) as never,
     log: quiet,
@@ -94,7 +101,7 @@ const quiet = { info() {}, warn() {} };
 // 3. Both answer: the primary's answer is the final one, and both parts are good.
 {
   const res = await handleChaosChat({
-    body: { messages: [{ role: "user", content: "hello" }] },
+    body: STREAMED,
     models: ["alpha/model-a", "bravo/model-b"],
     handleSingleModel: (async (_body: unknown, model: string) =>
       answer(`the answer of ${model.split("/")[0]}`)) as never,

@@ -1,4 +1,4 @@
-import { getUpstreamProxyConfig } from "@/lib/localDb";
+import { getUpstreamProxyConfig } from "@/lib/db/upstreamProxy";
 
 /**
  * Module-level cache for upstream proxy config (shared across all requests).
@@ -26,7 +26,8 @@ const COMBOS_CACHE_TTL = 10_000;
 
 export async function getCombosCached(): Promise<unknown[]> {
   const now = Date.now();
-  const { getCombos, getCombosCacheVersion } = await import("@/lib/localDb");
+  const { getCombos } = await import("@/lib/db/combos");
+  const { getCombosCacheVersion } = await import("@/lib/db/readCache");
   const version = getCombosCacheVersion();
   // A combo write (create/update/delete/reorder) bumps the shared version via
   // invalidateDbCache("combos"); when it no longer matches our snapshot we drop
@@ -68,7 +69,7 @@ export async function getUpstreamProxyConfigCached(providerId: string) {
   if (cached && Date.now() - cached.ts < PROXY_CONFIG_CACHE_TTL) return cached;
   let failed = false;
   const cfg = await getUpstreamProxyConfig(providerId).catch((error) => {
-    // Answer the native default for this call only: caching it would send a provider that is set
+    // Return the native default for this call only; caching it would route a provider that is set
     // to the upstream proxy straight to the provider for the whole TTL after one failed read.
     failed = true;
     console.warn(
@@ -85,7 +86,12 @@ export async function getUpstreamProxyConfigCached(providerId: string) {
         cliproxyapiModelMapping: cfg.cliproxyapiModelMapping ?? null,
         ts: Date.now(),
       }
-    : { mode: "native" as const, enabled: false, cliproxyapiModelMapping: null, ts: Date.now() };
+    : {
+        mode: "native" as const,
+        enabled: false,
+        cliproxyapiModelMapping: null,
+        ts: Date.now(),
+      };
   if (!failed) _proxyConfigCache.set(providerId, result);
   return result;
 }

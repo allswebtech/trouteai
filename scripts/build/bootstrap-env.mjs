@@ -26,15 +26,20 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { getDefaultDataDir } from "../../bin/cli/data-dir.mjs";
+import { describeVolatileEnvWarning } from "../../bin/cli/utils/volatileEnvPath.mjs";
 
 const require = createRequire(import.meta.url);
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 // ── OAuth secrets that are optional but warn if missing ─────────────────────
 // Only integrations with NO built-in fallback belong here: Antigravity ships a public
@@ -68,6 +73,11 @@ function isNativeSqliteLoadError(error) {
   const message = error instanceof Error ? error.message : String(error);
   const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
 
+  // Deliberately narrower than src/lib/db/sqliteLoadError.ts. There, a
+  // non-callable export means "fall back to another driver". Here, the only
+  // consumer treats a match as "no encrypted credentials exist", which lets
+  // STORAGE_ENCRYPTION_KEY be regenerated over a database that still holds
+  // enc:v1: rows. A generic TypeError must stay loud on this path.
   return (
     message.includes("Module did not self-register") ||
     message.includes("NODE_MODULE_VERSION") ||
@@ -110,9 +120,40 @@ function openReadonlySqlite(dbPath) {
   return new DatabaseSync(dbPath, { readOnly: true });
 }
 
+function isLikelyBrokenNativeBinding(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes("is not a function") || message.includes("is not a constructor");
+}
+
 function hasEncryptedCredentials(dataDir) {
   const dbPath = join(dataDir, "storage.sqlite");
   if (!existsSync(dbPath)) return false;
+
+  if (process.versions.bun) {
+    try {
+      const { Database } = require("bun:sqlite");
+      const db = new Database(dbPath, { readonly: true, create: false });
+      try {
+        const row = db
+          .query(
+            `SELECT 1
+               FROM provider_connections
+              WHERE access_token LIKE 'enc:v1:%'
+                 OR refresh_token LIKE 'enc:v1:%'
+                 OR api_key LIKE 'enc:v1:%'
+                 OR id_token LIKE 'enc:v1:%'
+              LIMIT 1`
+          )
+          .get();
+        return !!row;
+      } finally {
+        db.close();
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`Unable to inspect existing database at ${dbPath}: ${message}`);
+    }
+  }
 
   try {
     const db = openReadonlySqlite(dbPath);
@@ -140,7 +181,10 @@ function hasEncryptedCredentials(dataDir) {
     }
 
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Unable to inspect existing database at ${dbPath}: ${message}`);
+    const hint = isLikelyBrokenNativeBinding(error)
+      ? " The better-sqlite3 native binding loaded but did not expose a usable constructor; try `npm rebuild better-sqlite3`."
+      : "";
+    throw new Error(`Unable to inspect existing database at ${dbPath}: ${message}${hint}`);
   }
 }
 
@@ -155,17 +199,33 @@ function parseEnvFile(filePath) {
     const eqIdx = trimmed.indexOf("=");
     if (eqIdx < 1) continue;
     const key = trimmed.slice(0, eqIdx).trim();
-    const val = unquoteEnvValue(trimmed.slice(eqIdx + 1).trim());
+    const val = parseEnvValue(trimmed.slice(eqIdx + 1));
     env[key] = val;
   }
   return env;
 }
 
-function unquoteEnvValue(value) {
-  if (value.length < 2) return value;
-  const quote = value[0];
-  if ((quote !== '"' && quote !== "'") || value[value.length - 1] !== quote) return value;
-  return value.slice(1, -1);
+// The same rule as readEnvValue in sync-env.mjs (the trouteai command's reader): a `#`
+// preceded by whitespace outside quotes starts a comment, while a `#` inside quotes or
+// without preceding whitespace is data. A value holding only a comment maps to an empty
+// string so the existing empty-value filter drops it instead of persisting the comment text.
+function parseEnvValue(raw) {
+  const value = String(raw).trim();
+  if (!value) return "";
+  if (value.startsWith("#")) return "";
+  const quoted = value.match(/^(['"])([\s\S]*)\1\s*(?:#.*)?$/);
+  if (quoted) return quoted[2];
+  const commentIdx = value.search(/\s#/);
+  return (commentIdx === -1 ? value : value.slice(0, commentIdx)).trim();
+}
+
+/** The path with symlinks resolved, so the package-folder test sees the real folders. */
+function realPath(filePath) {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return resolve(filePath);
+  }
 }
 
 // ── Write a simple KEY=VALUE env file ───────────────────────────────────────
@@ -178,6 +238,40 @@ function writeEnvFile(filePath, env) {
     "",
   ];
   writeFileSync(filePath, lines.join("\n"), { encoding: "utf8", mode: 0o600 });
+  // `mode` only applies when the file is created; an existing 0644 file keeps its bits.
+  chmodQuietly(filePath, 0o600);
+}
+
+// ── Private modes for the secrets ────────────────────────────────────────────
+// server.env holds JWT_SECRET, STORAGE_ENCRYPTION_KEY and API_KEY_SECRET. Without an
+// explicit mode the umask decides (0644 / 0755 under the usual 022), which leaves them
+// readable by other local accounts. chmod is best-effort: a no-op on Windows, and a
+// DATA_DIR owned by someone else (a bind mount) must not stop the server from starting.
+function chmodQuietly(path, fileMode) {
+  try {
+    chmodSync(path, fileMode);
+  } catch {
+    /* best-effort — see above */
+  }
+}
+
+function ensurePrivateDataDir(dataDir) {
+  if (existsSync(dataDir)) return;
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  chmodQuietly(dataDir, 0o700);
+}
+
+/** Repair an install an earlier version left world-readable. Never throws. */
+function tightenServerEnv(dataDir, serverEnvPath) {
+  try {
+    if (existsSync(dataDir)) {
+      const current = statSync(dataDir).mode & 0o777;
+      if (current & 0o007) chmodQuietly(dataDir, current & ~0o007);
+    }
+    if (existsSync(serverEnvPath)) chmodQuietly(serverEnvPath, 0o600);
+  } catch {
+    /* best-effort — see above */
+  }
 }
 
 // ── Main bootstrap function ──────────────────────────────────────────────────
@@ -212,11 +306,9 @@ export function bootstrapEnv({ dataDirOverride, quiet = false, showInfo } = {}) 
     const legacyPath = legacyDir ? join(legacyDir, "server.env") : null;
     if (legacyPath && resolve(legacyPath) !== resolve(serverEnvPath) && existsSync(legacyPath)) {
       try {
-        mkdirSync(dataDir, { recursive: true });
+        ensurePrivateDataDir(dataDir);
         copyFileSync(legacyPath, serverEnvPath);
-        try {
-          chmodSync(serverEnvPath, 0o600);
-        } catch {}
+        chmodQuietly(serverEnvPath, 0o600);
         alert(`Copied saved secrets from ${legacyPath} to ${serverEnvPath}`);
       } catch (e) {
         alert(`⚠️  Could not copy ${legacyPath} to ${serverEnvPath}: ${e.message}`);
@@ -225,6 +317,7 @@ export function bootstrapEnv({ dataDirOverride, quiet = false, showInfo } = {}) 
   }
 
   // ── Layer 1: Load persisted server.env ────────────────────────────────────
+  tightenServerEnv(dataDir, serverEnvPath);
   let persisted = parseEnvFile(serverEnvPath);
 
   // ── Layer 2: Load the same preferred .env that the CLI wrapper uses ───────
@@ -245,6 +338,22 @@ export function bootstrapEnv({ dataDirOverride, quiet = false, showInfo } = {}) 
     Object.entries(process.env).filter(([, v]) => typeof v === "string" && v.length > 0)
   );
   const merged = { ...persisted, ...preferredEnvFiltered, ...processEnvFiltered };
+
+  // A .env inside an installed package (the working folder of the `trouteai` command) is
+  // read, but the next `npm i -g` deletes it: say so when it set a value that is in use.
+  if (preferredEnvPath) {
+    const supplied = new Map(
+      Object.entries(preferredEnvFiltered).filter(([key]) => !(key in processEnvFiltered))
+    );
+    const volatileWarning = describeVolatileEnvWarning({
+      envPath: realPath(preferredEnvPath),
+      packageRoot: realPath(PACKAGE_ROOT),
+      durableEnvPath: realPath(join(dataDir, ".env")),
+      suppliedKeys: supplied.size > 0,
+      suppliedValues: supplied,
+    });
+    if (volatileWarning) alert(`⚠️  ${volatileWarning}`);
+  }
 
   // `next build` compiles NEXT_PUBLIC_* values into the bundles, so a prebuilt package (and a
   // build made before the value changed) only sees NEXT_PUBLIC_BASE_URL through code that
@@ -296,7 +405,7 @@ export function bootstrapEnv({ dataDirOverride, quiet = false, showInfo } = {}) 
   // ── Persist new secrets ────────────────────────────────────────────────────
   if (needsPersist) {
     try {
-      mkdirSync(dataDir, { recursive: true });
+      ensurePrivateDataDir(dataDir);
       // Only persist keys that we auto-generated (not .env or process.env vals)
       writeEnvFile(serverEnvPath, persisted);
       log(`📁 Secrets persisted to: ${serverEnvPath}`);
@@ -323,7 +432,8 @@ export function bootstrapEnv({ dataDirOverride, quiet = false, showInfo } = {}) 
   }
 
   // ── Note about the admin password ─────────────────────────────────────────
-  if (merged.INITIAL_PASSWORD?.trim() === "CHANGEME") {
+  // Case and surrounding spaces do not make the placeholder any harder to guess.
+  if (merged.INITIAL_PASSWORD?.trim().toUpperCase() === "CHANGEME") {
     alert(
       "⚠  INITIAL_PASSWORD=CHANGEME is a well-known default. Set a strong password (8+ characters)."
     );

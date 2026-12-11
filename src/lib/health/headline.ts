@@ -15,6 +15,9 @@ export function healthHeadline(input: {
   if (input.processStatus !== "healthy") return { kind: "process", count: input.issueCount };
   if (input.readyReason === "no-accounts") return { kind: "none", count: 0 };
   if (input.readyReason === "all-accounts-unavailable") return { kind: "unavailable", count: 0 };
+  // Starting, stopping or a database that does not answer: the process is not ready either.
+  if (input.readyReason && input.readyReason !== "ok")
+    return { kind: "process", count: input.issueCount };
   if (input.issueCount > 0) return { kind: "problems", count: input.issueCount };
   return { kind: "ok", count: 0 };
 }

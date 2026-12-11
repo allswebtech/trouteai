@@ -27,7 +27,13 @@ async function fakeFetch(input: unknown, init: { method?: string; body?: string 
     posts.push(String(init.body || "").length);
     return Response.json({ ok: true });
   }
-  return Response.json({ ok: true, path: "/v1/ws", authenticated: true, authType: "api_key" });
+  return Response.json({
+    ok: true,
+    originChecked: true,
+    path: "/v1/ws",
+    authenticated: true,
+    authType: "api_key",
+  });
 }
 
 function fakeSocket() {

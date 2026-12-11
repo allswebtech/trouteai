@@ -16,7 +16,9 @@ delete process.env.DISABLE_SQLITE_AUTO_BACKUP;
 
 const { getDbInstance } = await import("../../src/lib/db/core.ts");
 const { updateSettings, getSettings } = await import("../../src/lib/db/settings.ts");
-const { backupDbFileAwaited } = await import("../../src/lib/db/backup.ts");
+const { backupDbFile, backupDbFileAwaited, getAutoBackupFrequencySetting } = await import(
+  "../../src/lib/db/backup.ts"
+);
 const Database = (await import("better-sqlite3")).default;
 
 let failed = 0;
@@ -105,6 +107,47 @@ check(
     }
   )
 );
+
+// Other safety copies before a change ("pre-json-import" before a settings import) follow the
+// same gates: the frequency "never" that migration 046 stores in every database does not stop
+// them, the throttle and the automatic backup switch do.
+const importBackups = () =>
+  fs.existsSync(backupDir)
+    ? fs.readdirSync(backupDir).filter((f) => f.endsWith("_pre-json-import.sqlite"))
+    : [];
+const realNow = Date.now;
+const later = (minutes: number) => {
+  Date.now = () => realNow() + minutes * 60 * 1000;
+};
+check(
+  'the database holds the frequency "never"',
+  getAutoBackupFrequencySetting() === "never",
+  String(getAutoBackupFrequencySetting())
+);
+later(61);
+const importsBefore = importBackups().length;
+const importPlan = backupDbFile("pre-json-import");
+for (let i = 0; i < 50 && importBackups().length === importsBefore; i++) {
+  await new Promise((resolve) => setTimeout(resolve, 100));
+}
+check(
+  'a pre-json-import copy is taken under the frequency "never"',
+  importPlan !== null && importBackups().length === importsBefore + 1,
+  importBackups().join(",")
+);
+check(
+  "a second pre-json-import copy within the hour is throttled",
+  backupDbFile("pre-json-import") === null
+);
+db.prepare(
+  "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES ('databaseSettings', 'backup.autoBackupEnabled', 'false')"
+).run();
+later(122);
+check(
+  "with automatic backups off no pre-json-import copy is taken",
+  backupDbFile("pre-json-import") === null
+);
+Date.now = realNow;
 
 console.log(failed === 0 ? "PASS  check-cache-prewrite-backup" : `FAIL  ${failed} case(s)`);
 process.exit(failed === 0 ? 0 : 1);

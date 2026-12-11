@@ -527,20 +527,15 @@ function checkForUpdateInBackground() {
     .catch(() => {});
 }
 
-const INSTALL_COMMAND =
-  "npm install -g trouteai --allow-scripts=tls-client-node,koffi --loglevel=error";
+const INSTALL_COMMAND = "npm install -g trouteai --loglevel=error";
 
 function formatDuration(seconds) {
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
-/**
- * npm install -g with a live progress line instead of npm's own output. npm warnings are
- * hidden; the two native helpers (TLS client for the web-session providers) may run their
- * install scripts, which npm 11+ otherwise asks about.
- */
+/** npm install -g with a live progress line instead of npm's own output; npm warnings are hidden. */
 function runNpmInstall(spec) {
-  const args = ["install", "-g", spec, "--allow-scripts=tls-client-node,koffi", "--prefer-online"];
+  const args = ["install", "-g", spec, "--prefer-online"];
   return runNpm(args, "Checking packages", "Downloading packages");
 }
 

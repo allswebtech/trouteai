@@ -14,27 +14,52 @@ import {
   type TlsFetchResult,
 } from "../services/perplexityTlsClient.ts";
 import { prepareToolMessages } from "../translator/webTools.ts";
+import { currentAppliedProxySink } from "../utils/proxyFetch.ts";
 import { buildToolModeResponse } from "./chatgptWebTools.ts";
-import { sanitizeErrorMessage } from "../utils/error.ts";
-import { buildSessionCookieHeader, mergeRefreshedCookie } from "../utils/nextAuthCookie.ts";
+import {
+  buildErrorBody,
+  projectPublicErrorIdentifier,
+  sanitizeErrorMessage,
+} from "../utils/error.ts";
+import { mergeRefreshedCookie } from "../utils/nextAuthCookie.ts";
+import { formatTranslatedStreamError } from "../utils/streamErrorFormat.ts";
 import {
   PPLX_SSE_ENDPOINT,
-  PPLX_USER_AGENT,
   PPLX_STREAM_EOF_SYMBOL,
   MODEL_MAP,
   THINKING_MAP,
   cleanResponse,
   parseOpenAIMessages,
   buildPplxRequestBody,
+  buildPplxHeaders,
   buildQuery,
   extractContent,
   sseChunk,
 } from "./perplexity-web/protocol.ts";
 
+const PPLX_PUBLIC_UPSTREAM_ERROR = "Perplexity upstream error";
+
+/** Project an unknown upstream failure onto a stable, public-safe message (Hard Rule). */
+function sanitizePerplexityUpstreamError(message: unknown): string {
+  const sanitized = sanitizeErrorMessage(message);
+  return sanitized.trim() && !/^(?:[A-Za-z_$][\w$]*)?Error:\s*$/.test(sanitized)
+    ? sanitized
+    : PPLX_PUBLIC_UPSTREAM_ERROR;
+}
+
+/** Project a provider-controlled error code onto the bounded public identifier vocabulary. */
+export function toPublicPerplexityErrorCode(errorCode: unknown, isQuota: boolean): string {
+  if (isQuota) return "quota_exhausted";
+  if (typeof errorCode !== "string" || errorCode.length > 64) return "PPLX_ERROR";
+  return projectPublicErrorIdentifier(errorCode, "PPLX_ERROR");
+}
+
 // ─── Session continuity ─────────────────────────────────────────────────────
 
 const SESSION_MAX_AGE_MS = 3600_000;
 const SESSION_MAX_ENTRIES = 200;
+const PPLX_STREAM_ERROR_MESSAGE = "Perplexity upstream stream failed";
+const PPLX_STREAM_ERROR_CODE = "PPLX_STREAM_ERROR";
 
 interface SessionEntry {
   backendUuid: string;
@@ -102,43 +127,162 @@ function buildStreamingResponse(
   signal?: AbortSignal | null
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
+  const streamAbortController = new AbortController();
+  const forwardInputAbort = () =>
+    streamAbortController.abort(signal?.reason ?? "perplexity_request_aborted");
+  if (signal?.aborted) forwardInputAbort();
+  else signal?.addEventListener("abort", forwardInputAbort, { once: true });
+  let inputAbortListenerAttached = Boolean(signal && !signal.aborted);
+  const removeInputAbortListener = () => {
+    if (!inputAbortListenerAttached) return;
+    inputAbortListenerAttached = false;
+    signal?.removeEventListener("abort", forwardInputAbort);
+  };
+  const abortEventStream = (reason: unknown) => {
+    removeInputAbortListener();
+    if (!streamAbortController.signal.aborted) streamAbortController.abort(reason);
+  };
+  const contentIterator = extractContent(eventStream, streamAbortController.signal)[
+    Symbol.asyncIterator
+  ]();
+  let fullAnswer = "";
+  let respBackendUuid: string | null = null;
+  let roleEmitted = false;
+  let finished = false;
+  let pendingFailure: (Error & { statusCode: number }) | null = null;
 
-  return new ReadableStream(
-    {
-      async start(controller) {
-        try {
-          // Initial role chunk
+  const enqueuePreContentFailure = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+    controller.enqueue(
+      encoder.encode(
+        formatTranslatedStreamError({
+          status: 502,
+          message: PPLX_STREAM_ERROR_MESSAGE,
+          type: "upstream_error",
+          code: PPLX_STREAM_ERROR_CODE,
+        })
+      )
+    );
+  };
+
+  const takeAssistantRoleChunk = (): string => {
+    if (roleEmitted) return "";
+    roleEmitted = true;
+    return sseChunk({
+      id: cid,
+      object: "chat.completion.chunk",
+      created,
+      model,
+      system_fingerprint: null,
+      choices: [
+        {
+          index: 0,
+          delta: { role: "assistant" },
+          finish_reason: null,
+          logprobs: null,
+        },
+      ],
+    });
+  };
+
+  const completeStream = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+    if (finished) return;
+    finished = true;
+    controller.enqueue(
+      encoder.encode(
+        sseChunk({
+          id: cid,
+          object: "chat.completion.chunk",
+          created,
+          model,
+          system_fingerprint: null,
+          choices: [{ index: 0, delta: {}, finish_reason: "stop", logprobs: null }],
+        })
+      )
+    );
+    controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+    sessionStore(history, currentMsg, cleanResponse(fullAnswer), respBackendUuid);
+    removeInputAbortListener();
+    controller.close();
+  };
+
+  const failStream = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+    if (roleEmitted) {
+      pendingFailure = Object.assign(new Error(PPLX_STREAM_ERROR_MESSAGE), {
+        statusCode: 502,
+      });
+      finished = true;
+      controller.close();
+      return;
+    }
+    finished = true;
+    enqueuePreContentFailure(controller);
+    controller.close();
+  };
+
+  const providerStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (finished) return;
+
+      try {
+        const next = await contentIterator.next();
+        if (streamAbortController.signal.aborted) {
+          finished = true;
+          controller.close();
+          return;
+        }
+        if (next.done === true) {
+          completeStream(controller);
+          return;
+        }
+
+        const chunk = next.value;
+        if (chunk.backendUuid) respBackendUuid = chunk.backendUuid;
+
+        if (chunk.error) {
+          failStream(controller);
+          removeInputAbortListener();
+          void contentIterator.return?.(undefined).catch(() => undefined);
+          return;
+        }
+
+        if (chunk.thinking) {
           controller.enqueue(
             encoder.encode(
-              sseChunk({
-                id: cid,
-                object: "chat.completion.chunk",
-                created,
-                model,
-                system_fingerprint: null,
-                choices: [
-                  { index: 0, delta: { role: "assistant" }, finish_reason: null, logprobs: null },
-                ],
-              })
+              takeAssistantRoleChunk() +
+                sseChunk({
+                  id: cid,
+                  object: "chat.completion.chunk",
+                  created,
+                  model,
+                  system_fingerprint: null,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: { reasoning_content: chunk.thinking + "\n" },
+                      finish_reason: null,
+                      logprobs: null,
+                    },
+                  ],
+                })
             )
           );
+          return;
+        }
 
-          let fullAnswer = "";
-          let respBackendUuid: string | null = null;
+        if (chunk.done) {
+          fullAnswer = chunk.answer || fullAnswer;
+          completeStream(controller);
+          await contentIterator.return?.(undefined);
+          return;
+        }
 
-          for await (const chunk of extractContent(eventStream, signal)) {
-            if (chunk.backendUuid) respBackendUuid = chunk.backendUuid;
-
-            if (chunk.error) {
-              // An answer that fails inside the stream stays an error: as text with a stop
-              // finish, a coding agent would take half an answer as a whole one.
-              controller.error(new Error(sanitizeErrorMessage(`Perplexity error: ${chunk.error}`)));
-              return;
-            }
-
-            if (chunk.thinking) {
-              controller.enqueue(
-                encoder.encode(
+        let dt = chunk.delta || "";
+        if (dt) {
+          dt = cleanResponse(dt, false);
+          if (dt) {
+            controller.enqueue(
+              encoder.encode(
+                takeAssistantRoleChunk() +
                   sseChunk({
                     id: cid,
                     object: "chat.completion.chunk",
@@ -146,84 +290,60 @@ function buildStreamingResponse(
                     model,
                     system_fingerprint: null,
                     choices: [
-                      {
-                        index: 0,
-                        delta: { reasoning_content: chunk.thinking + "\n" },
-                        finish_reason: null,
-                        logprobs: null,
-                      },
+                      { index: 0, delta: { content: dt }, finish_reason: null, logprobs: null },
                     ],
                   })
-                )
-              );
-              continue;
-            }
-
-            if (chunk.done) {
-              fullAnswer = chunk.answer || fullAnswer;
-              break;
-            }
-
-            let dt = chunk.delta || "";
-            if (dt) {
-              dt = cleanResponse(dt, false);
-              if (dt) {
-                controller.enqueue(
-                  encoder.encode(
-                    sseChunk({
-                      id: cid,
-                      object: "chat.completion.chunk",
-                      created,
-                      model,
-                      system_fingerprint: null,
-                      choices: [
-                        { index: 0, delta: { content: dt }, finish_reason: null, logprobs: null },
-                      ],
-                    })
-                  )
-                );
-              }
-            }
-            if (chunk.answer) fullAnswer = chunk.answer;
-          }
-
-          // Stop chunk
-          controller.enqueue(
-            encoder.encode(
-              sseChunk({
-                id: cid,
-                object: "chat.completion.chunk",
-                created,
-                model,
-                system_fingerprint: null,
-                choices: [{ index: 0, delta: {}, finish_reason: "stop", logprobs: null }],
-              })
-            )
-          );
-          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-
-          sessionStore(history, currentMsg, cleanResponse(fullAnswer), respBackendUuid);
-        } catch (err) {
-          // A body that breaks off is an error too, not a normal finish. A client that left
-          // reads nothing more, so its stream is only closed.
-          if (!signal?.aborted) {
-            controller.error(
-              new Error(
-                sanitizeErrorMessage(
-                  `Perplexity stream error: ${err instanceof Error ? err.message : String(err)}`
-                )
               )
             );
           }
-        } finally {
-          try {
-            controller.close();
-          } catch {}
         }
-      },
+        if (chunk.answer) fullAnswer = chunk.answer;
+      } catch {
+        failStream(controller);
+        removeInputAbortListener();
+        void contentIterator.return?.(undefined).catch(() => undefined);
+      }
     },
-    { highWaterMark: 16384 }
-  );
+
+    cancel(reason) {
+      finished = true;
+      abortEventStream(reason);
+      void contentIterator.return?.(undefined).catch(() => undefined);
+    },
+  });
+
+  // Erroring the provider stream immediately would discard output buffered by the readiness
+  // handoff. Drain each provider chunk through a backpressure-aware reader, then reject only the
+  // read after the last legitimate chunk. The outer pipeline converts that fixed public error to
+  // the client's canonical terminal frame and records the stream failure.
+  const providerReader = providerStream.getReader();
+  let cancelled = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await providerReader.read();
+        if (cancelled) return;
+        if (next.done === false) {
+          controller.enqueue(next.value);
+          return;
+        }
+        if (pendingFailure) {
+          controller.error(pendingFailure);
+          return;
+        }
+        controller.close();
+      } catch (error) {
+        if (!cancelled) controller.error(error);
+      }
+    },
+
+    cancel(reason) {
+      if (cancelled) return;
+      cancelled = true;
+      abortEventStream(reason);
+      void providerReader.cancel(reason).catch(() => undefined);
+    },
+  });
 }
 
 async function buildNonStreamingResponse(
@@ -249,10 +369,10 @@ async function buildNonStreamingResponse(
         /quota exhausted/i.test(chunk.error) ||
         (typeof chunk.resetSeconds === "number" && chunk.resetSeconds > 0);
       const status = isQuota ? 429 : 502;
-      const code = chunk.errorCode || (isQuota ? "quota_exhausted" : "PPLX_ERROR");
+      const code = toPublicPerplexityErrorCode(chunk.errorCode, isQuota);
       const type = isQuota ? "quota_exhausted" : "upstream_error";
       const errBody: Record<string, unknown> = {
-        message: chunk.error,
+        message: sanitizePerplexityUpstreamError(chunk.error),
         type,
         code,
       };
@@ -366,15 +486,25 @@ export class PerplexityWebExecutor extends BaseExecutor {
     let pplxMode: string;
     let modelPref: string;
     if (thinking && THINKING_MAP[model]) {
-      pplxMode = "search";
+      // "copilot", not "search": the backend downgrades "search" to CONCISE and drops
+      // model_preference, so the thinking variant would fail the same way the catalog
+      // models do (see the note above MODEL_MAP).
+      pplxMode = "copilot";
       modelPref = THINKING_MAP[model];
       log?.info?.("PPLX-WEB", `Thinking mode → ${model} using ${modelPref}`);
     } else if (MODEL_MAP[model]) {
       [pplxMode, modelPref] = MODEL_MAP[model];
     } else {
-      pplxMode = "copilot";
-      modelPref = model;
-      log?.info?.("PPLX-WEB", `Unmapped model ${model}, using as raw preference`);
+      const errResp = new Response(
+        JSON.stringify(
+          buildErrorBody(404, `Unknown model: ${model}`, undefined, {
+            type: "invalid_request_error",
+            code: "model_not_found",
+          })
+        ),
+        { status: 404, headers: { "Content-Type": "application/json" } }
+      );
+      return { response: errResp, url: PPLX_SSE_ENDPOINT, headers: {}, transformedBody: body };
     }
 
     // Parse messages and check session continuity
@@ -406,26 +536,11 @@ export class PerplexityWebExecutor extends BaseExecutor {
       requestId
     );
 
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-      Origin: "https://www.perplexity.ai",
-      Referer: "https://www.perplexity.ai/",
-      "User-Agent": PPLX_USER_AGENT,
-      // Current app request headers (replaced the stale X-App-ApiVersion/X-App-ApiClient pair,
-      // which the new endpoint no longer expects and which contributed to HTTP 400).
-      "x-perplexity-request-endpoint": PPLX_SSE_ENDPOINT,
-      "x-perplexity-request-reason": "ask-query-state-provider",
-      "x-perplexity-request-try-number": "1",
-      "x-request-id": requestId,
-    };
-
+    const headers = buildPplxHeaders(requestId, {
+      accessToken: credentials.accessToken,
+      apiKey: credentials.apiKey ?? "",
+    });
     const cookieBlob = credentials.apiKey ?? "";
-    if (credentials.accessToken) {
-      headers["Authorization"] = `Bearer ${credentials.accessToken}`;
-    } else if (cookieBlob) {
-      headers["Cookie"] = buildSessionCookieHeader(cookieBlob);
-    }
 
     log?.info?.(
       "PPLX-WEB",
@@ -464,6 +579,9 @@ export class PerplexityWebExecutor extends BaseExecutor {
       return { response: errResp, url: PPLX_SSE_ENDPOINT, headers, transformedBody: pplxBody };
     }
 
+    const sink = currentAppliedProxySink();
+    if (sink && response.status >= 400) sink.upstreamStatus = response.status;
+
     if (response.status !== 200 || (!response.body && !response.text)) {
       const status = response.status;
       let errMsg = `Perplexity returned HTTP ${status}`;
@@ -471,12 +589,12 @@ export class PerplexityWebExecutor extends BaseExecutor {
         if (isCloudflareChallenge(response.text)) {
           errMsg =
             "Cloudflare blocked the request — Perplexity's edge rejected this server's TLS fingerprint " +
-            "(common on VPS/datacenter IPs). Ensure tls-client-node is installed with its native binary, " +
+            "(common on VPS/datacenter IPs). Verify the wreq-js 3.2 native binding, " +
             "or route perplexity-web through a residential proxy.";
           log?.error?.("PPLX-WEB", "Cloudflare challenge detected — TLS bypass failed");
         } else {
           errMsg =
-            "Perplexity auth failed — session cookie may be expired. Re-paste your __Secure-next-auth.session-token.";
+            "Perplexity auth failed — session cookie may be expired. Re-paste the current __Secure-pplx.session.<UUID> and pplx.session-id header, or the legacy __Secure-next-auth.session-token.";
         }
       } else if (status === 429) {
         errMsg = "Perplexity rate limited. Wait a moment and retry.";
@@ -533,7 +651,7 @@ export class PerplexityWebExecutor extends BaseExecutor {
     }
 
     // Surface any rotated session-token back to the caller so the DB credential
-    // is refreshed — mirrors chatgpt-web.ts exchangeSession + onCredentialsRefreshed.
+    // is refreshed — mirrors the shared web-session refresh contract.
     if (cookieBlob) {
       await persistRotatedSessionCookie(
         cookieBlob,
@@ -550,7 +668,7 @@ export class PerplexityWebExecutor extends BaseExecutor {
 
     // Tool mode buffers the full completion (no live token streaming) and
     // converts <tool> text into real tool_calls — even when the caller asked
-    // for a streaming response — mirroring chatgpt-web's toolMode.
+    // for a streaming response — mirroring the shared tool-mode contract.
     // Without this, streaming requests (the default for agentic
     // coding clients) never emitted a tool_calls SSE delta.
     let finalResponse: Response;

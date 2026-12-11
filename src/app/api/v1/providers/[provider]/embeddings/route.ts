@@ -1,4 +1,4 @@
-import { errorResponse, unavailableResponse } from "@trouteai/open-sse/utils/error.ts";
+import { errorResponse } from "@trouteai/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import { getRegistryEntry } from "@trouteai/open-sse/config/providerRegistry.ts";
 import {
@@ -8,11 +8,25 @@ import {
   isValidApiKey,
 } from "@/sse/services/auth";
 import { handleEmbedding } from "@trouteai/open-sse/handlers/embeddings.ts";
+import { getEmbeddingProvider } from "@trouteai/open-sse/config/embeddingRegistry.ts";
+import { ensureCopilotEmbeddingToken } from "@/lib/embeddings/copilotToken";
 import * as log from "@/sse/utils/logger";
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
-import { keyAllowedConnections } from "@/app/api/v1/_helpers/apiKeyScope";
+import {
+  isKeyScopeBlockedCredentials,
+  keyScopeBlockedResponse,
+  resolveKeyConnectionScope,
+} from "@/sse/services/keyConnectionScope";
 import { v1EmbeddingsSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
+import {
+  isAllRateLimitedCredentials,
+  rateLimitedProviderResponse,
+} from "@/app/api/v1/_shared/rateLimit";
+import {
+  isSelectionVerdict,
+  selectionVerdictResponse,
+} from "@/app/api/v1/_shared/unusableSelection";
 
 /**
  * Handle CORS preflight
@@ -60,6 +74,10 @@ export async function POST(request, { params }) {
   // Enforce API key policies (model restrictions + budget limits)
   const policy = await enforceApiKeyPolicy(request, body.model);
   if (policy.rejection) return policy.rejection;
+  // GHSA-3w2r: credential selection stays inside the key's connection scope,
+  // the same scope chat applies.
+  const scope = await resolveKeyConnectionScope(policy.apiKeyInfo);
+  if (scope.rejection) return scope.rejection;
 
   // Validate provider match
   if (body.model) {
@@ -75,21 +93,35 @@ export async function POST(request, { params }) {
   const credentials = await getProviderCredentialsWithQuotaPreflight(
     providerEntry.id,
     null,
-    keyAllowedConnections(policy.apiKeyInfo)
+    scope.allowedConnections,
+    null,
+    { serviceKind: "embedding" }
   );
   if (!credentials) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, `No credentials for provider: ${rawProvider}`);
   }
-  if (credentials.allRateLimited) {
-    return unavailableResponse(
-      HTTP_STATUS.RATE_LIMITED,
-      `[${rawProvider}] All accounts rate limited`,
-      credentials.retryAfter,
-      credentials.retryAfterHuman
-    );
+  if (isKeyScopeBlockedCredentials(credentials)) {
+    return keyScopeBlockedResponse(rawProvider, credentials);
+  }
+  if (isSelectionVerdict(credentials)) {
+    return selectionVerdictResponse(credentials, rawProvider);
+  }
+  if (isAllRateLimitedCredentials(credentials)) {
+    return rateLimitedProviderResponse(rawProvider, credentials);
   }
 
-  const result = await handleEmbedding({ body, credentials, log });
+  const result = await handleEmbedding({
+    body,
+    credentials: await ensureCopilotEmbeddingToken(
+      getEmbeddingProvider(providerEntry.id),
+      providerEntry.id,
+      credentials
+    ),
+    log,
+    // thread the selected connection id so a hard upstream failure cools
+    // the account instead of re-hitting it on every request.
+    connectionId: (credentials as { connectionId?: string } | null)?.connectionId ?? null,
+  });
 
   if (result.success) {
     await clearRecoveredProviderState(credentials);

@@ -11,18 +11,67 @@
 
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import type { DashboardChannel, DashboardEventName } from "@/lib/events/types";
-import { deriveLiveWsPath } from "@/shared/utils/wsPath";
+import { deriveLiveWsPath, resolveLiveWsUrl, sanitizeLiveWsPort } from "@/shared/utils/wsPath";
 
 // ── Config ────────────────────────────────────────────────────────────────
 
-const WS_RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 16000, 30000];
+const WS_RECONNECT_DELAYS = [1000, 2000, 4000, 8000];
+
+// Consecutive sockets that may fail (no accepted session) before the hook stops dialling.
+// Each failed attempt makes the browser log its own "WebSocket connection to ... failed"
+// line, which page code cannot suppress; dialling forever filled the console of every
+// install whose live socket is unreachable. reconnect() starts a new round.
+const MAX_CONSECUTIVE_FAILED_ATTEMPTS = 5;
+
+/** `connection.error` once the hook stopped dialling, or when there is nothing to dial. */
+export const LIVE_WS_UNAVAILABLE_ERROR = "Live updates unavailable";
+
+// Must stay <= the server's HEARTBEAT_TIMEOUT_MS (35s in src/server/ws/liveServer.ts) so a
+// healthy, connected-but-idle client is never force-terminated by the server's heartbeat sweep.
+// Matches the server's own HEARTBEAT_INTERVAL_MS (15s).
+const CLIENT_PING_INTERVAL_MS = 15_000;
 
 /** Only accept ws:// or wss:// URLs (mirrors the guard in src/app/api/v1/ws/route.ts). */
 function sanitizeWsPublicUrl(url: unknown): string | null {
   if (typeof url !== "string" || url.length === 0) return null;
   return url.startsWith("ws://") || url.startsWith("wss://") ? url : null;
+}
+
+function readLiveWsHandshake(
+  live?: {
+    publicUrl?: unknown;
+    path?: unknown;
+    port?: unknown;
+    enabled?: unknown;
+    sameOrigin?: unknown;
+  } | null
+) {
+  const publicUrl = sanitizeWsPublicUrl(live?.publicUrl);
+  const path = live?.path;
+  // Use the running server's port so a LIVE_WS_PORT override reaches prebuilt images.
+  const port = sanitizeLiveWsPort(live?.port);
+  // These flags tell the client whether to dial and whether the HTTP port can relay.
+  const enabled = live?.enabled;
+  const sameOrigin = live?.sameOrigin;
+
+  return {
+    publicUrl,
+    path: typeof path === "string" && path.startsWith("/") ? path : null,
+    port,
+    enabled: typeof enabled === "boolean" ? enabled : null,
+    sameOrigin: typeof sameOrigin === "boolean" ? sameOrigin : null,
+  };
+}
+
+function getReconnectPlan(accepted: boolean, previousFailures: number) {
+  const failures = accepted ? 0 : previousFailures + 1;
+  if (failures >= MAX_CONSECUTIVE_FAILED_ATTEMPTS) return { failures, delay: null };
+
+  // 1s after an accepted session dropped or the first failure, then 2s, 4s, 8s.
+  const step = Math.min(Math.max(failures - 1, 0), WS_RECONNECT_DELAYS.length - 1);
+  return { failures, delay: WS_RECONNECT_DELAYS[step] };
 }
 
 // Build-time inlined value (Docker/npm prebuilt images won't have this — the
@@ -36,7 +85,9 @@ function getDefaultWsUrl(): string {
   if (BUILD_TIME_PUBLIC_WS_URL) return BUILD_TIME_PUBLIC_WS_URL;
   if (typeof window === "undefined") return `ws://localhost:20017${BASE_PATH}${BUILD_TIME_WS_PATH}`;
   // Same origin: the app server accepts live WebSocket upgrades on this path
-  // (scripts/dev/run-next.mjs → src/server/ws/liveServer.ts), so it works behind any domain.
+  // (scripts/dev/run-next.mjs → src/server/ws/liveServer.ts), so it works behind any domain,
+  // on loopback too. The handshake can still name another port, and a caller can always pass
+  // `wsUrl` outright.
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${window.location.host}${BASE_PATH}${BUILD_TIME_WS_PATH}`;
 }
@@ -62,7 +113,7 @@ export interface DashboardConnectionState {
 // ── Core Hook ─────────────────────────────────────────────────────────────
 
 export interface UseLiveDashboardOptions {
-  /** WebSocket URL (default: same origin, /live-ws) */
+  /** WebSocket URL. Default: the page's own origin + `/live-ws`; the handshake can adjust it. */
   wsUrl?: string;
   /** Whether the WebSocket connection should be active (default: true) */
   enabled?: boolean;
@@ -103,6 +154,9 @@ export function useLiveDashboard({
   const needsHandshake = !wsUrl && !BUILD_TIME_PUBLIC_WS_URL && typeof window !== "undefined";
   const [handshakeUrl, setHandshakeUrl] = useState<string | null>(null);
   const [handshakePath, setHandshakePath] = useState<string | null>(null);
+  const [handshakePort, setHandshakePort] = useState<number | null>(null);
+  const [handshakeEnabled, setHandshakeEnabled] = useState<boolean | null>(null);
+  const [handshakeSameOrigin, setHandshakeSameOrigin] = useState<boolean | null>(null);
   const [wsUrlResolved, setWsUrlResolved] = useState(!needsHandshake);
 
   useEffect(() => {
@@ -112,11 +166,12 @@ export function useLiveDashboard({
       .then((res) => (res.ok ? res.json() : null))
       .then((body) => {
         if (cancelled) return;
-        const publicUrl = sanitizeWsPublicUrl(body?.live?.publicUrl);
-        if (publicUrl) setHandshakeUrl(publicUrl);
-        if (typeof body?.live?.path === "string" && body.live.path.startsWith("/")) {
-          setHandshakePath(body.live.path);
-        }
+        const { publicUrl, path, port, enabled, sameOrigin } = readLiveWsHandshake(body?.live);
+        if (publicUrl !== null) setHandshakeUrl(publicUrl);
+        if (path !== null) setHandshakePath(path);
+        if (port !== null) setHandshakePort(port);
+        if (enabled !== null) setHandshakeEnabled(enabled);
+        if (sameOrigin !== null) setHandshakeSameOrigin(sameOrigin);
       })
       .catch(() => {
         // Handshake unavailable — fall back to the default URL.
@@ -129,34 +184,36 @@ export function useLiveDashboard({
     };
   }, [needsHandshake, wsUrlResolved]);
 
-  const effectiveWsUrl = (() => {
-    if (wsUrl) return wsUrl;
-    if (handshakeUrl) return handshakeUrl;
-    if (handshakePath && handshakePath !== BUILD_TIME_WS_PATH) {
-      try {
-        const url = new URL(DEFAULT_WS_URL);
-        url.pathname = handshakePath;
-        return url.toString();
-      } catch {
-        return DEFAULT_WS_URL;
-      }
-    }
-    return DEFAULT_WS_URL;
-  })();
+  const effectiveWsUrl = resolveLiveWsUrl({
+    // A build-time public URL is as explicit as a caller's: no handshake ran for it.
+    explicit: wsUrl || BUILD_TIME_PUBLIC_WS_URL,
+    handshakeUrl,
+    handshakePort,
+    handshakePath: handshakePath !== BUILD_TIME_WS_PATH ? handshakePath : null,
+    handshakeEnabled,
+    handshakeSameOrigin,
+    location: typeof window === "undefined" ? null : window.location,
+    defaultUrl: DEFAULT_WS_URL,
+  });
 
   const [events, setEvents] = useState<WsEventPayload[]>([]);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mountedRef = useRef(true);
-  // Retry count lives in a ref: keeping it in `connect`'s dependencies re-created the socket
-  // on every open/close, and a closing old socket then cleared the new one's ref — a
-  // reconnect loop (seen as 40+ connects a minute in the server log).
-  const attemptRef = useRef(0);
-  const enabledRef = useRef(enabled);
-  useEffect(() => {
-    enabledRef.current = enabled;
-  }, [enabled]);
-  const connectRef = useRef<() => void>(() => {});
+  // Consecutive connection attempts that ended without an accepted session. A ref,
+  // not state: bumping it must not re-create `connect`, whose effect cleanup would
+  // drop the next socket mid-handshake.
+  const failedAttemptsRef = useRef(0);
+  // Each bump makes the connect effect open a fresh socket (backoff timer, reconnect()).
+  const [reconnectTick, setReconnectTick] = useState(0);
+
+  const stopPingHeartbeat = useCallback(() => {
+    if (pingIntervalRef.current) {
+      clearInterval(pingIntervalRef.current);
+      pingIntervalRef.current = null;
+    }
+  }, []);
   const maxEvents = 500;
 
   const onEventRef = useRef(onEvent);
@@ -164,9 +221,26 @@ export function useLiveDashboard({
     onEventRef.current = onEvent;
   }, [onEvent]);
 
+  // Key + memo pair: the channel ARRAY is usually a fresh literal each render,
+  // so `connect` deps use a stable identity derived from its contents.
+  const channelsKey = channels.join(",");
+  const stableChannels = useMemo(
+    () => channelsKey.split(",").filter(Boolean) as DashboardChannel[],
+    [channelsKey]
+  );
+
   const connect = useCallback(() => {
     if (!mountedRef.current) return;
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
+    if (!effectiveWsUrl) {
+      // The handshake said the live server is off: nothing to dial.
+      setConnection((prev) => ({
+        ...prev,
+        isConnecting: false,
+        error: LIVE_WS_UNAVAILABLE_ERROR,
+      }));
+      return;
+    }
 
     setConnection((prev) => ({
       ...prev,
@@ -181,28 +255,38 @@ export function useLiveDashboard({
 
       const ws = new WebSocket(wsUrlWithAuth);
       wsRef.current = ws;
-      // Events of a socket that was replaced or closed on purpose are ignored.
-      const isCurrent = () => mountedRef.current && wsRef.current === ws;
+      // Set by this socket's "welcome": a session that was accepted and later dropped is
+      // not a failed attempt.
+      let accepted = false;
 
       ws.onopen = () => {
-        if (!isCurrent()) {
-          ws.close();
-          return;
-        }
-        attemptRef.current = 0;
-        setConnection({
+        if (!mountedRef.current || wsRef.current !== ws) return;
+        // The server authorizes only after the upgrade, so `open` is not an accepted
+        // session yet: the backoff resets on "welcome", not here.
+        setConnection((prev) => ({
+          ...prev,
           isConnected: true,
           isConnecting: false,
           error: null,
-          reconnectAttempt: 0,
-        });
+        }));
 
         // Subscribe to channels
-        ws.send(JSON.stringify({ type: "subscribe", channels }));
+        ws.send(JSON.stringify({ type: "subscribe", channels: stableChannels }));
+
+        // Heartbeat: keep sending an application ping. Older servers refreshed
+        // liveness only from inbound messages and would otherwise terminate a
+        // healthy, idle connection. The current server counts only the
+        // protocol pong the browser sends on its own, and still answers this ping.
+        stopPingHeartbeat();
+        pingIntervalRef.current = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "ping" }));
+          }
+        }, CLIENT_PING_INTERVAL_MS);
       };
 
       ws.onmessage = (event) => {
-        if (!isCurrent()) return;
+        if (!mountedRef.current || wsRef.current !== ws) return;
         try {
           const msg = JSON.parse(event.data);
 
@@ -221,6 +305,10 @@ export function useLiveDashboard({
           } else if (msg.type === "pong") {
             // Heartbeat response
           } else if (msg.type === "welcome") {
+            // First frame of an accepted session: the backoff starts over.
+            accepted = true;
+            failedAttemptsRef.current = 0;
+            setConnection((prev) => ({ ...prev, reconnectAttempt: 0 }));
             // Send backlog
             if (Array.isArray(msg.data)) {
               setEvents((prev) => {
@@ -238,7 +326,11 @@ export function useLiveDashboard({
               }
             }
           } else if (msg.type === "error") {
-            console.error("[LiveWS] Server error:", msg.code, msg.message);
+            // Once per failing streak: a server that rejects every attempt would otherwise
+            // log again on each one.
+            if (failedAttemptsRef.current === 0) {
+              console.error("[LiveWS] Server error:", msg.code, msg.message);
+            }
           }
         } catch {
           // Ignore parse errors
@@ -246,7 +338,10 @@ export function useLiveDashboard({
       };
 
       ws.onclose = () => {
-        if (!isCurrent()) return;
+        // A superseded socket must not touch the refs its successor now owns.
+        if (wsRef.current !== ws) return;
+        stopPingHeartbeat();
+        if (!mountedRef.current) return;
         wsRef.current = null;
         setConnection((prev) => ({
           ...prev,
@@ -255,20 +350,22 @@ export function useLiveDashboard({
         }));
 
         if (autoReconnect) {
-          const attempt = attemptRef.current;
-          const delay = WS_RECONNECT_DELAYS[Math.min(attempt, WS_RECONNECT_DELAYS.length - 1)];
-          attemptRef.current = attempt + 1;
-          setConnection((prev) => ({ ...prev, reconnectAttempt: attempt + 1 }));
-          if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
+          const { failures, delay } = getReconnectPlan(accepted, failedAttemptsRef.current);
+          failedAttemptsRef.current = failures;
+          if (delay === null) {
+            // Stop dialling; reconnect() starts a new round.
+            setConnection((prev) => ({ ...prev, error: LIVE_WS_UNAVAILABLE_ERROR }));
+            return;
+          }
           reconnectTimeoutRef.current = setTimeout(() => {
-            reconnectTimeoutRef.current = null;
-            connectRef.current();
+            setConnection((prev) => ({ ...prev, reconnectAttempt: Math.max(failures, 1) }));
+            setReconnectTick((tick) => tick + 1);
           }, delay);
         }
       };
 
       ws.onerror = () => {
-        if (!isCurrent()) return;
+        if (!mountedRef.current || wsRef.current !== ws) return;
         setConnection((prev) => ({
           ...prev,
           isConnecting: false,
@@ -282,17 +379,7 @@ export function useLiveDashboard({
         error: err instanceof Error ? err.message : "Connection failed",
       }));
     }
-  }, [effectiveWsUrl, apiKey, channels.join(","), autoReconnect]);
-  useEffect(() => {
-    connectRef.current = connect;
-  }, [connect]);
-
-  /** Close the current socket on purpose (its close event is then ignored). */
-  const closeCurrent = useCallback(() => {
-    const ws = wsRef.current;
-    wsRef.current = null;
-    ws?.close();
-  }, []);
+  }, [effectiveWsUrl, apiKey, stableChannels, autoReconnect, stopPingHeartbeat]);
 
   // Connect on mount and on reconnect trigger
   useEffect(() => {
@@ -302,8 +389,11 @@ export function useLiveDashboard({
         clearTimeout(reconnectTimeoutRef.current);
         reconnectTimeoutRef.current = null;
       }
-      closeCurrent();
-      attemptRef.current = 0;
+      stopPingHeartbeat();
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
+      failedAttemptsRef.current = 0;
       setConnection({
         isConnected: false,
         isConnecting: false,
@@ -322,23 +412,27 @@ export function useLiveDashboard({
       mountedRef.current = false;
       if (reconnectTimeoutRef.current) {
         clearTimeout(reconnectTimeoutRef.current);
-        reconnectTimeoutRef.current = null;
       }
-      closeCurrent();
+      stopPingHeartbeat();
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
     };
-  }, [connect, closeCurrent, enabled, wsUrlResolved]);
+  }, [connect, enabled, wsUrlResolved, stopPingHeartbeat, reconnectTick]);
 
-  // Manual retry: a fresh socket now, backoff reset.
+  // Connect (for manual retry)
   const reconnect = useCallback(() => {
+    // A manual retry gets a full round of attempts, also after the hook gave up.
+    failedAttemptsRef.current = 0;
     if (reconnectTimeoutRef.current) {
       clearTimeout(reconnectTimeoutRef.current);
       reconnectTimeoutRef.current = null;
     }
-    closeCurrent();
-    attemptRef.current = 0;
-    setConnection((prev) => ({ ...prev, reconnectAttempt: 0 }));
-    if (enabledRef.current) connectRef.current();
-  }, [closeCurrent]);
+    const ws = wsRef.current;
+    wsRef.current = null;
+    ws?.close();
+    setReconnectTick((tick) => tick + 1);
+  }, []);
 
   return {
     connection,
@@ -483,6 +577,34 @@ export interface LiveComboEvent {
   latencyMs?: number;
   error?: string;
   timestamp: number;
+  /** The account that served or attempted this target, when known. */
+  connectionId?: string;
+}
+
+/**
+ * Map one `combo` channel WS frame to the event the Combo Studio reducer consumes.
+ * Returns null for any other event.
+ */
+export function toLiveComboEvent(event: WsEventPayload): LiveComboEvent | null {
+  const data = event.data as any;
+  const base = {
+    comboName: data.comboName,
+    targetIndex: data.targetIndex,
+    provider: data.provider,
+    model: data.model,
+    timestamp: event.timestamp,
+    connectionId: data.connectionId,
+  };
+  if (event.event === "combo.target.attempt") {
+    return { ...base, type: "attempt", strategy: data.strategy };
+  }
+  if (event.event === "combo.target.succeeded") {
+    return { ...base, type: "succeeded", latencyMs: data.latencyMs };
+  }
+  if (event.event === "combo.target.failed") {
+    return { ...base, type: "failed", error: data.error, latencyMs: data.latencyMs };
+  }
+  return null;
 }
 
 /**
@@ -495,42 +617,7 @@ export function useLiveComboStatus(options?: UseLiveDashboardOptions) {
   const handleEvent = useCallback((event: WsEventPayload) => {
     if (event.channel !== "combo") return;
 
-    const data = event.data as any;
-    let comboEvent: LiveComboEvent | null = null;
-
-    if (event.event === "combo.target.attempt") {
-      comboEvent = {
-        comboName: data.comboName,
-        targetIndex: data.targetIndex,
-        provider: data.provider,
-        model: data.model,
-        type: "attempt",
-        strategy: data.strategy,
-        timestamp: event.timestamp,
-      };
-    } else if (event.event === "combo.target.succeeded") {
-      comboEvent = {
-        comboName: data.comboName,
-        targetIndex: data.targetIndex,
-        provider: data.provider,
-        model: data.model,
-        type: "succeeded",
-        latencyMs: data.latencyMs,
-        timestamp: event.timestamp,
-      };
-    } else if (event.event === "combo.target.failed") {
-      comboEvent = {
-        comboName: data.comboName,
-        targetIndex: data.targetIndex,
-        provider: data.provider,
-        model: data.model,
-        type: "failed",
-        error: data.error,
-        latencyMs: data.latencyMs,
-        timestamp: event.timestamp,
-      };
-    }
-
+    const comboEvent = toLiveComboEvent(event);
     if (comboEvent) {
       setComboEvents((prev) => [comboEvent!, ...prev].slice(0, maxComboEvents));
     }

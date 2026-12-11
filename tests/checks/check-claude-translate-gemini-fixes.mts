@@ -400,7 +400,8 @@ const textCandidate = (text: string, finishReason?: string) => ({
 // What a client sees at the final flush, for each way stream.ts may track the [DONE] line:
 // "untracked" (doneMarkerSeen never written), "no-done" (tracked, the upstream sent no
 // [DONE]) and "done" (tracked, it sent one). Only a tracked stream with no [DONE] and no
-// finishReason is a cut; everything else ends normally.
+// finishReason is a cut; everything else ends normally. A Responses client gets a cut as the
+// Responses API's response.failed event, a normal end as response.completed.
 {
   const modes = ["untracked", "no-done", "done"] as const;
   const wrap = (target: string, body: Record<string, unknown>) =>
@@ -431,15 +432,19 @@ const textCandidate = (text: string, finishReason?: string) => ({
         const label = `${target}, ${mode}, ${finish ? "finishReason STOP" : "no finishReason"}`;
 
         const responses = endStream(target, FORMATS.OPENAI_RESPONSES, mode, finish);
-        const completed = responses.out.filter((e) => e?.event === "response.completed");
-        const response = completed[0]?.data?.response;
+        const terminals = responses.out.filter(
+          (e) => e?.event === "response.completed" || e?.event === "response.failed"
+        );
+        const response = terminals[0]?.data?.response;
+        const want = cut ? "response.failed" : "response.completed";
         check(
-          `Responses client (${label}): one response.completed, ${cut ? "failed 502" : "completed"}`,
-          completed.length === 1 &&
+          `Responses client (${label}): one ${want}, ${cut ? "failed 502" : "completed"}`,
+          terminals.length === 1 &&
+            terminals[0].event === want &&
             (cut
               ? response?.status === "failed" && response?.error?.code === "502"
               : response?.status === "completed" && response?.error === null),
-          json({ n: completed.length, status: response?.status, error: response?.error })
+          json({ events: terminals.map((e) => e.event), status: response?.status, error: response?.error })
         );
 
         const chat = endStream(target, FORMATS.OPENAI, mode, finish);

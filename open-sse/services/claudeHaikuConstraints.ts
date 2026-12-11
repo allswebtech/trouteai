@@ -3,13 +3,16 @@ import { isAdaptiveThinkingOnly } from "../../src/shared/constants/modelSpecs.ts
 type JsonRecord = Record<string, unknown>;
 
 // Models that reject `thinking.type:"adaptive"` and `output_config.effort` —
-// the Haiku models before 5.5 (4.5 / 3.5 / dated and aliased). Adaptive
-// thinking + the effort knob landed on Sonnet 4.6 / Opus 4.5+ only; sending
-// either on Haiku is a hard 400 from the Messages API.
+// Claude Haiku-tier models that predate adaptive thinking (4.5 / 3.5 / dated and
+// aliased). Haiku 5.5+ is adaptive-only (spec `adaptiveThinkingOnly`), so it
+// must NOT be rewritten here: the family regex alone wrongly downgrades it.
+// Adaptive thinking + the effort knob landed on Sonnet 4.6 / Opus 4.5+ and
+// Haiku 5.5; sending `enabled` to those is a hard 400 from the Messages API.
 const HAIKU_CONSTRAINT_PATTERN = /haiku/i;
 
 // Default budget when collapsing `thinking.type:"adaptive"` to a manual shape
-// on Haiku: a conservative ~10K budget keeps reasoning enabled without
+// on Haiku. Mirrors the upstream decision (`claude.js`, commit
+// 401d93bd5) — a conservative ~10K budget keeps reasoning enabled without
 // hitting Haiku's output-token cap.
 const HAIKU_FALLBACK_THINKING_BUDGET = 10000;
 
@@ -19,7 +22,9 @@ function asRecord(value: unknown): JsonRecord | null {
 
 export function modelRejectsAdaptiveAndEffort(modelId: string | null | undefined): boolean {
   if (typeof modelId !== "string" || modelId.length === 0) return false;
-  // Haiku 5.5 and later are adaptive-only (a budget is a 400): the spec decides, not the name.
+  // Spec is authoritative: an adaptive-only model accepts adaptive+effort, so
+  // it is never rejected here regardless of its family name. The spec is keyed by the bare
+  // model id, so a provider prefix ("anthropic/claude-haiku-5-5") is dropped first.
   if (isAdaptiveThinkingOnly(modelId.replace(/^.*\//, ""))) return false;
   return HAIKU_CONSTRAINT_PATTERN.test(modelId);
 }
@@ -50,7 +55,7 @@ export function modelRejectsAdaptiveAndEffort(modelId: string | null | undefined
  * existing Sonnet/Opus paths and Haiku bodies without these fields are
  * unaffected.
  *
- *  (`open-sse/translator/formats/claude.js`).
+ * Mirrors upstream commit 401d93bd5 (`open-sse/translator/formats/claude.js`).
  */
 export function normalizeClaudeHaikuConstraints<T extends Record<string, unknown>>(
   body: T,

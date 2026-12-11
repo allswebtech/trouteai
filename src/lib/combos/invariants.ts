@@ -2,6 +2,8 @@ type JsonRecord = Record<string, unknown>;
 
 export class ComboInvariantError extends Error {}
 
+export class ComboReferencedError extends Error {}
+
 const FAMILY_PATTERNS: ReadonlyArray<[string, RegExp]> = [
   ["gpt", /^gpt(?:-|$)/i],
   ["claude", /^claude(?:-|$)/i],
@@ -19,7 +21,14 @@ function strings(value: unknown): string[] {
     : [];
 }
 
-function modelFamily(model: string): string | null {
+/**
+ * Detect the model "family" (gpt/claude/gemini/...) from a bare or
+ * provider-prefixed model id. Exported for callers that need to know
+ * whether a candidate step would actually violate an existing
+ * `allowedModelFamilies` restriction rather than only the
+ * `validateComboInvariant` throw path below.
+ */
+export function modelFamily(model: string): string | null {
   const bare = model.slice(model.lastIndexOf("/") + 1);
   return FAMILY_PATTERNS.find(([, pattern]) => pattern.test(bare))?.[0] ?? null;
 }
@@ -39,7 +48,16 @@ export function validateComboInvariant(combo: JsonRecord): void {
   ]);
   if (providers.size === 0 && families.size === 0) return;
 
-  const targets = Array.isArray(combo.models) ? combo.models : [];
+  const routes =
+    combo.routes && typeof combo.routes === "object" && !Array.isArray(combo.routes)
+      ? (combo.routes as JsonRecord)
+      : {};
+  const routeTargets = Object.values(routes).flatMap((route) => {
+    if (!route || typeof route !== "object" || Array.isArray(route)) return [];
+    const models = (route as JsonRecord).models;
+    return Array.isArray(models) ? models : [];
+  });
+  const targets = [...(Array.isArray(combo.models) ? combo.models : []), ...routeTargets];
   targets.forEach((value, index) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const target = value as JsonRecord;

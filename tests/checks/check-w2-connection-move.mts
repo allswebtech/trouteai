@@ -1,8 +1,8 @@
 // The up and down arrows on a provider's account list swap the account with its neighbour
 // in priority order. The list can be split into pages and narrowed by a filter or a search;
 // an arrow must still pick the row next to the account, never one from another page.
-// The panel is called as a function (it has no hooks) and the arrows of the rows it builds
-// are pressed; the pair handed to handleSwapPriority is read back. In-process, no server.
+// The panel is called as a function through the hook runner (its only hook is next-intl's
+// useTranslations) and the arrows of the rows it builds are pressed; the pair handed to handleSwapPriority is read back. In-process, no server.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-connection-move.mts
 const write = (line: string) => process.stdout.write(line + "\n");
@@ -13,6 +13,7 @@ const check = (name: string, ok: boolean, detail = "") => {
   write(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 };
 
+const { hookRunner } = await import("./w2-hook-runner.mts");
 const DIR = "../../src/app/(dashboard)/dashboard/providers/[id]/components";
 const { default: ConnectionsListPanel } = await import(`${DIR}/ConnectionsListPanel.tsx`);
 const { default: ConnectionRow } = await import(`${DIR}/ConnectionRow.tsx`);
@@ -64,6 +65,10 @@ function rowsOf(over: Record<string, unknown>, swaps: Array<[string, string | un
     deleteConfirm: { request: noop },
     handleSwapPriority: (a: { id: string }, b?: { id: string }) => swaps.push([a.id, b?.id]),
     cpaProviderEnabled: false,
+    // The quota strip of each row (new with the dashboard layout): nothing cached, nothing loading.
+    quotaByConnectionId: {},
+    quotaRefreshingIds: new Set<string>(),
+    quotaRefreshStates: {},
     gateConnectionFlow: noop,
     t,
     ...over,
@@ -79,6 +84,7 @@ function rowsOf(over: Record<string, unknown>, swaps: Array<[string, string | un
     "handleTogglePerKeyProxyEnabled",
     "handleRetestConnection",
     "handleRefreshToken",
+    "handleRefreshQuota",
     "handleBatchSetActive",
     "handleBatchDeleteOpenModal",
     "handleBatchRetest",
@@ -110,7 +116,7 @@ function rowsOf(over: Record<string, unknown>, swaps: Array<[string, string | un
     }
     walk(el.props.children);
   };
-  walk(ConnectionsListPanel(props));
+  walk(hookRunner(ConnectionsListPanel, props).render());
   return rows;
 }
 
