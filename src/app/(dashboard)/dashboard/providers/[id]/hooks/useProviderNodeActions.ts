@@ -1,6 +1,8 @@
+// Phase 1t.4 extraction
 // Encapsulates handleUpdateNode and handleUpdateConnection async handlers.
-import { useNotificationStore } from "@/store/notificationStore";
+import { readFetchErrorMessage } from "@/shared/utils/fetchError";
 import type { ProviderMessageTranslator } from "../providerPageHelpers";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 interface UseProviderNodeActionsParams {
   providerId: string;
@@ -22,33 +24,22 @@ export function useProviderNodeActions({
   t,
 }: UseProviderNodeActionsParams) {
   const handleUpdateNode = async (formData: any) => {
+    const res = await fetch(`/api/provider-nodes/${providerId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(formData),
+    });
+    if (!res.ok) {
+      throw new Error(await readFetchErrorMessage(res, t("errorOccurred")));
+    }
+
+    const data = await res.json();
+    setProviderNode(data.node);
+    setShowEditNodeModal(false);
     try {
-      const res = await fetch(`/api/provider-nodes/${providerId}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formData),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        setProviderNode(data.node);
-        await fetchConnections();
-        setShowEditNodeModal(false);
-        return;
-      }
-      // A refused save (for example a prefix another provider uses) says why; the dialog stays open.
-      const error = data?.error;
-      const detail = Array.isArray(error?.details) ? error.details[0]?.message : undefined;
-      useNotificationStore
-        .getState()
-        .error(
-          (typeof detail === "string" && detail) ||
-            (typeof error === "string" && error) ||
-            (typeof error?.message === "string" && error.message) ||
-            "Failed to save provider node"
-        );
+      await fetchConnections();
     } catch (error) {
-      console.log("Error updating provider node:", error);
-      useNotificationStore.getState().error("Failed to save provider node");
+      console.log("Provider node updated, but connections refresh failed:", error);
     }
   };
 
@@ -65,7 +56,7 @@ export function useProviderNodeActions({
         return null;
       }
       const data = await res.json().catch(() => ({}));
-      return data.error?.message || data.error || t("failedSaveConnection");
+      return extractApiErrorMessage(data, t("failedSaveConnection"));
     } catch (error) {
       console.log("Error updating connection:", error);
       return t("failedSaveConnectionRetry");

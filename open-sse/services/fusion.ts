@@ -15,7 +15,7 @@
  * then writes one answer grounded in that analysis. Most of fusion's quality lift
  * comes from this synthesis step.
  *
- * Adapted JS → TS and
+ * Ported from upstream, adapted JS → TS and
  * wired through TRouteAI's existing combo schema (combo.config.judgeModel /
  * combo.config.fusionTuning).
  */
@@ -23,7 +23,9 @@ import { errorResponse, sanitizeErrorMessage } from "../utils/error.ts";
 import { withTRouteAIRoutingHeaders } from "@/domain/trouteaiResponseMeta";
 import { runAsAnswerFallback } from "./answerFallbackContext.ts";
 import { extractTextContent } from "../translator/helpers/geminiHelper.ts";
-import type { ComboLogger, HandleSingleModel } from "./combo/types.ts";
+import { runFusionPanelCall } from "../utils/fusionPanelContext.ts";
+import type { PerTargetAdmissionHook } from "./admission/types.ts";
+import type { ComboLogger, HandleSingleModel, ResolvedComboTarget } from "./combo/types.ts";
 import { comboFailureResponse, type ComboFailedAttempt } from "./combo/finalStatus.ts";
 
 // Fusion tuning. Overridable per-combo via combo.config.fusionTuning.
@@ -33,8 +35,9 @@ export const FUSION_DEFAULTS = {
   panelHardTimeoutMs: 90000, // absolute cap so one hung model can't stall forever
   // Hard cap on panel size. Every panel member is fanned out in
   // parallel and its full response text buffered in memory simultaneously —
-  // with the runtime heap capped (TROUTEAI_MAX_HEAP_MB, default 35% of RAM, min 512), a large
-  // panel (~73 models) with sizable concurrent responses can exceed the heap ceiling and OOM-crash the whole process.
+  // with the runtime heap capped (Dockerfile TROUTEAI_MEMORY_MB, default
+  // 1024MB), a large panel (reported: ~73 models) with sizable concurrent
+  // responses can exceed the heap ceiling and OOM-crash the whole process.
   // Reject oversized panels up front with a clean 400 instead.
   maxPanel: 40,
 } as const;
@@ -111,6 +114,13 @@ export function appendUserTurn(body: Body, text: string): Body {
     next.input = [...(body.input as unknown[]), { role: "user", content: text }];
   } else if (Array.isArray(body.contents)) {
     next.contents = [...(body.contents as unknown[]), { role: "user", parts: [{ text }] }];
+  } else if (typeof body.input === "string") {
+    // Responses string input: the translator rebuilds messages from `input`, so the judge turn
+    // must live there, after the original prompt.
+    next.input = [
+      { role: "user", content: body.input },
+      { role: "user", content: text },
+    ];
   } else {
     next.messages = [{ role: "user", content: text }];
   }
@@ -220,15 +230,34 @@ export function collectPanel(
   });
 }
 
+export type FusionModel = ResolvedComboTarget | string;
+
 export type HandleFusionChatOptions = {
   body: Body;
-  models: string[];
+  models: FusionModel[];
   handleSingleModel: HandleSingleModel;
   log: ComboLogger;
   comboName?: string;
   judgeModel?: string | null;
+  judgeTarget?: ResolvedComboTarget | null;
   tuning?: FusionTuning | null;
+  /** Wave 2: per-target lane-aware admission probe (see HandleComboChatOptions). */
+  perTargetAdmission?: PerTargetAdmissionHook | null;
 };
+
+function getFusionModelString(model: FusionModel): string {
+  return typeof model === "string" ? model : model.modelStr;
+}
+
+function dispatchFusionModel(
+  handleSingleModel: HandleSingleModel,
+  body: Body,
+  model: FusionModel
+): Promise<Response> {
+  return typeof model === "string"
+    ? handleSingleModel(body, model)
+    : handleSingleModel(body, model.modelStr, model);
+}
 
 /**
  * Handle a fusion combo: fan the prompt out to every panel model in parallel,
@@ -256,7 +285,9 @@ export async function handleFusionChat({
   log,
   comboName,
   judgeModel,
+  judgeTarget,
   tuning,
+  perTargetAdmission,
 }: HandleFusionChatOptions): Promise<Response> {
   const panel = Array.isArray(models) ? models.filter(Boolean) : [];
   if (panel.length === 0) {
@@ -265,7 +296,7 @@ export async function handleFusionChat({
 
   // A single-model fusion has nothing to fuse — just answer directly.
   if (panel.length === 1) {
-    return handleSingleModel(body, panel[0]);
+    return dispatchFusionModel(handleSingleModel, body, panel[0]);
   }
 
   // Reject an oversized panel BEFORE fan-out: fanning out N
@@ -288,14 +319,59 @@ export async function handleFusionChat({
     stragglerGraceMs: tuning?.stragglerGraceMs ?? FUSION_DEFAULTS.stragglerGraceMs,
     panelHardTimeoutMs: tuning?.panelHardTimeoutMs ?? FUSION_DEFAULTS.panelHardTimeoutMs,
   };
+  // Tools-stripped panel body (we want prose from panel members) — computed
+  // early so the per-target probe can estimate cost from the real fan-out body.
+  const { tools: _tools, tool_choice: _tc, ...rest } = body;
+  void _tools;
+  void _tc;
+  const panelBody: Body = { ...rest, stream: false };
+  // Wave 2: per-target lane-aware admission probe — drop lane-full panel
+  // members before fan-out (strictly non-blocking; no-op when lanes off). See
+  // createPerTargetAdmissionHook for the full contract. Runs BEFORE minPanel /
+  // judge selection so quorum and the judge fallback only consider survivors.
+  let panelToDispatch = panel;
+  if (perTargetAdmission) {
+    const gates = await Promise.all(
+      panel.map(async (target) => ({
+        target,
+        ok: await perTargetAdmission({
+          modelStr: getFusionModelString(target),
+          executionKey: typeof target === "string" ? target : target.executionKey,
+          body: panelBody,
+        }),
+      }))
+    );
+    const dropped = gates.filter((g) => !g.ok);
+    if (dropped.length > 0) {
+      log.info(
+        "FUSION",
+        `Skipping ${dropped.length} panel member(s) — admission lane full: ${dropped
+          .map((g) => getFusionModelString(g.target))
+          .join(", ")}`
+      );
+    }
+    panelToDispatch = gates.filter((g) => g.ok).map((g) => g.target);
+    if (panelToDispatch.length === 0) {
+      log.warn("FUSION", "All panel members skipped by admission lanes — nothing to fan out");
+      return errorResponse(503, "All fusion panel members were skipped by admission lanes");
+    }
+  }
   // Honor user-supplied minPanel down to 1: with 1 survivor we still degrade
   // gracefully via the answers.length===1 branch below.
-  const minPanel = Math.min(Math.max(1, cfg.minPanel), panel.length);
+  const minPanel = Math.min(Math.max(1, cfg.minPanel), panelToDispatch.length);
   const hasExplicitJudge = Boolean(judgeModel && judgeModel.trim());
-  const judge = hasExplicitJudge ? (judgeModel as string).trim() : panel[0];
+  // Judge fallback prefers the first SURVIVING panel member — a lane-full
+  // member dropped by the probe is never selected as the synthesis judge.
+  // The explicit judge is a model string unless the caller resolved it; a panel
+  // member standing in as judge keeps its own target (provider and connection).
+  const explicitJudge: FusionModel | null =
+    judgeTarget ?? (hasExplicitJudge ? (judgeModel as string).trim() : null);
+  const judge = getFusionModelString(explicitJudge ?? panelToDispatch[0]);
   log.info(
     "FUSION",
-    `Combo "${comboName ?? ""}" | panel=${panel.length} [${panel.join(", ")}] | judge=${judge} | quorum=${minPanel}`
+    `Combo "${comboName ?? ""}" | panel=${panelToDispatch.length} [${panelToDispatch
+      .map(getFusionModelString)
+      .join(", ")}] | judge=${judge} | quorum=${minPanel}`
   );
 
   // Tool-bearing requests get no value from panel synthesis — panel members
@@ -309,30 +385,30 @@ export async function handleFusionChat({
       "FUSION",
       `Combo "${comboName ?? ""}" received a tool-bearing request — bypassing panel synthesis, routing directly to ${judge} with tools intact`
     );
-    return handleSingleModel(body, judge);
+    return dispatchFusionModel(handleSingleModel, body, explicitJudge ?? panelToDispatch[0]);
   }
 
-  // 1. Fan out to the panel in parallel: non-streaming, tools stripped (we want prose).
-  const { tools: _tools, tool_choice: _tc, ...rest } = body;
-  void _tools;
-  void _tc;
-  const panelBody: Body = { ...rest, stream: false };
   const t0 = Date.now();
-  const calls = panel.map((m) =>
-    withTimeout(handleSingleModel(panelBody, m), cfg.panelHardTimeoutMs)
+  // Panel replies only feed the judge; the panel context keeps them out of session turns.
+  const calls = panelToDispatch.map((target) =>
+    withTimeout(
+      runFusionPanelCall(() => dispatchFusionModel(handleSingleModel, panelBody, target)),
+      cfg.panelHardTimeoutMs
+    )
   );
   const settled = await collectPanel(calls, { ...cfg, minPanel });
   log.info("FUSION", `fan-out collected in ${Date.now() - t0}ms`);
 
   // 2. Collect successful answers + per-member failure reasons.
-  const answers: Array<{ model: string; text: string }> = [];
+  const answers: Array<{ model: string; text: string; target: FusionModel }> = [];
   const failures: Array<{ model: string; reason: string }> = [];
   // the status of each failed member (a time-out is a 504, a broken answer a 502), for the
   // final answer when no member answered
   const failedAttempts: ComboFailedAttempt[] = [];
   for (let i = 0; i < settled.length; i++) {
     const res = settled[i];
-    const model = panel[i];
+    const target = panelToDispatch[i];
+    const model = getFusionModelString(target);
     if (!res) {
       log.warn("FUSION", `Panel ${model} dropped (straggler/timeout)`);
       failures.push({ model, reason: "straggler_dropped" });
@@ -370,7 +446,7 @@ export async function handleFusionChat({
       const json = await resp.clone().json();
       const text = extractPanelText(json);
       if (text) {
-        answers.push({ model, text });
+        answers.push({ model, text, target });
         log.info("FUSION", `Panel ${model} ok (${text.length} chars)`);
       } else {
         log.warn("FUSION", `Panel ${model} returned empty content`);
@@ -407,7 +483,7 @@ export async function handleFusionChat({
       // the other panel members failed: one model answers alone, and the answer says so
       const lone = { fallback: "combo-step", attempts: panel.length - 1 };
       const loneResponse = await runAsAnswerFallback(lone, () =>
-        handleSingleModel(body, answers[0].model)
+        dispatchFusionModel(handleSingleModel, body, answers[0].target)
       );
       return loneResponse.ok
         ? withTRouteAIRoutingHeaders(loneResponse, {
@@ -430,11 +506,9 @@ export async function handleFusionChat({
   // Handing synthesis to a dead panel[0] sinks the whole request despite a
   // healthy quorum — exactly the case fusion exists to tolerate. So pick a
   // SURVIVOR: prefer panel[0] when it survived, otherwise the first survivor.
-  const effectiveJudge = hasExplicitJudge
-    ? judge
-    : answers.some((a) => a.model === panel[0])
-      ? panel[0]
-      : answers[0].model;
+  const effectiveJudgeTarget: FusionModel =
+    explicitJudge ?? (answers.find((a) => a.target === panel[0]) ?? answers[0]).target;
+  const effectiveJudge = getFusionModelString(effectiveJudgeTarget);
 
   if (answers.length === 1) {
     log.info(
@@ -446,5 +520,5 @@ export async function handleFusionChat({
   // 4. Judge analyzes + writes one final answer (streams to client if requested).
   const judgeBody = appendUserTurn(body, buildJudgePrompt(answers));
   log.info("FUSION", `Judging ${answers.length} answers with ${effectiveJudge}`);
-  return handleSingleModel(judgeBody, effectiveJudge);
+  return dispatchFusionModel(handleSingleModel, judgeBody, effectiveJudgeTarget);
 }

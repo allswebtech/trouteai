@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
+import Icon from "@/shared/components/Icon";
 import Modal from "@/shared/components/Modal";
 import Button from "@/shared/components/Button";
+import NumberInput from "@/shared/components/NumberInput";
 import { translateUsageOrFallback, type UsageTranslationValues } from "./i18nFallback";
 
 export interface QuotaCutoffModalWindow {
@@ -189,25 +191,26 @@ export default function QuotaCutoffModal({
             <div key={w.key} className="flex items-center justify-between gap-3">
               <div className="flex-1 min-w-0">
                 <div className="text-sm font-medium text-text-main">{w.displayName}</div>
-                <div className="text-[11px] text-text-muted">
+                <div className="text-2xs text-text-muted">
                   {tr("quotaCutoffsDefaultHint", `Default min remaining: ${resolvedDefault}%`, {
                     default: resolvedDefault,
                   })}
                 </div>
               </div>
               <div className="flex items-center gap-1">
-                <input
-                  type="number"
+                <NumberInput
                   min={0}
                   max={100}
                   step={1}
-                  value={drafts[w.key] ?? ""}
+                  value={(drafts[w.key] ?? "") === "" ? null : Number(drafts[w.key])}
                   placeholder={placeholder}
                   disabled={saving}
-                  onChange={(e) => setDrafts((prev) => ({ ...prev, [w.key]: e.target.value }))}
-                  className={`w-20 px-2 py-1 text-sm text-center rounded-md border bg-transparent text-text-main focus:outline-none focus:border-primary/60 disabled:opacity-50 ${
-                    isOverride ? "border-primary/40" : "border-border"
-                  }`}
+                  aria-label={w.displayName}
+                  onValueChange={(value) =>
+                    setDrafts((prev) => ({ ...prev, [w.key]: value === null ? "" : String(value) }))
+                  }
+                  className="w-20"
+                  inputClassName={`text-center ${isOverride ? "border-primary/40" : ""}`}
                 />
                 <span className="text-xs text-text-muted">%</span>
               </div>
@@ -217,7 +220,7 @@ export default function QuotaCutoffModal({
       </div>
       {error && (
         <div className="mt-3 text-sm text-error flex items-center gap-1.5">
-          <span className="material-symbols-outlined text-[16px]">error</span>
+          <Icon name="error" size={16} />
           {error}
         </div>
       )}

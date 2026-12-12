@@ -220,7 +220,7 @@ check("fixture has no model cap", capMaxOutputTokens(MODEL) === null);
 }
 {
   const target = `${PROVIDER}/${MODEL}`;
-  const ok = setModelCapabilityOverride(target, "max_token", 65536);
+  const ok = setModelCapabilityOverride(target, "max_output_tokens", 65536);
   try {
     const r = fitThinkingToMaxTokens(MODEL, 32000, thinking, PROVIDER);
     check(
@@ -235,7 +235,7 @@ check("fixture has no model cap", capMaxOutputTokens(MODEL) === null);
       json(noProvider)
     );
   } finally {
-    removeModelCapabilityOverride(target, "max_token");
+    removeModelCapabilityOverride(target, "max_output_tokens");
   }
 }
 {

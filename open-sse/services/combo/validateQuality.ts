@@ -2,8 +2,8 @@
  * Combo response-quality validation extracted from combo.ts.
  *
  * `validateResponseQuality` (bounded SSE peek + non-streaming content check) and
- * `toRetryAfterDisplayValue` moved out of the combo.ts god-file.
- * Logic unchanged; re-exported from combo.ts for compatibility.
+ * `toRetryAfterDisplayValue` moved out of the combo.ts god-file (Quality Gate v2
+ * / Fase 9). Logic unchanged; re-exported from combo.ts for compatibility.
  */
 
 import {
@@ -12,9 +12,90 @@ import {
   isKnownNonClaudeStreamPayload,
   isOpenAIChoicesPayload,
 } from "../../utils/streamHelpers.ts";
+import { sanitizeErrorMessage } from "../../utils/errorSanitization.ts";
+import { normalizeStreamFailurePayload } from "../../utils/streamErrorFormat.ts";
+import { isContentPolicyRefusal } from "../../utils/contentPolicyError.ts";
+import { normalizeOpenAICompatibleFinishReason } from "../../utils/finishReason.ts";
 import { evaluateResponseValidation, type ResponseValidationConfig } from "./responseValidation.ts";
 import { getReasoningTokens } from "../../../src/lib/usage/tokenAccounting.ts";
+import { REASONING_BUFFER_MIN_TRIGGER } from "../reasoningTokenBuffer.ts";
+import { isDeliberateEmptyResponsesTerminal } from "../../translator/helpers/responsesTerminalStatus.ts";
 import type { ComboRetryAfter } from "./types.ts";
+import {
+  asObject,
+  checkNonStreamingModelUnavailable,
+  contentBlockStartIsRealSignal,
+  createDeprecationPeekState,
+  type DeprecationPeekState,
+  evaluateDeprecationTextChunk,
+  extractFirstChoiceText,
+  extractStreamingAssistantTextAndSignal,
+  isEmptyResponsesAnnouncement,
+  isRecord,
+  type StreamingUpstreamFailure,
+} from "./deprecationPeek.ts";
+export type { StreamingUpstreamFailure } from "./deprecationPeek.ts";
+import {
+  classifyPreContentReadFailure,
+  safeStreamReadMessage,
+  hasTransportReplayBoundary,
+  hasObservedTransportReplayVeto,
+  isStreamingUpstreamError,
+} from "./preContentTransportFailure.ts";
+
+/**
+ * below this actual `completion_tokens` count, a reasoning-truncated
+ * response is a deliberate tiny-budget capability probe (e.g. Claude
+ * Code's `/model` check sending `max_tokens: 1`) rather than a genuine
+ * exhaustion of a real reasoning budget -- `completion_tokens` cannot exceed
+ * the caller's `max_tokens`, so a tiny count here proves a tiny budget was
+ * requested without needing to thread the request body through the combo
+ * dispatch call sites. Reuses own threshold constant instead of
+ * duplicating the magic number; every existing exhaustion regression
+ * case (512/1024/4096 completion_tokens) sits well above it.
+ */
+function isTinyBudgetTruncation(completionTokens: number): boolean {
+  return completionTokens > 0 && completionTokens < REASONING_BUFFER_MIN_TRIGGER;
+}
+
+/**
+ * Detects tool_calls entries within one assistant message that repeat the
+ * exact same function name + arguments verbatim -- always a bug (no
+ * legitimate use calls one tool twice with identical arguments in the same
+ * turn), and a real observed failure mode of at least one free-tier
+ * streaming model (minimax-m3:free via OpenRouter/GMICloud, 2026-09-02:
+ * duplicated a heartbeat_respond call byte-for-byte, confirmed at the raw
+ * SSE wire level -- an upstream bug, not an TRouteAI reconstruction
+ * artifact). Used two ways: to fail a non-streaming response over to a
+ * sibling combo target (see validateResponseQuality below), and, post-
+ * stream, to flag an already-relayed streaming response as an on-spec
+ * violation despite its clean HTTP 200 (see attemptLogging.ts's
+ * persistAttemptLogs) -- a streaming response can't be retried once real
+ * content has started reaching the client (the quality-gate peek below only
+ * ever validates the START of a stream, by design, to avoid buffering the
+ * whole response and defeating streaming's latency purpose), so flagging it
+ * after the fact is what's actually achievable for that path.
+ */
+export function findToolCallSpecViolation(responseBody: unknown): string | null {
+  const json = isRecord(responseBody) ? responseBody : null;
+  const choices = json?.choices;
+  const firstChoice = Array.isArray(choices) ? choices[0] : null;
+  const message = isRecord(firstChoice) ? firstChoice.message : null;
+  const toolCalls = isRecord(message) ? message.tool_calls : null;
+  if (!Array.isArray(toolCalls) || toolCalls.length < 2) return null;
+
+  const seen = new Set<string>();
+  for (const call of toolCalls) {
+    const fn = isRecord(call) ? call.function : null;
+    if (!isRecord(fn) || typeof fn.name !== "string" || typeof fn.arguments !== "string") {
+      continue;
+    }
+    const signature = `${fn.name}\u0000${fn.arguments}`;
+    if (seen.has(signature)) return `duplicate tool_calls entry for "${fn.name}"`;
+    seen.add(signature);
+  }
+  return null;
+}
 
 export function toRetryAfterDisplayValue(value: ComboRetryAfter): string | Date {
   if (typeof value !== "number") return value;
@@ -24,13 +105,94 @@ export function toRetryAfterDisplayValue(value: ComboRetryAfter): string | Date 
   return new Date(value);
 }
 
-// Some providers mask credit/quota exhaustion behind an HTTP 200 —
+// some providers mask credit/quota exhaustion behind an HTTP 200 —
 // either an OpenAI-shape top-level `error` object, or a known exhaustion phrase
 // living in the error envelope itself (never in assistant prose — see
 // `extractEnvelopeErrorText`). Single-quantifier-per-token-class alternation,
 // no nested/overlapping quantifiers — cannot backtrack catastrophically.
 const EXHAUSTION_MARKER_PATTERN =
   /\b(insufficient\s+credit|insufficient\s+balance|quota\s+exceeded|out\s+of\s+credits?|credit\s+exhausted)\b/i;
+
+// some providers (observed: Pollinations) go further — the billing
+// error IS the assistant content of an otherwise clean 200 completion ("The
+// account behind this API key doesn't have enough credits"). The envelope check
+// above cannot see it. This pattern is deliberately NARROWER than the envelope
+// one: billing-action phrases only ("enough credits", "top up", "purchase
+// credits"), never generic terms like "quota" or "insufficient credits" that
+// also appear in legitimate explanatory prose (the control case must keep
+// passing). It is additionally gated on absent/zero completion_tokens, so real
+// generated prose — which always carries usage — cannot trip it.
+const CONTENT_EXHAUSTION_PATTERN =
+  /\b(enough\s+credits?|not\s+enough\s+credits?|please\s+top\s+up|top\s+up\s+to\s+continue|purchase\s+(more\s+)?credits?|add\s+credits?\s+to\s+continue|credit\s+balance\s+(is\s+)?(too\s+low|exhausted|empty)|recharge\s+(your|the)\s+account|out\s+of\s+funds)\b/i;
+
+interface SsePeekFrameContext {
+  sse: SseLifecycleFlags;
+  openAi: OpenAiLifecycleFlags;
+  deprecation: DeprecationPeekState;
+  preContentTransportRecovery: boolean;
+  // With another combo step left, a frame that carries only thinking is held (holdReasoning).
+  holdReasoning: boolean;
+  onReasoning: () => void;
+  onStructuredSse: () => void;
+  onTerminator: () => void;
+  onTransportReplayBoundary: () => void;
+  onUpstreamFailure: (failure: StreamingUpstreamFailure | null) => void;
+}
+
+function evaluateSseContentSignal(
+  parsed: Record<string, unknown>,
+  eventType: string,
+  ctx: SsePeekFrameContext
+): StreamingPeekOutcome {
+  const signal = extractStreamingAssistantTextAndSignal(parsed, eventType);
+  const claudeRealContent = applySseLifecycleEvent(eventType, parsed, ctx.sse);
+  if (ctx.sse.hasLifecycleEnd) ctx.onTerminator();
+
+  if (signal.nonTextSignal) {
+    ctx.deprecation.sawContentSignal = true;
+    ctx.deprecation.checkDone = true;
+    return "content";
+  }
+  if (signal.text) {
+    const res = evaluateDeprecationTextChunk(signal.text, ctx.deprecation);
+    if (res.failure) ctx.onUpstreamFailure(res.failure);
+    if (res.outcome) return res.outcome;
+  } else if (
+    claudeRealContent ||
+    (!isEmptyResponsesAnnouncement(parsed, eventType) &&
+      isKnownNonClaudeStreamPayload(parsed, eventType))
+  ) {
+    ctx.deprecation.sawContentSignal = true;
+    ctx.deprecation.checkDone = true;
+    return "content";
+  }
+  if (signal.hasTerminalFinish) ctx.onTerminator();
+  return null;
+}
+
+function evaluateSseFrameOutcome(
+  parsed: Record<string, unknown>,
+  eventType: string,
+  ctx: SsePeekFrameContext,
+  isTerminalUsageOnly: boolean
+): StreamingPeekOutcome {
+  ctx.onStructuredSse();
+  applyOpenAiLifecycleEvent(parsed, ctx.openAi);
+  if (ctx.openAi.hasTerminalMarker) ctx.onTerminator();
+  if (ctx.preContentTransportRecovery && hasTransportReplayBoundary(parsed, eventType)) {
+    ctx.onTransportReplayBoundary();
+  }
+  if (isStreamingUpstreamError(parsed, eventType)) {
+    ctx.onUpstreamFailure(classifyStreamingUpstreamFailure(parsed));
+    return "error";
+  }
+  if (isTerminalUsageOnly) ctx.onTerminator();
+  if (ctx.holdReasoning && isReasoningOnlyPayload(parsed, eventType)) {
+    ctx.onReasoning();
+    return null;
+  }
+  return evaluateSseContentSignal(parsed, eventType, ctx);
+}
 
 /**
  * Collect the small set of top-level "error envelope" strings a 200 response may
@@ -62,24 +224,8 @@ interface SseLifecycleFlags {
   hasContentBlock: boolean;
   hasRealContent: boolean;
   hasLifecycleEnd: boolean;
-  // The message ended with stop_reason "refusal": an answer, even with no content.
-  refused?: boolean;
-}
-
-/** Read `parsed.<key>` as a nested object bag, or null when absent/not an object. */
-function asObject(parsed: Record<string, unknown>, key: string): Record<string, unknown> | null {
-  const value = parsed[key];
-  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
-}
-
-/**
- * A content_block_start is real signal only for tool_use / redacted_thinking —
- * a tool call is meaningful even before its input_json_delta arrives. text and
- * thinking blocks routinely open empty; keep peeking for a delta instead.
- */
-function contentBlockStartIsRealSignal(parsed: Record<string, unknown>): boolean {
-  const blockType = asObject(parsed, "content_block")?.type;
-  return blockType === "tool_use" || blockType === "redacted_thinking";
+  hasMessageStop: boolean;
+  stopReason: string | null;
 }
 
 /**
@@ -188,14 +334,31 @@ function applySseLifecycleEvent(
       return false;
     case "message_stop":
       flags.hasLifecycleEnd = true;
+      flags.hasMessageStop = true;
       return false;
-    case "message_delta":
+    case "message_delta": {
+      const stopReason = asObject(parsed, "delta")?.stop_reason;
+      if (typeof stopReason === "string") flags.stopReason = stopReason;
       if (messageDeltaEndsLifecycle(parsed)) flags.hasLifecycleEnd = true;
-      if (asObject(parsed, "delta")?.stop_reason === "refusal") flags.refused = true;
       return false;
+    }
     default:
       return false;
   }
+}
+
+function hasText(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isResponsesJson(json: Record<string, unknown>): boolean {
+  if (json.object === "response") return true;
+  if (json.object !== undefined || Array.isArray(json.choices) || !Array.isArray(json.output)) {
+    return false;
+  }
+  return (
+    json.output.length === 0 || json.output.some((item) => isRecord(item) && hasText(item.type))
+  );
 }
 
 function responsesApiOutputHasContent(output: unknown): boolean {
@@ -208,50 +371,90 @@ function responsesApiOutputHasContent(output: unknown): boolean {
       const content = record.content;
       return (
         Array.isArray(content) &&
-        content.some(
-          (part) =>
-            !!part &&
-            typeof part === "object" &&
-            typeof (part as Record<string, unknown>).text === "string" &&
-            ((part as Record<string, string>).text as string).length > 0
-        )
+        content.some((part) => {
+          if (!isRecord(part)) return false;
+          return hasText(part.text) || (part.type === "refusal" && hasText(part.refusal));
+        })
       );
     })
   );
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-function isStreamingUpstreamError(parsed: unknown, eventType: string): boolean {
-  if (eventType === "response.failed" || eventType === "error") return true;
-  if (!isRecord(parsed)) return false;
-  if (parsed.error != null) return true;
-
-  const nestedResponse = isRecord(parsed.response) ? parsed.response : null;
-  return nestedResponse?.status === "failed" && nestedResponse.error != null;
-}
-
-type StreamingPeekOutcome = "content" | "error" | null;
-
-/**
- * Validate that a successful (HTTP 200) non-streaming response actually contains
- * meaningful content. Returns { valid: true } or { valid: false, reason }.
- *
- * Only inspects non-streaming JSON responses — streaming responses are passed through
- * because buffering the full stream would defeat the purpose of streaming.
- *
- * Checks:
- * 1. Body is valid JSON
- * 2. Has at least one choice with non-empty content or tool_calls
- */
-function parseJsonRecord(data: string): Record<string, unknown> | null {
-  try {
-    return JSON.parse(data) as Record<string, unknown>;
-  } catch {
-    return null;
+function claudeJsonHasContent(
+  content: unknown[],
+  stopReason: unknown,
+  permitsEmptyTurn: () => boolean
+): boolean {
+  const finish = normalizeOpenAICompatibleFinishReason(stopReason);
+  if (stopReason === "refusal" || finish === "length") return true;
+  if (content.length === 0 && (stopReason === "end_turn" || stopReason === "stop_sequence")) {
+    return permitsEmptyTurn();
   }
+  return content.some((block) => {
+    if (!isRecord(block)) return false;
+    if (block.type === "text") return hasText(block.text) && block.text !== "(empty response)";
+    return hasText(block.type) || hasText(block.text) || hasText(block.thinking);
+  });
+}
+
+function geminiPartHasContent(part: unknown): boolean {
+  if (!isRecord(part)) return false;
+  return (
+    hasText(part.text) ||
+    isRecord(part.functionCall) ||
+    isRecord(part.executableCode) ||
+    isRecord(part.codeExecutionResult) ||
+    hasText(asObject(part, "inlineData")?.data) ||
+    hasText(asObject(part, "inline_data")?.data) ||
+    hasText(asObject(part, "fileData")?.fileUri)
+  );
+}
+
+function geminiJsonHasContent(json: Record<string, unknown>): boolean {
+  const blockReason = asObject(json, "promptFeedback")?.blockReason;
+  if (normalizeOpenAICompatibleFinishReason(blockReason) === "content_filter") return true;
+  if (!Array.isArray(json.candidates)) return false;
+  return json.candidates.some((candidate: unknown) => {
+    if (!isRecord(candidate)) return false;
+    const finish = normalizeOpenAICompatibleFinishReason(candidate.finishReason);
+    const parts = asObject(candidate, "content")?.parts;
+    return (
+      finish === "content_filter" ||
+      finish === "length" ||
+      (Array.isArray(parts) && parts.some(geminiPartHasContent))
+    );
+  });
+}
+
+function isGeminiJson(json: Record<string, unknown>): boolean {
+  return Array.isArray(json.candidates) || isRecord(json.promptFeedback);
+}
+
+function isEmptyAlternativeJson(
+  json: Record<string, unknown>,
+  permitsEmptyTurn: () => boolean
+): boolean {
+  if (Array.isArray(json.content)) {
+    return !claudeJsonHasContent(json.content, json.stop_reason, permitsEmptyTurn);
+  }
+  if (isGeminiJson(json)) return !geminiJsonHasContent(json);
+  if (isRecord(json.response) && isGeminiJson(json.response)) {
+    return !geminiJsonHasContent(json.response);
+  }
+  if ("text" in json) return !hasText(json.text);
+  // Keep other structured payloads (for example embeddings) opaque to the chat quality gate.
+  return Object.keys(json).length === 0;
+}
+
+export interface ResponseQualityResult {
+  valid: boolean;
+  reason?: string;
+  clonedResponse?: Response;
+  upstreamFailure?: StreamingUpstreamFailure;
+  // A refusal with no output: invalid for this step (another step may answer), and the whole
+  // body, so the combo can send it when no step answers.
+  refused?: boolean;
+  refusedBody?: string;
 }
 
 // Providers whose executor streams thinking as it comes and handles a refusal after it inside
@@ -271,23 +474,70 @@ export function comboStepHoldsReasoning(provider: unknown, moreSteps: boolean): 
   return !PROVIDERS_THAT_HANDLE_REFUSALS_AFTER_THINKING.has(id);
 }
 
+function classifyStreamingUpstreamFailure(parsed: unknown): StreamingUpstreamFailure | null {
+  const normalized = normalizeStreamFailurePayload(parsed);
+  if (!normalized) return null;
+  const type = normalized.type?.trim().toLowerCase() || "";
+  const code = normalized.code?.trim().toLowerCase() || "";
+  // The disconnect guard's synthetic empty-turn error uses the generic wire code.
+  // Flag it separately so opt-in recovery can prefer a sibling without a lockout.
+  const emptyContent =
+    normalized.message === "Provider returned empty content" || code === "empty_content";
+  const requestScoped =
+    isContentPolicyRefusal(normalized) ||
+    type === "invalid_request_error" ||
+    code === "invalid_request_error" ||
+    type === "context_length_exceeded" ||
+    code === "context_length_exceeded" ||
+    type === "context_window_exceeded" ||
+    code === "context_window_exceeded";
+  const message = sanitizeErrorMessage(normalized.message).slice(0, 300);
+  return {
+    status: normalized.status,
+    ...(type ? { type } : {}),
+    ...(code ? { code } : {}),
+    ...(message ? { message } : {}),
+    requestScoped,
+    retryable: !requestScoped && normalized.status >= 500,
+    ...(emptyContent ? { emptyContent: true } : {}),
+  };
+}
+
+function describeStreamingFailure(failure: StreamingUpstreamFailure | null): string {
+  if (!failure) return "streaming upstream error";
+  const identity = failure.type || failure.code || `HTTP ${failure.status}`;
+  return failure.message
+    ? `streaming upstream error: ${identity}: ${failure.message}`
+    : `streaming upstream error: ${identity}`;
+}
+
+type StreamingPeekOutcome = "content" | "error" | null;
+
+function parseJsonRecord(data: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(data) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/** Validate successful JSON bodies, or inspect a bounded prefix of an SSE body. */
 export async function validateResponseQuality(
   response: Response,
   isStreaming: boolean,
   log: { warn?: (...args: unknown[]) => void },
   responseValidation?: ResponseValidationConfig | null,
+  signal?: AbortSignal | null,
+  trustedEmptyTurn: boolean | (() => boolean) = false,
+  preContentTransportRecovery = false,
   // With another step left, thinking is not an answer yet: it is held until text, a tool call
   // or the end follows, so a refusal after the thinking can still hand the request on.
   options: { holdReasoning?: boolean } = {}
-): Promise<{
-  valid: boolean;
-  reason?: string;
-  clonedResponse?: Response;
-  // A refusal with no output: invalid for this step (another step may answer), and the whole
-  // body, so the combo can send it when no step answers.
-  refused?: boolean;
-  refusedBody?: string;
-}> {
+): Promise<ResponseQualityResult> {
+  const permitsEmptyTurn = () =>
+    typeof trustedEmptyTurn === "function" ? trustedEmptyTurn() : trustedEmptyTurn;
+  const contentType = response.headers.get("content-type") || "";
+  const isJson = contentType.includes("application/json");
   // For Claude SSE streaming responses, use a BOUNDED PEEK to
   // detect the empty-content-block pattern (content_filter stop_reason with
   // no content_block_* events) WITHOUT de-streaming non-empty responses.
@@ -297,9 +547,8 @@ export async function validateResponseQuality(
   // pipe the original reader so the rest of the stream keeps flowing normally.
   // Only fail over when a complete Claude lifecycle ends without content_block.
   //
-  // Non-text/event-stream streaming responses are not buffered at all.
-  if (isStreaming) {
-    const contentType = response.headers.get("content-type") || "";
+  // Some upstreams answer a streaming request with JSON. Validate the actual body format.
+  if (isStreaming && !isJson) {
     if (!contentType.includes("text/event-stream")) {
       return { valid: true };
     }
@@ -310,10 +559,29 @@ export async function validateResponseQuality(
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8");
+    const cancelPeekReader = (reason?: unknown) => {
+      try {
+        void reader.cancel(reason).catch(() => {});
+      } catch {
+        /* best effort */
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        /* already released */
+      }
+    };
 
     // Raw Uint8Array chunks accumulated so far — used to replay the prefix
     // in the returned clonedResponse.
     const bufferedChunks: Uint8Array[] = [];
+    // a combo peek that never sees a content verdict used to
+    // retain every chunk until the upstream closed. A long stream then grew
+    // the V8 heap without bound. Stop retaining once this many bytes are held
+    // and forward the rest. Empty-lifecycle failover still runs for streams
+    // that end under the cap.
+    const PEEK_BYTE_CAP = 1_048_576;
+    let bufferedBytes = 0;
     // Decoded text accumulated across chunks for incremental SSE parsing.
     // Only the tail of the most-recently-processed line window remains here
     // between iterations (incomplete lines are deferred to the next chunk).
@@ -335,19 +603,17 @@ export async function validateResponseQuality(
       hasContentBlock: false,
       hasRealContent: false,
       hasLifecycleEnd: false,
+      hasMessageStop: false,
+      stopReason: null,
     };
-    let anyContentFound = false;
-    let sawReasoning = false;
-    let bufferedBytes = 0;
-    const holdReasoning = options.holdReasoning === true;
     // OpenAI-shape lifecycle tracking, parallel to `sse` above.
     const openAi: OpenAiLifecycleFlags = { hasChoicePayload: false, hasTerminalMarker: false };
     // User log 1784230812441-bf3789: the previous `!sawAnyBytes` gate below let
     // ANY byte — even unparseable garbage with no SSE framing at all — pass
     // combo failover through. These two flags are tracked in parallel to
     // `sse`/`openAi` above and only tighten the GENERIC done-branch gate
-    // further down; the `sse.hasRealContent` and
-    // `openAi.hasTerminalMarker` branches are untouched.
+    // further down; the (`sse.hasRealContent`)
+    // (`openAi.hasTerminalMarker`) branches are untouched.
     //   - sawStructuredSSE — a parseable `event:` or `data:` frame was seen,
     //     even one that carries no recognised content (ping/metadata) — the
     //     pass-through contract for those streams is preserved.
@@ -356,7 +622,38 @@ export async function validateResponseQuality(
     //     Claude `message_stop`/`message_delta` with `stop_reason` (mirrors
     //     `sse.hasLifecycleEnd`), or a terminal `usage`-only chunk (new).
     let sawStructuredSSE = false;
+    let upstreamFailure: StreamingUpstreamFailure | null = null;
     let sawTerminator = false;
+    let transportReplayBoundary = false;
+    let sawReasoning = false;
+    const deprecation = createDeprecationPeekState();
+    const sseFrameContext: SsePeekFrameContext = {
+      sse,
+      openAi,
+      deprecation,
+      preContentTransportRecovery,
+      holdReasoning: options.holdReasoning === true,
+      onReasoning: () => {
+        sawReasoning = true;
+      },
+      onStructuredSse: () => {
+        sawStructuredSSE = true;
+      },
+      onTerminator: () => {
+        sawTerminator = true;
+      },
+      onTransportReplayBoundary: () => {
+        transportReplayBoundary = true;
+      },
+      onUpstreamFailure: (failure) => {
+        upstreamFailure = failure ?? upstreamFailure;
+      },
+    };
+    // Set when the streaming peek loop hits an "outcome === content" verdict
+    // (a content_block_* event observed). Guards the catch-block failover
+    // check below so a stream that already produced content before an error
+    // is not misclassified as "aborted before content".
+    let anyContentFound = false;
     const sseLineNormalizer = createSSEDataLineNormalizer();
     let pendingEventType = "";
 
@@ -423,37 +720,20 @@ export async function validateResponseQuality(
         const parsed = consumeSseLine(line);
         if (!parsed) continue;
 
-        // A successfully parsed `data:` payload is structured SSE activity
-        // regardless of shape or content — tracked only for the generic
-        // done-branch gate below; the content/terminator branches are unaffected.
-        sawStructuredSSE = true;
-
-        applyOpenAiLifecycleEvent(parsed, openAi);
-        if (openAi.hasTerminalMarker) sawTerminator = true;
-
         const eventType =
           (typeof parsed.type === "string" ? parsed.type : null) || pendingEventType || "";
         pendingEventType = "";
-
-        if (isStreamingUpstreamError(parsed, eventType)) {
-          return "error";
-        }
-
-        if (isTerminalUsageOnlyChunk(parsed, eventType)) sawTerminator = true;
-
-        if (holdReasoning && isReasoningOnlyPayload(parsed, eventType)) {
-          sawReasoning = true;
-          continue;
-        }
-
-        if (isKnownNonClaudeStreamPayload(parsed, eventType)) {
+        const outcome = evaluateSseFrameOutcome(
+          parsed,
+          eventType,
+          sseFrameContext,
+          isTerminalUsageOnlyChunk(parsed, eventType)
+        );
+        if (outcome) return outcome;
+        if (deprecation.sawContentSignal && sawTerminator) {
+          deprecation.checkDone = true;
           return "content";
         }
-
-        if (applySseLifecycleEvent(eventType, parsed, sse)) {
-          return "content";
-        }
-        if (sse.hasLifecycleEnd) sawTerminator = true;
       }
       return null;
     }
@@ -469,6 +749,7 @@ export async function validateResponseQuality(
       // Snapshot the prefix so mutations after this point don't affect it.
       const prefix = bufferedChunks.slice();
       let prefixIdx = 0;
+      let replayCancelled = false;
       const stream = new ReadableStream<Uint8Array>({
         async pull(controller) {
           // 1. Drain the buffered prefix one chunk at a time.
@@ -479,20 +760,25 @@ export async function validateResponseQuality(
           // 2. Forward the remainder from the original reader.
           try {
             const { done, value } = await readerToForward.read();
+            if (replayCancelled) return;
             if (done) {
+              if (preContentTransportRecovery) cancelPeekReader();
               controller.close();
             } else {
               controller.enqueue(value);
             }
           } catch {
-            controller.close();
+            if (preContentTransportRecovery) cancelPeekReader();
+            if (!replayCancelled) controller.close();
           }
         },
         // A reader that leaves (the client, or the combo dropping this copy) cancels the
         // upstream branch too; otherwise the tee behind Response.clone() never lets the upstream
         // answer go, and the client's own cancel waits for ever.
-        cancel(reason) {
-          return readerToForward.cancel(reason).catch(() => {});
+        cancel(reason: unknown) {
+          replayCancelled = true;
+          if (preContentTransportRecovery) cancelPeekReader(reason);
+          else return readerToForward.cancel(reason).catch(() => {});
         },
       });
       return new Response(stream, {
@@ -502,10 +788,34 @@ export async function validateResponseQuality(
       });
     }
 
+    // Client-abort awareness for the peek: a read() on a stalled upstream (long
+    // prefill) otherwise stays pending until the first byte, long after the
+    // client is gone.
+    let onAbort: (() => void) | null = null;
+    const abortedPromise = signal
+      ? new Promise<"aborted">((resolve) => {
+          onAbort = () => resolve("aborted");
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        })
+      : null;
+    const readOrAbort = async () => {
+      if (!abortedPromise) return reader.read();
+      const r = await Promise.race([reader.read(), abortedPromise]);
+      return r === "aborted" ? null : r;
+    };
+
     // Main bounded-peek loop.
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        const next = await readOrAbort();
+        if (next === null) {
+          // Same as the error path: never await cancel() on a tee branch.
+          if (preContentTransportRecovery) cancelPeekReader(signal?.reason);
+          else reader.cancel(signal?.reason).catch(() => {});
+          return { valid: true };
+        }
+        const { done, value } = next;
 
         if (done) {
           // Stream finished — flush the TextDecoder and parse any remaining text.
@@ -515,14 +825,25 @@ export async function validateResponseQuality(
           const terminalOutcome = parseAccumulatedSse();
 
           if (terminalOutcome === "error") {
+            const reason = describeStreamingFailure(upstreamFailure);
             log.warn?.(
               "COMBO",
-              "Streaming response reported an upstream error before content — marking as invalid for combo failover"
+              `Streaming response reported an upstream error before content — marking as invalid for combo failover (${reason})`
             );
-            return { valid: false, reason: "streaming upstream error" };
+            return {
+              valid: false,
+              reason,
+              ...(upstreamFailure ? { upstreamFailure } : {}),
+            };
           }
 
-          if (!sse.hasRealContent && (sse.refused || openAi.refused)) {
+          if (deprecation.sawContentSignal) {
+            return { valid: true, clonedResponse: buildReplayResponse(reader) };
+          }
+
+          // A refusal with no output is invalid for this step: a later step may answer, and the
+          // combo sends this refusal when none does.
+          if (!sse.hasRealContent && (sse.stopReason === "refusal" || openAi.refused)) {
             return {
               valid: false,
               reason: sawReasoning ? "refusal after thinking only" : "refusal with no output",
@@ -534,6 +855,19 @@ export async function validateResponseQuality(
           if (sawReasoning) return { valid: true, clonedResponse: buildReplayResponse(reader) };
 
           if (sse.hasMessageStart && sse.hasLifecycleEnd && !sse.hasRealContent) {
+            // A first-party Claude empty turn with an ordinary stop is a valid
+            // response. Require the final message_stop and NO opened blocks:
+            // an empty start/stop block or content_filter still fails over.
+            // A refusal is final on any provider: the client must see it.
+            if (
+              sse.hasMessageStop &&
+              !sse.hasContentBlock &&
+              (sse.stopReason === "refusal" ||
+                (permitsEmptyTurn() &&
+                  (sse.stopReason === "end_turn" || sse.stopReason === "stop_sequence")))
+            ) {
+              return { valid: true, clonedResponse: buildReplayResponse(reader) };
+            }
             // Complete Claude lifecycle with zero content blocks, or with
             // content_block_start/stop pairs that never carried real text/
             // thinking/tool_use content (tool-heavy claude→openai
@@ -562,7 +896,7 @@ export async function validateResponseQuality(
           // `!sawAnyBytes` check let ANY byte — even unparseable garbage that
           // never produced a single structured SSE frame — pass through,
           // leaving the downstream SSE parser hung on a half-finished stream.
-          if (!anyContentFound && !sse.hasContentBlock && !sawTerminator && !sawStructuredSSE) {
+          if (!sse.hasContentBlock && !sawTerminator && !sawStructuredSSE) {
             log.warn?.(
               "COMBO",
               "Streaming response ended with no recognized content or SSE terminator — marking as invalid for combo failover"
@@ -570,7 +904,7 @@ export async function validateResponseQuality(
             return { valid: false, reason: "streaming no recognized content" };
           }
 
-          // An OpenAI-shape stream (`choices[]` chunks) that
+          // an OpenAI-shape stream (`choices[]` chunks) that
           // closes without ever carrying `finish_reason` or a `[DONE]`
           // sentinel, and without producing recognized content, is a
           // truncated response — failover to a sibling combo target rather
@@ -579,12 +913,32 @@ export async function validateResponseQuality(
           // false for those) and does not regress the
           // pass-through contract: a healthy stream exits the peek loop
           // early via the `foundContent` branch above and never reaches here.
-          if (openAi.hasChoicePayload && !openAi.hasTerminalMarker && !anyContentFound) {
+          if (openAi.hasChoicePayload && !openAi.hasTerminalMarker) {
             log.warn?.(
               "COMBO",
               "Streaming OpenAI-shape response ended with no finish_reason or [DONE] — marking as invalid for combo failover"
             );
             return { valid: false, reason: "streaming openai truncated without finish_reason" };
+          }
+
+          // an OpenAI-shape stream that DOES reach a terminal
+          // marker (finish_reason / [DONE]) but never carried any real
+          // content, reasoning, or tool_calls in any chunk — an upstream
+          // that burns the whole generation budget and returns
+          // completion_tokens:0 with an HTTP 200. Real content exits early
+          // via `isKnownNonClaudeStreamPayload` detecting content/reasoning/
+          // tool_calls (`hasOpenAICompatibleStreamValue`),
+          // so a tool_calls-only stream already exits early via the
+          // `outcome === "content"` branch above and never reaches here —
+          // this branch only fires on genuinely empty completions.
+          if (openAi.hasChoicePayload && openAi.hasTerminalMarker) {
+            if (permitsEmptyTurn())
+              return { valid: true, clonedResponse: buildReplayResponse(reader) };
+            log.warn?.(
+              "COMBO",
+              "Streaming OpenAI-shape response reached finish_reason/[DONE] with no content, reasoning, or tool_calls — marking as invalid for combo failover"
+            );
+            return { valid: false, reason: "streaming openai terminated with empty completion" };
           }
 
           // Incomplete lifecycle or non-Claude stream — replay all buffered
@@ -596,11 +950,7 @@ export async function validateResponseQuality(
 
         // Accumulate raw bytes for potential replay.
         bufferedChunks.push(value);
-        bufferedBytes += value.length;
-        // Very long thinking is not held past 1 MB: it streams on as before.
-        if (sawReasoning && bufferedBytes > 1024 * 1024) {
-          return { valid: true, clonedResponse: buildReplayResponse(reader) };
-        }
+        bufferedBytes += value.byteLength;
 
         // Decode incrementally (stream:true keeps multi-byte char state).
         decodedSoFar += decoder.decode(value, { stream: true });
@@ -609,12 +959,18 @@ export async function validateResponseQuality(
         if (outcome === "error") {
           // Do not await cancellation of a Response.clone() tee branch: the
           // promise may remain pending until the client-facing branch drains.
-          reader.cancel().catch(() => {});
+          if (preContentTransportRecovery) cancelPeekReader();
+          else reader.cancel().catch(() => {});
+          const reason = describeStreamingFailure(upstreamFailure);
           log.warn?.(
             "COMBO",
-            "Streaming response reported an upstream error before content — marking as invalid for combo failover"
+            `Streaming response reported an upstream error before content — marking as invalid for combo failover (${reason})`
           );
-          return { valid: false, reason: "streaming upstream error" };
+          return {
+            valid: false,
+            reason,
+            ...(upstreamFailure ? { upstreamFailure } : {}),
+          };
         }
 
         if (outcome === "content") {
@@ -626,6 +982,15 @@ export async function validateResponseQuality(
           const clonedResponse = buildReplayResponse(reader);
           return { valid: true, clonedResponse };
         }
+
+        if (bufferedBytes >= PEEK_BYTE_CAP) {
+          log.warn?.(
+            "COMBO",
+            `Streaming peek reached ${PEEK_BYTE_CAP} bytes before a content verdict — forwarding the rest without further buffering`
+          );
+          const clonedResponse = buildReplayResponse(reader);
+          return { valid: true, clonedResponse };
+        }
       }
     } catch (streamErr) {
       // If reading the stream fails due to a locked stream or pipe error,
@@ -634,22 +999,86 @@ export async function validateResponseQuality(
       // or corrupted (e.g. "Invalid state: The ReadableStream is locked").
       // Broad match: Chrome/V8 throws "body used already", Firefox throws
       // "ReadableStream is locked", etc.
-      const errMsg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+      const errMsg = preContentTransportRecovery
+        ? safeStreamReadMessage(streamErr)
+        : streamErr instanceof Error
+          ? streamErr.message
+          : String(streamErr);
+      if (preContentTransportRecovery) cancelPeekReader();
+      let lockedTypeError = false;
+      if (preContentTransportRecovery) {
+        try {
+          lockedTypeError = streamErr instanceof TypeError;
+        } catch {
+          /* malformed error */
+        }
+      } else lockedTypeError = streamErr instanceof TypeError;
       if (
-        streamErr instanceof TypeError &&
+        lockedTypeError &&
         (errMsg.includes("locked") ||
           errMsg.includes("disturbed") ||
           errMsg.includes("used already"))
       ) {
         return { valid: false, reason: "stream locked or disturbed" };
       }
-      // Other read errors — pass through (stream readiness timeout will catch truly broken streams)
+      if (preContentTransportRecovery) {
+        const disposition = classifyPreContentReadFailure(streamErr);
+        if (signal?.aborted || disposition?.kind === "abort") return { valid: true };
+        if (disposition?.kind === "transport") {
+          if (
+            anyContentFound ||
+            sse.hasContentBlock ||
+            sawTerminator ||
+            transportReplayBoundary ||
+            hasObservedTransportReplayVeto(response)
+          )
+            return { valid: true };
+          const message = "Upstream stream transport failed before usable output";
+          const reason = `${message} (${disposition.code})`;
+          try {
+            log.warn?.("COMBO", reason);
+          } catch {
+            /* diagnostics cannot replace the failure */
+          }
+          return {
+            valid: false,
+            reason,
+            upstreamFailure: {
+              status: 502,
+              type: "stream_error",
+              code: "stream_terminated",
+              message,
+              requestScoped: false,
+              retryable: true,
+              transportReadFailure: true,
+            },
+          };
+        }
+      }
+      // Cursor empty-turn and stream-timeout read errors are hop failures.
+      // Any other pre-content read error still passes through; broadening this
+      // to every combo made a network reset fail over the whole chain.
+      const cursorEmptyBeforeContent =
+        !anyContentFound &&
+        !sse.hasContentBlock &&
+        !sawTerminator &&
+        /no usable content|cursor-agent stream timed out/i.test(errMsg);
+      if (cursorEmptyBeforeContent) {
+        log.warn?.(
+          "COMBO",
+          `Streaming response aborted before content (${errMsg}) — marking as invalid for combo failover`
+        );
+        return { valid: false, reason: `streaming aborted before content: ${errMsg}` };
+      }
+      // Tokens already started — client-facing stream is committed. Leave the
+      // rest to the stream-readiness / idle timeout.
       return { valid: true };
+    } finally {
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
     }
   }
 
-  const contentType = response.headers.get("content-type") || "";
-  if (!contentType.includes("application/json") && !contentType.includes("text/")) {
+  if (!isJson && !contentType.includes("text/")) {
     return { valid: true };
   }
 
@@ -671,11 +1100,22 @@ export async function validateResponseQuality(
     return { valid: false, reason: "empty response body" };
   }
 
-  let json: Record<string, unknown>;
+  let json: unknown;
   try {
     json = JSON.parse(text);
   } catch {
-    if (text.startsWith("data:") || text.startsWith("event:")) return { valid: true };
+    // An SSE stream body is expected for streamed upstreams. Besides `data:` and
+    // `event:` frames, the SSE spec also allows comment lines that begin with a
+    // colon (`:`), which providers use for keep-alives while the model is still
+    // generating — e.g. OpenRouter emits `: OPENROUTER PROCESSING` on slower /
+    // reasoning responses. A stream that opens with such a comment (or with
+    // leading whitespace/newlines) is still a valid stream, not malformed JSON,
+    // so trim and recognize the comment prefix before rejecting. Without this,
+    // otherwise-good streamed completions get failed as "not valid JSON".
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith("data:") || trimmed.startsWith("event:") || trimmed.startsWith(":")) {
+      return { valid: true };
+    }
     return { valid: false, reason: "response is not valid JSON" };
   }
 
@@ -688,7 +1128,13 @@ export async function validateResponseQuality(
     }
   }
 
-  // A masked 200 — an OpenAI-shape top-level `error` object, or a
+  if (!isRecord(json)) {
+    return Array.isArray(json) && json.length > 0
+      ? { valid: true }
+      : { valid: false, reason: "empty JSON response" };
+  }
+
+  // a masked 200 — an OpenAI-shape top-level `error` object, or a
   // known exhaustion phrase in the error envelope — is a failure regardless of
   // whether `choices`/`output` also look structurally present (some providers
   // echo a stub completion alongside the error). Checked unconditionally, before
@@ -714,13 +1160,40 @@ export async function validateResponseQuality(
       return { valid: false, reason: `upstream exhaustion marker in 200 body: ${snippet}` };
     }
   }
+  {
+    // masked 200 whose billing failure lives inside the assistant
+    // content itself. The narrow CONTENT_EXHAUSTION_PATTERN plus the zero/absent
+    // completion_tokens gate keeps the anti-false-positive contract —
+    // prose that merely discusses quota/credits always carries real usage.
+    const usage = isRecord(json.usage) ? json.usage : null;
+    const completionTokens =
+      typeof usage?.completion_tokens === "number" ? (usage.completion_tokens as number) : 0;
+    const contentText = extractFirstChoiceText(json);
+    if (completionTokens <= 0 && contentText && CONTENT_EXHAUSTION_PATTERN.test(contentText)) {
+      const snippet = contentText.length > 80 ? `${contentText.slice(0, 80)}…` : contentText;
+      return {
+        valid: false,
+        reason: `upstream exhaustion marker in assistant content: ${snippet}`,
+      };
+    }
+  }
+  const modelUnavailable = checkNonStreamingModelUnavailable(json);
+  if (modelUnavailable) return modelUnavailable;
 
   const choices = json?.choices;
-  if (json?.object === "response") {
-    if (!responsesApiOutputHasContent(json.output))
+  if (isResponsesJson(json)) {
+    if (
+      !responsesApiOutputHasContent(json.output) &&
+      !(isDeliberateEmptyResponsesTerminal(json) && permitsEmptyTurn())
+    )
       return { valid: false, reason: "empty_choices" };
     const status = typeof json.status === "string" ? json.status : "";
-    if (status && !["completed", "done"].includes(status)) {
+    // Same terminal set as detectMalformedNonStream (diagnostics.ts). A combo
+    // whose members are a reasoning model returns status:"incomplete" on a
+    // small max_output_tokens; rejecting that here fails every target over
+    // and the client still sees 502 after the direct path was fixed.
+    // "canceled" matches the SSE parser fallback spelling.
+    if (status && !["completed", "done", "incomplete", "cancelled", "canceled"].includes(status)) {
       return { valid: false, reason: "no_terminal" };
     }
     return {
@@ -735,7 +1208,7 @@ export async function validateResponseQuality(
 
   // A Messages-shape refusal with no content (the Claude service's own form of it).
   if (
-    json?.type === "message" &&
+    json.type === "message" &&
     json.stop_reason === "refusal" &&
     Array.isArray(json.content) &&
     json.content.every(
@@ -745,16 +1218,22 @@ export async function validateResponseQuality(
     return { valid: false, reason: "refusal with no output", refused: true, refusedBody: text };
   }
 
-  if (!Array.isArray(choices) || choices.length === 0) {
-    // `json?.error` is already handled unconditionally above; reaching
-    // here means no error envelope was present.
-    if (json?.output || json?.result || json?.data || json?.response) return { valid: true };
-    return { valid: true };
+  if (!Array.isArray(choices)) {
+    return isJson && isEmptyAlternativeJson(json, permitsEmptyTurn)
+      ? { valid: false, reason: "empty content in JSON response" }
+      : { valid: true };
+  }
+  if (choices.length === 0) {
+    // A bare JSON choices array is empty. Envelopes can carry other response data.
+    return isJson && Object.keys(json).length === 1
+      ? { valid: false, reason: "empty_choices" }
+      : { valid: true };
   }
 
   const firstChoice = choices[0];
   const message = firstChoice?.message || firstChoice?.delta;
   if (!message) {
+    if (hasText(firstChoice?.text)) return { valid: true };
     return { valid: false, reason: "choice has no message object" };
   }
   // A refusal (content filter) with no content: the model's answer, not an empty response.
@@ -777,7 +1256,7 @@ export async function validateResponseQuality(
   const reasoningContent = message.reasoning_content ?? message.reasoning;
   const hasReasoningContent =
     typeof reasoningContent === "string" && reasoningContent.trim().length > 0;
-  // Content can be a string, an array of content parts
+  // content can be a string, an array of content parts
   // (multimodal), or null. An empty array [] or an array of empty parts
   // must NOT count as valid content — only arrays with at least one
   // non-empty text/image part do.
@@ -801,9 +1280,36 @@ export async function validateResponseQuality(
         (typeof content !== "string" || content.trim().length > 0)) ||
       hasReasoningContent;
   }
-  const hasToolCalls = Array.isArray(toolCalls) && toolCalls.length > 0;
+  const hasToolCalls =
+    (Array.isArray(toolCalls) && toolCalls.length > 0) || isRecord(message.function_call);
 
-  if (!hasContent && !hasToolCalls) {
+  const specViolation = findToolCallSpecViolation(json);
+  if (specViolation) {
+    return { valid: false, reason: specViolation };
+  }
+
+  const hasRefusal = typeof message.refusal === "string" && message.refusal.trim().length > 0;
+  if (!hasContent && !hasToolCalls && !hasRefusal && !hasText(firstChoice.text)) {
+    // finish_reason "length" is a truncated completion (max_tokens hit), the
+    // same case the Claude shape exempts as stop_reason "max_tokens".
+    // A thinking model that spends the whole budget before any visible token
+    // is a valid response, not a reason to fail the combo target over.
+    // "content_filter" with native trust is a translated Claude refusal: the model
+    // declined, so the next target would only be asked to answer what it refused.
+    if (
+      firstChoice?.finish_reason === "length" ||
+      ((firstChoice?.finish_reason === "stop" || firstChoice?.finish_reason === "content_filter") &&
+        permitsEmptyTurn())
+    ) {
+      return {
+        valid: true,
+        clonedResponse: new Response(text, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        }),
+      };
+    }
     return { valid: false, reason: "empty content and no tool_calls in response" };
   }
 
@@ -814,13 +1320,40 @@ export async function validateResponseQuality(
   // tokens or falls back to a non-reasoning model.
   const contentIsEmpty = content === null || content === undefined || content === "";
   if (contentIsEmpty && hasReasoningContent && !hasToolCalls) {
+    // The 90%-of-completion-tokens ratio below is a proxy for "the request was
+    // truncated mid-reasoning" for providers that don't report finish_reason
+    // reliably. When finish_reason IS reported as "length" (or the Anthropic-shape
+    // "max_tokens"), that's a direct, unambiguous signal of truncation — trust it
+    // over the ratio instead of requiring reasoning to also clear 90%. A response
+    // truncated at, say, 60% reasoning still has zero usable content for the
+    // caller. This does not affect the deliberate-tiny-probe case (e.g.
+    // `max_tokens: 1` connectivity pings, see errorClassifier.ts's
+    // LEGIT_EMPTY_OPENAI_FINISH): those produce no reasoning_content at all, so
+    // hasReasoningContent is already false and this branch never runs for them.
+    const finishReason =
+      typeof firstChoice.finish_reason === "string" ? firstChoice.finish_reason : "";
     const usage = json?.usage as Record<string, unknown> | undefined;
-    if (usage) {
-      const completionTokens = Number(usage.completion_tokens) || 0;
+    const completionTokens = usage ? Number(usage.completion_tokens) || 0 : 0;
+    if (finishReason === "length" || finishReason === "max_tokens") {
+      // a tiny deliberate capability probe (e.g. `max_tokens: 1`
+      // connectivity/`/model` pings) hits this exact shape on a reasoning
+      // model -- exempt it into the truncated-200 treatment (pass the
+      // original 200 through unmodified) instead of a genuine quality
+      // failure, so the caller never records a model-lockout for a probe.
+      if (isTinyBudgetTruncation(completionTokens)) return { valid: true };
+      return {
+        valid: false,
+        reason: `reasoning truncated at token limit (finish_reason: ${finishReason}) — no content output`,
+      };
+    }
+    if (usage && finishReason !== "stop") {
       const reasoningTokens = getReasoningTokens(usage);
-      // If reasoning consumed 90%+ of completion tokens, the model ran out of
-      // budget before producing any content output.
+      // finish_reason "stop" means the model ended on its own (OpenAI, Anthropic,
+      // Z.ai all document this). A high reasoning ratio on a clean stop is normal
+      // for models that cannot disable thinking (Claude Opus 4.7+, GLM-5.3). The
+      // 90% check stays as the fallback when the provider reports no finish_reason.
       if (completionTokens > 0 && reasoningTokens >= completionTokens * 0.9) {
+        if (isTinyBudgetTruncation(completionTokens)) return { valid: true };
         return {
           valid: false,
           reason: `reasoning consumed ${reasoningTokens}/${completionTokens} tokens — no content output`,

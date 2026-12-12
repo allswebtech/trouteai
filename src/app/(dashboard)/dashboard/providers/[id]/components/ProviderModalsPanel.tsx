@@ -1,5 +1,8 @@
 "use client";
 
+import type { RiskNoticeVariant } from "@/shared/constants/providers";
+
+// Phase 1t.5 extraction
 // Pure composition of all modal elements rendered by ProviderDetailPageClient.
 import {
   ConfirmModal,
@@ -9,7 +12,11 @@ import {
   TraeAuthModal,
   ProxyConfigModal,
 } from "@/shared/components";
+// The barrel does not re-export the level union, so name it from the module
+// that owns it.
+import type { ProxyConfigLevel } from "@/shared/components/ProxyConfigModal";
 import RiskNoticeModal from "../../components/RiskNoticeModal";
+import ChatGptOAuthModal from "@/shared/components/ChatGptOAuthModal";
 import SiliconFlowEndpointModal from "./SiliconFlowEndpointModal";
 import KimiCodeAuthMethodModal from "./KimiCodeAuthMethodModal";
 import AddApiKeyModal from "./modals/AddApiKeyModal";
@@ -22,15 +29,18 @@ import { AdaptaTutorialModal } from "./AdaptaTutorialModal";
 import { ImportCodexAuthModal, ApplyCodexAuthModal } from "./modals/ImportCodexAuthModal";
 import { ImportClaudeAuthModal, ApplyClaudeAuthModal } from "./modals/ImportClaudeAuthModal";
 import ImportGrokCliAuthModal from "./modals/ImportGrokCliAuthModal";
+import { ImportAgyAuthModal } from "./modals/ImportAgyAuthModal";
 import { type ConnectionRowConnection } from "./ConnectionRow";
 import { type BatchTestResults } from "../hooks/useProviderConnections";
 import { type ConnectionDeleteConfirmState } from "../hooks/useConnectionDeleteConfirm";
 import { type ImportProgress } from "../hooks/useModelImportHandlers";
 import { providerText, type ProviderMessageTranslator } from "../providerPageHelpers";
+import { resolveProviderOAuthBackendId } from "../../providerPageUtils";
 
 interface ProviderInfo {
   name: string;
-  riskNoticeVariant?: string;
+  oauthProviderId?: string;
+  riskNoticeVariant?: RiskNoticeVariant;
   website?: string;
   [key: string]: unknown;
 }
@@ -50,7 +60,7 @@ interface ProviderModalsPanelProps {
   isCommandCode: boolean;
   isUpstreamProxyProvider: boolean;
   subscriptionRisk: boolean;
-  existingConnectionCount?: number;
+  existingConnectionNames?: string[];
   // Risk notice
   showRiskNoticeModal: boolean;
   handleConfirmRiskNotice: () => void;
@@ -71,9 +81,9 @@ interface ProviderModalsPanelProps {
   // AddApiKey
   showAddApiKeyModal: boolean;
   siliconFlowInitialBaseUrl: string | undefined;
-  commandCodeAuthState: { phase: string; [key: string]: unknown };
+  commandCodeAuthState: import("../providerPageHelpers").CommandCodeAuthFlowState;
   handleStartCommandCodeAuth: () => void;
-  handleSaveApiKey: (data: any) => Promise<void>;
+  handleSaveApiKey: (data: Record<string, unknown>) => Promise<string | void>;
   handleCloseAddApiKeyModal: () => void;
   // Batch delete confirm
   batchDeleteConfirmOpen: boolean;
@@ -97,8 +107,8 @@ interface ProviderModalsPanelProps {
   externalLinkLoading: boolean;
   externalLinkError: string | null;
   externalLinkUrl: string | null;
-  externalLinkCopied: boolean;
-  externalLinkCopy: () => void;
+  externalLinkCopied: string | null;
+  externalLinkCopy: (text: string, key?: string) => Promise<boolean>;
   // Edit connection
   showEditModal: boolean;
   setShowEditModal: (open: boolean) => void;
@@ -114,8 +124,6 @@ interface ProviderModalsPanelProps {
   providerNode: any;
   handleUpdateNode: (data: any) => Promise<void>;
   // Codex CLI guide
-  codexCliGuideOpen: boolean;
-  setCodexCliGuideOpen: (open: boolean) => void;
   // Claude auth
   applyClaudeModalConnectionId: string | null;
   setApplyClaudeModalConnectionId: (id: string | null) => void;
@@ -123,6 +131,9 @@ interface ProviderModalsPanelProps {
   handleApplyClaudeAuthLocal: (id: string) => Promise<void>;
   importClaudeModalOpen: boolean;
   setImportClaudeModalOpen: (open: boolean) => void;
+  // Antigravity auth
+  importAgyModalOpen?: boolean;
+  setImportAgyModalOpen?: (open: boolean) => void;
   // Grok Build auth
   importGrokCliModalOpen: boolean;
   setImportGrokCliModalOpen: (open: boolean) => void;
@@ -133,7 +144,7 @@ interface ProviderModalsPanelProps {
   // Proxy config
   proxyTarget: ProxyTarget | null;
   setProxyTarget: (t: ProxyTarget | null) => void;
-  fetchProxyConfig: () => Promise<void>;
+  refreshProxyState: () => Promise<void>;
   // Import progress
   importProgress: ImportProgress;
   showImportModal: boolean;
@@ -152,7 +163,7 @@ export default function ProviderModalsPanel({
   isCcCompatible,
   isUpstreamProxyProvider,
   subscriptionRisk,
-  existingConnectionCount,
+  existingConnectionNames,
   showRiskNoticeModal,
   handleConfirmRiskNotice,
   handleCancelRiskNotice,
@@ -202,14 +213,14 @@ export default function ProviderModalsPanel({
   setShowEditNodeModal,
   providerNode,
   handleUpdateNode,
-  codexCliGuideOpen,
-  setCodexCliGuideOpen,
   applyClaudeModalConnectionId,
   setApplyClaudeModalConnectionId,
   applyingClaudeAuthId,
   handleApplyClaudeAuthLocal,
   importClaudeModalOpen,
   setImportClaudeModalOpen,
+  importAgyModalOpen,
+  setImportAgyModalOpen,
   importGrokCliModalOpen,
   setImportGrokCliModalOpen,
   batchTestResults,
@@ -217,7 +228,7 @@ export default function ProviderModalsPanel({
   emailsVisible,
   proxyTarget,
   setProxyTarget,
-  fetchProxyConfig,
+  refreshProxyState,
   importProgress,
   showImportModal,
   setShowImportModal,
@@ -225,11 +236,13 @@ export default function ProviderModalsPanel({
   setShowTutorialModal,
   t,
 }: ProviderModalsPanelProps) {
+  const oauthProviderId = resolveProviderOAuthBackendId(providerId, providerInfo);
+
   return (
     <>
       {showRiskNoticeModal && subscriptionRisk && (
         <RiskNoticeModal
-          variant={(providerInfo.riskNoticeVariant as string) ?? "oauth"}
+          variant={providerInfo.riskNoticeVariant ?? "oauth"}
           providerId={providerId}
           providerName={providerInfo.name}
           onConfirm={handleConfirmRiskNotice}
@@ -260,6 +273,13 @@ export default function ProviderModalsPanel({
             onSuccess={handleOAuthSuccess}
             onClose={() => setShowOAuthModal(false)}
           />
+        ) : providerId === "chatgpt" ? (
+          <ChatGptOAuthModal
+            isOpen={showOAuthModal}
+            reauthConnection={reauthConnection}
+            onSuccess={handleOAuthSuccess}
+            onClose={() => setShowOAuthModal(false)}
+          />
         ) : providerId === "cursor" ? (
           <CursorAuthModal
             isOpen={showOAuthModal}
@@ -278,7 +298,7 @@ export default function ProviderModalsPanel({
           <OAuthModal
             isOpen={showOAuthModal}
             reauthConnection={reauthConnection}
-            provider={providerId}
+            provider={oauthProviderId}
             providerInfo={providerInfo}
             onSuccess={handleOAuthSuccess}
             onClose={() => setShowOAuthModal(false)}
@@ -298,14 +318,16 @@ export default function ProviderModalsPanel({
           }}
         />
       )}
-      {!isUpstreamProxyProvider && (
+      {/* Mount only while open: closing drops the whole form, so a reopened
+          modal never shows the previous credentials. */}
+      {!isUpstreamProxyProvider && showAddApiKeyModal && (
         <AddApiKeyModal
           isOpen={showAddApiKeyModal}
           provider={providerId}
           providerName={providerInfo.name}
           providerWebsite={providerInfo.website}
           initialBaseUrl={siliconFlowInitialBaseUrl}
-          existingConnectionCount={existingConnectionCount}
+          existingConnectionNames={existingConnectionNames}
           isCompatible={isCompatible}
           isAnthropic={isAnthropicProtocolCompatible}
           isCcCompatible={isCcCompatible}
@@ -320,10 +342,10 @@ export default function ProviderModalsPanel({
         isOpen={batchDeleteConfirmOpen}
         onClose={() => setBatchDeleteConfirmOpen(false)}
         onConfirm={handleBatchDeleteConfirm}
-        title={t("batchDeleteConfirmTitle", "Delete connections")}
+        title={providerText(t, "batchDeleteConfirmTitle", "Delete connections")}
         message={t("batchDeleteConfirm", { count: selectedIds.size })}
-        confirmText={t("batchDeleteConfirmButton", "Delete")}
-        cancelText={t("cancel", "Cancel")}
+        confirmText={providerText(t, "batchDeleteConfirmButton", "Delete")}
+        cancelText={providerText(t, "cancel", "Cancel")}
         loading={batchDeleting}
       />
       <ConfirmModal
@@ -388,7 +410,7 @@ export default function ProviderModalsPanel({
           loading={externalLinkLoading}
           error={externalLinkError}
           url={externalLinkUrl}
-          copied={externalLinkCopied}
+          copied={externalLinkCopied === "extlink" ? "extlink" : false}
           onCopy={externalLinkCopy}
         />
       )}
@@ -421,6 +443,16 @@ export default function ProviderModalsPanel({
           }}
         />
       )}
+      {providerId === "agy" && importAgyModalOpen && (
+        <ImportAgyAuthModal
+          key="import-agy-modal"
+          onClose={() => setImportAgyModalOpen?.(false)}
+          onSuccess={() => {
+            setImportAgyModalOpen?.(false);
+            void fetchConnections();
+          }}
+        />
+      )}
       <BatchTestResultsModal
         batchTestResults={batchTestResults}
         providerInfo={providerInfo}
@@ -433,11 +465,11 @@ export default function ProviderModalsPanel({
         <ProxyConfigModal
           isOpen={!!proxyTarget}
           onClose={() => setProxyTarget(null)}
-          level={proxyTarget.level}
+          level={proxyTarget.level as ProxyConfigLevel}
           levelId={proxyTarget.id}
           levelLabel={proxyTarget.label}
           onSaved={() => {
-            void fetchProxyConfig();
+            void refreshProxyState();
           }}
         />
       )}
@@ -445,7 +477,11 @@ export default function ProviderModalsPanel({
         importProgress={importProgress}
         isOpen={showImportModal}
         onClose={() => {
-          if (importProgress.phase === "done" || importProgress.phase === "error") {
+          if (
+            importProgress.phase === "done" ||
+            importProgress.phase === "error" ||
+            importProgress.phase === "warning"
+          ) {
             setShowImportModal(false);
           }
         }}

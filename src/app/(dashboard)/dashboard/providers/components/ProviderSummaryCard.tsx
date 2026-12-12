@@ -1,10 +1,15 @@
 "use client";
 
-import { Button, Card, Input } from "@/shared/components";
-
+import { Button, Card, Input, Select } from "@/shared/components";
 import type { ProviderDisplayMode } from "../providerPageStorage";
+import {
+  parseProviderConnectionStatus,
+  type ProviderConnectionStatusFilter,
+} from "../providerPageUtils";
 import { CategoryDot } from "./CategoryDot";
 import ProviderDisplayModeControl from "./ProviderDisplayModeControl";
+import ProviderBulkModelSync, { type ProviderBulkModelSyncProps } from "./ProviderBulkModelSync";
+import NewModelsButton from "./NewModelsButton";
 
 type ProviderMessageTranslator = ((key: string, values?: Record<string, unknown>) => string) & {
   has?: (key: string) => boolean;
@@ -35,13 +40,18 @@ export interface ProviderSummaryStats {
 interface ProviderSummaryCardProps {
   activeCategory: string | null;
   activeServiceKind: string | null;
+  connectionStatus: ProviderConnectionStatusFilter;
+  onConnectionStatusChange(status: ProviderConnectionStatusFilter): void;
   onServiceKindChange(kind: string | null): void;
-  disabledConfigured: boolean;
+  catalogSync: ProviderBulkModelSyncProps;
   displayMode: ProviderDisplayMode;
   modelSearchQuery: string;
+  onBatchTest(mode: string): void;
   onCategoryChange(category: string | null, freeOnly: boolean): void;
   onDisplayModeChange(mode: ProviderDisplayMode): void;
   onNewProvider(): void;
+  onImportFromFile(): void;
+  onImportOAuthExport?(): void;
   searchQuery: string;
   setModelSearchQuery(value: string): void;
   setSearchQuery(value: string): void;
@@ -49,9 +59,7 @@ interface ProviderSummaryCardProps {
   summaryStats: ProviderSummaryStats;
   t: ProviderMessageTranslator;
   tc: ProviderMessageTranslator;
-  /** Whether the "Filters & tools" panel is open (owned by the page, remembered per browser). */
-  toolsOpen: boolean;
-  onToolsOpenChange(open: boolean): void;
+  testingMode: string | null;
 }
 
 function providerText(
@@ -90,13 +98,18 @@ const SERVICE_KIND_CHIPS: Array<{ key: string; icon: string; labelKey: string; f
 export default function ProviderSummaryCard({
   activeCategory,
   activeServiceKind,
+  connectionStatus,
+  onConnectionStatusChange,
   onServiceKindChange,
-  disabledConfigured,
+  catalogSync,
   displayMode,
   modelSearchQuery,
+  onBatchTest,
   onCategoryChange,
   onDisplayModeChange,
   onNewProvider,
+  onImportFromFile,
+  onImportOAuthExport,
   searchQuery,
   setModelSearchQuery,
   setSearchQuery,
@@ -104,250 +117,225 @@ export default function ProviderSummaryCard({
   summaryStats,
   t,
   tc,
-  toolsOpen,
-  onToolsOpenChange,
+  testingMode,
 }: ProviderSummaryCardProps) {
-  // The advanced controls live in the "Filters & tools" panel, collapsed by default. The
-  // page owns the open/closed state (it also gates each section's "Test all" button).
-  const toggleTools = () => onToolsOpenChange(!toolsOpen);
-
+  // A category with no provider in the catalog (cloud agents: removed; the upstream-proxy one
+  // when no backend is listed) leads nowhere, so its chip is not shown.
   const categories = [
-    { key: null, color: null, label: t("providerSummaryAll"), stat: summaryStats.all },
-    { key: "oauth", color: "bg-blue-500", label: t("oauthLabel"), stat: summaryStats.oauth },
-    { key: "ide", color: "bg-cyan-500", label: "IDE", stat: summaryStats.ide },
+    { key: null, label: t("providerSummaryAll"), stat: summaryStats.all },
+    { key: "oauth", label: t("oauthLabel"), stat: summaryStats.oauth },
+    {
+      key: "ide",
+      label: providerText(t, "categoryIde", "IDE"),
+      stat: summaryStats.ide,
+    },
     {
       key: "free",
-      color: "bg-green-500",
       label: t("freeTier"),
       stat: summaryStats.free,
       title: t("freeAggregated"),
     },
-    { key: "no-auth", color: "bg-stone-500", label: t("noAuthLabel"), stat: summaryStats.noauth },
+    { key: "no-auth", label: t("noAuthLabel"), stat: summaryStats.noauth },
     {
       key: "upstream-proxy",
-      color: "bg-indigo-500",
       label: t("upstreamProxyLabel"),
       stat: summaryStats.upstreamproxy,
     },
-    { key: "apikey", color: "bg-amber-500", label: t("apiKeyLabel"), stat: summaryStats.apikey },
+    { key: "apikey", label: t("apiKeyLabel"), stat: summaryStats.apikey },
     {
       key: "compatible",
-      color: "bg-orange-500",
       label: t("compatibleLabel"),
       stat: summaryStats.compatible,
     },
-    { key: "webcookie", color: "bg-purple-500", label: "Web Cookie", stat: summaryStats.webcookie },
-    { key: "search", color: "bg-teal-500", label: "Search", stat: summaryStats.search },
+    {
+      key: "webcookie",
+      label: providerText(t, "categoryWebCookie", "Web Cookie"),
+      stat: summaryStats.webcookie,
+    },
+    {
+      key: "search",
+      label: providerText(t, "categorySearch", "Search"),
+      stat: summaryStats.search,
+    },
     {
       key: "webfetch",
-      color: "bg-orange-500",
       label: t("webFetch"),
       stat: summaryStats.webfetch,
       title: t("webFetchTooltip"),
     },
-    { key: "audio", color: "bg-rose-500", label: "Audio", stat: summaryStats.audio },
-    { key: "local", color: "bg-emerald-500", label: "Local", stat: summaryStats.local },
+    {
+      key: "audio",
+      label: providerText(t, "categoryAudio", "Audio"),
+      stat: summaryStats.audio,
+    },
+    {
+      key: "local",
+      label: providerText(t, "categoryLocal", "Local"),
+      stat: summaryStats.local,
+    },
     {
       key: "cloudagent",
-      color: "bg-violet-500",
-      label: "Cloud Agent",
+      label: providerText(t, "categoryCloudAgent", "Cloud Agent"),
       stat: summaryStats.cloudagent,
     },
-  ].filter(
-    (category) =>
-      !["no-auth", "upstream-proxy", "cloudagent"].includes(category.key) || category.stat.total > 0
-  );
-
-  // Filters that can hide providers. Counted on the toggle (and explained when the
-  // panel is collapsed) so a closed panel never silently narrows the list.
-  const activeFilterCount =
-    (activeCategory || showFreeOnly ? 1 : 0) +
-    (activeServiceKind ? 1 : 0) +
-    (modelSearchQuery.trim() ? 1 : 0) +
-    (displayMode !== "all" ? 1 : 0);
-
-  const clearFilters = () => {
-    onCategoryChange(null, false);
-    onServiceKindChange(null);
-    setModelSearchQuery("");
-    onDisplayModeChange("all");
-  };
-
-  const searchPlaceholder = providerText(t, "searchAllProviders", "Search all providers…");
-  const clearFiltersLabel = providerText(t, "clearFilters", "Clear filters");
+  ].filter((category) => category.key === null || category.stat.total > 0);
 
   return (
     <Card padding="sm">
       <div className="flex flex-col gap-3">
         <div className="flex items-center gap-3 flex-wrap">
-          <div className="relative flex-1 min-w-[200px]">
+          <div className="relative flex-1 min-w-[160px]">
             <Input
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={searchPlaceholder}
-              aria-label={searchPlaceholder}
+              placeholder={t("searchProviders")}
+              aria-label={t("searchProviders")}
               icon="search"
               inputClassName={searchQuery ? "pr-9" : ""}
             />
             {searchQuery && (
-              <button
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                tone="muted"
+                icon="close"
                 onClick={() => setSearchQuery("")}
-                className="absolute inset-y-0 right-0 flex items-center pr-2.5 text-text-muted hover:text-text-primary transition-colors"
+                className="absolute right-1 top-1/2 -translate-y-1/2"
                 aria-label={tc("clear")}
-              >
-                <span className="material-symbols-outlined text-[18px]">close</span>
-              </button>
+              />
             )}
           </div>
-          <Button
-            variant={toolsOpen ? "secondary" : "outline"}
-            icon="tune"
-            iconRight={toolsOpen ? "expand_less" : "expand_more"}
-            onClick={toggleTools}
-            aria-expanded={toolsOpen}
-            data-testid="provider-tools-toggle"
-          >
-            {providerText(t, "filtersAndTools", "Filters & tools")}
-            {activeFilterCount > 0 && (
-              <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-primary/10 px-1.5 text-[11px] font-semibold text-primary">
-                {activeFilterCount}
-              </span>
+          <div className="relative flex-1 min-w-[160px]">
+            <Input
+              value={modelSearchQuery}
+              onChange={(e) => setModelSearchQuery(e.target.value)}
+              placeholder={providerText(t, "searchByModel", "Search by model…")}
+              aria-label={providerText(t, "searchByModelAria", "Search by model")}
+              icon="psychology"
+              inputClassName={modelSearchQuery ? "pr-9" : ""}
+            />
+            {modelSearchQuery && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                tone="muted"
+                icon="close"
+                onClick={() => setModelSearchQuery("")}
+                className="absolute right-1 top-1/2 -translate-y-1/2"
+                aria-label={tc("clear")}
+              />
             )}
+          </div>
+          <Select
+            className="w-full sm:w-auto"
+            aria-label={t("connectionStatusFilter")}
+            value={connectionStatus}
+            onChange={(event) =>
+              onConnectionStatusChange(parseProviderConnectionStatus(event.target.value))
+            }
+            nativeSize="sm"
+          >
+            <option value="all">{t("connectionStatusAll")}</option>
+            <option value="active">{tc("active")}</option>
+            <option value="inactive">{tc("inactive")}</option>
+            <option value="no-connection">{t("noConnections")}</option>
+          </Select>
+          <ProviderDisplayModeControl
+            disabledConfigured={catalogSync.connections.length === 0}
+            mode={displayMode}
+            onChange={onDisplayModeChange}
+            t={t}
+          />
+          <Button size="sm" icon="add" onClick={onNewProvider}>
+            {providerText(t, "onboardingWizardShort", "Onboarding Wizard")}
+          </Button>
+          <Button size="sm" variant="secondary" icon="upload_file" onClick={onImportFromFile}>
+            {providerText(t, "importFromFile", "Import from file")}
+          </Button>
+          <NewModelsButton />
+          <ProviderBulkModelSync {...catalogSync} />
+          {onImportOAuthExport && (
+            <Button size="sm" variant="secondary" icon="key_vertical" onClick={onImportOAuthExport}>
+              {providerText(t, "importOAuthExport", "Import OAuth export")}
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="outline"
+            icon="play_arrow"
+            loading={testingMode === "all"}
+            onClick={() => onBatchTest("all")}
+            disabled={!!testingMode}
+            title={t("testAll")}
+          >
+            {testingMode === "all" ? t("testing") : t("testAll")}
           </Button>
         </div>
 
-        {!toolsOpen && activeFilterCount > 0 && (
-          <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
-            <span className="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">
-              filter_alt
-            </span>
-            <span>
-              {providerText(
-                t,
-                "filtersActiveHint",
-                "Some filters are on, so not every provider is shown."
-              )}
-            </span>
-            <button
-              type="button"
-              onClick={clearFilters}
-              className="font-medium text-primary underline-offset-2 hover:underline"
-            >
-              {clearFiltersLabel}
-            </button>
-          </div>
-        )}
-
-        {toolsOpen && (
-          <div
-            className="flex flex-col gap-3 border-t border-border pt-3"
-            data-testid="provider-tools-panel"
-          >
-            <div className="flex items-center gap-3 flex-wrap">
-              <div className="relative flex-1 min-w-[160px]">
-                <Input
-                  value={modelSearchQuery}
-                  onChange={(e) => setModelSearchQuery(e.target.value)}
-                  placeholder={t("searchByModel") || "Search by model…"}
-                  aria-label={t("searchByModel") || "Search by model"}
-                  icon="psychology"
-                  inputClassName={modelSearchQuery ? "pr-9" : ""}
-                />
-                {modelSearchQuery && (
-                  <button
-                    onClick={() => setModelSearchQuery("")}
-                    className="absolute inset-y-0 right-0 flex items-center pr-2.5 text-text-muted hover:text-text-primary transition-colors"
-                    aria-label={tc("clear")}
-                  >
-                    <span className="material-symbols-outlined text-[18px]">close</span>
-                  </button>
-                )}
-              </div>
-              <ProviderDisplayModeControl
-                disabledConfigured={disabledConfigured}
-                mode={displayMode}
-                onChange={onDisplayModeChange}
-                t={t}
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="secondary" icon="checklist" onClick={onNewProvider}>
-                {providerText(t, "stepByStepSetup", "Step-by-step setup")}
+        <div className="border-t border-border pt-3 flex flex-wrap items-center gap-2 [&>button]:grow [&>button]:justify-center sm:[&>button]:grow-0">
+          {categories.map((cat) => {
+            const isActive =
+              (cat.key === null && !activeCategory && !showFreeOnly) ||
+              (cat.key === "free" && showFreeOnly) ||
+              (cat.key !== "free" &&
+                cat.key !== null &&
+                !showFreeOnly &&
+                activeCategory === cat.key);
+            return (
+              <Button
+                key={cat.key ?? "all"}
+                size="sm"
+                variant={isActive ? "secondary" : "ghost"}
+                aria-pressed={isActive}
+                onClick={() => onCategoryChange(cat.key, cat.key === "free")}
+                className="gap-1.5"
+                title={cat.title || cat.label}
+              >
+                {cat.key && <CategoryDot category={cat.key} label={cat.label} />}
+                <span>{cat.label}</span>
+                {/* Full-opacity muted ink: the old opacity-70 "/total" fell to 3.28:1 on the kit
+                    button (axe color-contrast, F4). */}
+                <span className="text-2xs text-text-muted">
+                  {cat.stat.configured}
+                  <span>/{cat.stat.total}</span>
+                </span>
               </Button>
-              {activeFilterCount > 0 && (
-                <Button size="sm" variant="ghost" icon="filter_alt_off" onClick={clearFilters}>
-                  {clearFiltersLabel}
-                </Button>
-              )}
-            </div>
+            );
+          })}
+        </div>
 
-            <div className="border-t border-border pt-3 flex flex-wrap items-center gap-2">
-              {categories.map((cat) => {
-                const isActive =
-                  (cat.key === null && !activeCategory && !showFreeOnly) ||
-                  (cat.key === "free" && showFreeOnly) ||
-                  (cat.key !== "free" &&
-                    cat.key !== null &&
-                    !showFreeOnly &&
-                    activeCategory === cat.key);
-                return (
-                  <button
-                    key={cat.key ?? "all"}
-                    onClick={() => onCategoryChange(cat.key, cat.key === "free")}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors ${
-                      isActive
-                        ? "bg-primary text-on-primary border-primary"
-                        : "bg-bg-subtle border-border text-text-muted hover:text-text-primary hover:border-primary/30"
-                    }`}
-                    title={cat.title || cat.label}
-                  >
-                    {cat.color && <CategoryDot color={cat.color} label={cat.label} />}
-                    <span>{cat.label}</span>
-                    <span
-                      className={`text-[11px] ${isActive ? "text-on-primary/80" : "text-text-muted"}`}
-                    >
-                      {cat.stat.configured}
-                      <span className="opacity-70">/{cat.stat.total}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="border-t border-border pt-3 flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-medium uppercase tracking-wide text-text-muted mr-1">
-                {providerText(t, "filterByMedia", "Media")}
-              </span>
-              {SERVICE_KIND_CHIPS.map((chip) => {
-                const isActive = activeServiceKind === chip.key;
-                return (
-                  <button
-                    key={chip.key}
-                    onClick={() => onServiceKindChange(isActive ? null : chip.key)}
-                    aria-pressed={isActive}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors ${
-                      isActive
-                        ? "bg-primary text-on-primary border-primary"
-                        : "bg-bg-subtle border-border text-text-muted hover:text-text-primary hover:border-primary/30"
-                    }`}
-                  >
-                    <span className="material-symbols-outlined text-[14px]">{chip.icon}</span>
-                    <span>{providerText(t, chip.labelKey, chip.fallback)}</span>
-                  </button>
-                );
-              })}
-              {activeServiceKind && (
-                <button
-                  onClick={() => onServiceKindChange(null)}
-                  className="text-[11px] text-text-muted hover:text-text-primary underline-offset-2 hover:underline"
-                >
-                  {providerText(t, "clearMediaFilter", "Clear")}
-                </button>
-              )}
-            </div>
-          </div>
-        )}
+        <div className="border-t border-border pt-3 flex flex-wrap items-center gap-2 [&>button]:grow [&>button]:justify-center sm:[&>button]:grow-0">
+          <span className="ci-eyebrow mr-1" data-size="2xs" data-weight="medium">
+            {providerText(t, "filterByMedia", "Media")}
+          </span>
+          {SERVICE_KIND_CHIPS.map((chip) => {
+            const isActive = activeServiceKind === chip.key;
+            return (
+              <Button
+                key={chip.key}
+                size="sm"
+                variant={isActive ? "secondary" : "ghost"}
+                icon={chip.icon}
+                onClick={() => onServiceKindChange(isActive ? null : chip.key)}
+                aria-pressed={isActive}
+                className="gap-1.5"
+              >
+                <span>{providerText(t, chip.labelKey, chip.fallback)}</span>
+              </Button>
+            );
+          })}
+          {activeServiceKind && (
+            <Button
+              size="sm"
+              variant="ghost"
+              tone="muted"
+              onClick={() => onServiceKindChange(null)}
+              className="underline-offset-2 hover:underline"
+            >
+              {providerText(t, "clearMediaFilter", "Clear")}
+            </Button>
+          )}
+        </div>
       </div>
     </Card>
   );

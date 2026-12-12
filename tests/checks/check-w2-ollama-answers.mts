@@ -3,7 +3,8 @@
 // an error answer (a refused key, a rate limit) became a 200 with an empty message, so the client
 // never learnt of the error, and the answer to `stream: false` (one JSON completion) lost its
 // text. An error now keeps its status, headers and body; a JSON completion becomes one Ollama
-// object with its text. A streamed answer is turned as before, byte for byte.
+// object with its text. A streamed answer ends with exactly one done line, as Ollama's own stream
+// does (the one that carries the tool calls when there are any).
 // Fake answers only; no server, no network. Run from the repository root:
 //   sh tests/checks/run.sh check-w2-ollama-answers.mts
 import { transformToOllama } from "../../open-sse/utils/ollamaTransform.ts";
@@ -38,11 +39,9 @@ const doneLine = line({ model: "m", message: { role: "assistant", content: "" },
   const text = await res.text();
   const want =
     line({ model: "m", message: { role: "assistant", content: "Hello" }, done: false }) +
-    doneLine +
-    doneLine +
     doneLine;
   check(
-    "a streamed text answer: the same Ollama lines as before",
+    "a streamed text answer: its text, then one done line",
     res.status === 200 &&
       res.headers.get("content-type") === "application/x-ndjson" &&
       text === want,
@@ -83,11 +82,9 @@ const doneLine = line({ model: "m", message: { role: "assistant", content: "" },
         tool_calls: [{ function: { name: "get", arguments: { a: 1 } } }],
       },
       done: true,
-    }) +
-    doneLine +
-    doneLine;
+    });
   check(
-    "a streamed tool call: the same Ollama lines as before",
+    "a streamed tool call: one done line that carries the call",
     res.status === 200 && text === want,
     JSON.stringify(text)
   );
@@ -211,7 +208,8 @@ const errorLines = (text: string) =>
       line({ model: "m", message: { role: "assistant", content: "Half" }, done: false })
     ) &&
       errors.length === 1 &&
-      errors[0] === "Upstream stream failed",
+      errors[0] === "Upstream stream failed" &&
+      !text.includes('"done":true'),
     JSON.stringify(text)
   );
 }
@@ -229,6 +227,63 @@ const errorLines = (text: string) =>
     "a context overflow inside the stream: the error line",
     errors.length === 1 && errors[0] === "prompt is too long",
     JSON.stringify(errors)
+  );
+}
+
+// A completion with reasoning keeps it as Ollama's thinking; a body that is not JSON is an empty answer.
+{
+  const res = transformToOllama(
+    json(200, {
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "Hi", reasoning_content: "Think" },
+          finish_reason: "stop",
+        },
+      ],
+    }),
+    "m"
+  );
+  const o = JSON.parse(await res.text());
+  check(
+    "a JSON completion with reasoning: thinking next to the text",
+    o.message.content === "Hi" && o.message.thinking === "Think" && o.done === true,
+    JSON.stringify(o)
+  );
+}
+{
+  const res = transformToOllama(
+    new Response("not json", { headers: { "Content-Type": "application/json" } }),
+    "m"
+  );
+  const text = await res.text();
+  check(
+    "a malformed JSON body: one empty Ollama object",
+    text === JSON.stringify({ model: "m", message: { role: "assistant", content: "" }, done: true }),
+    JSON.stringify(text)
+  );
+}
+{
+  const res = transformToOllama(
+    json(200, {
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: "",
+            tool_calls: [{ function: { name: "get", arguments: '{"a":' } }],
+          },
+        },
+      ],
+    }),
+    "m"
+  );
+  const o = JSON.parse(await res.text());
+  check(
+    "a JSON completion with cut tool arguments: an empty arguments object, no throw",
+    JSON.stringify(o.message.tool_calls) === JSON.stringify([{ function: { name: "get", arguments: {} } }]),
+    JSON.stringify(o)
   );
 }
 

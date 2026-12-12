@@ -5,21 +5,25 @@
  *
  * Auth: requireManagementAuth
  * Zod:  PlanUpsertSchema from @/shared/schemas/quota (PUT only)
- * Audit: quota.plan.updated on PUT and DELETE (DELETE reverts override to auto/catalog)
- * Sanitization: all error responses via buildErrorBody
+ * Audit: quota.plan.updated on PUT and DELETE (B26 — DELETE reverts override to auto/catalog)
+ * Sanitization: all error responses via buildErrorBody (Hard Rule, B25)
  *
  * For PUT: provider is derived from the connectionId via getProviderConnectionById.
  * If the connection lookup fails (e.g. provider not found), provider defaults to
  * "unknown" — the override is still stored so operator can correct later.
  *
- * Part of: the Quota Sharing REST routes.
+ * Part of: Group B — REST routes for Quota Sharing (plan 22, frente F8).
  */
 
 import { NextResponse } from "next/server";
 import { buildErrorBody } from "@trouteai/open-sse/utils/error";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { PlanUpsertSchema } from "@/shared/schemas/quota";
-import { getProviderPlan, upsertProviderPlan, deleteProviderPlan } from "@/lib/localDb";
+import {
+  getPlan as getProviderPlan,
+  upsertPlan as upsertProviderPlan,
+  deletePlan as deleteProviderPlan,
+} from "@/lib/db/providerPlans";
 import { resolvePlan } from "@/lib/quota/planResolver";
 import { resolveConnectionProvider } from "@/lib/quota/connectionProvider";
 import { logAuditEvent, getAuditRequestContext } from "@/lib/compliance/index";

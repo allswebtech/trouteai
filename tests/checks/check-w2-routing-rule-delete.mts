@@ -3,7 +3,7 @@
 // the rule in the list, as it is still stored and still routes requests. A quick double press on
 // Save stores a new rule once.
 // In-process, no server and no page: the component runs on a small stand-in for React's hooks,
-// the confirmation is pressed through the real dialog, and fetch is a stand-in.
+// the confirmation is pressed through the section's own confirm dialog, and fetch is a stand-in.
 // Run from the repository root:
 //   sh tests/checks/run.sh check-w2-routing-rule-delete.mts
 import fs from "node:fs";
@@ -19,7 +19,7 @@ const check = (name: string, ok: boolean, detail = "") => {
 type Any = any;
 
 const { IntlProvider } = await import("next-intl");
-const { ConfirmDialogHost } = await import("../../src/shared/components/ConfirmDialog.tsx");
+const { ConfirmModal } = await import("../../src/shared/components/Modal.tsx");
 const { default: ModelRoutingSection } =
   await import("../../src/shared/components/ModelRoutingSection.tsx");
 const messages = JSON.parse(fs.readFileSync("src/i18n/messages/en.json", "utf8"));
@@ -106,7 +106,10 @@ function findAll(node: Any, pred: (el: Any) => boolean, out: Any[] = []): Any[] 
   }
   if (typeof node === "object" && "props" in node) {
     if (pred(node)) out.push(node);
-    findAll(node.props?.children, pred, out);
+    // children, and elements passed in other props (a card's action, a dialog's footer)
+    for (const value of Object.values(node.props ?? {})) {
+      if (value && typeof value === "object") findAll(value, pred, out);
+    }
   }
   return out;
 }
@@ -166,25 +169,26 @@ globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
 
 const deleteLabel = messages.common.delete;
 const deleteButtons = (tree: unknown) =>
-  findAll(tree, (el) => el.type === "button" && el.props?.["aria-label"] === deleteLabel);
+  findAll(
+    tree,
+    (el) => el.props?.["aria-label"] === deleteLabel && typeof el.props?.onClick === "function"
+  );
 
 async function deleteOnce(answer: number | "network") {
   deleteAnswer = answer;
   calls.length = 0;
-  const host = mount(() => ConfirmDialogHost());
-  host.render();
   const section = mount(() => ModelRoutingSection({ combos: [{ id: "combo-1", name: "alpha" }] }));
   section.render();
   await settle();
   const before = deleteButtons(section.render()).length;
   deleteButtons(section.render())[0]?.props.onClick();
-  // The confirmation: press its act (the second footer button).
-  const modal = findAll(host.render(), (el) => el.props?.footer != null)[0];
-  const asked = String(
-    findAll(modal?.props?.children, (el) => el.type === "p")[0]?.props?.children ?? ""
-  );
-  const act = findAll(modal?.props?.footer, (el) => typeof el.props?.onClick === "function")[1];
-  act?.props.onClick();
+  // The confirmation the section shows: read its question, press its confirm.
+  const modal = findAll(
+    section.render(),
+    (el) => el.type === ConfirmModal && el.props?.isOpen === true
+  )[0];
+  const asked = String(modal?.props?.message?.props?.children ?? "");
+  modal?.props?.onConfirm?.();
   await settle();
   const after = deleteButtons(section.render()).length;
   const sent = calls.filter((c) => c.startsWith("DELETE ")).length;
@@ -232,9 +236,11 @@ for (const [answer, words] of [
   findAll(section.render(), (el) => el.props?.placeholder === "claude-sonnet*")[0]?.props.onChange({
     target: { value: "shop-new-*" },
   });
+  // The combo field: the kit select labelled "Route to combo".
   findAll(
     section.render(),
-    (el) => el.props?.placeholder === messages.settings.selectCombo
+    (el) =>
+      el.props?.label === messages.settings.routeToCombo && typeof el.props?.onChange === "function"
   )[0]?.props.onChange({ target: { value: "combo-1" } });
   let presses = 0;
   for (let i = 0; i < 2; i++) {

@@ -3,6 +3,10 @@
 // a private or local address and the guarded request followed it there.
 // No request leaves this computer: the made-up ".example" names are answered by a patched DNS
 // lookup, and every connection goes to this check's own listener on a free port.
+// That makes every name "rebind": the host check sees a public address, the connection gets
+// 127.0.0.1. The connect-time guard refuses exactly that (its own case at the end), so the hop
+// cases run on the native fetch (bypassProxyPatch), which has the same hop guard and no
+// connect-time layer.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-redirect-guard.mts
 import dns from "node:dns";
@@ -82,7 +86,8 @@ const { safeOutboundFetch } = await import("../../src/shared/network/safeOutboun
 const run = async (
   path: string,
   guard: "public-only" | "block-metadata" | "none",
-  timeoutMs = 5000
+  timeoutMs = 5000,
+  bypassProxyPatch = true
 ) => {
   try {
     const response = await safeOutboundFetch(`http://shop.example:${port}${path}`, {
@@ -90,6 +95,7 @@ const run = async (
       allowRedirect: true,
       retry: false,
       timeoutMs,
+      bypassProxyPatch,
       headers: { Authorization: "Bearer " + "made-up-value" },
     });
     return { status: response.status, body: await response.text(), code: "" };
@@ -175,6 +181,20 @@ check(
   "guard none: a 302 to 127.0.0.1 is followed, as before",
   none.status === 200 && JSON.parse(none.body || "{}").path === "/secret",
   JSON.stringify(none)
+);
+
+// Connect time: the name passed the host check as 203.0.113.10, the connection's own lookup gives
+// 127.0.0.1. The guarded lookup refuses it before any byte is sent.
+const hitsBefore = hits["shop.example/models"] || 0;
+const rebound = await run("/models", "public-only", 5000, false);
+check(
+  "public-only: a name that resolves to 127.0.0.1 at connect time is refused",
+  rebound.status === 0 && rebound.code === "URL_GUARD_BLOCKED",
+  JSON.stringify(rebound)
+);
+check(
+  "public-only: the rebound connection sent no request",
+  (hits["shop.example/models"] || 0) === hitsBefore
 );
 
 server.close();

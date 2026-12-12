@@ -2,8 +2,12 @@
 // Extracted verbatim from sseParser.ts (file-size cap): pure parsing, no host
 // state, following the handlers submodule pattern (chatCore/, responseSanitizer/).
 import { normalizeOpenAICompatibleFinishReasonString } from "../../utils/finishReason.ts";
-import { TRUNCATED_STREAM_FINISH_REASON, hasSseDoneMarker } from "./truncation.ts";
 import { stripObfuscationZeroWidth } from "../../utils/zeroWidth.ts";
+import {
+  TRUNCATED_STREAM_FINISH_REASON,
+  hasSseDoneMarker,
+  markTruncatedStreamBody,
+} from "./truncation.ts";
 
 type AccumulatedToolCall = {
   id: string;
@@ -24,6 +28,16 @@ type GeminiSSEAccumulator = {
 
 function stripZeroWidth(value: unknown): unknown {
   if (typeof value === "string") return stripObfuscationZeroWidth(value);
+  if (value && typeof value === "object") {
+    if (Array.isArray(value)) {
+      return value.map(stripZeroWidth);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = stripZeroWidth(v);
+    }
+    return out;
+  }
   return value;
 }
 
@@ -39,10 +53,12 @@ function isSpaceAt(text: string, i: number): boolean {
  * Find the first "[Tool call: name]" whose "]" is followed by whitespace that ends in a line
  * break, then "Arguments:" and at least one more character. One pass over the text, with the same
  * result as /^[\s\S]*?\[Tool call:\s*([^\]\n]+)\]\s*\nArguments:\s*([\s\S]+?)\s*$/ (both groups
- * trimmed): that expression backtracked over long runs of spaces in an answer text, and one
+ * trimmed; `prefix` is the text before the mark): that expression backtracked over long runs of spaces in an answer text, and one
  * answer held the whole process for seconds.
  */
-export function matchTextualToolCall(text: string): { name: string; rawArgs: string } | null {
+export function matchTextualToolCall(
+  text: string
+): { name: string; rawArgs: string; prefix: string } | null {
   let closeAt = -1;
   let argsStart = -1; // -1: the text after this "]" is not "\nArguments:" and more
   let lastBreak = -1; // the last "\n" before closeAt, looked for back to the first name start
@@ -84,6 +100,7 @@ export function matchTextualToolCall(text: string): { name: string; rawArgs: str
     return {
       name: text.slice(nameStart, closeAt).trim(),
       rawArgs: text.slice(argsStart).trim(),
+      prefix: text.slice(0, mark),
     };
   }
   return null;
@@ -93,7 +110,9 @@ export function matchTextualToolCall(text: string): { name: string; rawArgs: str
  * Detect the `[Tool call: name]\nArguments: {...}` textual convention some
  * Gemini/Antigravity models emit instead of a native functionCall part.
  */
-function tryParseTextualToolCall(text: string): { name: string; args: unknown } | null {
+function tryParseTextualToolCall(
+  text: string
+): { name: string; args: unknown; prefix: string } | null {
   const normalized = stripObfuscationZeroWidth(text);
   const match = matchTextualToolCall(normalized);
   if (!match) return null;
@@ -101,7 +120,7 @@ function tryParseTextualToolCall(text: string): { name: string; args: unknown } 
   const rawArgs = match.rawArgs;
   if (!name || !rawArgs) return null;
   try {
-    return { name, args: stripZeroWidth(JSON.parse(rawArgs)) };
+    return { name, args: stripZeroWidth(JSON.parse(rawArgs)), prefix: match.prefix };
   } catch {
     return null;
   }
@@ -114,21 +133,44 @@ function extractGeminiMarkdownShortcut(parsed: Record<string, unknown>): string 
   return typeof response?.markdown === "string" ? response.markdown : null;
 }
 
+function pushTextualToolCall(
+  call: { name: string; args: unknown },
+  acc: GeminiSSEAccumulator
+): void {
+  acc.toolCalls.push({
+    id: `${call.name}-${Date.now()}-${acc.toolCalls.length}`,
+    index: acc.toolCalls.length,
+    type: "function",
+    function: { name: call.name, arguments: JSON.stringify(call.args || {}) },
+  });
+}
+
 /** Append one candidate content part (text or textual tool call) onto the accumulator. */
 function applyCandidatePart(part: Record<string, unknown>, acc: GeminiSSEAccumulator): void {
-  if (typeof part.text !== "string" || part.thought || part.thoughtSignature) return;
-
-  const textualToolCall = tryParseTextualToolCall(part.text);
-  if (textualToolCall) {
+  // Native function calls (Gemini 3.x / Antigravity)
+  const fc = part.functionCall as Record<string, unknown> | undefined;
+  if (fc && typeof fc.name === "string") {
     acc.toolCalls.push({
-      id: `${textualToolCall.name}-${Date.now()}-${acc.toolCalls.length}`,
+      id:
+        typeof fc.id === "string" && fc.id.length > 0
+          ? fc.id
+          : `${fc.name}-${Date.now()}-${acc.toolCalls.length}`,
       index: acc.toolCalls.length,
       type: "function",
       function: {
-        name: textualToolCall.name,
-        arguments: JSON.stringify(textualToolCall.args || {}),
+        name: fc.name,
+        arguments: JSON.stringify(stripZeroWidth(fc.args ?? {})),
       },
     });
+    acc.sawContent = true; // a tool-only stream cut before finishReason is still a cut stream
+    return;
+  }
+
+  if (typeof part.text !== "string" || part.thought === true) return;
+
+  const textualToolCall = tryParseTextualToolCall(part.text);
+  if (textualToolCall) {
+    pushTextualToolCall(textualToolCall, acc);
   } else {
     acc.textContent += part.text;
   }
@@ -166,9 +208,8 @@ function nonNegativeOr<T>(value: unknown, fallback: T): number | T {
 }
 
 /**
- * The cached-token count of a usage snapshot. A count larger than the prompt is not a valid
- * breakdown of it and is dropped; a snapshot without the field keeps the last valid count
- * (Gemini's snapshots are cumulative).
+ * Resolve the cached-token count of a usage snapshot. A reported count larger than the prompt
+ * is invalid; a snapshot that omits the field keeps the last valid count (snapshots are cumulative).
  */
 function resolveCachedTokens(
   um: Record<string, unknown>,
@@ -185,9 +226,11 @@ function resolveCachedTokens(
 }
 
 /**
- * Put the cached-token count on the usage as `prompt_tokens_details.cached_tokens` (a part of
- * the prompt count, not extra input). A reported 0 or an invalid count leaves the plain usage
- * shape: this object goes to clients as it is.
+ * Fold the resolved cached-token count into the accumulated usage. A positive count is exposed as
+ * `prompt_tokens_details.cached_tokens` (a breakdown of the inclusive prompt count, not extra
+ * input). A reported zero or an invalid count keeps the plain usage shape: this object is returned
+ * to clients as-is, so no internal evidence marker is added to it. A snapshot that omits the field
+ * keeps the last valid count.
  */
 function applyCacheEvidence(
   usage: Record<string, unknown>,
@@ -202,8 +245,8 @@ function applyCacheEvidence(
 }
 
 /**
- * The event's usageMetadata. Cloud Code nests it under `response`; native Gemini sends it at the
- * top level, also next to a `response` that carries only candidates.
+ * The event's usageMetadata. Cloud Code nests it under `response`; native Gemini can send it at
+ * the top level, also next to a `response` that carries only candidates.
  */
 function readUsageMetadata(parsed: Record<string, unknown>): Record<string, unknown> | undefined {
   const response = parsed.response as Record<string, unknown> | undefined;
@@ -214,9 +257,9 @@ function readUsageMetadata(parsed: Record<string, unknown>): Record<string, unkn
 }
 
 /**
- * The cumulative completion count and its reasoning part. Gemini counts thoughts apart from
- * candidates; OpenAI's completion_tokens includes them (the same rule as the streamed answer).
- * A snapshot without candidatesTokenCount keeps the last completion count.
+ * Resolve the cumulative completion count and its reasoning part. Gemini reports thoughts apart
+ * from candidates; OpenAI's completion_tokens includes them (same rule as the streaming and
+ * non-stream translators). A snapshot without candidatesTokenCount keeps the last completion.
  */
 function resolveCompletionTokens(
   um: Record<string, unknown>,
@@ -234,10 +277,7 @@ function resolveCompletionTokens(
   return { completionTokens, reasoningTokens };
 }
 
-/**
- * The total: the reported one, else the last one, else prompt + completion. A first snapshot
- * that reports 0 before any count is known gets the derived total instead.
- */
+/** Resolve total tokens while preserving Gemini's first-zero and later-zero semantics. */
 function resolveTotalTokens(
   reportedTotalTokens: number | undefined,
   previousUsage: Record<string, unknown>,
@@ -265,6 +305,7 @@ function applyUsageMetadata(parsed: Record<string, unknown>, acc: GeminiSSEAccum
   const previousTotalTokens = nonNegativeOr(previousUsage.total_tokens, undefined);
   const promptTokens = nonNegativeOr(um.promptTokenCount, previousPromptTokens);
   const { completionTokens, reasoningTokens } = resolveCompletionTokens(um, previousUsage);
+  // Preserve the upstream total-zero semantics and the PR reasoning-inclusive counts.
   const totalTokens = resolveTotalTokens(
     nonNegativeOr(um.totalTokenCount, undefined),
     previousUsage,
@@ -306,7 +347,7 @@ function applyGeminiSSEDataLine(payload: string, acc: GeminiSSEAccumulator): voi
       acc.sawContent = true;
     }
 
-    const response = parsed.response as Record<string, unknown> | undefined;
+    const response = (parsed.response ?? parsed) as Record<string, unknown>;
     const candidates = response?.candidates;
     const candidate = Array.isArray(candidates)
       ? (candidates[0] as Record<string, unknown> | undefined)
@@ -396,12 +437,21 @@ export function parseSSEToGeminiResponse(
     applyGeminiSSEDataLine(payload, acc);
   }
 
+  // The marker and its arguments are usually split over several parts: retry on the joined text.
+  const joinedToolCall = tryParseTextualToolCall(acc.textContent);
+  if (joinedToolCall) {
+    pushTextualToolCall(joinedToolCall, acc);
+    // Only the marker and its arguments are the call: prose before the marker stays content.
+    acc.textContent = joinedToolCall.prefix.trim() ? joinedToolCall.prefix.trimEnd() : "";
+  }
+
   if (!acc.sawContent && acc.toolCalls.length === 0) return null;
 
-  // Content but no candidate finishReason (nor [DONE]): the stream was cut.
-  if (!acc.sawFinishReason && acc.sawContent && !hasSseDoneMarker(rawSSE)) {
+  // content but no candidate finishReason (nor [DONE]): the stream was cut.
+  const streamCut = !acc.sawFinishReason && acc.sawContent && !hasSseDoneMarker(rawSSE);
+  if (streamCut) {
     acc.finishReason = TRUNCATED_STREAM_FINISH_REASON;
   }
 
-  return buildChatCompletionFromAccumulator(acc, fallbackModel);
+  return markTruncatedStreamBody(buildChatCompletionFromAccumulator(acc, fallbackModel), streamCut);
 }

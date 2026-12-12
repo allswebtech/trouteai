@@ -1,4 +1,15 @@
+import { projectProviderPrefixCollisions } from "@/lib/providers/providerPrefixCollision";
+import { getAllProviderLimitsCache } from "@/lib/db/providerLimits";
+import {
+  getDiscoveryStatesForConnections,
+  type DiscoveryStateEntry,
+  type DiscoveryStateRecord,
+} from "@/lib/db/discoveryState";
 import { NextResponse } from "next/server";
+import { getSettings } from "@/lib/db/settings";
+import { resolveResilienceSettings } from "@/lib/resilience/settings";
+import { isConnectionAutoProtected } from "@trouteai/open-sse/services/rateLimitManager/autoProtection.ts";
+export const dynamic = "force-dynamic";
 import { getAuditRequestContext, logAuditEvent } from "@/lib/compliance/index";
 import {
   getProviderAuditTarget,
@@ -6,6 +17,7 @@ import {
 } from "@/lib/compliance/providerAudit";
 import {
   getProviderConnections,
+  getProviderConnectionById,
   getProviderConnectionsCount,
   createProviderConnection,
   deleteProviderConnections,
@@ -16,6 +28,9 @@ import {
   isClaudeCodeCompatibleProvider,
   isOpenAICompatibleProvider,
   isAnthropicCompatibleProvider,
+  providerAllowsOptionalApiKey,
+  NOAUTH_PROVIDERS,
+  resolveProviderId,
 } from "@/shared/constants/providers";
 import {
   createProviderSchema,
@@ -23,19 +38,98 @@ import {
 } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { normalizeQoderPatProviderData } from "@trouteai/open-sse/services/qoderCli";
+import { projectCodexAccountPool } from "@trouteai/open-sse/services/codexAccount/index.ts";
+import {
+  CODEX_SPARK_QUOTA_SESSION,
+  CODEX_SPARK_QUOTA_WEEKLY,
+} from "@trouteai/open-sse/config/codexQuotaScopes.ts";
 import {
   normalizeProviderSpecificData,
   sanitizeProviderSpecificDataForResponse,
 } from "@/lib/providers/requestDefaults";
+import { getQuotaWindowObservation } from "@/domain/quotaCache";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { isManagedProviderConnectionId } from "@/lib/providers/catalog";
 import { isApiKeyRevealEnabled, maskStoredApiKey } from "@/lib/apiKeyExposure";
 import { cleanupProviderModelsAfterConnectionDelete } from "@/lib/db/models";
+// Dynamically imported below, inside the one `provider === "chatgpt-web-codex"`
+// branch that needs it: this module's transitive chain pulls in tiktoken's
+// WASM tokenizer, which Turbopack dev mode fails to resolve for this graph
+// even with `tiktoken` listed in serverExternalPackages (the standalone
+// Node require works fine; only Turbopack's bundling of this import path
+// doesn't). A static top-level import evaluates that whole chain on EVERY
+// /api/providers request regardless of provider, turning an unrelated-
+// provider bug into a route-wide 500. Loading it lazily, only when actually
+// needed, avoids paying that cost (and that risk) on the common path.
+import { triggerAutoModelSync } from "@/lib/providerModels/autoModelSyncTrigger";
+import { testSingleConnection } from "./[id]/test/route";
+import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
 import {
-  buildModelSyncInternalHeaders,
-  fetchModelSyncInternal,
-  getModelSyncInternalBaseUrl,
-} from "@/shared/services/modelSyncScheduler";
+  chatGptWebStorageStateFromCookieHeader,
+  normalizeChatGptWebStorageState,
+} from "@trouteai/open-sse/utils/chatgptWebExecutorAdapter.ts";
+import {
+  applyOperatorActivationIntent,
+  operatorSwitchOnHealth,
+} from "@/lib/providers/operatorDisable";
+import { getRequestPeerLocality } from "@/shared/utils/apiAuth";
+import { hydrateCompatibleNodeCreation } from "@/lib/providers/compatibleNodeCreation";
+import {
+  compatibleQuotaAuthFor,
+  inheritCompatibleQuotaCheck,
+  isCompatibleQuotaProvider,
+} from "@/shared/utils/compatibleQuotaCheck";
+import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error.ts";
+import { parseM365RefreshToken } from "@/lib/providers/m365RefreshToken";
+import { runConnectionFollowUp } from "@/lib/providers/connectionFollowUps";
+
+function projectCodexAccountPoolWithRoutingQuota(
+  connection: Parameters<typeof projectCodexAccountPool>[0],
+  now: number,
+  cachedUsage?: Parameters<typeof projectCodexAccountPool>[2]
+) {
+  const projection = projectCodexAccountPool(connection, now, cachedUsage);
+  type ChildProjection = (typeof projection.children)[number];
+  const withRoutingQuota = (child: ChildProjection): ChildProjection => {
+    const fiveHourWindow = child.key.scope === "spark" ? CODEX_SPARK_QUOTA_SESSION : "session";
+    const weeklyWindow = child.key.scope === "spark" ? CODEX_SPARK_QUOTA_WEEKLY : "weekly";
+    const fiveHour = getQuotaWindowObservation(connection.id, fiveHourWindow);
+    const weekly = getQuotaWindowObservation(connection.id, weeklyWindow);
+    if (!fiveHour && !weekly) return child;
+
+    return {
+      ...child,
+      quota: {
+        ...child.quota,
+        observedAt: fiveHour?.observedAt ?? weekly?.observedAt ?? null,
+        windows: {
+          "5h": fiveHour
+            ? {
+                usage: null,
+                limit: null,
+                resetAt: fiveHour.resetAt,
+                usedPercentage: fiveHour.usedPercentage,
+              }
+            : child.quota.windows["5h"],
+          "7d": weekly
+            ? {
+                usage: null,
+                limit: null,
+                resetAt: weekly.resetAt,
+                usedPercentage: weekly.usedPercentage,
+              }
+            : child.quota.windows["7d"],
+        },
+      },
+    };
+  };
+  const children: typeof projection.children = [
+    withRoutingQuota(projection.children[0]),
+    withRoutingQuota(projection.children[1]),
+  ];
+
+  return { ...projection, children };
+}
 
 // GET /api/providers - List all connections
 export async function GET(request: Request) {
@@ -44,6 +138,7 @@ export async function GET(request: Request) {
 
   try {
     const url = new URL(request.url);
+    const provider = url.searchParams.get("provider")?.trim();
     const limitValue = url.searchParams.get("limit");
     const offsetValue = url.searchParams.get("offset");
     const parsedLimit = limitValue ? Number.parseInt(limitValue, 10) : undefined;
@@ -52,28 +147,97 @@ export async function GET(request: Request) {
       Number.isInteger(parsedLimit) && parsedLimit && parsedLimit > 0 ? parsedLimit : undefined;
     const offset =
       Number.isInteger(parsedOffset) && parsedOffset && parsedOffset > 0 ? parsedOffset : 0;
+    const filter = provider ? { provider } : {};
 
-    const connections = await getProviderConnections({}, limit, offset);
-    const total = getProviderConnectionsCount();
+    const connections = await getProviderConnections(filter, limit, offset);
+    const total = getProviderConnectionsCount(filter);
     const revealKeys = isApiKeyRevealEnabled();
 
+    const quotaCache = connections.some((c) => c.provider === "codex")
+      ? getAllProviderLimitsCache()
+      : {};
+
     // Hide or mask sensitive fields
-    const safeConnections = connections.map((c) => ({
-      ...c,
-      apiKey: revealKeys ? c.apiKey : c.apiKey ? maskStoredApiKey(c.apiKey) : undefined,
-      accessToken: undefined,
-      refreshToken: undefined,
-      idToken: undefined,
-      providerSpecificData: c.providerSpecificData
-        ? sanitizeProviderSpecificDataForResponse(c.providerSpecificData)
-        : undefined,
-    }));
+    const requestQueueSettings = resolveResilienceSettings(await getSettings()).requestQueue;
+    // The outcome of the last model discovery of each connection. A read
+    // failure must not break the connection list: an unknown outcome simply
+    // reads as "unknown".
+    let discoveryStates = new Map<string, DiscoveryStateRecord>();
+    try {
+      const discoveryEntries: DiscoveryStateEntry[] = connections.map((c) => ({
+        provider: String(c.provider ?? ""),
+        id: String(c.id ?? ""),
+      }));
+      discoveryStates = getDiscoveryStatesForConnections(discoveryEntries);
+    } catch (error) {
+      console.error("Failed to read the stored discovery outcomes:", error);
+    }
+    const safeConnections = (await projectProviderPrefixCollisions(connections)).map((c) => {
+      const providerSpecificData = c.providerSpecificData
+        ? sanitizeProviderSpecificDataForResponse(c.providerSpecificData, { revealKeys })
+        : undefined;
+      return {
+        ...c,
+        apiKey: revealKeys ? c.apiKey : c.apiKey ? maskStoredApiKey(c.apiKey) : undefined,
+        accessToken: undefined,
+        refreshToken: undefined,
+        idToken: undefined,
+        providerSpecificData,
+        // the row mapper drops null columns; keep "never synced" an
+        // explicit null so the dashboard contract does not depend on absence.
+        syncedModelsAt: typeof c.syncedModelsAt === "string" ? c.syncedModelsAt : null,
+        // Same contract for the discovery outcome: absent means "unknown",
+        // never "healthy".
+        discoveryState:
+          discoveryStates.get(`${String(c.provider ?? "")}:${String(c.id ?? "")}`) ?? null,
+        rateLimitAutoProtected: isConnectionAutoProtected(
+          {
+            provider: String(c.provider),
+            isActive: c.isActive === true,
+            rateLimitProtection: c.rateLimitProtection === true,
+          },
+          requestQueueSettings
+        ),
+        ...(c.provider === "codex"
+          ? {
+              codexAccountPool: projectCodexAccountPoolWithRoutingQuota(
+                {
+                  id: String(c.id),
+                  provider: c.provider,
+                  providerSpecificData:
+                    c.providerSpecificData && typeof c.providerSpecificData === "object"
+                      ? (c.providerSpecificData as Readonly<Record<string, unknown>>)
+                      : {},
+                },
+                Date.now(),
+                quotaCache[String(c.id)]
+              ),
+            }
+          : {}),
+      };
+    });
 
     return NextResponse.json({ connections: safeConnections, total });
   } catch (error) {
     console.log("Error fetching providers:", error);
     return NextResponse.json({ error: "Failed to fetch providers" }, { status: 500 });
   }
+}
+
+/** 409 for an `allowOverwrite: false` request that matched a stored connection, else null. */
+function providerNameConflictResponse(error: unknown): NextResponse | null {
+  const { code, existingId } = (error ?? {}) as { code?: unknown; existingId?: unknown };
+  if (code !== "PROVIDER_NAME_CONFLICT") return null;
+  return NextResponse.json(
+    {
+      error: {
+        message: "A connection with this name or key already exists",
+        code: "PROVIDER_NAME_CONFLICT",
+        existingId: typeof existingId === "string" ? existingId : null,
+      },
+    },
+    { status: 409 }
+  );
 }
 
 // POST /api/providers - Create new connection (API Key only, OAuth via separate flow)
@@ -92,7 +256,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: validation.error }, { status: 400 });
     }
     const {
-      provider,
+      provider: requestedProvider,
       apiKey,
       name,
       priority,
@@ -100,24 +264,119 @@ export async function POST(request: Request) {
       defaultModel,
       testStatus,
       providerSpecificData: incomingPsd,
+      allowNoCredential,
+      allowOverwrite,
+      proxyEnabled,
     } = validation.data;
+    const provider = resolveProviderId(requestedProvider);
+    if (provider === "cloudflare-ai" && Object.hasOwn(body, "accountId")) {
+      return NextResponse.json(
+        {
+          error: sanitizeErrorMessage(
+            "Use providerSpecificData.accountId instead of top-level accountId"
+          ),
+        },
+        { status: 400 }
+      );
+    }
+    const retirementResponse =
+      rejectRetiredCommonChatGptWebProvider(requestedProvider) ??
+      rejectRetiredCommonChatGptWebProvider(provider);
+    if (retirementResponse) return retirementResponse;
+    if (allowNoCredential === true && !providerAllowsOptionalApiKey(provider)) {
+      return NextResponse.json(
+        { error: "This provider does not allow a connection without a credential" },
+        { status: 400 }
+      );
+    }
 
-    // Business validation
+    // Business validation. Own-property only: `in` is also true for Object.prototype
+    // keys ("toString", "constructor"), which are not catalogued providers.
+    const isNoAuthProvider =
+      typeof provider === "string" && Object.hasOwn(NOAUTH_PROVIDERS, provider);
     const isValidProvider =
       isManagedProviderConnectionId(provider) ||
       isOpenAICompatibleProvider(provider) ||
-      isAnthropicCompatibleProvider(provider);
+      isAnthropicCompatibleProvider(provider) ||
+      isNoAuthProvider;
 
     if (!isValidProvider) {
       return NextResponse.json({ error: "Invalid provider" }, { status: 400 });
     }
 
     let providerSpecificData = incomingPsd || null;
-    const allowMultipleCompatibleConnections =
-      process.env.ALLOW_MULTI_CONNECTIONS_PER_COMPAT_NODE === "true";
+    let persistedApiKey = apiKey;
+
+    const m365Token = parseM365RefreshToken(provider, incomingPsd);
+    if (!m365Token.success) {
+      return NextResponse.json(
+        {
+          error: {
+            message: sanitizeErrorMessage("Invalid request"),
+            details: [
+              {
+                field: "providerSpecificData.refreshToken",
+                message: sanitizeErrorMessage("Refresh token must be a bounded plaintext string"),
+              },
+            ],
+          },
+        },
+        { status: 400 }
+      );
+    }
+    if (provider === "copilot-m365-web" && providerSpecificData) {
+      providerSpecificData = { ...providerSpecificData };
+      delete providerSpecificData.refreshToken;
+    }
 
     if (provider === "qoder") {
       providerSpecificData = normalizeQoderPatProviderData(providerSpecificData || {});
+    }
+
+    if (provider === "chatgpt-web" && typeof apiKey === "string") {
+      try {
+        persistedApiKey = JSON.stringify(normalizeChatGptWebStorageState(JSON.parse(apiKey)));
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) {
+          return NextResponse.json(
+            { error: "ChatGPT Web storage state JSON is invalid or contains foreign origins" },
+            { status: 400 }
+          );
+        }
+        try {
+          persistedApiKey = JSON.stringify(chatGptWebStorageStateFromCookieHeader(apiKey));
+        } catch {
+          return NextResponse.json(
+            { error: "ChatGPT Web storage state JSON or Cookie header is invalid" },
+            { status: 400 }
+          );
+        }
+      }
+    }
+
+    if (provider === "chatgpt-web-codex") {
+      const validationId =
+        providerSpecificData && typeof providerSpecificData.validationId === "string"
+          ? providerSpecificData.validationId
+          : "";
+      try {
+        const { finalizeValidatedChatGptWebCodexSecrets } =
+          await import("@trouteai/open-sse/services/chatgptWebCodexAdmin.ts");
+        const finalized = finalizeValidatedChatGptWebCodexSecrets(apiKey || "", validationId);
+        persistedApiKey = finalized.encodedCredential;
+        providerSpecificData = { ...(providerSpecificData || {}) };
+        delete providerSpecificData.validationId;
+      } catch (error) {
+        return NextResponse.json(
+          {
+            error:
+              error instanceof Error
+                ? error.message
+                : "The ChatGPT browser validation could not be completed.",
+          },
+          { status: 400 }
+        );
+      }
     }
 
     if (isOpenAICompatibleProvider(provider)) {
@@ -128,16 +387,11 @@ export async function POST(request: Request) {
 
       // Allow multiple connections for compatible nodes exactly like first-party providers
 
-      providerSpecificData = {
-        ...(providerSpecificData || {}),
-        prefix: node.prefix,
-        apiType: node.apiType,
-        baseUrl: node.baseUrl,
-        nodeName: node.name,
-        ...(node.chatPath ? { chatPath: node.chatPath } : {}),
-        ...(node.modelsPath ? { modelsPath: node.modelsPath } : {}),
-        ...(node.customHeaders ? { customHeaders: node.customHeaders } : {}),
-      };
+      const hydrated = hydrateCompatibleNodeCreation(provider, node, providerSpecificData, true);
+      if (hydrated.error) {
+        return NextResponse.json({ error: sanitizeErrorMessage(hydrated.error) }, { status: 400 });
+      }
+      providerSpecificData = hydrated.data;
     } else if (isAnthropicCompatibleProvider(provider)) {
       const node: any = await resolveProviderNodeForConnection(provider);
       if (!node) {
@@ -153,107 +407,116 @@ export async function POST(request: Request) {
 
       // Allow multiple connections for compatible nodes exactly like first-party providers
 
-      providerSpecificData = {
-        ...(providerSpecificData || {}),
-        prefix: node.prefix,
-        baseUrl: node.baseUrl,
-        nodeName: node.name,
-        ...(node.chatPath ? { chatPath: node.chatPath } : {}),
-        ...(node.modelsPath ? { modelsPath: node.modelsPath } : {}),
-        ...(node.customHeaders ? { customHeaders: node.customHeaders } : {}),
-      };
+      const hydrated = hydrateCompatibleNodeCreation(provider, node, providerSpecificData, false);
+      if (hydrated.error) {
+        return NextResponse.json({ error: sanitizeErrorMessage(hydrated.error) }, { status: 400 });
+      }
+      providerSpecificData = hydrated.data;
+    }
+
+    if (isCompatibleQuotaProvider(provider) && providerSpecificData) {
+      // A key added after the node's "Quota check" was switched on gets the same preset.
+      providerSpecificData = inheritCompatibleQuotaCheck(
+        providerSpecificData,
+        await getProviderConnections({ provider }),
+        {
+          baseUrl: String(providerSpecificData.baseUrl ?? ""),
+          auth: compatibleQuotaAuthFor(provider),
+        }
+      );
     }
 
     providerSpecificData = normalizeProviderSpecificData(provider, providerSpecificData) || null;
 
     const newConnection = await createProviderConnection({
       provider,
+      ...(proxyEnabled !== undefined ? { proxyEnabled } : {}),
+      ...(allowOverwrite === false ? { allowOverwrite } : {}),
       authType: "apikey",
       name,
-      apiKey,
+      apiKey: persistedApiKey,
+      ...(m365Token.data.refreshToken ? { refreshToken: m365Token.data.refreshToken } : {}),
       priority: priority || 1,
       globalPriority: globalPriority || null,
       defaultModel: defaultModel || null,
       providerSpecificData,
-      isActive: true,
+      // Start inactive: a connection is only advertised via /v1/models (which
+      // filters on isActive) once a connection test has actually confirmed it
+      // works. The auto-test fired below flips this to true on success (or on
+      // an "unsupported" test, which cannot be verified either way and keeps
+      // the historical trust-it default) — see testSingleConnection in
+      // ./[id]/test/route.ts. A connection that fails its test, or is never
+      // tested because auto-test itself errors, simply stays hidden until the
+      // operator fixes the credential and re-tests it manually.
+      isActive: false,
       testStatus: testStatus || "unknown",
     });
 
-    // Auto-trigger model discovery for the newly created connection.
-    // Fire-and-forget: model sync can take seconds and should NOT block the
-    // POST response. If it fails, we log and move on — the connection itself
-    // is already persisted and the user can manually trigger a sync later.
-    // We use a self-fetch against our own /sync-models route, forwarding the
-    // incoming cookies (preserves management auth) plus the internal sync
-    // auth header (defense in depth) and an X-Internal-Auto-Sync marker for
-    // log correlation.
-    try {
-      // SECURITY: use the trusted loopback/env-pinned origin, NOT
-      // `new URL(request.url).origin` — the latter comes from the client-
-      // controlled Host header, which would let a caller redirect this
-      // credential-bearing internal self-fetch to an arbitrary host
-      // (SSRF + internal-auth-header exfiltration; CodeQL js/request-forgery).
-      const internalOrigin = getModelSyncInternalBaseUrl();
-      const cookieHeader = request.headers.get("cookie") || "";
-      const syncHeaders: Record<string, string> = {
-        "Content-Type": "application/json",
-        "X-Internal-Auto-Sync": "true",
-        ...(cookieHeader ? { cookie: cookieHeader } : {}),
-        ...buildModelSyncInternalHeaders(),
-      };
-      const syncUrl = `${internalOrigin}/api/providers/${encodeURIComponent(newConnection.id)}/sync-models?mode=import`;
-      // Intentionally not awaited: this is async/non-blocking work.
-      void fetchModelSyncInternal(syncUrl, {
-        method: "POST",
-        headers: syncHeaders,
-        redirect: "error",
+    // Opt-in model discovery for the new connection: without it a connection
+    // added between scheduler ticks stays active with an empty catalog until
+    // the next six-hour cycle. Fire-and-forget; the helper logs failures and
+    // never touches the response.
+    triggerAutoModelSync(
+      { id: newConnection.id, provider, providerSpecificData },
+      { skipHeaderValue: request.headers.get("x-skip-model-sync"), mode: "import" }
+    );
+
+    // Auto-test the newly created connection so `testStatus` reflects reality
+    // shortly after creation instead of sitting at "unknown" until the
+    // operator manually clicks "Test" in the dashboard. Not awaited by the
+    // response: the probe can take a
+    // few seconds (OAuth refresh, upstream round-trip) and must not block the
+    // 201 response. It is a tracked follow-up, so graceful shutdown waits for it
+    // to persist testStatus/lastError/etc. before closing the database.
+    // GHSA-jmq6-8j86-8xqj: the local CLI probe spawns on the host — only for local callers.
+    // S-01: allowLocalSpawn covers the devin cloud-agent validator's CLI
+    // fallback, which also spawns. Same gate, same reason.
+    runConnectionFollowUp(`Auto-test failed for ${newConnection.id}`, () =>
+      testSingleConnection(String(newConnection.id), undefined, {
+        allowLocalRuntimeProbe: getRequestPeerLocality(request) !== "remote",
+        allowLocalSpawn: getRequestPeerLocality(request) !== "remote",
       })
-        .then((syncRes) => {
-          if (!syncRes.ok) {
-            console.log(`[providers] Auto-sync failed for ${newConnection.id}: ${syncRes.status}`);
-          }
-        })
-        .catch((err) => {
-          console.log(`[providers] Auto-sync error for ${newConnection.id}:`, err?.message || err);
-        });
-    } catch (syncSetupError) {
-      // Defensive: if URL parsing or header construction itself throws, do
-      // not let it break the (already successful) POST response.
-      console.log(
-        `[providers] Auto-sync setup failed for ${newConnection.id}:`,
-        syncSetupError?.message || syncSetupError
-      );
-    }
+    );
 
     // Note: Gemini model sync is now triggered client-side with progress dialog
 
     // Hide sensitive fields
     const result: Record<string, any> = { ...newConnection };
     delete result.apiKey;
+    delete result.accessToken;
+    delete result.refreshToken;
+    delete result.idToken;
     if (result.providerSpecificData) {
       result.providerSpecificData = sanitizeProviderSpecificDataForResponse(
         result.providerSpecificData
       );
     }
 
-    // Auto sync to Cloud if enabled
-
-    logAuditEvent({
-      action: "provider.credentials.created",
-      actor: "admin",
-      target: getProviderAuditTarget(newConnection),
-      resourceType: "provider_credentials",
-      status: "success",
-      ipAddress: auditContext.ipAddress || undefined,
-      requestId: auditContext.requestId,
-      metadata: {
-        provider: provider,
-        connection: summarizeProviderConnectionForAudit(newConnection),
-      },
-    });
+    try {
+      logAuditEvent({
+        action: "provider.credentials.created",
+        actor: "admin",
+        target: getProviderAuditTarget(newConnection),
+        resourceType: "provider_credentials",
+        status: "success",
+        ipAddress: auditContext.ipAddress || undefined,
+        requestId: auditContext.requestId,
+        metadata: {
+          provider: provider,
+          connection: summarizeProviderConnectionForAudit(newConnection),
+        },
+      });
+    } catch (auditError) {
+      console.log(
+        `[providers] logAuditEvent failed after connection creation for ${newConnection.id}:`,
+        auditError
+      );
+    }
 
     return NextResponse.json({ connection: result }, { status: 201 });
   } catch (error) {
+    const conflict = providerNameConflictResponse(error);
+    if (conflict) return conflict;
     console.log("Error creating provider:", error);
     return NextResponse.json({ error: "Failed to create provider" }, { status: 500 });
   }
@@ -280,11 +543,37 @@ export async function PATCH(request: Request) {
   const { ids, isActive } = validation.data;
 
   try {
+    if (isActive) {
+      const requestedIds = new Set(ids);
+      const requestedConnections = (
+        await getProviderConnections({}, undefined, undefined, ["id", "provider"])
+      ).filter(
+        (connection) => typeof connection.id === "string" && requestedIds.has(connection.id)
+      );
+      for (const connection of requestedConnections) {
+        const retirementResponse = rejectRetiredCommonChatGptWebProvider(connection.provider);
+        if (retirementResponse) return retirementResponse;
+      }
+    }
+
     // Partial-failure semantics: report unknown IDs instead of failing the whole batch
     const updatedIds: string[] = [];
     const notFoundIds: string[] = [];
     for (const id of ids) {
-      const updated = await updateProviderConnection(id, { isActive });
+      // Record the operator's on/off intent next to isActive, so the connection
+      // test does not re-enable a connection that was switched off on purpose.
+      const existing = (await getProviderConnectionById(id)) as Record<string, unknown> | null;
+      const updated = existing
+        ? await updateProviderConnection(id, {
+            isActive,
+            providerSpecificData: applyOperatorActivationIntent(
+              existing.providerSpecificData,
+              isActive
+            ),
+            // Switching on a banned account clears the ban, as the single switch does.
+            ...operatorSwitchOnHealth(existing, isActive),
+          })
+        : null;
       if (updated) updatedIds.push(id);
       else notFoundIds.push(id);
     }
@@ -351,7 +640,10 @@ export async function DELETE(request: Request) {
   try {
     const requestedIds = new Set(body.ids);
     const deletedConnections = (
-      await getProviderConnections({}, undefined, undefined, ["id", "provider"])
+      (await getProviderConnections({}, undefined, undefined, ["id", "provider"])) as Array<{
+        id: string;
+        provider: string;
+      }>
     ).filter((connection) => requestedIds.has(connection.id));
     const deleted = await deleteProviderConnections(body.ids);
 

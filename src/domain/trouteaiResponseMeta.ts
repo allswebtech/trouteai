@@ -1,6 +1,10 @@
 import { getProviderAlias } from "@/shared/constants/providers";
 import { TROUTEAI_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { APP_CONFIG } from "@/shared/constants/appConfig";
+import {
+  generationDurationMs,
+  tokensPerSecond,
+} from "@trouteai/open-sse/utils/generationThroughput";
 
 type UsageLike = Record<string, unknown> | null | undefined;
 
@@ -112,8 +116,15 @@ export function buildTRouteAIDecisionHeaderValue({
   return toHeaderValue(parts.join("; "));
 }
 
+function addContextWindowHeader(headers: Record<string, string>, contextWindow?: number): void {
+  if (contextWindow !== undefined && Number.isSafeInteger(contextWindow) && contextWindow > 0) {
+    headers[TROUTEAI_RESPONSE_HEADERS.contextWindow] = String(contextWindow);
+  }
+}
+
 export function buildTRouteAIResponseMetaHeaders({
   cacheHit = false,
+  contextWindow,
   costUsd = 0,
   costSavedUsd = undefined,
   fallback = null,
@@ -125,8 +136,11 @@ export function buildTRouteAIResponseMetaHeaders({
   requestedModel = null,
   strategy = null,
   usage = null,
+  ttftMs = null,
 }: {
   cacheHit?: boolean;
+  /** Context window in tokens for the model that served the response, when known. */
+  contextWindow?: number;
   costUsd?: unknown;
   /**
    * Cost the cache AVOIDED. A semantic-cache HIT serves at ≈0 incremental cost
@@ -151,6 +165,12 @@ export function buildTRouteAIResponseMetaHeaders({
    */
   strategy?: string | null;
   usage?: UsageLike;
+  /**
+   * First-token latency in ms. Required to emit tok/s: generation speed is
+   * `output_tokens / (latencyMs - ttftMs)` and MUST omit the field when TTFT
+   * is unknown so plugins do not treat `tokens / total_latency` as speed.
+   */
+  ttftMs?: number | null;
 }): Record<string, string> {
   const tokens = getTRouteAITokenCounts(usage);
   const headers: Record<string, string> = {
@@ -161,6 +181,8 @@ export function buildTRouteAIResponseMetaHeaders({
     [TROUTEAI_RESPONSE_HEADERS.tokensOut]: toHeaderValue(String(tokens.output)),
     [TROUTEAI_RESPONSE_HEADERS.version]: toHeaderValue(APP_CONFIG.version),
   };
+
+  addContextWindowHeader(headers, contextWindow);
 
   if (typeof model === "string" && model.trim().length > 0) {
     headers[TROUTEAI_RESPONSE_HEADERS.model] = toHeaderValue(model);
@@ -191,6 +213,15 @@ export function buildTRouteAIResponseMetaHeaders({
   const attempts = toNonNegativeInteger(fallbackAttempts);
   if (attempts > 0) {
     headers[TROUTEAI_RESPONSE_HEADERS.fallbackAttempts] = toHeaderValue(String(attempts));
+  }
+
+  let tps = tokensPerSecond(tokens.output, generationDurationMs(toFiniteNumber(latencyMs), ttftMs));
+  if (tps == null && usage && typeof usage === "object") {
+    const fromUsage = toFiniteNumber((usage as Record<string, unknown>).tokens_per_second);
+    if (fromUsage > 0) tps = fromUsage;
+  }
+  if (tps != null) {
+    headers[TROUTEAI_RESPONSE_HEADERS.tokensPerSecond] = toHeaderValue(tps.toFixed(3));
   }
 
   const decisionValue = buildTRouteAIDecisionHeaderValue({ strategy, provider, latencyMs });

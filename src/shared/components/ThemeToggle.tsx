@@ -2,41 +2,30 @@
 
 import { useTranslations } from "next-intl";
 import { useTheme } from "@/shared/hooks/useTheme";
-import { cn } from "@/shared/utils/cn";
+import Button from "./Button";
+import Icon from "./Icon";
 
 export default function ThemeToggle({
   className,
   variant = "default",
 }: {
-  className?: any;
-  variant?: string;
+  className?: string;
+  variant?: "default" | "card";
 }) {
   const { setTheme, isDark } = useTheme();
   const t = useTranslations("header");
-  const toggleLabel = isDark ? t("switchToLightMode") : t("switchToDarkMode");
-
-  const variants = {
-    default: cn(
-      "easy-iconbtn",
-      "transition-colors"
-    ),
-    card: cn(
-      "easy-iconbtn border border-border bg-surface",
-      "transition-colors"
-    ),
-  };
-
+  const label = isDark ? t("switchToLightMode") : t("switchToDarkMode");
   return (
-    <button
-      type="button"
+    <Button
+      variant={variant === "card" ? "outline" : "ghost"}
+      size="icon"
+      className={className}
+      // The opposite of what shows: from the system choice on a dark system one press turns light.
       onClick={() => setTheme(isDark ? "light" : "dark")}
-      className={cn(variants[variant], className)}
-      aria-label={toggleLabel}
-      title={toggleLabel}
+      aria-label={label}
+      title={label}
     >
-      <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-        {isDark ? "light_mode" : "dark_mode"}
-      </span>
-    </button>
+      <Icon name={isDark ? "light_mode" : "dark_mode"} size={20} />
+    </Button>
   );
 }

@@ -33,6 +33,8 @@ import {
 import { hasToolCallShim, applyToolCallShimToBuffer } from "../helpers/toolCallShim.ts";
 import { declaredToolNames } from "../helpers/claudeToolName.ts";
 import { appendToolCallArgumentDelta } from "../../utils/toolCallArguments.ts";
+import { hasDsmlToolCalls, parseDsmlToolCalls } from "../../utils/dsmlToolCalls.ts";
+import { needsDotsParsing, parseDotsToolCalls } from "../../utils/dotsToolCalls.ts";
 import {
   isInternalReasoningPlaceholder,
   stripInternalReasoningPlaceholder,
@@ -177,6 +179,27 @@ type OpenBlock = {
   signed?: boolean;
 };
 type Pending = { toolIndex: number | null; run: () => void };
+// Claude Code's Read takes its path as `file_path`. The shim moves an alias the model wrote
+// (`path`, `filePath`) there and drops the alias; without a schema it would send both spellings.
+// Only the exact name "Read" is Claude Code's: another client's `read` (OpenCode's `filePath`,
+// pi's `path`) gets its input as Kiro sent it, since the shim lookup ignores case.
+const CLAUDE_CODE_READ_PATH_SCHEMA = { type: "object", properties: { file_path: { type: "string" } } };
+const shimSchemaFor = (name: string) =>
+  name === "Read" ? CLAUDE_CODE_READ_PATH_SCHEMA : undefined;
+const shimsTool = (name: string) =>
+  name === "Read" || (name.toLowerCase() !== "read" && hasToolCallShim(name));
+
+/** A tool call the DSML or Dots reader found, in the shape of the `<invoke>` ones. */
+function asTextToolCall(call: { id: string; function: { name: string; arguments: string } }) {
+  let args: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(call.function.arguments);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed;
+  } catch {
+    // The readers write JSON themselves; an unreadable one is a call without input.
+  }
+  return { id: call.id, name: call.function.name, args };
+}
 
 export function createClaudeAnswerWriter(
   sink: KiroAnswerSink,
@@ -205,11 +228,14 @@ export function createClaudeAnswerWriter(
   let finishing = false;
   const held: { _leadingWhitespace?: string } = {};
   const invoke: { _xmlInvokeBuffer?: string } = { _xmlInvokeBuffer: "" };
+  // DeepSeek's DSML markup and Dots blocks: an unfinished one waits here for the next text.
+  const markup: { dsml: string; dots: string } = { dsml: "", dots: "" };
   const xmlToolCalls: XmlToolCall[] = [];
   // A Claude model: tool calls come only as Kiro's tool frames (structuredToolCallsOnly).
   const structuredOnly = structuredToolCallsOnly("kiro", model);
   const declared =
     options.declaredTools === undefined ? undefined : declaredToolNames(options.declaredTools);
+  const declaredToolList = Array.isArray(options.declaredTools) ? options.declaredTools : [];
   const isDeclared = declared
     ? (name: string) => declared.exact.has(name) || declared.byLower.has(name.toLowerCase())
     : undefined;
@@ -243,7 +269,7 @@ export function createClaudeAnswerWriter(
     if (tool.shimmed) {
       delta(tool.blockIndex, {
         type: "input_json_delta",
-        partial_json: applyToolCallShimToBuffer(tool.name, args),
+        partial_json: applyToolCallShimToBuffer(tool.name, args, shimSchemaFor(tool.name)),
       });
     } else if (args.startsWith(tool.streamed)) {
       streamArgs(tool, args);
@@ -328,11 +354,11 @@ export function createClaudeAnswerWriter(
     );
     if (!text) return;
     if (open && open.kind !== "text") closeOpen();
-    // A tool call some models write as an `<invoke>` block in the text becomes a tool call (not
-    // for a Claude model, whose `<invoke>` text is prose).
+    // A tool call some models write in the text (DSML, a Dots block, an `<invoke>` block) becomes
+    // a tool call, as in openai-to-claude.ts (not for a Claude model, whose such text is prose).
     const { cleaned, toolCalls } = structuredOnly
       ? { cleaned: text, toolCalls: [] as XmlToolCall[] }
-      : extractXmlInvokeBlocks(text, invoke, isDeclared);
+      : readTextToolCalls(text);
     if (toolCalls.length > 0) {
       if (open?.kind === "text") closeOpen();
       xmlToolCalls.push(...toolCalls);
@@ -342,11 +368,38 @@ export function createClaudeAnswerWriter(
       open?.kind === "text" ? open.index : openBlock("text", { type: "text", text: "" });
     delta(index, { type: "text_delta", text: cleaned });
   };
-  // Text held back while an `<invoke>` block was still open: no later text can close it, so it
-  // was prose and goes to the client as text.
+  const readTextToolCalls = (text: string): { cleaned: string; toolCalls: XmlToolCall[] } => {
+    const dsmlInput = markup.dsml + text;
+    markup.dsml = "";
+    let afterDsml = dsmlInput;
+    const dsmlCalls: XmlToolCall[] = [];
+    if (hasDsmlToolCalls(dsmlInput)) {
+      const result = parseDsmlToolCalls(dsmlInput);
+      markup.dsml = result.holdback;
+      afterDsml = result.content;
+      dsmlCalls.push(...result.toolCalls.map(asTextToolCall));
+    }
+    const dotsInput = markup.dots + afterDsml;
+    markup.dots = "";
+    let afterDots = dotsInput;
+    const dotsCalls: XmlToolCall[] = [];
+    if (needsDotsParsing(dotsInput)) {
+      const result = parseDotsToolCalls(dotsInput, { tools: declaredToolList });
+      markup.dots = result.holdback || "";
+      afterDots = result.content;
+      dotsCalls.push(...result.toolCalls.map(asTextToolCall));
+    }
+    const xml = extractXmlInvokeBlocks(afterDots, invoke, isDeclared);
+    return { cleaned: xml.cleaned, toolCalls: [...xml.toolCalls, ...dsmlCalls, ...dotsCalls] };
+  };
+  // Text held back while an `<invoke>` block, a DSML or a Dots opener was still open: no later
+  // text can close it, so it was prose and goes to the client as text. Oldest first: the DSML
+  // reader runs first and the `<invoke>` reader last.
   const releaseHeldText = () => {
-    const text = invoke._xmlInvokeBuffer || "";
+    const text = (invoke._xmlInvokeBuffer || "") + markup.dots + markup.dsml;
     invoke._xmlInvokeBuffer = "";
+    markup.dsml = "";
+    markup.dots = "";
     if (!text) return;
     if (open && open.kind !== "text") closeOpen();
     const index =
@@ -429,7 +482,7 @@ export function createClaudeAnswerWriter(
         kiroIndex: index,
         id: claudeToolUseId(id),
         name,
-        shimmed: hasToolCallShim(name),
+        shimmed: shimsTool(name),
         args: "",
         hasText: false,
         canonical: "",
@@ -445,6 +498,9 @@ export function createClaudeAnswerWriter(
       };
       tools.set(index, tool);
       schedule(index, () => {
+        // A cut opener still held ("Running the TES" + "T") is text of the block before the
+        // call: no later text completes it once a structured call starts.
+        releaseHeldText();
         closeOpen();
         tool.started = true;
         tool.blockIndex = openBlock(
@@ -584,6 +640,8 @@ export function createClaudeAnswerWriter(
       closeOpen();
       delete held._leadingWhitespace;
       invoke._xmlInvokeBuffer = "";
+      markup.dsml = "";
+      markup.dots = "";
     },
     error(error: KiroStreamError) {
       // Anthropic's error event; `status` and `code` are for kiroToClaudeResponse (the client

@@ -22,6 +22,15 @@ export interface SchemaValueShapeOptions {
    * Default: true.
    */
   allowBooleanSchemas?: boolean;
+  /**
+   * Keep an unrecognised bare type name (`"int32"`, `"dict"`) as `{ type }` for a later pass to
+   * map. Default: false, it becomes `"string"`.
+   */
+  keepUnknownTypeNames?: boolean;
+  /** Coerce string counts for `minContains` and `maxContains`. Default: false. */
+  coerceContainsCounts?: boolean;
+  /** Drop the `uniqueItems` keyword that the Codex validator rejects. Default: false. */
+  stripUniqueItems?: boolean;
 }
 
 type ShapeOptions = Required<SchemaValueShapeOptions>;
@@ -29,6 +38,17 @@ type ShapeOptions = Required<SchemaValueShapeOptions>;
 const DROP = Symbol("drop");
 // Past this depth a node is returned as it is; real tool schemas are far shallower.
 const MAX_DEPTH = 64;
+
+export const CONTAINS_COUNT_KEYWORDS = new Set(["minContains", "maxContains"]);
+
+/** A `minContains` / `maxContains` written as a digit string becomes the number. */
+export function coerceContainsCount(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return value;
+  const count = Number(trimmed);
+  return Number.isSafeInteger(count) ? count : value;
+}
 
 const JSON_SCHEMA_TYPE_NAMES = new Set([
   "string",
@@ -72,10 +92,12 @@ function isPlainObject(value: unknown): value is JsonRecord {
 }
 
 // A bare type name used where a Schema belongs means "any value of this type"; an unknown name
-// becomes a string schema.
-function schemaFromTypeName(value: string): JsonRecord {
-  const lower = value.trim().toLowerCase();
-  return { type: JSON_SCHEMA_TYPE_NAMES.has(lower) ? lower : "string" };
+// becomes a string schema, or stays as it is for a later pass (keepUnknownTypeNames).
+function schemaFromTypeName(value: string, options: ShapeOptions): JsonRecord {
+  const hint = value.trim();
+  const lower = hint.toLowerCase();
+  if (JSON_SCHEMA_TYPE_NAMES.has(lower)) return { type: lower };
+  return { type: options.keepUnknownTypeNames && hint ? hint : "string" };
 }
 
 // The same scoring as the Gemini anyOf/oneOf flattener: object > array > typed.
@@ -106,7 +128,7 @@ function coerceSchemaPosition(
   depth: number
 ): unknown {
   if (isPlainObject(value)) return coerceSchemaNode(value, options, depth);
-  if (typeof value === "string") return schemaFromTypeName(value);
+  if (typeof value === "string") return schemaFromTypeName(value, options);
   if (typeof value === "boolean" && options.allowBooleanSchemas) return value;
   return inMap ? { type: "string" } : DROP;
 }
@@ -157,7 +179,7 @@ function coerceItems(value: unknown, options: ShapeOptions, depth: number): unkn
   if (!Array.isArray(value)) return coerceSchemaPosition(value, options, false, depth);
   // Tuple validation: neither Gemini nor Codex can express positional items.
   const variants = value
-    .map((entry) => (typeof entry === "string" ? schemaFromTypeName(entry) : entry))
+    .map((entry) => (typeof entry === "string" ? schemaFromTypeName(entry, options) : entry))
     .filter(isPlainObject);
   if (variants.length === 0) return DROP;
   return coerceSchemaNode(selectMostInformative(variants), options, depth);
@@ -167,7 +189,7 @@ function coerceSchemaList(list: unknown[], options: ShapeOptions, depth: number)
   let changed = false;
   const next = list.map((entry) => {
     let coerced: unknown = entry;
-    if (typeof entry === "string") coerced = schemaFromTypeName(entry);
+    if (typeof entry === "string") coerced = schemaFromTypeName(entry, options);
     else if (isPlainObject(entry)) coerced = coerceSchemaNode(entry, options, depth);
     if (coerced !== entry) changed = true;
     return coerced;
@@ -176,6 +198,9 @@ function coerceSchemaList(list: unknown[], options: ShapeOptions, depth: number)
 }
 
 function coerceEntry(key: string, value: unknown, options: ShapeOptions, depth: number): unknown {
+  if (options.coerceContainsCounts && CONTAINS_COUNT_KEYWORDS.has(key)) {
+    return coerceContainsCount(value);
+  }
   if (DATA_KEYWORDS.has(key) || key.startsWith("x-")) return value;
   if (key === "properties") return coerceProperties(value, options, depth);
   if (key === "items") return coerceItems(value, options, depth);
@@ -193,7 +218,10 @@ function coerceSchemaNode(node: JsonRecord, options: ShapeOptions, depth: number
   if (depth > MAX_DEPTH) return node;
   let next: JsonRecord | null = null;
   for (const [key, value] of Object.entries(node)) {
-    const coerced = coerceEntry(key, value, options, depth + 1);
+    const coerced =
+      options.stripUniqueItems && key === "uniqueItems"
+        ? DROP
+        : coerceEntry(key, value, options, depth + 1);
     if (coerced === value) continue;
     next ??= { ...node };
     if (coerced === DROP) delete next[key];
@@ -211,5 +239,14 @@ export function coerceSchemaValueShapes(
   options: SchemaValueShapeOptions = {}
 ): unknown {
   if (!isPlainObject(schema)) return schema;
-  return coerceSchemaNode(schema, { allowBooleanSchemas: options.allowBooleanSchemas ?? true }, 0);
+  return coerceSchemaNode(
+    schema,
+    {
+      allowBooleanSchemas: options.allowBooleanSchemas ?? true,
+      keepUnknownTypeNames: options.keepUnknownTypeNames ?? false,
+      coerceContainsCounts: options.coerceContainsCounts ?? false,
+      stripUniqueItems: options.stripUniqueItems ?? false,
+    },
+    0
+  );
 }

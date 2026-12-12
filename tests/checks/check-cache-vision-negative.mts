@@ -32,15 +32,12 @@ const scanned = async (config: Record<string, unknown> = {}) => {
   return { model, scanned: lookups > 0 };
 };
 
+// No usable model: the pick answers null and the describer stops with a clear error.
 router.clearSelectionCache();
 const first = await scanned();
-check(
-  "the first call scans",
-  first.scanned && first.model === "openai/gpt-4o-mini",
-  String(lookups)
-);
+check("the first call scans", first.scanned && first.model === null, String(lookups));
 const second = await scanned();
-check("the next call does not scan", !second.scanned && second.model === "openai/gpt-4o-mini");
+check("the next call does not scan", !second.scanned && second.model === null);
 
 invalidateDbCache("connections");
 check("a connection write makes it scan again", (await scanned()).scanned);

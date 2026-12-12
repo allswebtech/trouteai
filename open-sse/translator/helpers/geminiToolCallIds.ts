@@ -17,18 +17,18 @@
  * clock or a random number, so the same history always translates to the same bytes and the
  * upstream prompt cache keeps working across turns. A generated id skips every id the client
  * set on a call or a response anywhere in `contents`, so two calls never share one id.
+ *
+ * `prefix` is the start of the generated ids; a function instead gives each generated id itself
+ * (createStableGeminiCallIdFactory).
  */
-export function createGeminiToolCallIdPairing(prefix: string, contents?: unknown) {
+export function createGeminiToolCallIdPairing(
+  prefix: string | (() => string),
+  contents?: unknown
+) {
   const openCalls = new Map<string, Array<{ id: string; generated: boolean }>>();
-  const clientIds = clientToolCallIds(contents);
+  const nextGeneratedId =
+    typeof prefix === "function" ? prefix : createStableGeminiCallIdFactory(contents, prefix);
   let roundEnded = false;
-  let seq = 0;
-  const nextGeneratedId = (): string => {
-    let id = `${prefix}${seq++}`;
-    // Ends: each client id is skipped at most once.
-    while (clientIds.has(id)) id = `${prefix}${seq++}`;
-    return id;
-  };
 
   return {
     /** Call once per Gemini `content`, before its parts. */
@@ -71,6 +71,25 @@ export function createGeminiToolCallIdPairing(prefix: string, contents?: unknown
 }
 
 export type GeminiToolCallIdPairing = ReturnType<typeof createGeminiToolCallIdPairing>;
+
+/**
+ * Ids for the `functionCall` parts that carry none: `call_gemini_0`, `call_gemini_1`, ... by
+ * position, so the same history always translates to the same bytes. Every id the client set
+ * on a call or a response anywhere in `contents` is skipped, so two calls never share one id.
+ */
+export function createStableGeminiCallIdFactory(
+  contents: unknown,
+  prefix = "call_gemini_"
+): () => string {
+  const clientIds = clientToolCallIds(contents);
+  let seq = 0;
+  return () => {
+    let id = `${prefix}${seq++}`;
+    // Ends: each client id is skipped at most once.
+    while (clientIds.has(id)) id = `${prefix}${seq++}`;
+    return id;
+  };
+}
 
 /** Every non-empty string id on a `functionCall` or `functionResponse` part of `contents`. */
 function clientToolCallIds(contents: unknown): Set<string> {

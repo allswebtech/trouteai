@@ -1,44 +1,33 @@
 "use client";
 
-import { cn } from "@/shared/utils/cn";
+import { forwardRef } from "react";
+import { Checkbox as KitCheckbox } from "@trouteai/ui-kit/checkbox";
 
-interface CheckboxProps extends React.ComponentProps<"input"> {
+interface CheckboxProps extends Omit<React.InputHTMLAttributes<HTMLInputElement>, "type"> {
   label?: React.ReactNode;
+  /** The kit's "–" mixed state (a DOM property applied via ref, not an HTML attribute). */
+  indeterminate?: boolean;
 }
 
 /**
- * Checkbox — token-driven native checkbox (brand accent + keyboard focus ring).
- * Replaces the ad-hoc `<input type="checkbox" style={{ accentColor: "#6366f1" }}>`
- * pattern scattered across the dashboard. Optional `label` wraps it in a clickable row.
+ * Checkbox — adapter over the kit Checkbox (a real <input type="checkbox"> behind a styled
+ * box). Optional `label` renders the kit's clickable row; without it, just the control.
+ * `className` lands on the kit label row (or on the control when there is no label), not on
+ * the native <input> as in the legacy Checkbox.
  */
-export default function Checkbox({ label, className, id, ...props }: CheckboxProps) {
-  const box = (
-    <input
-      type="checkbox"
-      id={id}
-      className={cn(
-        "size-[18px] shrink-0 cursor-pointer rounded-[5px] accent-[var(--color-primary)]",
-        "focus-visible:outline-none",
-        "disabled:cursor-not-allowed disabled:opacity-50",
-        className
-      )}
+const Checkbox = forwardRef<HTMLInputElement, CheckboxProps>(function Checkbox(
+  { label, className, indeterminate, ...props },
+  ref
+) {
+  return (
+    <KitCheckbox
+      ref={ref}
+      label={label}
+      className={className}
+      indeterminate={indeterminate}
       {...props}
     />
   );
-  // The wrapping label is the press area (44 px on touch), also without a text.
-  if (!label)
-    return (
-      <label className="inline-flex cursor-pointer items-center justify-center [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px]">
-        {box}
-      </label>
-    );
-  return (
-    <label
-      htmlFor={id}
-      className="inline-flex items-center gap-2 cursor-pointer text-sm text-text-main"
-    >
-      {box}
-      <span>{label}</span>
-    </label>
-  );
-}
+});
+
+export default Checkbox;

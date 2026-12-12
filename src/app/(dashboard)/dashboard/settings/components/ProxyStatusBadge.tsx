@@ -1,21 +1,19 @@
 "use client";
 
+import { useTranslations } from "next-intl";
+import { Badge } from "@/shared/components";
+import { isInactiveProxyStatus } from "./proxyRegistryConstants";
+
 interface ProxyStatusBadgeProps {
   status?: string;
 }
 
 export function ProxyStatusBadge({ status }: ProxyStatusBadgeProps) {
-  const isInactive = status === "inactive";
+  const t = useTranslations("settings");
+  const isInactive = isInactiveProxyStatus(status);
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 text-xs px-2 py-1 rounded border ${
-        isInactive
-          ? "border-error/30 bg-error/10 text-error"
-          : "border-success/30 bg-success/10 text-success"
-      }`}
-    >
-      <span className={`w-1.5 h-1.5 rounded-full ${isInactive ? "bg-error" : "bg-success"}`} />
-      {isInactive ? "Inactive" : "Active"}
-    </span>
+    <Badge variant={isInactive ? "error" : "success"} size="sm" dot>
+      {isInactive ? t("proxyStatusInactive") : t("proxyStatusActive")}
+    </Badge>
   );
 }

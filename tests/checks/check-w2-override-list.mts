@@ -66,18 +66,21 @@ check(
 
 // The compiled callback is loaded as a small module in the check's own data folder.
 const { code } = transformSync(
-  `export const make = (setAvailableProviders) => { const callback = ${callbackText}; return callback; };`,
+  `export const make = (setAvailableProviders, providersWithActiveConnection) => { const callback = ${callbackText}; return callback; };`,
   { loader: "ts", format: "esm" }
 );
 const moduleFile = path.join(process.env.DATA_DIR || os.tmpdir(), "override-list-callback.mjs");
 fs.writeFileSync(moduleFile, code);
 const { make } = await import(pathToFileURL(moduleFile).href);
+// The helper the tab imports for that callback, the real one.
+const { providersWithActiveConnection } =
+  await import("../../src/app/(dashboard)/dashboard/settings/components/comboDefaultsProviders.ts");
 let offered: Array<{ id: string }> | null = null;
 let thrown = "";
 try {
   const callback = make((list: Array<{ id: string }>) => {
     offered = list;
-  });
+  }, providersWithActiveConnection);
   callback(answer);
 } catch (e) {
   thrown = String((e as Error)?.message || e).slice(0, 80);

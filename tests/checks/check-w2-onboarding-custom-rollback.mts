@@ -1,5 +1,5 @@
-// Add-provider wizard, "Custom server (advanced)": pressing Connect first adds the server
-// (POST /api/provider-nodes) and then its account (POST /api/providers). When the account cannot
+// Add-provider wizard, "Custom compatible provider": pressing "Create, save and test" first adds the
+// server (POST /api/provider-nodes) and then its account (POST /api/providers). When the account cannot
 // be added, the page says "Could not connect the provider"; the server must not stay behind on
 // its own, or the next try with the same Short ID is refused as "already used".
 // In-process, no server: the wizard is driven by tests/checks/w2-hook-runner.mts and fetch is a
@@ -70,24 +70,30 @@ async function connectCustomServer() {
   const page = hookRunner(Wizard, {});
   const tree = () => elements(page.render());
   tree()
-    .find((e) => e.type === "button" && textOf(e).includes("Custom server (advanced)"))!
+    .find(
+      (e) =>
+        typeof e.props.onClick === "function" && textOf(e).includes("Custom compatible provider")
+    )!
     .props.onClick();
   const fill = (label: string, value: string) =>
     tree()
       .find((e) => e.props.label === label && typeof e.props.onChange === "function")!
       .props.onChange({ target: { value } });
-  fill("Name", "Shop server");
-  fill("Short ID", "shop");
+  fill("Display name", "Shop server");
+  fill("Provider prefix", "shop");
+  fill("Base URL", "https://shop.example/v1");
+  // The kit Button (a forwardRef object, not drawn by the runner) carries the press.
   const connect = tree().find(
-    (e) => typeof e.type === "function" && e.props.onClick && textOf(e) === "Connect"
+    (e) => typeof e.props.onClick === "function" && textOf(e) === "Create, save and test"
   );
   connect!.props.onClick();
   for (let i = 0; i < 10; i++) await settle();
   // The last step is the ResultSummary card; the runner does not draw nested components, so
-  // its props say what it shows: an error ("Could not connect…") or a tested connection.
+  // its props say what it shows: no connection and an error ("Could not connect the provider")
+  // or a tested connection.
   const card = tree().find((e) => "testResult" in e.props && "connection" in e.props);
   const p = card?.props ?? {};
-  if (p.error) return `Could not connect the provider: ${p.error}`;
+  if (p.error && !p.connection) return `Could not connect the provider: ${p.error}`;
   if (p.connection && p.testResult?.valid) return "Provider connected";
   return `no result card (${textOf(page.render()).slice(0, 60)})`;
 }

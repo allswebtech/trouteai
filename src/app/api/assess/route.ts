@@ -11,9 +11,17 @@ import {
 import { validateBody } from "@/shared/validation/helpers";
 import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error";
 
+function getAssessBaseUrl(): string {
+  return (
+    process.env.TROUTEAI_BASE_URL ??
+    process.env.BASE_URL ??
+    `http://localhost:${process.env.API_PORT ?? process.env.PORT ?? 20017}/v1`
+  );
+}
+
 const assessor = new Assessor(
-  process.env.TRouteAI_API_KEY ?? process.env.API_KEY ?? "",
-  process.env.TRouteAI_BASE_URL ?? "http://localhost:20017/v1"
+  process.env.TROUTEAI_API_KEY ?? process.env.API_KEY ?? "",
+  getAssessBaseUrl()
 );
 
 const categorizer = new Categorizer();
@@ -63,7 +71,7 @@ export async function POST(request: NextRequest) {
   try {
     const rawBody = await request.json();
     const validation = validateBody(assessmentPostSchema, rawBody);
-    if (!validation.success) {
+    if (validation.success === false) {
       return NextResponse.json({ error: validation.error }, { status: 400 });
     }
 
@@ -142,9 +150,11 @@ export async function GET(request: NextRequest) {
 
 async function getAllModels(): Promise<Array<{ providerId: string; modelId: string }>> {
   try {
-    const resp = await fetch("http://localhost:20017/v1/models", {
+    const baseUrl = getAssessBaseUrl();
+    const apiKey = process.env.TROUTEAI_API_KEY ?? process.env.API_KEY ?? "";
+    const resp = await fetch(`${baseUrl}/models`, {
       headers: {
-        Authorization: `Bearer ${process.env.TRouteAI_API_KEY ?? process.env.API_KEY ?? ""}`,
+        Authorization: `Bearer ${apiKey}`,
       },
     });
     const data = (await resp.json()) as { data?: unknown };

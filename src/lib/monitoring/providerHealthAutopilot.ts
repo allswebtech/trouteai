@@ -1,8 +1,12 @@
 import { createHash } from "crypto";
 
 import { getProviderConnections, updateProviderConnection } from "@/lib/db/providers";
-import { getCachedProviderConnectionById } from "@/lib/localDb";
+import { getCachedProviderConnectionById } from "@/lib/db/readCache";
+import { isRetestAutoDisabledEnabled } from "@/lib/credentialHealth/retestAutoDisabledFlag";
+import { applyOperatorActivationIntent } from "@/lib/providers/operatorDisable";
+import { toNumberOrNull } from "@/shared/utils/numeric";
 import { clearProviderFailure, clearModelLock } from "@trouteai/open-sse/services/accountFallback";
+import { resolveProviderAlias } from "@trouteai/open-sse/services/model";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -102,21 +106,13 @@ export interface ExecuteProviderAutopilotActionInput {
 const TERMINAL_STATUSES = new Set(["banned", "expired", "credits_exhausted"]);
 const OPEN_BREAKER_STATES = new Set(["OPEN", "HALF_OPEN"]);
 
-function toRecord(value: unknown): JsonRecord {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
-}
-
 function toString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function toNumber(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return null;
+function canonicalProviderId(value: unknown): string | null {
+  const provider = toString(value);
+  return provider ? (resolveProviderAlias(provider) ?? provider) : null;
 }
 
 function parseTimeMs(value: unknown): number | null {
@@ -250,7 +246,7 @@ export async function buildProviderHealthAutopilotReport(
   const checkedAt = new Date(now).toISOString();
   const includeHealthy = options.includeHealthy === true;
   const includeActions = options.includeActions !== false;
-  const providerFilter = toString(options.provider);
+  const providerFilter = canonicalProviderId(options.provider);
 
   const [{ getAllCircuitBreakerStatuses }, { getAllModelLockouts }, quotaMonitor] =
     await Promise.all([
@@ -259,63 +255,69 @@ export async function buildProviderHealthAutopilotReport(
       import("@trouteai/open-sse/services/quotaMonitor.ts").catch(() => null),
     ]);
 
-  const connections = (await getProviderConnections(
-    providerFilter ? { provider: providerFilter } : {}
-  )) as JsonRecord[];
+  // Connections generally use canonical ids, while breakers, lockouts, and quota
+  // snapshots can retain the alias used at dispatch time. Normalize the aggregation
+  // key, but preserve each raw source id for actions that must mutate runtime state.
+  const connections = ((await getProviderConnections({})) as JsonRecord[]).filter((connection) => {
+    const provider = canonicalProviderId(connection.provider);
+    return provider && (!providerFilter || provider === providerFilter);
+  });
   const breakers = getAllCircuitBreakerStatuses().filter((breaker) => {
-    const name = toString((breaker as JsonRecord).name);
-    if (!name || name.startsWith("test-") || name.startsWith("test_")) return false;
-    return !providerFilter || name === providerFilter;
+    const name = toString(breaker.name);
+    const provider = canonicalProviderId(name);
+    if (!name || !provider || name.startsWith("test-") || name.startsWith("test_")) return false;
+    return !providerFilter || provider === providerFilter;
   });
   const lockouts = (getAllModelLockouts() as JsonRecord[]).filter((lockout) => {
-    const provider = providerFromLockout(lockout);
+    const provider = canonicalProviderId(providerFromLockout(lockout));
     return provider && (!providerFilter || provider === providerFilter);
   });
   const quotaSnapshots = quotaMonitor?.getQuotaMonitorSnapshots
     ? (quotaMonitor.getQuotaMonitorSnapshots() as JsonRecord[]).filter((snapshot) => {
-        const provider = toString(snapshot.provider);
+        const provider = canonicalProviderId(snapshot.provider);
         return provider && (!providerFilter || provider === providerFilter);
       })
     : [];
 
   const providerIds = new Set<string>();
   for (const connection of connections) {
-    const provider = toString(connection.provider);
+    const provider = canonicalProviderId(connection.provider);
     if (provider) providerIds.add(provider);
   }
   for (const breaker of breakers) {
-    const provider = toString((breaker as JsonRecord).name);
+    const provider = canonicalProviderId(breaker.name);
     if (provider) providerIds.add(provider);
   }
   for (const lockout of lockouts) {
-    const provider = providerFromLockout(lockout);
+    const provider = canonicalProviderId(providerFromLockout(lockout));
     if (provider) providerIds.add(provider);
   }
   for (const snapshot of quotaSnapshots) {
-    const provider = toString(snapshot.provider);
+    const provider = canonicalProviderId(snapshot.provider);
     if (provider) providerIds.add(provider);
   }
   if (providerFilter) providerIds.add(providerFilter);
 
-  const providers: ProviderAutopilotProvider[] = [];
+  const allProviders: ProviderAutopilotProvider[] = [];
   for (const provider of [...providerIds].sort()) {
     const providerConnections = connections.filter(
-      (connection) => connection.provider === provider
+      (connection) => canonicalProviderId(connection.provider) === provider
     );
-    const breaker = breakers.find((entry) => (entry as JsonRecord).name === provider) as
-      JsonRecord | undefined;
+    const breaker = breakers.find((entry) => canonicalProviderId(entry.name) === provider);
     const providerLockouts = lockouts.filter(
-      (lockout) => providerFromLockout(lockout) === provider
+      (lockout) => canonicalProviderId(providerFromLockout(lockout)) === provider
     );
-    const providerQuota = quotaSnapshots.filter((snapshot) => snapshot.provider === provider);
+    const providerQuota = quotaSnapshots.filter(
+      (snapshot) => canonicalProviderId(snapshot.provider) === provider
+    );
     const issues: ProviderAutopilotIssue[] = [];
 
     if (breaker && OPEN_BREAKER_STATES.has(String(breaker.state))) {
-      const target = { provider };
+      const target = { provider: toString(breaker.name) ?? provider };
       const evidence = {
         state: breaker.state,
-        failureCount: toNumber(breaker.failureCount) ?? 0,
-        retryAfterMs: toNumber(breaker.retryAfterMs) ?? 0,
+        failureCount: toNumberOrNull(breaker.failureCount) ?? 0,
+        retryAfterMs: toNumberOrNull(breaker.retryAfterMs) ?? 0,
         lastFailureTime: breaker.lastFailureTime ?? null,
       };
       const isOpen = breaker.state === "OPEN";
@@ -338,7 +340,7 @@ export async function buildProviderHealthAutopilotReport(
     for (const connection of providerConnections) {
       const connectionId = toString(connection.id);
       if (!connectionId) continue;
-      const target = { provider, connectionId };
+      const target = { provider: toString(connection.provider) ?? provider, connectionId };
       const label = sanitizeConnectionLabel(connection);
       const cooldownUntil = parseTimeMs(connection.rateLimitedUntil);
       const terminal = isTerminalConnection(connection);
@@ -446,11 +448,15 @@ export async function buildProviderHealthAutopilotReport(
       if (!connectionId || !model) continue;
       const connection = providerConnections.find((entry) => entry.id === connectionId);
       const terminalConnection = connection ? isTerminalConnection(connection) : false;
-      const target = { provider, connectionId, model };
+      const target = {
+        provider: providerFromLockout(lockout) ?? provider,
+        connectionId,
+        model,
+      };
       const evidence = {
         reason: lockout.reason ?? null,
-        remainingMs: toNumber(lockout.remainingMs) ?? 0,
-        failureCount: toNumber(lockout.failureCount) ?? 0,
+        remainingMs: toNumberOrNull(lockout.remainingMs) ?? 0,
+        failureCount: toNumberOrNull(lockout.failureCount) ?? 0,
         lockedAt: lockout.lockedAt ?? null,
         until: lockout.until ?? null,
         connectionExists: Boolean(connection),
@@ -479,7 +485,10 @@ export async function buildProviderHealthAutopilotReport(
       if (!status || !["warning", "exhausted", "error"].includes(status)) continue;
       const connectionId = toString(snapshot.accountId) ?? undefined;
       const sessionId = toString(snapshot.sessionId) ?? undefined;
-      const target = { provider, ...(connectionId ? { connectionId } : {}) };
+      const target = {
+        provider: toString(snapshot.provider) ?? provider,
+        ...(connectionId ? { connectionId } : {}),
+      };
       issues.push({
         id: issueId("quota_monitor_warning", {
           ...target,
@@ -510,28 +519,53 @@ export async function buildProviderHealthAutopilotReport(
     const staleErrors = providerConnections.filter((connection) =>
       hasStaleConnectionError(connection, now)
     ).length;
+    const retainedDisabledInventory =
+      providerConnections.length > 0 && activeConnections.length === 0;
+    const routingConnections = retainedDisabledInventory ? [] : activeConnections;
+    const routingCooldownCount = routingConnections.filter((connection) =>
+      isConnectionInCooldown(connection, now)
+    ).length;
+    const routingTerminalCount = routingConnections.filter(isTerminalConnection).length;
+    const routingStaleErrors = routingConnections.filter((connection) =>
+      hasStaleConnectionError(connection, now)
+    ).length;
+    const routingLockoutCount = retainedDisabledInventory
+      ? 0
+      : providerLockouts.filter((lockout) => {
+          const connectionId = toString(lockout.connectionId);
+          const connection = providerConnections.find((entry) => entry.id === connectionId);
+          return !connection || connection.isActive !== false;
+        }).length;
     const breakerPenalty =
       breaker?.state === "OPEN" ? 0.35 : breaker?.state === "HALF_OPEN" ? 0.2 : 0;
-    const total = Math.max(1, providerConnections.length);
+    const total = Math.max(1, routingConnections.length);
     const score = Math.max(
       0,
       Math.min(
         1,
         1 -
-          breakerPenalty -
-          (cooldownCount / total) * 0.25 -
-          (terminalCount / total) * 0.35 -
-          Math.min(0.2, providerLockouts.length * 0.05) -
-          Math.min(0.1, staleErrors * 0.03)
+          (retainedDisabledInventory ? 0 : breakerPenalty) -
+          (routingCooldownCount / total) * 0.25 -
+          (routingTerminalCount / total) * 0.35 -
+          Math.min(0.2, routingLockoutCount * 0.05) -
+          Math.min(0.1, routingStaleErrors * 0.03)
       )
     );
-    const hasCritical = issues.some((issue) => issue.severity === "critical");
-    const state: ProviderAutopilotState =
-      hasCritical || (providerConnections.length > 0 && activeConnections.length === 0)
-        ? "down"
-        : issues.length > 0
-          ? "degraded"
-          : "healthy";
+    const routingIssues = retainedDisabledInventory
+      ? []
+      : issues.filter((issue) => {
+          const connectionId = issue.target.connectionId;
+          if (!connectionId) return true;
+          const connection = providerConnections.find((entry) => entry.id === connectionId);
+          return !connection || connection.isActive !== false;
+        });
+    const hasCritical = routingIssues.some((issue) => issue.severity === "critical");
+    const hasWarning = routingIssues.some((issue) => issue.severity === "warning");
+    const state: ProviderAutopilotState = hasCritical
+      ? "down"
+      : hasWarning
+        ? "degraded"
+        : "healthy";
 
     const item: ProviderAutopilotProvider = {
       provider,
@@ -560,33 +594,44 @@ export async function buildProviderHealthAutopilotReport(
               warning: providerQuota.filter((snapshot) => snapshot.status === "warning").length,
               exhausted: providerQuota.filter((snapshot) => snapshot.status === "exhausted").length,
               errors: providerQuota.filter((snapshot) => snapshot.status === "error").length,
+              monitoredConnectionIds: Array.from(
+                new Set(
+                  providerQuota.flatMap((snapshot) => {
+                    const accountId = toString(snapshot.accountId);
+                    return accountId ? [accountId] : [];
+                  })
+                )
+              ).sort(),
             }
           : null,
       },
       issues,
     };
 
-    if (includeHealthy || item.issues.length > 0) providers.push(item);
+    allProviders.push(item);
   }
 
-  const issueCount = providers.reduce((count, provider) => count + provider.issues.length, 0);
-  const actionableCount = providers.reduce(
+  const issueCount = allProviders.reduce((count, provider) => count + provider.issues.length, 0);
+  const actionableCount = allProviders.reduce(
     (count, provider) =>
       count + provider.issues.reduce((sum, issue) => sum + issue.actions.length, 0),
     0
   );
-  const healthyCount = providers.filter((provider) => provider.state === "healthy").length;
-  const status: ProviderAutopilotStatus = providers.some((provider) => provider.state === "down")
+  const healthyCount = allProviders.filter((provider) => provider.state === "healthy").length;
+  const status: ProviderAutopilotStatus = allProviders.some((provider) => provider.state === "down")
     ? "critical"
-    : providers.some((provider) => provider.state === "degraded")
+    : allProviders.some((provider) => provider.state === "degraded")
       ? "warning"
       : "healthy";
+  const providers = includeHealthy
+    ? allProviders
+    : allProviders.filter((provider) => provider.issues.length > 0);
 
   return {
     status,
     checkedAt,
     summary: {
-      providerCount: providers.length,
+      providerCount: allProviders.length,
       connectionCount: connections.length,
       healthyCount,
       issueCount,
@@ -719,7 +764,22 @@ export async function executeProviderHealthAutopilotAction(
         return { status: 409, body: { success: false, error: "terminal connection state" } };
       }
       const isActive = input.type === "reactivate_connection";
-      await updateProviderConnection(connectionId, { isActive });
+      // With CREDENTIAL_HEALTH_RETEST_AUTO_DISABLED on, this operator action is recorded like
+      // the connection toggle, so the credential-health retest (and the connection test) never
+      // switch a connection the operator disabled here back on. Flag off: the
+      // earlier write, isActive only.
+      await updateProviderConnection(
+        connectionId,
+        isRetestAutoDisabledEnabled()
+          ? {
+              isActive,
+              providerSpecificData: applyOperatorActivationIntent(
+                connection.providerSpecificData,
+                isActive
+              ),
+            }
+          : { isActive }
+      );
       changed = { isActive };
       break;
     }

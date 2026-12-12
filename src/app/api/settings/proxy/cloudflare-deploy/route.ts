@@ -3,7 +3,7 @@ import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { createErrorResponse, createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { cloudflareDeploySchema } from "@/shared/validation/freeProxySchemas";
-import { createProxy } from "@/lib/localDb";
+import { createProxy } from "@/lib/db/proxies";
 import { encrypt } from "@/lib/db/encryption";
 import {
   buildCloudflareWorkerScript,
@@ -85,7 +85,8 @@ export async function POST(request: Request) {
     const uploadRes = await fetch(workerScriptUrl, {
       method: "PUT",
       headers: { Authorization: `Bearer ${apiToken}`, ...uploadHeaders },
-      body: uploadBody,
+      // fetch types take a byte array over an ArrayBuffer; a Buffer may sit on a shared pool.
+      body: new Uint8Array(uploadBody),
     });
 
     if (!uploadRes.ok) {

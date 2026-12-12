@@ -12,20 +12,29 @@
 import {
   deleteAllCostData,
   deleteBudget as dbDeleteBudget,
+  deleteBudgetUnpricedPeriodStart,
   deleteCostEntries,
   loadAllBudgets,
   loadBudget,
+  loadBudgetUnpricedPeriodStart,
   loadCostEntries,
   loadCostEntriesInRange,
   loadCostTotal,
   saveBudget,
   saveBudgetResetLog,
+  saveBudgetUnpricedPeriodStart,
 } from "../lib/db/domainState";
 import {
   discardSpendBatchEntries,
   resetSpendBatchWriterForTests,
   spendBatchWriter,
 } from "@/lib/spend/batchWriter";
+import { registerDbStateResetter } from "@/lib/db/stateReset";
+import { recordLedgerFromCost } from "@/lib/usage/costLedgerRecorder";
+import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
+import { getProcessStore } from "@/shared/utils/processSingleton";
+import { recordUnpricedKeyQuotaUsage } from "@/domain/keyQuota";
+import { isFlatRateProvider } from "@/lib/usage/flatRateProviders";
 
 export type BudgetResetInterval = "daily" | "weekly" | "monthly";
 
@@ -65,6 +74,48 @@ interface BudgetWindow {
   nextResetAt: number;
 }
 
+interface BudgetPeriod {
+  period: BudgetResetInterval;
+  limitUsd: number;
+  window: BudgetWindow;
+}
+
+/** One enforced limit of a budget, counted over its own period. */
+export interface BudgetPeriodLimit {
+  period: BudgetResetInterval;
+  limitUsd: number;
+  /** Recorded spend in the period, without the projected cost of the check. */
+  usedUsd: number;
+  /** True when this limit is the reason, or one of the reasons, a request is refused. */
+  exceeded: boolean;
+  periodStartAt: number;
+  resetAt: number;
+}
+
+export interface BudgetVerdict {
+  allowed: boolean;
+  reason?: string;
+  dailyUsed: number;
+  dailyLimit: number;
+  warningReached: boolean;
+  remaining: number;
+  periodUsed: number;
+  activeLimitUsd: number;
+  resetInterval: BudgetResetInterval | null;
+  resetTime: string | null;
+  budgetResetAt: number | null;
+  lastBudgetResetAt: number | null;
+  periodStartAt: number | null;
+  /** Every enforced limit: the `resetInterval` one first. Absent without a budget. */
+  limits?: BudgetPeriodLimit[];
+  /**
+   * When a refused key can be used again: the latest reset among the limits
+   * that refuse it. `budgetResetAt` is the `resetInterval` reset, which can be
+   * later (or earlier) than that. Set only when `allowed` is false.
+   */
+  blockedUntil?: number;
+}
+
 interface SyncBudgetScheduleOptions {
   logReset?: boolean;
   persist?: boolean;
@@ -94,17 +145,20 @@ interface BudgetSummary {
 const VALID_RESET_INTERVALS = new Set<BudgetResetInterval>(["daily", "weekly", "monthly"]);
 const RESET_TIME_REGEX = /^(\d{2}):(\d{2})$/;
 
-declare global {
-  var __trouteaiBudgetCache: Map<string, NormalizedBudgetConfig> | undefined;
-}
+const budgets = getProcessStore("costRules.budgets", () => {
+  const cache = new Map<string, NormalizedBudgetConfig>();
+  registerDbStateResetter(() => cache.clear());
+  return cache;
+});
 
 /**
- * In-memory cache for budgets. The build can load this module once per route bundle: the
- * dashboard's budget route and the request path must share one cache, or a changed limit is
- * never seen by requests until a restart. So it lives on globalThis, as in quotaCache.ts.
+ * Forget the cached budgets so the next read comes from the database. Called
+ * when the database is replaced or its budget rows are rewritten outside
+ * setBudget (restore, import).
  */
-const budgets: Map<string, NormalizedBudgetConfig> = (globalThis.__trouteaiBudgetCache ??=
-  new Map<string, NormalizedBudgetConfig>());
+export function clearBudgetCache(): void {
+  budgets.clear();
+}
 
 function toNumber(value: unknown, fallback = 0): number {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -245,7 +299,138 @@ function getActiveBudgetLimit(budget: NormalizedBudgetConfig): number {
   return budget.dailyLimitUsd;
 }
 
-function getBudgetWindowTotal(apiKeyId: string, periodStartAt: number): number {
+const BUDGET_PERIODS: BudgetResetInterval[] = ["daily", "weekly", "monthly"];
+
+function getPeriodLimit(budget: NormalizedBudgetConfig, period: BudgetResetInterval): number {
+  if (period === "monthly") return budget.monthlyLimitUsd;
+  if (period === "weekly") return budget.weeklyLimitUsd;
+  return budget.dailyLimitUsd;
+}
+
+/**
+ * The limits of the periods other than `resetInterval`, each with the window it
+ * is counted over. `resetInterval` only picks the period the summary and the
+ * warning report on; a limit above 0 applies in its own period either way.
+ */
+export function getOtherPeriodBudgetLimits(config: BudgetConfig, now = Date.now()): BudgetPeriod[] {
+  const budget = normalizeBudgetConfig(config);
+  return BUDGET_PERIODS.filter(
+    (period) => period !== budget.resetInterval && getPeriodLimit(budget, period) > 0
+  ).map((period) => ({
+    period,
+    limitUsd: getPeriodLimit(budget, period),
+    window: getBudgetWindow(period, budget.resetTime, now),
+  }));
+}
+
+function getPrimaryBudgetPeriod(budget: NormalizedBudgetConfig, now: number): BudgetPeriod {
+  return {
+    period: budget.resetInterval,
+    limitUsd: getActiveBudgetLimit(budget),
+    window: getBudgetWindow(budget.resetInterval, budget.resetTime, now),
+  };
+}
+
+function getEnforcedBudgetPeriods(
+  budget: NormalizedBudgetConfig,
+  primary: BudgetPeriod,
+  now: number
+): BudgetPeriod[] {
+  const periods = getOtherPeriodBudgetLimits(budget, now);
+  if (primary.limitUsd > 0) periods.unshift(primary);
+  return periods;
+}
+
+function formatBudgetExceeded(period: BudgetResetInterval, total: number, limitUsd: number) {
+  const label = `${period[0].toUpperCase()}${period.slice(1)}`;
+  return `${label} budget exceeded: $${total.toFixed(4)} / $${limitUsd.toFixed(2)}`;
+}
+
+/** Start of the period in which this key's budget recorded unpriced usage, or null. */
+function getUnpricedPeriodStart(apiKeyId: string): number | null {
+  try {
+    return loadBudgetUnpricedPeriodStart(apiKeyId);
+  } catch {
+    // DB may not be ready.
+    return null;
+  }
+}
+
+function clearUnpricedPeriodStart(apiKeyId: string) {
+  try {
+    deleteBudgetUnpricedPeriodStart(apiKeyId);
+  } catch {
+    // Non-critical.
+  }
+}
+
+/**
+ * Why the budget refuses more metered spend in this period, or null. Spend over
+ * the limit comes first. Otherwise a period that used a metered model with no
+ * price fails closed: its total is undercounted and cannot be trusted against a
+ * hard cap — the policy the per-key usage limit applies — unless
+ * USAGE_LIMIT_IGNORE_UNPRICED counts that usage as $0.
+ */
+function getBudgetRefusalReason(
+  { period, limitUsd, window }: BudgetPeriod,
+  projectedTotal: number,
+  unpricedPeriodStart: number | null
+): string | null {
+  if (projectedTotal > limitUsd) {
+    return formatBudgetExceeded(period, projectedTotal, limitUsd);
+  }
+  if (
+    unpricedPeriodStart !== null &&
+    unpricedPeriodStart >= window.periodStartAt &&
+    unpricedPeriodStart < window.nextResetAt
+  ) {
+    const interval = `${period[0].toUpperCase()}${period.slice(1)}`;
+    return `${interval} budget cannot be enforced: a model without a price was used this period`;
+  }
+  return null;
+}
+
+function evaluateBudgetPeriods(
+  apiKeyId: string,
+  periods: BudgetPeriod[],
+  primary: BudgetPeriod,
+  periodUsed: number,
+  additionalCost: number
+) {
+  const recordedStart = periods.length > 0 ? getUnpricedPeriodStart(apiKeyId) : null;
+  const unpricedPeriodStart =
+    recordedStart !== null && !isFeatureFlagEnabled("USAGE_LIMIT_IGNORE_UNPRICED")
+      ? recordedStart
+      : null;
+  let binding: { reason: string; resetAt: number } | undefined;
+  const limits: BudgetPeriodLimit[] = [];
+
+  for (const period of periods) {
+    const { periodStartAt, nextResetAt } = period.window;
+    const usedUsd = period === primary ? periodUsed : getBudgetWindowTotal(apiKeyId, periodStartAt);
+    const reason = getBudgetRefusalReason(period, usedUsd + additionalCost, unpricedPeriodStart);
+    limits.push({
+      period: period.period,
+      limitUsd: period.limitUsd,
+      usedUsd,
+      exceeded: reason !== null,
+      periodStartAt,
+      resetAt: nextResetAt,
+    });
+    // The key stays refused until the latest reset. A tie keeps the first refusal.
+    if (reason && (!binding || nextResetAt > binding.resetAt)) {
+      binding = { reason, resetAt: nextResetAt };
+    }
+  }
+  return { limits, binding };
+}
+
+/**
+ * Recorded spend for a key since `periodStartAt` (epoch ms): persisted
+ * domain_cost_history plus the not-yet-flushed spend buffer. The same total the
+ * budget enforcer compares against its limit. Returns 0 on read failure.
+ */
+export function getBudgetWindowTotal(apiKeyId: string, periodStartAt: number): number {
   try {
     return (
       loadCostTotal(apiKeyId, periodStartAt) +
@@ -356,6 +541,9 @@ function syncBudgetSchedule(
  * @param {BudgetConfig} config
  */
 export function setBudget(apiKeyId: string, config: BudgetConfig) {
+  // Saving the budget is an operator decision about it: like the warning state,
+  // a period closed by unpriced usage starts over.
+  clearUnpricedPeriodStart(apiKeyId);
   return syncBudgetSchedule(apiKeyId, config, Date.now(), { logReset: false, persist: true });
 }
 
@@ -402,15 +590,144 @@ export function deleteBudget(apiKeyId: string) {
 /**
  * Record a cost for an API key.
  *
+ * When `details` is provided, the same call is appended to the per-request cost
+ * ledger (`request_cost_ledger`) with the full breakdown so the amount is
+ * traceable to provider/model/tokens — used by the chat paths. Bare calls
+ * (web-search cost, etc.) write an amount-only ledger row with unknown
+ * provider/model.
+ *
  * @param {string} apiKeyId
  * @param {number} cost - Cost in USD
+ * @param {RecordCostDetails} [details] - Optional per-request breakdown.
  */
-export function recordCost(apiKeyId: string, cost: number): void {
+export function recordCost(apiKeyId: string, cost: number, details?: RecordCostDetails): void {
   try {
     spendBatchWriter.increment(apiKeyId, cost, Date.now());
+    if (details) {
+      // Fire-and-forget — never block the response on ledger I/O.
+      void recordLedgerFromCost({
+        apiKeyId,
+        provider: details.provider,
+        model: details.model,
+        tokens: details.tokens,
+        amountUsd: cost,
+        serviceTier: details.serviceTier,
+        success: details.success,
+        timestamp: details.timestamp,
+        requestId: details.requestId,
+      });
+    }
   } catch {
     // Non-critical.
   }
+}
+
+/**
+ * Optional per-request breakdown passed to {@link recordCost} for ledger
+ * traceability. `tokens` is the raw provider/normalized usage object — the
+ * same shape `saveRequestUsage` accepts.
+ */
+export interface RecordCostDetails {
+  provider?: string | null;
+  model?: string | null;
+  tokens?: unknown;
+  serviceTier?: string | null;
+  success?: boolean;
+  timestamp?: string;
+  requestId?: string | null;
+}
+
+/**
+ * Build the provider/model/tokens/serviceTier/requestId breakdown shared by
+ * both {@link recordChatCallCost} call sites in chatCore.ts (built once,
+ * kept out of that file to stay under its frozen file-size ratchet).
+ */
+export function buildCostCtx(
+  provider: string | null | undefined,
+  model: string | null | undefined,
+  tokens: unknown,
+  serviceTier: string | null | undefined,
+  requestId: string | null | undefined
+): RecordCostDetails {
+  return { provider, model, tokens, serviceTier, requestId };
+}
+
+/**
+ * Record a chat-path cost when there is a real amount to log — the shared
+ * `apiKeyInfo?.id && estimatedCost > 0` guard used at both chatCore.ts
+ * `recordCost` call sites. `context` (see {@link buildCostCtx}) is
+ * built once by the caller; only `success` varies per call site. `unpriced`
+ * marks a metered call whose $0 has no price behind it, which closes the
+ * budget period instead of being dropped (see {@link recordUnpricedBudgetUsage}).
+ */
+export function recordChatCallCost(
+  apiKeyInfo: { id?: string | null } | null | undefined,
+  estimatedCost: number,
+  context: RecordCostDetails,
+  success: boolean,
+  unpriced = false
+): void {
+  if (!apiKeyInfo?.id) return;
+  if (unpriced) recordUnpricedBudgetUsage(apiKeyInfo.id, context);
+  if (estimatedCost <= 0) return;
+  recordCost(apiKeyInfo.id, estimatedCost, { ...context, success });
+}
+
+/**
+ * Charge a priced non-chat call (image, speech, video/music, rerank) to the key's
+ * dollar budget and cost ledger. These routes already price each successful call
+ * for the X-TRouteAI cost header; only the metered share draws the budget down,
+ * as on the chat path. Pass `serviceTier: MODAL_LEDGER_SERVICE_TIER` for a call that
+ * writes no usage_history row, so the per-key USD limits count it. Never throws.
+ */
+export function recordModalCallCost(
+  apiKeyId: string | null | undefined,
+  call: { provider: string; model?: string | null; costUsd: number; serviceTier?: string }
+): void {
+  if (!apiKeyId) return;
+  // Same rule as meteredBudgetCost(): flat-rate plans are not paid from the budget.
+  if (isFlatRateProvider(call.provider)) return;
+  if (!Number.isFinite(call.costUsd) || call.costUsd <= 0) return;
+  recordCost(apiKeyId, call.costUsd, {
+    provider: call.provider,
+    model: call.model,
+    serviceTier: call.serviceTier,
+    success: true,
+  });
+}
+
+/**
+ * Record that a completed call used a metered model whose cost could not be
+ * priced (no pricing row and no provider-reported cost). That $0 is not free
+ * usage, so each enforced limit fails closed until its own reset — see
+ * {@link checkBudget}. Saving the budget again reopens it; a key with no
+ * budget, or a zero (no-limit) budget, is unaffected.
+ */
+export function recordUnpricedBudgetUsage(
+  apiKeyId: string,
+  details: Pick<RecordCostDetails, "provider" | "model"> = {}
+): void {
+  // The monthly USD key quota sums the same priced ledger, so it fails closed too.
+  recordUnpricedKeyQuotaUsage(apiKeyId, details);
+  const budget = getBudget(apiKeyId);
+  if (!budget) return;
+  const now = Date.now();
+  const periods = getEnforcedBudgetPeriods(budget, getPrimaryBudgetPeriod(budget, now), now);
+  if (periods.length === 0) return;
+  // The latest start belongs to every currently enforced window. Keep storing
+  // a period start so existing records continue to work without a migration.
+  const periodStartAt = Math.max(...periods.map(({ window }) => window.periodStartAt));
+  if (getUnpricedPeriodStart(apiKeyId) === periodStartAt) return;
+  try {
+    saveBudgetUnpricedPeriodStart(apiKeyId, periodStartAt);
+  } catch {
+    // Non-critical, like every other budget write.
+    return;
+  }
+  const resetAt = Math.max(...periods.map(({ window }) => window.nextResetAt));
+  console.warn(
+    `[BudgetWarning] ${apiKeyId} used ${details.provider || "?"}/${details.model || "?"}, which has no price — its budget fails closed until ${new Date(resetAt).toISOString()} unless USAGE_LIMIT_IGNORE_UNPRICED is on`
+  );
 }
 
 /**
@@ -443,7 +760,7 @@ export function syncAllBudgetSchedules(now = Date.now()) {
  * @param {number} [additionalCost=0] - Projected cost to check
  * @returns {{ allowed: boolean, reason?: string, dailyUsed: number, dailyLimit: number, warningReached: boolean, remaining: number, periodUsed: number, activeLimitUsd: number, resetInterval: BudgetResetInterval | null, resetTime: string | null, budgetResetAt: number | null, lastBudgetResetAt: number | null, periodStartAt: number | null }}
  */
-export function checkBudget(apiKeyId: string, additionalCost = 0) {
+export function checkBudget(apiKeyId: string, additionalCost = 0): BudgetVerdict {
   const budget = getBudget(apiKeyId);
   if (!budget) {
     return {
@@ -462,10 +779,11 @@ export function checkBudget(apiKeyId: string, additionalCost = 0) {
     };
   }
 
-  const window = getBudgetWindow(budget.resetInterval, budget.resetTime);
+  const now = Date.now();
+  const primary = getPrimaryBudgetPeriod(budget, now);
+  const { window, limitUsd: activeLimitUsd } = primary;
   const periodUsed = getBudgetWindowTotal(apiKeyId, window.periodStartAt);
   const projectedTotal = periodUsed + additionalCost;
-  const activeLimitUsd = getActiveBudgetLimit(budget);
   const warningReached =
     activeLimitUsd > 0 && projectedTotal >= activeLimitUsd * budget.warningThreshold;
   const remaining = Math.max(activeLimitUsd - projectedTotal, 0);
@@ -491,29 +809,22 @@ export function checkBudget(apiKeyId: string, additionalCost = 0) {
     }
   }
 
-  if (activeLimitUsd > 0 && projectedTotal > activeLimitUsd) {
-    return {
-      allowed: false,
-      reason: `${budget.resetInterval[0].toUpperCase()}${budget.resetInterval.slice(1)} budget exceeded: $${projectedTotal.toFixed(4)} / $${activeLimitUsd.toFixed(2)}`,
-      dailyUsed: periodUsed,
-      dailyLimit: activeLimitUsd,
-      warningReached: true,
-      remaining,
-      periodUsed,
-      activeLimitUsd,
-      resetInterval: budget.resetInterval,
-      resetTime: budget.resetTime,
-      budgetResetAt: window.nextResetAt,
-      lastBudgetResetAt: window.periodStartAt,
-      periodStartAt: window.periodStartAt,
-    };
-  }
+  const periods = getEnforcedBudgetPeriods(budget, primary, now);
+  const { limits, binding } = evaluateBudgetPeriods(
+    apiKeyId,
+    periods,
+    primary,
+    periodUsed,
+    additionalCost
+  );
+  const primaryRefused = limits[0]?.period === primary.period && limits[0].exceeded;
 
   return {
-    allowed: true,
+    allowed: binding === undefined,
+    ...(binding && { reason: binding.reason, blockedUntil: binding.resetAt }),
     dailyUsed: periodUsed,
     dailyLimit: activeLimitUsd,
-    warningReached,
+    warningReached: warningReached || primaryRefused,
     remaining,
     periodUsed,
     activeLimitUsd,
@@ -522,7 +833,28 @@ export function checkBudget(apiKeyId: string, additionalCost = 0) {
     budgetResetAt: window.nextResetAt,
     lastBudgetResetAt: window.periodStartAt,
     periodStartAt: window.periodStartAt,
+    limits,
   };
+}
+
+/**
+ * Get daily total cost for an API key.
+ *
+ * @param {string} apiKeyId
+ * @returns {number} Total cost today in USD
+ */
+export function getDailyTotal(apiKeyId: string): number {
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+
+  try {
+    return (
+      sumEntries(toCostEntries(loadCostEntries(apiKeyId, todayStart.getTime()))) +
+      spendBatchWriter.getPendingCostTotal(apiKeyId, todayStart.getTime())
+    );
+  } catch {
+    return 0;
+  }
 }
 
 /**

@@ -6,15 +6,23 @@
  * are cached after assembly; cache hits always return JSON.
  * Two-tier: in-memory LRU (fast) + SQLite (persistent across restarts).
  *
- * Cache key = SHA-256(model + normalized messages + temperature + top_p)
+ * Cache key = SHA-256(version + model + normalized messages + temperature + top_p
+ *             + canonical response controls — see outputContractOf)
  * Bypass: X-TRouteAI-No-Cache: true
  *
  * @module lib/semanticCache
  */
 
 import crypto from "crypto";
+import { canonicalJson } from "./skills/stableJson";
 import { LRUCache } from "./cacheLayer";
 import { getDbInstance } from "./db/core";
+import {
+  incrementSemanticCacheEntryHitCount,
+  readSemanticCacheResponse,
+  writeSemanticCacheResponse,
+} from "./db/semanticCache";
+import { toNumber } from "@/shared/utils/numeric";
 import { conversationSignatureFields } from "@trouteai/open-sse/utils/conversationSignatureFields";
 
 type JsonRecord = Record<string, unknown>;
@@ -23,13 +31,18 @@ function asRecord(value: unknown): JsonRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
 }
 
-function toNumber(value: unknown, fallback = 0): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim().length > 0) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : fallback;
-  }
-  return fallback;
+/**
+ * Current time in the same format `expires_at` and `created_at` are written in.
+ *
+ * `expires_at` is a TEXT column holding an ISO-8601 string ("2026-08-26T14:00:00.000Z"),
+ * so it has to be compared against another ISO-8601 string. Comparing it to SQLite's
+ * `datetime('now')` ("2026-08-26 14:00:00") is a lexicographic comparison that diverges
+ * at index 10, where the stored value has 'T' (0x54) and `datetime('now')` has ' ' (0x20).
+ * 'T' sorts after ' ', so every row whose UTC calendar date was today compared as
+ * unexpired regardless of its real time-of-day TTL.
+ */
+function isoNow(): string {
+  return new Date().toISOString();
 }
 
 // The table and its rows come from migration 136. This stays as a safety net for a database whose
@@ -94,6 +107,19 @@ function getHeaderValue(
 
 // ─── Singleton ─────────────────
 
+// One long answer must not evict every other entry from the small memory tier (the SQLite tier
+// still stores it). The estimate matches LRUCache: 2 bytes per JSON character.
+const DEFAULT_MAX_ENTRY_BYTES = 256 * 1024;
+
+function getMaxEntryBytes(): number {
+  const configured = parseInt(process.env.SEMANTIC_CACHE_MAX_ENTRY_BYTES || "", 10);
+  return configured > 0 ? configured : DEFAULT_MAX_ENTRY_BYTES;
+}
+
+function exceedsEntryCap(payloadJson: string): boolean {
+  return payloadJson.length * 2 > getMaxEntryBytes();
+}
+
 let memoryCache: LRUCache | null = null;
 
 function getMemoryCache() {
@@ -108,17 +134,148 @@ function getMemoryCache() {
   return memoryCache;
 }
 
-/** Size, limits and hit counters of the in-memory semantic cache (the one requests use). */
+/**
+ * In-memory LRU stats for the semantic cache.
+ *
+ * Exposed for `/api/cache/stats`, which used to report `getPromptCache()` — an
+ * LRU that nothing writes to, so it always answered 0 hit / 0 miss. Same shape
+ * as `LRUCache.getStats()`, so callers do not have to change.
+ */
 export function getMemoryCacheStats(): ReturnType<LRUCache["getStats"]> {
   return getMemoryCache().getStats();
 }
 
-/** Drop the in-memory semantic cache without touching the `semantic_cache` table. */
+/** Drop the in-memory LRU without touching the `semantic_cache` table. */
 export function clearMemoryCache(): void {
   getMemoryCache().clear();
 }
 
 // ─── Signature Generation ─────────────────
+
+/**
+ * Behavior-changing generation constraints that MUST be folded into the cache signature
+ * Without these, a cached response produced under one `tool_choice`/`tools`/
+ * `response_format` could be replayed for a later request that forbids or changes that
+ * behavior (e.g. a cached `tool_calls` response served to a `tool_choice: "none"` request).
+ *
+ * The snake_case fields mirror the raw request body shape and are what `outputContractOf`
+ * fills in; the camelCase fields are the pre-existing call-site shape.
+ * `generateSignature` folds both spellings in so neither call style silently drops a field.
+ *
+ * Generation params: `reasoning`/`reasoning_effort`, `max_tokens`/
+ * `max_completion_tokens`, `top_k`, `seed`, `stop`, penalties and `logit_bias` change the
+ * generated output, so two temp=0 requests that disagree on them must not share an entry
+ * (an effort=none request would otherwise be served an effort=max replay, or vice versa).
+ * These are stored under their raw request-body key only — no camelCase mirror exists,
+ * because every caller passes `outputContractOf(body)` through untouched.
+ */
+export const SEMANTIC_CACHE_KEY_SCHEMA = 2;
+
+/**
+ * Canonical (sorted-key) JSON serializer shared by both exact-cache hashes. Re-exported here so the
+ * open-sse cache manager reuses its existing `@/lib/semanticCache` import instead of adding a new
+ * open-sse -> src boundary edge.
+ */
+export { canonicalJson };
+
+export interface SignatureConstraints extends Partial<Record<GenerationParamKey, unknown>> {
+  toolChoice?: unknown;
+  tools?: unknown;
+  responseFormat?: unknown;
+  tool_choice?: unknown;
+  response_format?: unknown;
+  text_format?: unknown;
+}
+
+/**
+ * Request-body fields that change what the model generates for the SAME conversation.
+ * Listed verbatim as body keys; `!= null` keeps falsy-but-meaningful values
+ * (seed 0, top_k 0, stop "").
+ */
+const GENERATION_PARAM_KEYS = [
+  "reasoning",
+  "reasoning_effort",
+  "max_tokens",
+  "max_completion_tokens",
+  "top_k",
+  "seed",
+  "stop",
+  "presence_penalty",
+  "frequency_penalty",
+  "logit_bias",
+  "max_output_tokens",
+  "effort",
+  "thinking",
+  "parallel_tool_calls",
+  "functions",
+  "function_call",
+  "n",
+  "logprobs",
+  "top_logprobs",
+  "text",
+  "verbosity",
+  "output_config",
+  "generationConfig",
+  "generation_config",
+  "stop_sequences",
+  "instructions",
+  "system",
+  "prediction",
+  "modalities",
+  "audio",
+  "web_search_options",
+  "search_parameters",
+  "service_tier",
+] as const;
+
+type GenerationParamKey = (typeof GENERATION_PARAM_KEYS)[number];
+
+/**
+ * The parts of a request that decide what a *valid response* looks like.
+ * Two calls that agree on the conversation but disagree here are not
+ * interchangeable and must not share a cache entry: a request for
+ * {color, wheels} must not be served a stored {value: "..."} body, and a
+ * tool-calling request must not be served the body of one without tools.
+ * Generation params (reasoning effort, max_tokens, …) count the same way.
+ *
+ * Returns null when no response controls are present. Absent/null controls retain
+ * existing default semantics; explicit falsy values remain part of the identity.
+ */
+export function outputContractOf(body: unknown): SignatureConstraints | null {
+  const record = asRecord(body);
+  const text = asRecord(record.text);
+  const contract: SignatureConstraints = {};
+  // Both spellings are set for each field so callers built against either the
+  // pre-existing camelCase constraints shape or this snake_case one
+  // (matching the raw request body) can read the field they expect.
+  if (record.response_format != null) {
+    contract.response_format = record.response_format;
+    contract.responseFormat = record.response_format;
+  }
+  if (text.format != null) contract.text_format = text.format;
+  if (record.tools != null) contract.tools = record.tools;
+  if (record.tool_choice != null) {
+    contract.tool_choice = record.tool_choice;
+    contract.toolChoice = record.tool_choice;
+  }
+  for (const key of GENERATION_PARAM_KEYS) {
+    if (record[key] != null) contract[key] = record[key];
+  }
+  return Object.keys(contract).length > 0 ? contract : null;
+}
+
+/**
+ * Pick the generation params off a constraints object, skipping null/undefined
+ * so they retain the existing absent/default semantics.
+ */
+function pickGenerationParams(constraints?: SignatureConstraints | null): Record<string, unknown> {
+  if (!constraints) return {};
+  const picked: Record<string, unknown> = {};
+  for (const key of GENERATION_PARAM_KEYS) {
+    if (constraints[key] != null) picked[key] = constraints[key];
+  }
+  return picked;
+}
 
 /**
  * Generate deterministic cache signature from request params.
@@ -127,6 +284,10 @@ export function clearMemoryCache(): void {
  * @param {number} temperature
  * @param {number} topP
  * @param {string} [apiKeyId] - API key ID for per-key isolation (prevents cross-user cache hits)
+ * @param {SignatureConstraints} [constraints] - tool_choice/tools/response_format
+ *   plus the Responses-API `text.format` spelling: these change model behavior
+ *   and must not collide with a signature computed without them. Also carries the
+ *   generation params (reasoning/max_tokens/top_k/seed/stop/penalties/logit_bias).
  * @returns {string} hex signature
  */
 export function generateSignature(
@@ -134,14 +295,36 @@ export function generateSignature(
   conversation,
   temperature = 0,
   topP = 1,
-  apiKeyId?: string
+  apiKeyId?: string,
+  constraints?: SignatureConstraints | null
 ) {
-  const payload = JSON.stringify({
-    model,
-    messages: normalizeConversation(conversation),
-    temperature,
-    top_p: topP,
-  });
+  // chatCore folds its answer-changing fields into the conversation (semanticCacheConversation)
+  // and passes no constraints: that key keeps exactly the form entries were stored under.
+  // With constraints, the versioned canonical form is used (it cannot match an older key).
+  const payload = !constraints
+    ? JSON.stringify({
+        model,
+        messages: normalizeConversation(conversation),
+        temperature,
+        top_p: topP,
+      })
+    : canonicalJson(
+        JSON.parse(
+          JSON.stringify({
+            schema: SEMANTIC_CACHE_KEY_SCHEMA,
+            model,
+            messages: normalizeConversation(conversation),
+            temperature,
+            top_p: topP,
+            tool_choice: constraints?.toolChoice ?? constraints?.tool_choice,
+            // Preserve native tool fields and strict schemas; dropping them changes policy.
+            tools: constraints?.tools,
+            response_format: constraints?.responseFormat ?? constraints?.response_format,
+            text_format: constraints?.text_format,
+            ...pickGenerationParams(constraints),
+          })
+        )
+      );
   const digest = crypto.createHash("sha256").update(payload).digest("hex");
   // Per-key cache isolation namespaces the signature with the apiKeyId as a
   // PLAINTEXT prefix instead of folding it into the digest. The apiKeyId is an internal
@@ -201,7 +384,7 @@ export type CachedResponseEntry = {
  * @param {string} signature
  * @returns {object|null} Cached response or null
  */
-export function getCachedResponse(signature) {
+export function getCachedResponse(signature: string) {
   const entry = getCachedResponseEntry(signature);
   return entry ? entry.response : null;
 }
@@ -230,32 +413,23 @@ export function getCachedResponseEntry(
 
   // 2. Check SQLite
   try {
-    const db = getDbInstance();
-    const row = db
-      .prepare(
-        // expires_at is stored as ISO; compare against ISO now, not datetime('now').
-        "SELECT response, tokens_saved, original_cost_usd FROM semantic_cache WHERE signature = ? AND expires_at > ?"
-      )
-      .get(signature, new Date().toISOString());
+    const row = readSemanticCacheResponse(signature, isoNow());
 
     if (row) {
-      const record = asRecord(row);
-      const responsePayload = typeof record.response === "string" ? record.response : null;
+      const responsePayload = row.response;
       if (!responsePayload) {
         incrementMetric("misses");
         return null;
       }
-      const parsed = JSON.parse(responsePayload);
-      const tokensSaved = toNumber(record.tokens_saved, 0);
-      const originalCostUsd = toCostUsd(record.original_cost_usd);
+      const response = JSON.parse(responsePayload);
+      const tokensSaved = toNumber(row.tokens_saved, 0);
+      const originalCostUsd = toCostUsd(row.original_cost_usd);
       // Promote to memory cache
-      getMemoryCache().set(signature, {
-        response: parsed,
-        tokensSaved,
-        originalCostUsd,
-      });
+      if (!exceedsEntryCap(responsePayload)) {
+        getMemoryCache().set(signature, { response, tokensSaved, originalCostUsd });
+      }
       if (countHit) recordSemanticCacheHit(signature, tokensSaved);
-      return { response: parsed, tokensSaved, originalCostUsd, fromMemory: false };
+      return { response, tokensSaved, originalCostUsd, fromMemory: false };
     }
   } catch {
     // DB not available — fail open
@@ -269,11 +443,9 @@ export function getCachedResponseEntry(
 export function recordSemanticCacheHit(signature: string, tokensSaved = 0, countInDb = true) {
   incrementMetric("hits");
   incrementMetric("tokens_saved", tokensSaved || 0);
-  if (!countInDb) return;
+  if (!countInDb || !signature) return;
   try {
-    getDbInstance()
-      .prepare("UPDATE semantic_cache SET hit_count = hit_count + 1 WHERE signature = ?")
-      .run(signature);
+    incrementSemanticCacheEntryHitCount(signature);
   } catch {
     // DB not available
   }
@@ -294,41 +466,45 @@ export function recordSemanticCacheMiss() {
  * @param {number} [originalCostUsd] - What the request that produced the answer cost
  */
 export function setCachedResponse(
-  signature,
-  model,
-  response,
+  signature: string,
+  model: string,
+  response: unknown,
   tokensSaved = 0,
   ttlMs = 3600000,
   originalCostUsd?: number | null
 ) {
+  if (isRefusalOrUnavailableCompletion(response)) {
+    return;
+  }
   const ttl = parseInt(process.env.SEMANTIC_CACHE_TTL_MS || String(ttlMs), 10);
   const costUsd = toCostUsd(originalCostUsd);
 
-  // 1. Memory cache
-  getMemoryCache().set(signature, { response, tokensSaved, originalCostUsd: costUsd }, ttl);
+  let payloadJson: string | undefined;
+  try {
+    payloadJson = JSON.stringify(response);
+  } catch {
+    // Unserializable: memory tier only, as before.
+  }
+
+  // 1. Memory cache. An oversized answer drops any older entry for the key so it cannot go stale.
+  if (payloadJson !== undefined && exceedsEntryCap(payloadJson)) {
+    getMemoryCache().delete(signature);
+  } else {
+    getMemoryCache().set(signature, { response, tokensSaved, originalCostUsd: costUsd }, ttl);
+  }
 
   // 2. SQLite
+  if (payloadJson === undefined) return;
   try {
-    const db = getDbInstance();
-    const id = crypto.randomUUID();
-    const promptHash = signature.slice(0, 16);
-    const now = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + ttl).toISOString();
-
-    db.prepare(
-      `INSERT OR REPLACE INTO semantic_cache (id, signature, model, prompt_hash, response, tokens_saved, original_cost_usd, hit_count, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-    ).run(
-      id,
+    writeSemanticCacheResponse({
       signature,
       model,
-      promptHash,
-      JSON.stringify(response),
+      response: payloadJson,
       tokensSaved,
-      costUsd,
-      now,
-      expiresAt
-    );
+      originalCostUsd: costUsd ?? undefined,
+      createdAt: isoNow(),
+      expiresAt: new Date(Date.now() + ttl).toISOString(),
+    });
   } catch {
     // DB write failed — cache still in memory
   }
@@ -408,7 +584,7 @@ export function getCacheStats() {
     const db = getDbInstance();
     const row = db
       .prepare("SELECT COUNT(*) as count FROM semantic_cache WHERE expires_at > ?")
-      .get(new Date().toISOString());
+      .get(isoNow());
     dbSize = toNumber(asRecord(row).count, 0);
   } catch {
     // DB not available
@@ -439,6 +615,10 @@ export function isCacheableForRead(body, headers) {
   if ((getHeaderValue(headers, "x-trouteai-no-cache") || "").toLowerCase() === "true") {
     return false;
   }
+  const cacheControl = (getHeaderValue(headers, "cache-control") || "").toLowerCase();
+  if (cacheControl.includes("no-cache")) {
+    return false;
+  }
   if (typeof body.temperature !== "number" || body.temperature !== 0) return false;
   return true;
 }
@@ -451,6 +631,10 @@ export function isCacheableForRead(body, headers) {
  */
 export function isCacheableForWrite(body, headers) {
   if ((getHeaderValue(headers, "x-trouteai-no-cache") || "").toLowerCase() === "true") {
+    return false;
+  }
+  const cacheControl = (getHeaderValue(headers, "cache-control") || "").toLowerCase();
+  if (cacheControl.includes("no-cache")) {
     return false;
   }
   if (body.temperature !== 0) return false;

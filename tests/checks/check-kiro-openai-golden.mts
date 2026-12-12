@@ -15,10 +15,10 @@
 // new behaviour, no longer main's) and say in the change why the bytes differ:
 //   WRITE_GOLDEN=tests/checks/kiro-openai-golden.json DATA_DIR=$(mktemp -d) \
 //     npx tsx --tsconfig tsconfig.json tests/checks/check-kiro-openai-golden.mts
-import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { contentDigest } from "../../open-sse/utils/digests.ts";
 
 type Json = Record<string, unknown>;
 type Limits = { stop?: string[]; maxTokens?: number };
@@ -2180,7 +2180,7 @@ const results = new Map<Group, { total: number; differ: string[]; firstOutput: s
 function record(group: Group, label: string, output: string): void {
   const name = `${group}/${label}`;
   if (name in hashes) throw new Error(`two cases are named ${name}`);
-  const hash = createHash("sha256").update(output).digest("hex");
+  const hash = contentDigest(output);
   hashes[name] = hash;
   const result = results.get(group) as { total: number; differ: string[]; firstOutput: string };
   result.total++;

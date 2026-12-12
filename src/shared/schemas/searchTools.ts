@@ -1,19 +1,19 @@
 // src/shared/schemas/searchTools.ts
 import { z } from "zod";
 
-/** Item returned by /api/search/providers. */
+/** Item exposto pelo /api/search/providers (estendido em F4). */
 export const SearchProviderCatalogItemSchema = z.object({
   id: z.string(),
   name: z.string(),
-  /** "search" for the 12 search providers; "fetch" for firecrawl/jina/tavily-fetch. */
+  /** "search" para os 20 search providers; "fetch" para firecrawl/jina-reader/tavily-search/tinyfish/nimble-search/anysearch-search. */
   kind: z.enum(["search", "fetch"]),
   costPerQuery: z.number().nonnegative(),
   freeMonthlyQuota: z.number().int().nonnegative(),
   searchTypes: z.array(z.string()).optional(), // search only
   fetchFormats: z.array(z.string()).optional(), // fetch only
-  /** "configured" = credentials present; "missing" = no credentials; "rate_limited" = every key is in cooldown. */
+  /** "configured" = creds presentes; "missing" = sem creds; "rate_limited" = todas as keys em cooldown. */
   status: z.enum(["configured", "missing", "rate_limited"]),
-  /** Link to set up the provider. */
+  /** Link para configurar provider. */
   configureHref: z.string().default("/dashboard/providers"),
 });
 export type SearchProviderCatalogItem = z.infer<typeof SearchProviderCatalogItemSchema>;
@@ -22,7 +22,7 @@ export const SearchProviderCatalogResponseSchema = z.object({
   providers: z.array(SearchProviderCatalogItemSchema),
 });
 
-/** ScrapeResult shown in the Scrape tab (the /v1/web/fetch answer, typed). */
+/** ScrapeResult mostrado na aba Scrape (já é a resposta de /v1/web/fetch, mas tipado). */
 export const ScrapeResultSchema = z.object({
   provider: z.string(),
   url: z.string(),

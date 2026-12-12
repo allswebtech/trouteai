@@ -3,6 +3,96 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.2.0 (2026-12-12): the new dashboard, more than 150 new providers, passkeys and two-factor sign-in
+
+Updating from 1.1.13 keeps your accounts, keys, combos and settings, and Kiro, Claude Code and
+combos keep working as they did. The first start adds the new tables and columns to the database
+(migrations 138 to 245 and a few dated ones); nothing is dropped, renamed or deleted.
+
+### Dashboard
+
+- **A new dashboard layout** in TRouteAI's own colours, light and dark: a new shell and sidebar,
+  and every page rebuilt on it. A menu you saved on the Menu page is kept.
+- **New pages:** CLI tools and agents (set-up per tool, with backups of their settings files that
+  can be restored), the request translator, API endpoints with the API reference built in, access
+  tokens for the CLI, relay tokens, batches, conversations, model discovery, free tiers and free
+  provider rankings, compression and context studios, the media cache, search tools, team costs,
+  log export, a profile page, and Resilience pages for connections and cooldowns.
+
+### Providers and API
+
+- **More than 150 new providers**, among them Devin Desktop and Openference with browser sign-in,
+  xKiro with its daily free-token usage, and ChatGPT sign-in.
+- **New API endpoints:** classification, segmentation, multimodal embeddings, sound generation,
+  speech to text and text to speech with a voice list, session leases, registered keys, and a key's
+  own quota (`/v1/quotas`).
+- Connections can have a tokens-per-minute and a tokens-per-day budget; a request's prompt tokens
+  count against it.
+- `TROUTEAI_SESSION_TTL_MIN` sets how long the gateway remembers a client's session after its last
+  request (15 minutes by default).
+
+### Sign-in and safety
+
+- **Passkeys and two-factor sign-in** for the dashboard. Password, single sign-on, passkey and
+  two-factor sign-ins share one session store, so a sign-out or a password change ends the session
+  everywhere.
+- At start, TRouteAI warns when your settings sit in a `.env` inside the installed package, where
+  the next global update would delete them.
+- The new features that need a background job start only when you turn them on and stop when you
+  turn them off.
+- **Your own patterns for private data run under a time limit.** A pattern you added on the PII
+  settings that runs too long on a message is switched off: masking goes on with the built-in rules
+  and your other patterns, the request completes, and the PII settings card marks the pattern as
+  switched off. Saving the PII settings again turns it back on. A saved pattern that fails the quick
+  test is now marked there too, instead of being skipped without a word.
+- **Stored key digests are hardened:** client keys are now checked against a digest made with this
+  install's own secret. Your existing keys go on working, used or never used; there is nothing to
+  do. If you give `API_KEY_SECRET` yourself, keep giving it.
+- **Lighter than 1.1.13:** an idle server uses less memory (188 MB against 233 MB, measured), and
+  installing runs no script that downloads anything.
+- **On Windows the install takes several minutes:** on GitHub's Windows machines it took 7.5 to 16
+  minutes, as the package has about twice as many files as 1.1.13. Let it finish.
+
+### What works differently from 1.1.13
+
+- **Kiro is priced per token, as in 1.1.13,** on the usage and cost pages, in per-key budgets,
+  team costs and the model list; usage recorded by 1.1.13 keeps its cost. The credits Kiro reports
+  are written only to the log, and no client gets a credit or cost field.
+- **A Kiro account whose sign-in Kiro no longer accepts is switched off,** whether a request or the
+  background token check finds it, so no more requests go to it. Sign in again to bring it back.
+- **A test that asks the provider nothing cannot switch a banned account back on.** Kiro's test
+  only checks the token's expiry, so it cannot see a ban: Test, Test all and the background check
+  leave a banned or switched-off Kiro account as it is, also one banned while it waited in Test
+  all. Switching the account on yourself turns it back on and clears the ban.
+- **DuckDuckGo AI Chat no longer runs with no setting.** Turn on the browser pool
+  (`TROUTEAI_BROWSER_POOL=on`) to use it. duck.ai sends a challenge script that must run before
+  each chat; without the browser pool TRouteAI would run it inside its own process, where a hostile
+  script could read your settings and saved keys or stop the gateway.
+  `TROUTEAI_DDG_UNSAFE_NODE_SOLVER=1` still runs it there, at your own risk. With neither setting,
+  DuckDuckGo answers an error that names both settings, its card says the same, and automatic
+  keyless routing leaves it out.
+- **An account that refuses is skipped within the request.** When an upstream account refuses a
+  request without answering it, the request goes on to another account. An account that refused 3
+  requests in 10 minutes that another account then answered is taken out by itself for a while. The
+  client gets another account's answer or the refusal itself, never an empty answer, and a refusal
+  is not kept to be replayed for a repeated request.
+- **Cloudflare Workers AI and Fal.ai refuse a model id that could reach another path.** A saved image
+  model whose id has parts such as `..` answers an error (400) and nothing is sent. Every built-in
+  model id still works.
+- **Saved ChatGPT Web accounts need a new sign-in** on the ChatGPT Web card before they answer
+  again.
+- **Providers this release retired answer "retired".** The Providers page lists them with where to
+  add the account again (Windsurf is now Devin Desktop, for example). Your saved accounts stay, so
+  1.1.13 still finds them. Custom prices you saved under a retired provider's id are no longer used.
+
+### Going back to 1.1.13
+
+Going back means putting back the snapshot of your data folder taken before the update: the updater
+of a dashboard that manages TRouteAI takes it by itself; if you update by hand, copy the data folder
+(`~/.trouteai` by default) first. A data folder that 1.2.0 has updated does not work under 1.1.13 as
+it is: 1.1.13 no longer accepts your client keys there. What you changed after the update is not in
+the snapshot.
+
 ## 1.1.13 (2026-12-10): Kiro chats no longer fill up with "(empty)" texts
 
 Updating from 1.1.12 keeps your accounts, keys and combos. Two database changes run on the first

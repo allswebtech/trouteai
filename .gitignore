@@ -3,6 +3,11 @@ node_modules/
 
 # Build output
 .build/
+# Worker bundles written by scripts/build/bundleWorkers.mjs
+/src/lib/usage/callLogArtifactWorker.js
+/src/lib/db/healthCheckWorker.js
+/src/lib/logExport/exportChild.js
+/open-sse/services/compression/compressionWorker.js
 .next/
 dist/
 next-env.d.ts

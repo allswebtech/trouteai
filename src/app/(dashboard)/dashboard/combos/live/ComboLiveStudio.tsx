@@ -3,9 +3,11 @@
 import { useEffect, useMemo, useState } from "react";
 import type { NodeTypes } from "@xyflow/react";
 import { useTranslations } from "next-intl";
+import { Stat, StatRow, type StatTone } from "@trouteai/ui-kit/stat";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@trouteai/ui-kit/tabs";
+import Select from "@/shared/components/Select";
 import { FlowCanvas } from "@/shared/components/flow/FlowCanvas";
-import SharedEmptyState from "@/shared/components/EmptyState";
-import { cn } from "@/shared/utils/cn";
+import { FLOW_EDGE_COLORS, flowColorAlpha } from "@/shared/components/flow/edgeStyles";
 import {
   comboRunToFlow,
   reduceComboEvent,
@@ -63,12 +65,10 @@ function FleetOverview({ comboEvents }: FleetOverviewProps) {
 
   if (total === 0) {
     return (
-      <div className="flex h-full items-center justify-center">
-        <SharedEmptyState
-          icon="hub"
-          title={t("liveNoProviders")}
-          description={t("liveFleetDataHint")}
-        />
+      <div className="flex flex-col items-center justify-center h-full gap-2 text-text-muted">
+        <span className="text-2xl opacity-40">⌁</span>
+        <p className="text-sm">{t("liveNoProviders")}</p>
+        <p className="text-xs opacity-60">{t("liveFleetDataHint")}</p>
       </div>
     );
   }
@@ -77,17 +77,17 @@ function FleetOverview({ comboEvents }: FleetOverviewProps) {
     <div className="flex flex-col gap-3 p-4 h-full overflow-auto" data-testid="fleet-overview">
       {sets.active.size > 0 && (
         <div>
-          <div className="text-xs font-medium text-text-muted mb-1.5">
+          <div className="ci-eyebrow mb-1.5" data-size="3xs" data-weight="medium">
             {t("liveActiveCount", { count: sets.active.size })}
           </div>
           <div className="flex flex-wrap gap-1.5">
             {[...sets.active].map((p) => (
               <span
                 key={p}
-                className="text-[11px] px-2 py-0.5 rounded-full font-medium"
+                className="text-2xs px-2 py-0.5 rounded-full font-medium"
                 style={{
-                  backgroundColor: "color-mix(in srgb, var(--color-success) 12%, transparent)",
-                  color: "var(--color-success)",
+                  backgroundColor: flowColorAlpha(FLOW_EDGE_COLORS.active, 13),
+                  color: FLOW_EDGE_COLORS.active,
                 }}
               >
                 {p}
@@ -98,17 +98,17 @@ function FleetOverview({ comboEvents }: FleetOverviewProps) {
       )}
       {sets.error.size > 0 && (
         <div>
-          <div className="text-xs font-medium text-text-muted mb-1.5">
+          <div className="ci-eyebrow mb-1.5" data-size="3xs" data-weight="medium">
             {t("liveErrorCount", { count: sets.error.size })}
           </div>
           <div className="flex flex-wrap gap-1.5">
             {[...sets.error].map((p) => (
               <span
                 key={p}
-                className="text-[11px] px-2 py-0.5 rounded-full font-medium"
+                className="text-2xs px-2 py-0.5 rounded-full font-medium"
                 style={{
-                  backgroundColor: "color-mix(in srgb, var(--color-error) 12%, transparent)",
-                  color: "var(--color-error)",
+                  backgroundColor: flowColorAlpha(FLOW_EDGE_COLORS.error, 13),
+                  color: FLOW_EDGE_COLORS.error,
                 }}
               >
                 {p}
@@ -119,14 +119,14 @@ function FleetOverview({ comboEvents }: FleetOverviewProps) {
       )}
       {sets.last.size > 0 && (
         <div>
-          <div className="text-xs font-medium text-text-muted mb-1.5">
+          <div className="ci-eyebrow mb-1.5" data-size="3xs" data-weight="medium">
             {t("liveInactiveCount", { count: sets.last.size })}
           </div>
           <div className="flex flex-wrap gap-1.5">
             {[...sets.last].map((p) => (
               <span
                 key={p}
-                className="text-[11px] px-2 py-0.5 rounded-full"
+                className="text-2xs px-2 py-0.5 rounded-full"
                 style={{
                   backgroundColor: "var(--color-border)",
                   color: "var(--color-text-muted)",
@@ -147,13 +147,65 @@ function FleetOverview({ comboEvents }: FleetOverviewProps) {
 function EmptyState() {
   const t = useTranslations("combos");
   return (
-    <div className="flex h-full items-center justify-center" data-testid="combo-live-studio-empty">
-      <SharedEmptyState
-        icon="account_tree"
-        title={t("liveNoRun")}
-        description={t("liveDataHint")}
-      />
+    <div
+      className="flex flex-col items-center justify-center h-full gap-3 text-text-muted"
+      data-testid="combo-live-studio-empty"
+    >
+      <span className="text-3xl opacity-40">⌁</span>
+      <p className="text-sm">{t("liveNoRun")}</p>
+      <p className="text-xs opacity-60">{t("liveDataHint")}</p>
     </div>
+  );
+}
+
+// ── Run summary ───────────────────────────────────────────────────────────
+//
+// Kit `Stat` cards for the current run. This view re-renders on every attempt
+// event, so the numbers count with `animateFrom="previous"`: each new value
+// counts on from the number on screen instead of restarting at zero (kit).
+// A run still in progress uses the kit warning tone (pending/running state).
+
+const OUTCOME_TONE: Record<ComboRunModel["outcome"], StatTone> = {
+  running: "warning",
+  succeeded: "positive",
+  exhausted: "critical",
+};
+
+const LIVE_COUNTER = { animate: true, animateFrom: "previous", animateOnView: false } as const;
+
+function RunSummary({ run }: { run: ComboRunModel }) {
+  const t = useTranslations("combos");
+  const failed = run.targets.filter((target) => target.state === "failed").length;
+  return (
+    <StatRow columns={4} className="shrink-0" data-testid="combo-live-stats">
+      <Stat
+        labelVariant="eyebrow"
+        label={t("liveStatStrategy")}
+        format="text"
+        value={run.strategy || null}
+      />
+      <Stat
+        labelVariant="eyebrow"
+        label={t("liveStatTargets")}
+        value={run.targets.length}
+        {...LIVE_COUNTER}
+      />
+      <Stat
+        labelVariant="eyebrow"
+        label={t("liveStatFailed")}
+        value={failed}
+        tone={failed > 0 ? "critical" : "default"}
+        {...LIVE_COUNTER}
+      />
+      <Stat
+        labelVariant="eyebrow"
+        label={t("liveStatOutcome")}
+        format="text"
+        value={run.outcome}
+        tone={OUTCOME_TONE[run.outcome]}
+        data-testid="run-outcome"
+      />
+    </StatRow>
   );
 }
 
@@ -163,10 +215,12 @@ function DisconnectedBanner() {
   const t = useTranslations("combos");
   return (
     <div
-      className="flex items-center gap-2 px-3 py-1.5 rounded-control border border-border bg-surface text-xs text-text-muted shrink-0"
+      className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-border bg-bg/80 text-xs text-text-muted shrink-0"
       data-testid="combo-disconnected-banner"
     >
-      <span aria-hidden="true" className="size-1.5 rounded-full bg-warning" />
+      <span className="font-semibold" style={{ color: FLOW_EDGE_COLORS.last }} aria-hidden="true">
+        ●
+      </span>
       <span>{t("liveDisconnected")}</span>
     </div>
   );
@@ -199,14 +253,14 @@ export interface ComboLiveStudioProps {
   /**
    * Per-provider circuit-breaker snapshot (`providerHealth` from
    * GET /api/monitoring/health). When supplied, the cascade overlays the REAL
-   * breaker state (CB: OPEN · 41s) onto each target. Optional;
+   * breaker state (CB: OPEN · 41s) onto each target — U1b enrichment. Optional;
    * absent → no breaker badges (graceful).
    */
   providerHealth?: Record<string, ProviderBreakerSnapshot> | null;
   /**
    * Per-provider connection-cooldown snapshot (`connectionHealth` from
    * GET /api/monitoring/health). When supplied, the cascade overlays the REAL
-   * cooldown state (cooldown 2/3 · 28s) onto each target. Optional;
+   * cooldown state (cooldown 2/3 · 28s) onto each target — U1b Slice 2. Optional;
    * absent → no cooldown badges (graceful).
    */
   connectionHealth?: Record<string, ConnectionCooldownSnapshot> | null;
@@ -250,7 +304,7 @@ export function ComboLiveStudio({
   }, [combosProp, comboEvents]);
 
   // Build the displayed run: static prop wins; otherwise fold live events.
-  // Finally overlay real circuit-breaker state — a no-op when no health.
+  // Finally overlay real circuit-breaker state (U1b) — a no-op when no health.
   const displayRun = useMemo<ComboRunModel | null>(() => {
     let baseRun: ComboRunModel | null;
     if (runProp !== undefined) {
@@ -291,97 +345,58 @@ export function ComboLiveStudio({
   const showSelector = runProp === undefined;
 
   return (
-    <div className="flex flex-col h-full gap-2" data-testid="combo-live-studio">
+    <Tabs
+      variant="capsule"
+      value={mode}
+      onValueChange={(next) => setMode(next as "single" | "fleet")}
+      className="flex flex-col h-full gap-2"
+      data-testid="combo-live-studio"
+    >
       {/* ── Toolbar ──────────────────────────────────────────────────────── */}
-      <div className="flex items-center gap-2 px-3 py-2 rounded-card border border-border bg-surface shrink-0 flex-wrap">
+      <div className="flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-bg/60 shrink-0 flex-wrap">
         {showSelector && (
-          <select
-            className="h-8 max-w-full truncate text-sm border border-border rounded-control px-2 bg-surface text-text-main focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
+          <Select
+            compact
+            // The kit Field is full-width by default; in the toolbar it must not push the tabs
+            // onto their own line.
+            className="w-auto"
             value={selectedCombo}
             onChange={(e) => setSelectedCombo(e.target.value)}
             aria-label={t("liveSelectCombo")}
             data-testid="combo-selector"
-          >
-            <option value="">{t("liveSelectComboPlaceholder")}</option>
-            {comboOptions.map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-          </select>
+            placeholder={t("liveSelectComboPlaceholder")}
+            placeholderDisabled={false}
+            options={comboOptions.map((name) => ({ value: name, label: name }))}
+          />
         )}
 
         {displayRun && (
-          <>
-            <span className="text-xs font-mono text-text-muted truncate">
-              {displayRun.comboName}
-            </span>
-            {displayRun.strategy && (
-              <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-primary/10 text-primary-text">
-                {displayRun.strategy}
-              </span>
-            )}
-            <span className="text-xs text-text-muted">
-              {t("liveTargetCount", { count: displayRun.targets.length })}
-            </span>
-            <span
-              className="text-xs font-medium"
-              style={{
-                color:
-                  displayRun.outcome === "succeeded"
-                    ? "var(--color-success)"
-                    : displayRun.outcome === "exhausted"
-                      ? "var(--color-error)"
-                      : "var(--color-warning)",
-              }}
-              data-testid="run-outcome"
-            >
-              {displayRun.outcome}
-            </span>
-          </>
+          <span className="text-xs font-mono text-text-muted truncate">{displayRun.comboName}</span>
         )}
 
-        {/* Single ⇄ Fleet toggle */}
-        <div className="ml-auto inline-flex items-center gap-0.5 p-0.5 rounded-control bg-surface-2 border border-border text-xs">
-          <button
-            type="button"
-            aria-pressed={mode === "single"}
-            className={cn(
-              "h-6 px-2.5 rounded-md font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30",
-              mode === "single"
-                ? "bg-surface text-text-main border border-border dark:bg-white/10"
-                : "text-text-muted hover:text-text-main border border-transparent"
-            )}
-            onClick={() => setMode("single")}
-            data-testid="mode-single"
-          >
+        {/* Single ⇄ Fleet toggle — kit capsule tabs; each mode is a TabsContent below. */}
+        <TabsList className="ms-auto">
+          <TabsTrigger value="single" data-testid="mode-single">
             {t("liveSingle")}
-          </button>
-          <button
-            type="button"
-            aria-pressed={mode === "fleet"}
-            className={cn(
-              "h-6 px-2.5 rounded-md font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30",
-              mode === "fleet"
-                ? "bg-surface text-text-main border border-border dark:bg-white/10"
-                : "text-text-muted hover:text-text-main border border-transparent"
-            )}
-            onClick={() => setMode("fleet")}
-            data-testid="mode-fleet"
-          >
+          </TabsTrigger>
+          <TabsTrigger value="fleet" data-testid="mode-fleet">
             {t("liveFleet")}
-          </button>
-        </div>
+          </TabsTrigger>
+        </TabsList>
       </div>
+
+      {/* ── Run summary (single mode) — kit Stat cards ───────────────────── */}
+      {displayRun && mode === "single" && <RunSummary run={displayRun} />}
 
       {/* ── Disconnected banner ───────────────────────────────────────────── */}
       {!isConnected && <DisconnectedBanner />}
 
       {/* ── Main canvas area ─────────────────────────────────────────────── */}
-      <div className="flex-1 min-h-0 rounded-card overflow-hidden border border-border bg-surface">
-        {mode === "fleet" ? (
-          <FleetOverview comboEvents={comboEvents} />
-        ) : displayRun ? (
+      <TabsContent
+        value="single"
+        className="mt-0 flex-1 min-h-0 rounded-lg overflow-hidden border border-border"
+      >
+        {displayRun ? (
           <FlowCanvas
             nodes={nodes}
             edges={edges}
@@ -392,8 +407,14 @@ export function ComboLiveStudio({
         ) : (
           <EmptyState />
         )}
-      </div>
-    </div>
+      </TabsContent>
+      <TabsContent
+        value="fleet"
+        className="mt-0 flex-1 min-h-0 rounded-lg overflow-hidden border border-border"
+      >
+        <FleetOverview comboEvents={comboEvents} />
+      </TabsContent>
+    </Tabs>
   );
 }
 

@@ -4,6 +4,11 @@ import { jwtVerify, createRemoteJWKSet } from "jose";
 import { SESSION_MAX_AGE_SECONDS, signDashboardSession } from "@/server/auth/dashboardSession";
 import { cookies } from "next/headers";
 import { shouldUseSecureCookie } from "@/server/origin/publicOrigin";
+import { timingSafeCompare } from "@/shared/utils/timingSafeCompare";
+import {
+  matchesOidcAdmissionClaim,
+  oidcAdmissionClaimSchema,
+} from "@/shared/utils/oidcAdmissionClaim";
 // Test seam (static) — allows tests to inject a cookie store and capture the minted auth_token.
 // Mirrors the pattern in src/app/api/auth/login/route.ts
 export const oidcCallbackInternals = {
@@ -58,7 +63,12 @@ export async function GET(request: Request) {
   const storedState = cookieStore.get("oidc_state")?.value;
   const storedNonce = cookieStore.get("oidc_nonce")?.value;
   const codeVerifier = cookieStore.get("oidc_verifier")?.value;
-  if (!storedState || storedState !== returnedState || !storedNonce || !codeVerifier) {
+  if (
+    !storedState ||
+    !timingSafeCompare(storedState, returnedState) ||
+    !storedNonce ||
+    !codeVerifier
+  ) {
     return NextResponse.redirect(new URL("/login?oidc_error=invalid_state", reqUrlEarly));
   }
 
@@ -75,8 +85,8 @@ export async function GET(request: Request) {
   const settings = await getCachedSettings();
 
   const enabled = settings.oidcEnabled === true;
-  const issuer =
-    typeof settings.oidcIssuer === "string" ? settings.oidcIssuer.trim().replace(/\/$/, "") : "";
+  const rawIssuer = typeof settings.oidcIssuer === "string" ? settings.oidcIssuer.trim() : "";
+  const issuer = rawIssuer.replace(/\/+$/, "");
   const clientId = typeof settings.oidcClientId === "string" ? settings.oidcClientId.trim() : "";
   const clientSecret =
     typeof settings.oidcClientSecret === "string" ? settings.oidcClientSecret.trim() : "";
@@ -85,7 +95,17 @@ export async function GET(request: Request) {
       ? settings.oidcRedirectPath
       : "/api/auth/oidc/callback";
 
-  if (!enabled || !issuer || !clientId || !clientSecret) {
+  // An optional claim gate (for example a role the identity provider puts in the ID token).
+  const rawAdmissionClaim = settings.oidcAdmissionClaim;
+  const admissionClaim =
+    rawAdmissionClaim == null ? null : oidcAdmissionClaimSchema.safeParse(rawAdmissionClaim);
+  if (
+    !enabled ||
+    !issuer ||
+    !clientId ||
+    !clientSecret ||
+    (admissionClaim !== null && !admissionClaim.success)
+  ) {
     return NextResponse.redirect(new URL("/login?oidc_error=not_configured", reqUrlEarly));
   }
 
@@ -103,6 +123,7 @@ export async function GET(request: Request) {
   // Discover endpoints
   let tokenEndpoint = `${issuer}/token`;
   let jwksUri = `${issuer}/jwks`;
+  let discoveredIssuer: string | undefined;
   try {
     const wellKnownResp = await fetch(`${issuer}/.well-known/openid-configuration`, {
       signal: AbortSignal.timeout(5000),
@@ -111,8 +132,13 @@ export async function GET(request: Request) {
       const data: unknown = await wellKnownResp.json();
       if (data && typeof data === "object") {
         const rec = data as Record<string, unknown>;
-        if (typeof rec.token_endpoint === "string") tokenEndpoint = rec.token_endpoint;
-        if (typeof rec.jwks_uri === "string") jwksUri = rec.jwks_uri;
+        if (typeof rec.token_endpoint === "string" && rec.token_endpoint.length > 0) {
+          tokenEndpoint = rec.token_endpoint;
+        }
+        if (typeof rec.jwks_uri === "string" && rec.jwks_uri.length > 0) jwksUri = rec.jwks_uri;
+        if (typeof rec.issuer === "string" && rec.issuer.trim().length > 0) {
+          discoveredIssuer = rec.issuer.trim();
+        }
       }
     }
   } catch {
@@ -164,19 +190,34 @@ export async function GET(request: Request) {
 
   // Validate ID token
   try {
+    // The issuer as configured, as discovered, and both with and without a trailing slash (some
+    // providers put one in their tokens).
+    const expectedIssuers = Array.from(
+      new Set(
+        [
+          rawIssuer,
+          issuer,
+          `${issuer}/`,
+          discoveredIssuer,
+          discoveredIssuer?.replace(/\/+$/, ""),
+          discoveredIssuer ? `${discoveredIssuer.replace(/\/+$/, "")}/` : undefined,
+        ].filter((value): value is string => typeof value === "string" && value.length > 0)
+      )
+    );
     const JWKS = getJwksClient(jwksUri);
     const { payload } = await jwtVerify(idToken, JWKS, {
-      issuer,
+      issuer: expectedIssuers.length === 1 ? expectedIssuers[0] : expectedIssuers,
       audience: clientId,
     });
     // The nonce sent at the start must come back: an ID token from another sign-in has another.
-    if (payload.nonce !== storedNonce) {
+    const tokenNonce = (payload as Record<string, unknown>).nonce;
+    if (typeof tokenNonce !== "string" || !timingSafeCompare(storedNonce, tokenNonce)) {
       return NextResponse.redirect(new URL("/login?oidc_error=id_token_invalid", reqUrlEarly));
     }
 
     // Subject / email allow list. Switching OIDC on asks for one entry (PATCH /api/settings), and
-    // an empty list lets nobody in: a list emptied later must not open the dashboard to every
-    // account of the provider.
+    // an empty list lets nobody in unless the claim gate is set: a list emptied later must not
+    // open the dashboard to every account of the provider.
     const allowed = Array.isArray(settings.oidcAllowedSubjects) ? settings.oidcAllowedSubjects : [];
     const sub = typeof payload.sub === "string" ? payload.sub : "";
     const emailVerified = (payload as Record<string, unknown>).email_verified === true;
@@ -189,8 +230,11 @@ export async function GET(request: Request) {
       if (v === sub) return true;
       return email !== "" && v.toLowerCase() === email;
     });
-    if (!ok) {
+    if ((allowed.length > 0 || !admissionClaim?.success) && !ok) {
       return NextResponse.redirect(new URL("/login?oidc_error=subject_not_allowed", reqUrlEarly));
+    }
+    if (admissionClaim?.success && !matchesOidcAdmissionClaim(payload, admissionClaim.data)) {
+      return NextResponse.redirect(new URL("/login?oidc_error=role_not_allowed", reqUrlEarly));
     }
   } catch {
     return NextResponse.redirect(new URL("/login?oidc_error=id_token_invalid", reqUrlEarly));

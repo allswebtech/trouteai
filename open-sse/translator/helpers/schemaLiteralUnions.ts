@@ -5,6 +5,8 @@
 
 type JsonRecord = Record<string, unknown>;
 type Literal = string | number | boolean;
+/** `nullable`: a union with a null branch gets `nullable: true` (response schemas). */
+type MergeOptions = { nullable?: boolean };
 
 /** Keys a branch may carry and still count as "just a literal". */
 const LITERAL_BRANCH_KEYS = new Set(["const", "enum", "type", "description", "title", "$comment"]);
@@ -38,24 +40,31 @@ function branchLiterals(branch: JsonRecord): unknown[] | null {
 /** The values of an all-literal union, or null when any branch is not a literal or null. */
 function collectUnionLiterals(
   branches: unknown[]
-): { values: Literal[]; declaresString: boolean } | null {
+): { values: Literal[]; hasNull: boolean; declaresString: boolean } | null {
   const values: Literal[] = [];
+  let hasNull = false;
   let declaresString = false;
   for (const branch of branches) {
     if (!isRecord(branch)) return null;
-    if (isNullBranch(branch)) continue;
+    if (isNullBranch(branch)) {
+      hasNull = true;
+      continue;
+    }
     const literals = branchLiterals(branch);
     if (!literals) return null;
     if (branch.type === "string") declaresString = true;
     for (const value of literals) {
-      if (value === null) continue;
+      if (value === null) {
+        hasNull = true;
+        continue;
+      }
       if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
         return null;
       }
       values.push(value);
     }
   }
-  return values.length > 0 ? { values, declaresString } : null;
+  return values.length > 0 ? { values, hasNull, declaresString } : null;
 }
 
 /**
@@ -80,10 +89,10 @@ export function applyNumericBounds(record: JsonRecord, values: number[]): void {
 }
 
 /** Replace an all-literal anyOf/oneOf on `record` with one typed schema. */
-function mergeUnion(record: JsonRecord, key: "anyOf" | "oneOf"): void {
+function mergeUnion(record: JsonRecord, key: "anyOf" | "oneOf", options: MergeOptions): void {
   const collected = Array.isArray(record[key]) ? collectUnionLiterals(record[key]) : null;
   if (!collected) return;
-  const { values } = collected;
+  const { values, hasNull } = collected;
   const declaresString = collected.declaresString || record.type === "string";
   delete record[key];
 
@@ -98,25 +107,26 @@ function mergeUnion(record: JsonRecord, key: "anyOf" | "oneOf"): void {
     record.type = "string";
     record.enum = [...new Set(values.map(String))];
   }
+  if (hasNull && options.nullable === true) record.nullable = true;
 }
 
 /** Merge every all-literal union in the schema, in place. */
-export function mergeLiteralUnions(obj: unknown, depth = 0): void {
+export function mergeLiteralUnions(obj: unknown, options: MergeOptions = {}, depth = 0): void {
   if (depth > MAX_DEPTH) return;
   if (Array.isArray(obj)) {
-    for (const item of obj) mergeLiteralUnions(item, depth + 1);
+    for (const item of obj) mergeLiteralUnions(item, options, depth + 1);
     return;
   }
   if (!isRecord(obj)) return;
 
-  mergeUnion(obj, "anyOf");
-  mergeUnion(obj, "oneOf");
+  mergeUnion(obj, "anyOf", options);
+  mergeUnion(obj, "oneOf", options);
   for (const [key, value] of Object.entries(obj)) {
     if (!value || typeof value !== "object" || DATA_KEYS.has(key)) continue;
     if (SCHEMA_MAP_KEYS.has(key) && isRecord(value)) {
-      for (const sub of Object.values(value)) mergeLiteralUnions(sub, depth + 1);
+      for (const sub of Object.values(value)) mergeLiteralUnions(sub, options, depth + 1);
     } else {
-      mergeLiteralUnions(value, depth + 1);
+      mergeLiteralUnions(value, options, depth + 1);
     }
   }
 }

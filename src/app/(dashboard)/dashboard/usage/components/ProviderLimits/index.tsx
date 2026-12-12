@@ -8,21 +8,48 @@ import {
   formatQuotaLabel,
   formatCountdown,
   normalizePlanTier,
-  resolvePlanValue,
+  buildProviderLimitsResolvedPlans,
   calculatePercentage,
   matchesProviderFilter,
   buildProviderOptions,
+  compareQuotaConnections,
+  quotaStatusLevel,
 } from "./utils";
+import { ToggleChip } from "@trouteai/ui-kit/toggle-chip";
+import Button from "@/shared/components/Button";
+import Icon from "@/shared/components/Icon";
+import { Spinner } from "@/shared/components/Loading";
 import Card from "@/shared/components/Card";
+import Select from "@/shared/components/Select";
 import { CardSkeleton } from "@/shared/components/Loading";
-import { USAGE_SUPPORTED_PROVIDERS } from "@/shared/constants/providers";
 import { pickDisplayValue } from "@/shared/utils/maskEmail";
+import {
+  supportsProviderQuota,
+  isProviderQuotaVisible,
+} from "@/shared/utils/providerQuotaVisibility";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { useNotificationStore } from "@/store/notificationStore";
 
 import { useQuotaVisibility } from "./useQuotaVisibility";
 import QuotaCutoffModal from "./QuotaCutoffModal";
 import QuotaCardGrid from "./QuotaCardGrid";
+import QuotaLayoutPicker, { useQuotaLayout } from "./QuotaLayoutPicker";
+import HealthStats from "./HealthStats";
+import { readLimitsPreference } from "./providerOrder";
+import {
+  displayAccount,
+  matchesDisplayFilter,
+  DISPLAY_KINDS,
+  type DisplayFilter,
+} from "./availabilityDisplay";
+import { useAvailability } from "./useAvailability";
+import {
+  useConfirmedAvailabilityChange,
+  useSaveQuotaWindowThresholds,
+} from "./useConfirmedAvailabilityChange";
+import { useCachedQuotaPolling } from "./useCachedQuotaPolling";
+import { useQuotaClock } from "./useQuotaClock";
+import { useAutomaticQuotaRequests } from "./useAutomaticQuotaRequests";
 import CodexResetCreditsModal from "./CodexResetCreditsModal";
 import { useVisibleQuotaData } from "./useVisibleQuotaData";
 import { useCodexResetCreditRedemption } from "./useCodexResetCreditRedemption";
@@ -31,7 +58,11 @@ import { formatAutoRefreshCountdown } from "./formatters";
 import { translateUsageOrFallback, type UsageTranslationValues } from "./i18nFallback";
 import { compareTr } from "@/shared/utils/turkishText";
 import { fetchWithTimeout } from "@/shared/utils/fetchTimeout";
-import { isProviderQuotaVisible } from "@/shared/utils/providerQuotaVisibility";
+import {
+  ConnectionsAuthError,
+  emptyQuotaCardKeys,
+  fetchDashboardConnections,
+} from "./fetchConnections";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 // Bound the two first-paint requests so a stalled connection cannot wedge
@@ -47,11 +78,9 @@ const LS_ENV_FILTER = "trouteai:limits:envFilter";
 const LS_PROVIDER_FILTER = "trouteai:limits:providerFilter";
 
 const MIN_FETCH_INTERVAL_MS = 30000;
-const QUOTA_BAR_GREEN_THRESHOLD = 50;
-const QUOTA_BAR_YELLOW_THRESHOLD = 20;
 
 type PurchaseTypeKey = "all" | "oauth-free" | "oauth-sub" | "apikey";
-type StatusKey = "all" | "critical" | "alert" | "ok" | "empty";
+type StatusKey = "all" | "critical" | "alert" | "ok" | "empty" | "paused";
 
 const PURCHASE_TYPES: Array<{ key: PurchaseTypeKey; labelKey: string; fallback: string }> = [
   { key: "all", labelKey: "purchaseAll", fallback: "All" },
@@ -67,17 +96,6 @@ function getPurchaseType(authType: string | undefined, tierKey: string): Purchas
     return "oauth-sub";
   }
   return "oauth-free";
-}
-
-function getWorstStatus(quotas: any[] | undefined): StatusKey {
-  if (!quotas || quotas.length === 0) return "empty";
-  let worst: "ok" | "alert" = "ok";
-  for (const q of quotas) {
-    const pct = q.unlimited ? 100 : (q.remainingPercentage ?? calculatePercentage(q.used, q.total));
-    if (pct <= QUOTA_BAR_YELLOW_THRESHOLD) return "critical";
-    if (pct <= QUOTA_BAR_GREEN_THRESHOLD && worst === "ok") worst = "alert";
-  }
-  return worst;
 }
 
 function getSoonestResetMs(quotas: any[] | undefined): number {
@@ -120,73 +138,142 @@ const getQuotaBarWidthClass = (pct: number) => {
   return "w-full";
 };
 
-const getQuotaToneClasses = (pct: number) => {
-  if (pct <= QUOTA_BAR_YELLOW_THRESHOLD) return "bg-error text-error";
-  if (pct <= QUOTA_BAR_GREEN_THRESHOLD) return "bg-warning text-warning";
-  return "bg-success text-success";
-};
+const QUOTA_TONE_CLASSES = {
+  critical: "bg-error text-error",
+  alert: "bg-warning text-warning",
+  ok: "bg-success text-success",
+} as const;
 
-const STATUS_TONE: Record<
-  StatusKey,
-  { bar: string; text: string; bg: string; ring: string; dot: string }
-> = {
-  all: {
-    bar: "var(--color-text-muted)",
-    text: "var(--color-text-main)",
-    bg: "var(--color-bg-subtle)",
-    ring: "var(--color-border)",
-    dot: "var(--color-text-muted)",
-  },
-  critical: {
-    bar: "var(--color-error)",
-    text: "var(--color-error)",
-    bg: "color-mix(in srgb, var(--color-error) 10%, transparent)",
-    ring: "color-mix(in srgb, var(--color-error) 40%, transparent)",
-    dot: "var(--color-error)",
-  },
-  alert: {
-    bar: "var(--color-warning)",
-    text: "var(--color-warning)",
-    bg: "color-mix(in srgb, var(--color-warning) 10%, transparent)",
-    ring: "color-mix(in srgb, var(--color-warning) 40%, transparent)",
-    dot: "var(--color-warning)",
-  },
-  ok: {
-    bar: "var(--color-success)",
-    text: "var(--color-success)",
-    bg: "color-mix(in srgb, var(--color-success) 10%, transparent)",
-    ring: "color-mix(in srgb, var(--color-success) 40%, transparent)",
-    dot: "var(--color-success)",
-  },
-  empty: {
-    bar: "var(--color-text-muted)",
-    text: "var(--color-text-muted)",
-    bg: "var(--color-bg-subtle)",
-    ring: "var(--color-border)",
-    dot: "var(--color-text-muted)",
-  },
-};
+const getQuotaToneClasses = (pct: number) => QUOTA_TONE_CLASSES[quotaStatusLevel(pct)];
 
-// Worst aggregate across a list of statuses — drives the group header dot.
-function aggregateWorst(statuses: StatusKey[]): "critical" | "alert" | "ok" | "empty" {
-  let worst: "ok" | "alert" | "empty" = "empty";
-  for (const s of statuses) {
-    if (s === "critical") return "critical";
-    if (s === "alert" && worst !== "alert") worst = "alert";
-    if (s === "ok" && worst === "empty") worst = "ok";
+async function requestQuota(connectionId: string) {
+  const response = await fetch(`/api/usage/${connectionId}`);
+  if (response.ok) return { data: await response.json() };
+  const errorData = await response.json().catch(() => ({}));
+  const errorMsg = extractApiErrorMessage(errorData, response.statusText);
+  if (response.status === 404) return { notFound: true };
+  if (response.status === 401) {
+    const error = /re-?authenticat|sign in|log in/i.test(errorMsg)
+      ? errorMsg
+      : `${errorMsg} — re-authenticate this account.`;
+    return { error };
   }
-  return worst;
+  throw new Error(`HTTP ${response.status}: ${errorMsg}`);
+}
+function passesQuotaStatusFilter(
+  conn: any,
+  statusFilter: DisplayFilter,
+  availabilityAccounts: Record<string, any>
+) {
+  if (statusFilter === "all") return true;
+  const account = availabilityAccounts[conn.id];
+  return !!account && matchesDisplayFilter(displayAccount(account), statusFilter);
+}
+function matchesVisibleQuotaConnection(
+  conn: any,
+  providerFilter: string,
+  tierFilter: string,
+  purchaseTypeFilter: PurchaseTypeKey,
+  statusFilter: DisplayFilter,
+  envFilter: string,
+  tierByConnection: Record<string, { key?: string }>,
+  purchaseTypeByConnection: Record<string, PurchaseTypeKey>,
+  availabilityAccounts: Record<string, any>
+) {
+  if (!matchesProviderFilter(conn, providerFilter)) return false;
+  const tierKey = tierByConnection[conn.id]?.key || "unknown";
+  if (tierFilter !== "all" && tierKey !== tierFilter) return false;
+  if (purchaseTypeFilter !== "all" && purchaseTypeByConnection[conn.id] !== purchaseTypeFilter)
+    return false;
+  if (!passesQuotaStatusFilter(conn, statusFilter, availabilityAccounts)) return false;
+  if (envFilter !== "all") {
+    const tag = (conn.providerSpecificData?.tag as string | undefined)?.trim() || "";
+    if (tag !== envFilter) return false;
+  }
+  return true;
 }
 
 interface ProviderLimitsProps {
   showFilters?: boolean;
   autoRefreshInterval?: number;
+  providerFilterFromUrl?: string;
+  onProviderFilterChange?: (value: string) => void;
+}
+
+function useProviderFilter(
+  connections: ReadonlyArray<{ provider?: unknown }>,
+  providerFromUrl?: string,
+  onChange?: (value: string) => void
+) {
+  const [savedProviderFilter, setSavedProviderFilter] = useState(() =>
+    typeof window === "undefined" ? "all" : readLimitsPreference(LS_PROVIDER_FILTER)
+  );
+  const providerOptions = useMemo(
+    () => buildProviderOptions(connections, compareTr),
+    [connections]
+  );
+  const linkedProvider =
+    providerFromUrl && (providerOptions.includes(providerFromUrl) ? providerFromUrl : "all");
+
+  const handleSetProviderFilter = useCallback(
+    (value: string) => {
+      setSavedProviderFilter(value);
+      try {
+        localStorage.setItem(LS_PROVIDER_FILTER, value);
+      } catch {
+        /* ignore */
+      }
+      onChange?.(value);
+    },
+    [onChange]
+  );
+
+  return {
+    providerFilter: linkedProvider || savedProviderFilter,
+    providerOptions,
+    handleSetProviderFilter,
+  };
+}
+
+/** Toggle chip for the quota filters (purchase type / tier / env): the kit ToggleChip. */
+function FilterChip({
+  active,
+  onClick,
+  count,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  /** Accounts behind the filter; part of the chip's accessible name. */
+  count: number;
+  children: React.ReactNode;
+}) {
+  return (
+    <ToggleChip size="sm" pressed={active} count={count} onClick={onClick}>
+      {children}
+    </ToggleChip>
+  );
+}
+
+/**
+ * SIWC exposes usage management in ChatGPT settings, not a quota polling API; automatic
+ * requests also wait until a live request is allowed.
+ */
+function skipsQuotaFetch(
+  provider: string,
+  automatic: boolean | undefined,
+  canRequestLive: () => boolean
+): boolean {
+  return provider === "chatgpt" || (automatic === true && !canRequestLive());
 }
 
 export default function ProviderLimits({
   showFilters = true,
   autoRefreshInterval = 0,
+  providerFilterFromUrl,
+  onProviderFilterChange,
 }: ProviderLimitsProps) {
+  const clockNow = useQuotaClock();
   const t = useTranslations("usage");
   const tr = useCallback(
     (key: string, fallback: string, values?: UsageTranslationValues) =>
@@ -200,38 +287,40 @@ export default function ProviderLimits({
   const [quotaData, setQuotaData] = useState<Record<string, any>>({});
   const [loading, setLoading] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string | null>>({});
+  const [activeConfirmations, setActiveConfirmations] = useState<
+    Record<string, { isActive: boolean; confirmedAt: string }>
+  >({});
+  const {
+    accounts: availabilityAccounts,
+    refreshAvailability,
+    summaryFailed,
+  } = useAvailability(connections, quotaData, errors, activeConfirmations);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Record<string, string>>({});
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
   const [tierFilter, setTierFilter] = useState("all");
   const { quotaVisibility, handleHideQuota, handleShowQuota } = useQuotaVisibility(tr, notify);
-  const resetCreditRedemption = useCodexResetCreditRedemption(
-    tr,
-    setErrors,
-    setQuotaData,
-    setLastRefreshedAt
-  );
 
   const [purchaseTypeFilter, setPurchaseTypeFilter] = useState<PurchaseTypeKey>(() => {
     if (typeof window === "undefined") return "all";
-    const saved = localStorage.getItem(LS_PURCHASE_FILTER) as PurchaseTypeKey | null;
+    const saved = readLimitsPreference(LS_PURCHASE_FILTER) as PurchaseTypeKey;
     return saved && PURCHASE_TYPES.some((p) => p.key === saved) ? saved : "all";
   });
-  const [statusFilter, setStatusFilter] = useState<StatusKey>(() => {
-    if (typeof window === "undefined") return "all";
-    const saved = localStorage.getItem(LS_STATUS_FILTER) as StatusKey | null;
-    if (saved === "all" || saved === "critical" || saved === "alert" || saved === "ok")
-      return saved;
-    return "all";
+  const [statusFilter, setStatusFilter] = useState<DisplayFilter>(() => {
+    try {
+      const saved = localStorage.getItem(LS_STATUS_FILTER) as DisplayFilter;
+      return ["all", "critical", "alert", ...DISPLAY_KINDS].includes(saved) ? saved : "all";
+    } catch {
+      return "all";
+    }
   });
   const [envFilter, setEnvFilter] = useState<string>(() => {
     if (typeof window === "undefined") return "all";
-    return localStorage.getItem(LS_ENV_FILTER) || "all";
+    return readLimitsPreference(LS_ENV_FILTER);
   });
-  const [providerFilter, setProviderFilter] = useState<string>(() => {
-    if (typeof window === "undefined") return "all";
-    return localStorage.getItem(LS_PROVIDER_FILTER) || "all";
-  });
+  const { layoutMode, selectLayout } = useQuotaLayout();
+  const { canRequestLive, scheduleLiveRetry } = useAutomaticQuotaRequests(layoutMode);
 
   const lastFetchTimeRef = useRef<Record<string, number>>({});
   const staleProbeRef = useRef<Record<string, number>>({});
@@ -264,42 +353,37 @@ export default function ProviderLimits({
     };
   }, []);
 
-  const saveQuotaWindowThresholds = useCallback(
-    async (connectionId: string, patch: Record<string, number | null> | null) => {
-      const res = await fetch(`/api/providers/${connectionId}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ quotaWindowThresholds: patch }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      const newValue = data?.connection?.quotaWindowThresholds ?? null;
-      setConnections((prev) =>
-        prev.map((c) => (c.id === connectionId ? { ...c, quotaWindowThresholds: newValue } : c))
-      );
-    },
-    []
-  );
-
-  const fetchConnections = useCallback(async () => {
+  const fetchConnections = useCallback(async (signal?: AbortSignal) => {
     try {
-      const response = await fetchWithTimeout("/api/providers/client", {
-        timeoutMs: PROVIDER_LIMITS_FETCH_TIMEOUT_MS,
+      const list = await fetchDashboardConnections(PROVIDER_LIMITS_FETCH_TIMEOUT_MS, {
+        method: "GET",
+        cache: "no-store",
+        signal,
       });
-      if (!response.ok) throw new Error("Failed");
-      const data = await response.json();
-      const list = data.connections || [];
+      if (signal?.aborted) return null;
+      setAuthRequired(false);
       setConnections(list);
       return list;
-    } catch {
-      setConnections([]);
-      return [];
+    } catch (error) {
+      if (!signal?.aborted) setAuthRequired(error instanceof ConnectionsAuthError);
+      return null;
     }
   }, []);
 
-  // Toggle a connection's active state straight from the quota overview, so an
-  // operator can park an account that is being routed to despite low quota.
-  // Mirrors saveQuotaWindowThresholds: PUT /api/providers/[id] + optimistic state.
+  const confirmAvailabilityChange = useConfirmedAvailabilityChange(
+    fetchConnections,
+    refreshAvailability
+  );
+  const saveQuotaWindowThresholds = useSaveQuotaWindowThresholds(confirmAvailabilityChange);
+  const resetCreditRedemption = useCodexResetCreditRedemption(
+    tr,
+    setErrors,
+    setQuotaData,
+    setLastRefreshedAt,
+    confirmAvailabilityChange
+  );
+
+  // Only the active field is confirmed by this write; all other runtime evidence is retained.
   const handleToggleActive = useCallback(
     async (connectionId: string, nextActive: boolean) => {
       setTogglingActiveId(connectionId);
@@ -310,9 +394,15 @@ export default function ProviderLimits({
           body: JSON.stringify({ isActive: nextActive }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        setConnections((prev) =>
-          prev.map((c) => (c.id === connectionId ? { ...c, isActive: nextActive } : c))
+        setConnections((previous) =>
+          previous.map((c) => (c.id === connectionId ? { ...c, isActive: nextActive } : c))
         );
+        const confirmedAt = new Date().toISOString();
+        setActiveConfirmations((previous) => ({
+          ...previous,
+          [connectionId]: { isActive: nextActive, confirmedAt },
+        }));
+        void refreshAvailability();
         notify.success(
           nextActive
             ? tr("accountActivated", "Account activated")
@@ -324,7 +414,7 @@ export default function ProviderLimits({
         setTogglingActiveId(null);
       }
     },
-    [notify, tr]
+    [notify, tr, refreshAvailability]
   );
 
   const applyCachedQuotaState = useCallback(
@@ -354,21 +444,30 @@ export default function ProviderLimits({
     []
   );
 
-  const fetchCachedProviderLimits = useCallback(async () => {
+  const fetchCachedProviderLimits = useCallback(async (signal?: AbortSignal) => {
     try {
       const response = await fetchWithTimeout("/api/usage/provider-limits", {
         timeoutMs: PROVIDER_LIMITS_FETCH_TIMEOUT_MS,
+        method: "GET",
+        cache: "no-store",
+        signal,
       });
       if (!response.ok) throw new Error("Failed");
       const data = await response.json();
       return data.caches || {};
     } catch {
-      return {};
+      return null;
     }
   }, []);
+  useCachedQuotaPolling(fetchConnections, fetchCachedProviderLimits, applyCachedQuotaState);
 
   const fetchQuota = useCallback(
-    async (connectionId: string, provider: string, options: { force?: boolean } = {}) => {
+    async (
+      connectionId: string,
+      provider: string,
+      options: { force?: boolean; automatic?: boolean } = {}
+    ) => {
+      if (skipsQuotaFetch(provider, options.automatic, canRequestLive)) return;
       const force = options?.force === true;
       const now = Date.now();
       const lastFetch = lastFetchTimeRef.current[connectionId] || 0;
@@ -380,38 +479,27 @@ export default function ProviderLimits({
       setLoading((prev) => ({ ...prev, [connectionId]: true }));
       setErrors((prev) => ({ ...prev, [connectionId]: null }));
       try {
-        const response = await fetch(`/api/usage/${connectionId}`);
-        if (!response.ok) {
-          const errorData = await response.json().catch(() => ({}));
-          const errorMsg = extractApiErrorMessage(errorData, response.statusText);
-          if (response.status === 404) return;
-          if (response.status === 401) {
-            // The on-demand path already attempts a forced, serialized re-mint
-            // before surfacing a 401, so a 401 here means the token is genuinely
-            // dead — make that actionable instead of a silent empty card.
-            const reauthMsg = /re-?authenticat|sign in|log in/i.test(errorMsg)
-              ? errorMsg
-              : `${errorMsg} — re-authenticate this account.`;
-            setQuotaData((prev) => ({
-              ...prev,
-              [connectionId]: { quotas: [], message: reauthMsg },
-            }));
-            setErrors((prev) => ({ ...prev, [connectionId]: reauthMsg }));
-            return;
-          }
-          throw new Error(`HTTP ${response.status}: ${errorMsg}`);
+        const result = await requestQuota(connectionId);
+        if (result.notFound) return;
+        if (result.error) {
+          setQuotaData((prev) => ({
+            ...prev,
+            [connectionId]: { ...(prev[connectionId] || { quotas: [] }), message: result.error },
+          }));
+          setErrors((prev) => ({ ...prev, [connectionId]: result.error }));
+          return;
         }
-        const data = await response.json();
+        const data = result.data;
         const parsedQuotas = parseQuotaData(provider, data);
 
         const hasStaleAfterReset = parsedQuotas.some((q: any) => q?.staleAfterReset === true);
-        if (hasStaleAfterReset) {
+        if (hasStaleAfterReset && canRequestLive()) {
           const lastProbeAt = staleProbeRef.current[connectionId] || 0;
           if (Date.now() - lastProbeAt >= MIN_FETCH_INTERVAL_MS) {
             staleProbeRef.current[connectionId] = Date.now();
-            setTimeout(() => {
-              fetchQuota(connectionId, provider, { force: true }).catch(() => {});
-            }, 5000);
+            scheduleLiveRetry(() => {
+              fetchQuota(connectionId, provider, { force: true, automatic: true }).catch(() => {});
+            });
           }
         }
 
@@ -438,43 +526,48 @@ export default function ProviderLimits({
         setLoading((prev) => ({ ...prev, [connectionId]: false }));
       }
     },
-    []
+    [canRequestLive, scheduleLiveRetry]
   );
 
   const refreshProvider = useCallback(
     async (connectionId: string, provider: string) => {
       await fetchQuota(connectionId, provider, { force: true });
+      await Promise.all([fetchConnections(), refreshAvailability()]);
     },
-    [fetchQuota]
+    [fetchQuota, fetchConnections, refreshAvailability]
   );
 
   const refreshingAllRef = useRef(false);
-  const refreshAll = useCallback(async () => {
-    if (refreshingAllRef.current) return;
-    refreshingAllRef.current = true;
-    const now = Date.now();
-    lastRefreshAllAtRef.current = now;
-    setAutoRefreshClock(now);
-    setRefreshingAll(true);
-    try {
-      const response = await fetch("/api/usage/provider-limits", { method: "POST" });
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        const errorMsg = extractApiErrorMessage(errorData, response.statusText);
-        throw new Error(errorMsg);
-      }
+  const refreshAll = useCallback(
+    async (automatic = false) => {
+      if (automatic && !canRequestLive()) return;
+      if (refreshingAllRef.current) return;
+      refreshingAllRef.current = true;
+      const now = Date.now();
+      lastRefreshAllAtRef.current = now;
+      setAutoRefreshClock(now);
+      setRefreshingAll(true);
+      try {
+        const response = await fetch("/api/usage/provider-limits", { method: "POST" });
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          const errorMsg = extractApiErrorMessage(errorData, response.statusText);
+          throw new Error(errorMsg);
+        }
 
-      const data = await response.json();
-      const connectionList = await fetchConnections();
-      applyCachedQuotaState(connectionList, data.caches || {});
-      setErrors(data.errors || {});
-    } catch (error) {
-      console.error("Error refreshing all:", error);
-    } finally {
-      refreshingAllRef.current = false;
-      setRefreshingAll(false);
-    }
-  }, [applyCachedQuotaState, fetchConnections]);
+        const data = await response.json();
+        const [connectionList] = await Promise.all([fetchConnections(), refreshAvailability()]);
+        applyCachedQuotaState(connectionList, data.caches || {});
+        setErrors(data.errors || {});
+      } catch (error) {
+        console.error("Error refreshing all:", error);
+      } finally {
+        refreshingAllRef.current = false;
+        setRefreshingAll(false);
+      }
+    },
+    [applyCachedQuotaState, fetchConnections, refreshAvailability, canRequestLive]
+  );
 
   useEffect(() => {
     if (autoRefreshIntervalMs <= 0) return;
@@ -495,13 +588,13 @@ export default function ProviderLimits({
   }, [autoRefreshIntervalMs]);
 
   useEffect(() => {
-    if (autoRefreshIntervalMs <= 0) return;
+    if (layoutMode === "overview" || autoRefreshIntervalMs <= 0) return;
     if (document.visibilityState !== "visible") return;
     if (refreshingAllRef.current) return;
     if (autoRefreshClock - lastRefreshAllAtRef.current >= autoRefreshIntervalMs) {
-      void refreshAll();
+      void refreshAll(true);
     }
-  }, [autoRefreshClock, autoRefreshIntervalMs, refreshAll]);
+  }, [layoutMode, autoRefreshClock, autoRefreshIntervalMs, refreshAll]);
 
   useEffect(() => {
     const init = async () => {
@@ -510,7 +603,7 @@ export default function ProviderLimits({
         fetchConnections(),
         fetchCachedProviderLimits(),
       ]);
-      applyCachedQuotaState(connectionList, caches);
+      applyCachedQuotaState(connectionList || [], caches || {});
       setInitialLoading(false);
     };
     init().catch(() => {
@@ -523,31 +616,32 @@ export default function ProviderLimits({
       connections.filter(
         (conn) =>
           isProviderQuotaVisible(conn) &&
-          USAGE_SUPPORTED_PROVIDERS.includes(conn.provider) &&
+          (conn.provider === "chatgpt" || supportsProviderQuota(conn.provider, conn)) &&
           (conn.authType === "oauth" || conn.authType === "apikey")
       ),
     [connections]
   );
 
   const sortedConnections = useMemo(() => {
-    return [...filteredConnections].sort(
-      (a, b) => (PROVIDER_ORDER[a.provider] || 99) - (PROVIDER_ORDER[b.provider] || 99)
+    return [...filteredConnections].sort((a, b) =>
+      compareQuotaConnections(a, b, {
+        providerOrder: PROVIDER_ORDER,
+        providerLabels: PROVIDER_LABEL,
+        compare: compareTr,
+      })
     );
   }, [filteredConnections]);
   const visibleQuotaData = useVisibleQuotaData(sortedConnections, quotaData);
 
-  const resolvedPlanByConnection = useMemo(() => {
-    const out: Record<string, string | null> = {};
-    for (const conn of sortedConnections) {
-      out[conn.id] = resolvePlanValue(quotaData[conn.id]?.plan, conn.providerSpecificData);
-    }
-    return out;
-  }, [sortedConnections, quotaData]);
+  const resolvedPlanByConnection = useMemo(
+    () => buildProviderLimitsResolvedPlans(sortedConnections, quotaData),
+    [sortedConnections, quotaData]
+  );
 
   const tierByConnection = useMemo(() => {
     const out: Record<string, ReturnType<typeof normalizePlanTier>> = {};
     for (const conn of sortedConnections) {
-      out[conn.id] = normalizePlanTier(resolvedPlanByConnection[conn.id]);
+      out[conn.id] = normalizePlanTier(resolvedPlanByConnection[conn.id], conn.provider);
     }
     return out;
   }, [sortedConnections, resolvedPlanByConnection]);
@@ -581,13 +675,13 @@ export default function ProviderLimits({
     return out;
   }, [sortedConnections, tierByConnection]);
 
-  const statusByConnection = useMemo(() => {
-    const out: Record<string, StatusKey> = {};
-    for (const conn of sortedConnections) {
-      out[conn.id] = getWorstStatus(visibleQuotaData[conn.id]?.quotas);
-    }
-    return out;
-  }, [sortedConnections, visibleQuotaData]);
+  const statusByConnection = useMemo(
+    () =>
+      Object.fromEntries(
+        sortedConnections.map((conn) => [conn.id, availabilityAccounts[conn.id]?.status || "empty"])
+      ),
+    [sortedConnections, availabilityAccounts]
+  );
 
   const purchaseTypeCounts = useMemo(() => {
     const counts: Record<PurchaseTypeKey, number> = {
@@ -602,21 +696,6 @@ export default function ProviderLimits({
     }
     return counts;
   }, [sortedConnections, purchaseTypeByConnection]);
-
-  const statusCounts = useMemo(() => {
-    const counts: Record<StatusKey, number> = {
-      all: sortedConnections.length,
-      critical: 0,
-      alert: 0,
-      ok: 0,
-      empty: 0,
-    };
-    for (const conn of sortedConnections) {
-      const key = statusByConnection[conn.id] || "empty";
-      counts[key] = (counts[key] || 0) + 1;
-    }
-    return counts;
-  }, [sortedConnections, statusByConnection]);
 
   // Unique env tags from connections.providerSpecificData.tag — drives the
   // env chip filter. If no tag is set on any connection, the row hides.
@@ -639,39 +718,54 @@ export default function ProviderLimits({
     return counts;
   }, [sortedConnections]);
 
-  const visibleConnections = useMemo(() => {
-    const filtered = sortedConnections.filter((conn) => {
-      if (!matchesProviderFilter(conn, providerFilter)) return false;
-      const tierKey = tierByConnection[conn.id]?.key || "unknown";
-      if (tierFilter !== "all" && tierKey !== tierFilter) return false;
-      if (purchaseTypeFilter !== "all" && purchaseTypeByConnection[conn.id] !== purchaseTypeFilter)
-        return false;
-      if (statusFilter !== "all" && statusByConnection[conn.id] !== statusFilter) return false;
-      if (envFilter !== "all") {
-        const tag = (conn.providerSpecificData?.tag as string | undefined)?.trim() || "";
-        if (tag !== envFilter) return false;
-      }
-      return true;
-    });
+  const { providerFilter, providerOptions, handleSetProviderFilter } = useProviderFilter(
+    sortedConnections,
+    providerFilterFromUrl,
+    onProviderFilterChange
+  );
 
-    // Inside each group we still want "critical first, then alert, then ok,
-    // then empty; tiebreak by soonest reset". Provider order between groups
-    // is enforced separately via PROVIDER_ORDER.
+  const visibleConnections = useMemo(() => {
+    const filtered = sortedConnections.filter((conn) =>
+      matchesVisibleQuotaConnection(
+        conn,
+        providerFilter,
+        tierFilter,
+        purchaseTypeFilter,
+        statusFilter,
+        envFilter,
+        tierByConnection,
+        purchaseTypeByConnection,
+        availabilityAccounts
+      )
+    );
+
+    // Provider rank stays the outer sort key so each group keeps its fixed
+    // slot (mirrors dashboard/providers determinism); "critical first, then
+    // alert, then ok, then empty; tiebreak by soonest reset" only orders
+    // accounts inside their own provider group.
     const statusRank: Record<StatusKey, number> = {
       critical: 0,
       alert: 1,
       ok: 2,
       empty: 3,
-      all: 4,
+      paused: 4,
+      all: 5,
     };
-    return [...filtered].sort((a, b) => {
-      const sa = statusRank[statusByConnection[a.id] || "empty"];
-      const sb = statusRank[statusByConnection[b.id] || "empty"];
-      if (sa !== sb) return sa - sb;
-      const ra = getSoonestResetMs(visibleQuotaData[a.id]?.quotas);
-      const rb = getSoonestResetMs(visibleQuotaData[b.id]?.quotas);
-      return ra - rb;
-    });
+    return [...filtered].sort((a, b) =>
+      compareQuotaConnections(a, b, {
+        providerOrder: PROVIDER_ORDER,
+        providerLabels: PROVIDER_LABEL,
+        compare: compareTr,
+        accountCompare: (x, y) => {
+          const sx = statusRank[statusByConnection[x.id] || "empty"];
+          const sy = statusRank[statusByConnection[y.id] || "empty"];
+          if (sx !== sy) return sx - sy;
+          const rx = getSoonestResetMs(visibleQuotaData[x.id]?.quotas);
+          const ry = getSoonestResetMs(visibleQuotaData[y.id]?.quotas);
+          return rx - ry;
+        },
+      })
+    );
   }, [
     sortedConnections,
     tierByConnection,
@@ -679,19 +773,12 @@ export default function ProviderLimits({
     purchaseTypeFilter,
     purchaseTypeByConnection,
     statusFilter,
+    availabilityAccounts,
     statusByConnection,
     envFilter,
     providerFilter,
     visibleQuotaData,
   ]);
-
-  // Distinct provider keys present in the current connection set (after the
-  // upstream OAuth/api-key + USAGE_SUPPORTED_PROVIDERS filter), sorted via
-  // the i18n-aware comparator so the dropdown follows the locale's collation.
-  const providerOptions = useMemo(
-    () => buildProviderOptions(sortedConnections, compareTr),
-    [sortedConnections]
-  );
 
   // Auto-fetch LIVE quota on open for visible connections that have no cached
   // quota yet (e.g. a Codex account whose access_token expired — its per-connection
@@ -701,15 +788,16 @@ export default function ProviderLimits({
   // per page open so it never loops on the quotaData it writes.
   const autoLiveFetchedRef = useRef(false);
   useEffect(() => {
+    if (layoutMode === "overview") return;
     if (initialLoading || autoLiveFetchedRef.current || visibleConnections.length === 0) return;
     autoLiveFetchedRef.current = true;
     for (const conn of visibleConnections) {
       const cached = quotaData[conn.id];
       if (shouldAutoRefreshQuota(conn.provider, cached)) {
-        void fetchQuota(conn.id, conn.provider, { force: true }).catch(() => {});
+        void fetchQuota(conn.id, conn.provider, { force: true, automatic: true }).catch(() => {});
       }
     }
-  }, [initialLoading, visibleConnections, quotaData, fetchQuota]);
+  }, [layoutMode, initialLoading, visibleConnections, quotaData, fetchQuota]);
 
   const handleSetPurchaseFilter = useCallback((value: PurchaseTypeKey) => {
     setPurchaseTypeFilter(value);
@@ -720,7 +808,7 @@ export default function ProviderLimits({
     }
   }, []);
 
-  const handleSetStatusFilter = useCallback((value: StatusKey) => {
+  const handleSetStatusFilter = useCallback((value: DisplayFilter) => {
     setStatusFilter(value);
     try {
       localStorage.setItem(LS_STATUS_FILTER, value);
@@ -738,24 +826,15 @@ export default function ProviderLimits({
     }
   }, []);
 
-  const handleSetProviderFilter = useCallback((value: string) => {
-    setProviderFilter(value);
-    try {
-      localStorage.setItem(LS_PROVIDER_FILTER, value);
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
   const renderInlineQuotaSummary = (quotas: any[]) => {
     if (!quotas || quotas.length === 0) return null;
     return (
-      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-text-muted">
+      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-3xs text-text-muted">
         {quotas.slice(0, 3).map((q, index) => {
           const pct = q.unlimited
             ? 100
             : Math.round(q.remainingPercentage ?? calculatePercentage(q.used, q.total));
-          const cd = formatCountdown(q.resetAt);
+          const cd = formatCountdown(q.resetAt, clockNow);
           const tone = getQuotaToneClasses(pct);
           return (
             <span
@@ -791,15 +870,15 @@ export default function ProviderLimits({
   }
 
   if (sortedConnections.length === 0) {
+    const emptyCard = emptyQuotaCardKeys(authRequired);
     return (
       <Card padding="lg">
         <div className="text-center py-12">
-          <span className="material-symbols-outlined text-[64px] opacity-15">cloud_off</span>
-          <h3 className="mt-4 text-lg font-semibold text-text-main">
-            {t.has("noAccountReportsLimits")
-              ? t("noAccountReportsLimits")
-              : "No account here reports limits."}
+          <Icon name="cloud_off" size={64} className="opacity-15" />
+          <h3 className="ci-heading mt-4" data-size="lg">
+            {t(emptyCard.title)}
           </h3>
+          <p className="mt-2 text-sm text-text-muted max-w-[400px] mx-auto">{t(emptyCard.hint)}</p>
         </div>
       </Card>
     );
@@ -810,6 +889,9 @@ export default function ProviderLimits({
       {/* Header */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div className="flex items-center gap-3">
+          <h2 className="ci-heading m-0" data-size="lg">
+            {t("providerLimits")}
+          </h2>
           <span className="text-[13px] text-text-muted">
             {t("accountsCount", { count: visibleConnections.length })}
             {visibleConnections.length !== sortedConnections.length &&
@@ -817,81 +899,52 @@ export default function ProviderLimits({
           </span>
         </div>
 
-        <button
-          onClick={refreshAll}
-          disabled={refreshingAll}
-          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-bg-subtle border border-border text-text-main text-[13px] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-          title={
-            autoRefreshIntervalMs > 0 ? tr("autoRefreshing", "Auto-refreshing") : t("refreshAll")
-          }
-        >
-          <span
-            className={`material-symbols-outlined text-[16px] ${refreshingAll ? "animate-spin" : ""}`}
+        <div className="flex items-center gap-2">
+          <QuotaLayoutPicker value={layoutMode} onChange={selectLayout} />
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void refreshAll()}
+            disabled={refreshingAll}
+            className="gap-1.5 text-[13px]"
+            title={
+              autoRefreshIntervalMs > 0 ? tr("autoRefreshing", "Auto-refreshing") : t("refreshAll")
+            }
           >
-            {autoRefreshIntervalMs > 0 ? "schedule" : "refresh"}
-          </span>
-          {refreshingAll
-            ? tr("refreshing", "Refreshing")
-            : autoRefreshIntervalMs > 0
-              ? `${tr("autoRefreshing", "Auto-refreshing")} ${formatAutoRefreshCountdown(
-                  Math.max(
-                    0,
-                    autoRefreshIntervalMs - (autoRefreshClock - lastRefreshAllAtRef.current)
-                  )
-                )}`
-              : t("refreshAll")}
-        </button>
+            {refreshingAll ? (
+              <Spinner decorative size="sm" />
+            ) : (
+              <Icon name={autoRefreshIntervalMs > 0 ? "schedule" : "refresh"} size={16} />
+            )}
+            {refreshingAll
+              ? tr("refreshing", "Refreshing")
+              : autoRefreshIntervalMs > 0
+                ? `${tr("autoRefreshing", "Auto-refreshing")} ${formatAutoRefreshCountdown(
+                    Math.max(
+                      0,
+                      autoRefreshIntervalMs - (autoRefreshClock - lastRefreshAllAtRef.current)
+                    )
+                  )}`
+                : t("refreshAll")}
+          </Button>
+        </div>
       </div>
 
       {showFilters && (
         <>
           {/* Summary stats — clickable status filter */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {(["all", "critical", "alert", "ok"] as StatusKey[]).map((key) => {
-              const tone = STATUS_TONE[key];
-              const labelMap: Record<string, string> = {
-                all: tr("statTotal", "Total"),
-                critical: tr("statCritical", "Critical"),
-                alert: tr("statAlert", "Alert"),
-                ok: tr("statHealthy", "Healthy"),
-              };
-              const active = statusFilter === key;
-              const count = statusCounts[key] || 0;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => handleSetStatusFilter(key)}
-                  className="text-left rounded-lg px-3 py-2.5 border transition-colors cursor-pointer"
-                  style={{
-                    background: active ? tone.bg : "var(--color-surface)",
-                    borderColor: active ? tone.ring : "var(--color-border)",
-                  }}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-text-muted">{labelMap[key]}</span>
-                    {key !== "all" && (
-                      <span
-                        className="w-1.5 h-1.5 rounded-full"
-                        style={{ background: tone.dot }}
-                        aria-hidden
-                      />
-                    )}
-                  </div>
-                  <div
-                    className="mt-0.5 text-2xl font-bold tabular-nums"
-                    style={{ color: key === "all" ? "var(--color-text-main)" : tone.text }}
-                  >
-                    {count}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+          <HealthStats
+            accounts={sortedConnections
+              .map((c) => availabilityAccounts[c.id])
+              .filter(Boolean)
+              .map((a) => displayAccount(a))}
+            value={statusFilter}
+            onChange={handleSetStatusFilter}
+          />
 
           {/* Purchase Type filter */}
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-xs font-medium text-text-muted mr-1">
+            <span className="ci-eyebrow mr-1" data-size="2xs" data-weight="medium">
               {tr("filterPurchaseTypeLabel", "Type")}
             </span>
             {PURCHASE_TYPES.map((type) => {
@@ -899,43 +952,35 @@ export default function ProviderLimits({
               if (type.key !== "all" && count === 0) return null;
               const active = purchaseTypeFilter === type.key;
               return (
-                <button
+                <FilterChip
                   key={type.key}
+                  active={active}
+                  count={count}
                   onClick={() => handleSetPurchaseFilter(type.key)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-semibold cursor-pointer ${
-                    active
-                      ? "bg-primary/10 text-primary-text border-primary/30"
-                      : "bg-transparent text-text-muted border-border"
-                  }`}
                 >
-                  <span>{tr(type.labelKey, type.fallback)}</span>
-                  <span className="opacity-85">{count}</span>
-                </button>
+                  {tr(type.labelKey, type.fallback)}
+                </FilterChip>
               );
             })}
           </div>
 
           {/* Tier filter */}
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-xs font-medium text-text-muted mr-1">
+            <span className="ci-eyebrow mr-1" data-size="2xs" data-weight="medium">
               {tr("filterTierLabel", "Tier")}
             </span>
             {TIER_FILTERS.map((tier) => {
               if (tier.key !== "all" && !tierCounts[tier.key]) return null;
               const active = tierFilter === tier.key;
               return (
-                <button
+                <FilterChip
                   key={tier.key}
+                  active={active}
+                  count={tierCounts[tier.key] || 0}
                   onClick={() => setTierFilter(tier.key)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-semibold cursor-pointer ${
-                    active
-                      ? "bg-primary/10 text-primary-text border-primary/30"
-                      : "bg-transparent text-text-muted border-border"
-                  }`}
                 >
-                  <span>{tier.label || t(tier.labelKey!)}</span>
-                  <span className="opacity-85">{tierCounts[tier.key] || 0}</span>
-                </button>
+                  {t(tier.labelKey)}
+                </FilterChip>
               );
             })}
           </div>
@@ -945,10 +990,12 @@ export default function ProviderLimits({
               the persisted choice no longer exists in this session. */}
           {providerOptions.length > 1 && (
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-xs font-medium text-text-muted mr-1">
+              <span className="ci-eyebrow mr-1" data-size="2xs" data-weight="medium">
                 {tr("filterProviderLabel", "Provider")}
               </span>
-              <select
+              <Select
+                compact
+                className="w-auto"
                 value={
                   providerFilter === "all" || providerOptions.includes(providerFilter)
                     ? providerFilter
@@ -956,7 +1003,6 @@ export default function ProviderLimits({
                 }
                 onChange={(event) => handleSetProviderFilter(event.target.value)}
                 aria-label={tr("filterProviderAriaLabel", "Filter quota providers")}
-                className="h-8 rounded-full border border-border bg-transparent px-3 text-xs font-semibold text-text-muted cursor-pointer"
               >
                 <option value="all">{tr("filterProviderAll", "All providers")}</option>
                 {providerOptions.map((provider) => (
@@ -964,14 +1010,14 @@ export default function ProviderLimits({
                     {PROVIDER_LABEL[provider] || provider}
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
           )}
 
           {/* Env filter — only renders when at least one connection has a tag */}
           {envTags.length > 0 && (
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-xs font-medium text-text-muted mr-1">
+              <span className="ci-eyebrow mr-1" data-size="2xs" data-weight="medium">
                 {tr("filterEnvLabel", "Env")}
               </span>
               {(["all", ...envTags] as string[]).map((tag) => {
@@ -979,18 +1025,14 @@ export default function ProviderLimits({
                 const active = envFilter === tag;
                 const label = tag === "all" ? tr("filterEnvAll", "All") : tag;
                 return (
-                  <button
+                  <FilterChip
                     key={tag}
+                    active={active}
+                    count={count}
                     onClick={() => handleSetEnvFilter(tag)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-semibold cursor-pointer ${
-                      active
-                        ? "bg-primary/10 text-primary-text border-primary/30"
-                        : "bg-transparent text-text-muted border-border"
-                    }`}
                   >
-                    <span>{label}</span>
-                    <span className="opacity-85">{count}</span>
-                  </button>
+                    {label}
+                  </FilterChip>
                 );
               })}
             </div>
@@ -1006,7 +1048,7 @@ export default function ProviderLimits({
             <strong>
               {(() => {
                 const tier = TIER_FILTERS.find((tier) => tier.key === tierFilter);
-                return tier?.label || t(tier?.labelKey || "tierUnknown");
+                return t(tier?.labelKey || "tierUnknown");
               })()}
             </strong>
             .
@@ -1015,6 +1057,8 @@ export default function ProviderLimits({
 
         <QuotaCardGrid
           connections={visibleConnections}
+          accounts={availabilityAccounts}
+          summaryFailed={summaryFailed}
           quotaData={visibleQuotaData}
           loading={loading}
           errors={errors}
@@ -1038,6 +1082,8 @@ export default function ProviderLimits({
           onShowQuota={handleShowQuota}
           redeemingResetCreditId={resetCreditRedemption.redeemingResetCreditId}
           loadingResetCreditsId={resetCreditRedemption.loadingResetCreditsId}
+          compact={layoutMode === "compact"}
+          overview={layoutMode === "overview"}
         />
       </div>
 
@@ -1047,6 +1093,7 @@ export default function ProviderLimits({
           credits={resetCreditRedemption.resetCreditPicker.credits}
           availableCount={resetCreditRedemption.resetCreditPicker.availableCount}
           loading={resetCreditRedemption.redeemingResetCreditId !== null}
+          provider={resetCreditRedemption.resetCreditPicker.provider}
           onClose={resetCreditRedemption.closeResetCreditPicker}
           onRedeem={resetCreditRedemption.redeemCodexResetCredit}
         />

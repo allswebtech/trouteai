@@ -4,14 +4,15 @@ import {
   getScopeProxyPool,
   getScopeRotationStrategy,
   setScopeRotationStrategy,
-} from "@/lib/localDb";
+} from "@/lib/db/proxies";
 import { proxyPoolMemberSchema, proxyRotationStrategySchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { createErrorResponse, createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
+import { isScopeIdMissing } from "@/lib/db/proxies/mappers";
 import { clearDispatcherCache } from "@trouteai/open-sse/utils/proxyDispatcher";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 
-// Proxy pools — a scope (global/provider/account/combo) may hold MULTIPLE
+// proxy pools — a scope (global/provider/account/combo) may hold MULTIPLE
 // proxies that a rotation strategy cycles through. Pure DB ops (no process spawn),
 // so this inherits the sibling /api/settings/proxies management-auth tier.
 //
@@ -41,7 +42,8 @@ export async function GET(request: Request) {
     }
     const scope = normalizeScopeAlias(rawScope);
     const scopeId = searchParams.get("scopeId");
-    if (scope !== "global" && !scopeId?.trim()) {
+    // Contract: scope carries only the key→account alias — unknown scopes stay raw, never "global".
+    if (isScopeIdMissing(scope, scopeId)) {
       return createErrorResponse({
         status: 400,
         message: "scopeId is required for provider/account/combo/key scope",

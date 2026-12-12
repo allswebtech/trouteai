@@ -38,7 +38,7 @@ const PASSWORD = "Install-E2e-Pass-123";
 const OLD_VERSION = process.env.INSTALL_E2E_OLD || "1.0.10";
 const IDLE_WAIT = Number(process.env.INSTALL_E2E_IDLE_WAIT ?? 120);
 const IDLE_SAMPLE = Number(process.env.INSTALL_E2E_IDLE_SAMPLE ?? 60);
-const INSTALL_LINE = ["--allow-scripts=tls-client-node,koffi", "--loglevel=error"];
+const INSTALL_LINE = ["--loglevel=error"];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let failed = 0;
@@ -86,11 +86,22 @@ const packageDir = (prefix) => path.join(prefix, WIN ? "" : "lib", "node_modules
 const shimPath = (prefix) =>
   WIN ? path.join(prefix, "trouteai.cmd") : path.join(prefix, "bin", "trouteai");
 
+// The time a global install may take before it counts as hung. On a Windows CI runner it grows with
+// the package's file count: about 270 s for 9,100 files; 450 to 600 s and over for 19,800 files.
+const INSTALL_TIMEOUT_MS = 20 * 60_000;
+
 function installInto(prefix, spec) {
-  const out = npm(["install", "-g", "--prefix", prefix, spec, ...INSTALL_LINE], { cwd: work });
+  const out = npm(["install", "-g", "--prefix", prefix, spec, ...INSTALL_LINE], {
+    cwd: work,
+    timeout: INSTALL_TIMEOUT_MS,
+  });
   const pkg = packageDir(prefix);
   const ok = out.status === 0 && fs.existsSync(path.join(pkg, "bin", "trouteai.mjs"));
-  return { ok, pkg, detail: ok ? "" : `exit ${out.status} ${tail(out.stderr || out.stdout)}` };
+  const ended =
+    out.error?.code === "ETIMEDOUT"
+      ? `stopped after ${INSTALL_TIMEOUT_MS / 1000} s`
+      : `exit ${out.status}`;
+  return { ok, pkg, detail: ok ? "" : `${ended} ${tail(out.stderr || out.stdout)}` };
 }
 
 // ── processes ───────────────────────────────────────────────────────────────

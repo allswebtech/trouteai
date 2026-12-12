@@ -2,11 +2,12 @@
 
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { useTranslations } from "next-intl";
+import { PageHeader } from "@trouteai/ui-kit/page-header";
+import { Button, EmptyState, Input, SegmentedControl, Select, Skeleton } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import SidebarPinButton from "@/shared/components/SidebarPinButton";
 import { matchesSearch } from "@/shared/utils/turkishText";
-import { GroupHead, Rows } from "@/shared/components/easy";
 import FeatureFlagCard from "./FeatureFlagCard";
-
-const GROUP_ORDER = ["security", "network", "policies", "runtime", "cli", "health"] as const;
 
 // Type for flag data from API
 interface FlagData {
@@ -19,6 +20,8 @@ interface FlagData {
   defaultValue: string;
   effectiveValue: string;
   source: "db" | "env" | "default";
+  configuredSource?: "db" | "env" | "default";
+  sourceKey?: string;
   requiresRestart: boolean;
   warningLevel?: "info" | "caution" | "danger";
 }
@@ -40,6 +43,15 @@ interface FlagUpdateResult {
 }
 
 const ACTIVE_VALUES = new Set(["true", "1", "yes"]);
+const UNPRICED_POLICY_KEYS = new Set([
+  "UNPRICED_USAGE_BUDGET_POLICY",
+  "USAGE_LIMIT_IGNORE_UNPRICED",
+]);
+
+// How card descriptions are displayed. "clamp" keeps cards compact and reveals
+// the full text on hover; "full" always shows the complete description.
+type DescriptionMode = "clamp" | "full";
+const DESCRIPTION_MODE_STORAGE_KEY = "ff-card-description-mode";
 
 function isActiveFlagValue(value: string): boolean {
   return ACTIVE_VALUES.has(value);
@@ -70,6 +82,7 @@ export default function FeatureFlagsGrid() {
   const [resettingAll, setResettingAll] = useState(false);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [descriptionMode, setDescriptionMode] = useState<DescriptionMode>("clamp");
   // Set of flag keys whose DB override was changed in this session without
   // a subsequent restart. Used to surface the restart banner.
   const [pendingRestartKeys, setPendingRestartKeys] = useState<Set<string>>(new Set());
@@ -101,6 +114,28 @@ export default function FeatureFlagsGrid() {
     const timer = setTimeout(() => setDebouncedSearch(search), 300);
     return () => clearTimeout(timer);
   }, [search]);
+
+  // Read the persisted preference after hydration — reading localStorage in the
+  // useState initializer would make the first client render differ from the SSR
+  // HTML (hydration mismatch), leaving the active pill stale.
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem(DESCRIPTION_MODE_STORAGE_KEY) === "full") {
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- localStorage hydration, runs once
+        setDescriptionMode("full");
+      }
+    } catch {
+      // localStorage unavailable — keep the default.
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(DESCRIPTION_MODE_STORAGE_KEY, descriptionMode);
+    } catch {
+      // localStorage unavailable — the mode just won't persist across reloads.
+    }
+  }, [descriptionMode]);
 
   const applyFlagResult = useCallback((key: string, result: FlagUpdateResult) => {
     const wasActive = isActiveFlagValue(result.previousValue);
@@ -159,7 +194,9 @@ export default function FeatureFlagsGrid() {
           return;
         }
         const result = (await res.json()) as FlagUpdateResult;
-        applyFlagResult(key, result);
+        // Refresh both controls and summary from the runtime projection, not enum defaults.
+        if (UNPRICED_POLICY_KEYS.has(key)) await loadFlags();
+        else applyFlagResult(key, result);
         if (result.requiresRestart) {
           setPendingRestartKeys((prev) => new Set(prev).add(key));
         }
@@ -173,7 +210,7 @@ export default function FeatureFlagsGrid() {
         });
       }
     },
-    [applyFlagResult, t]
+    [applyFlagResult, loadFlags, t]
   );
 
   const handleReset = useCallback(
@@ -190,7 +227,9 @@ export default function FeatureFlagsGrid() {
           return;
         }
         const result = (await res.json()) as FlagUpdateResult;
-        applyFlagResult(key, result);
+        // Refresh both controls and summary from the runtime projection, not enum defaults.
+        if (UNPRICED_POLICY_KEYS.has(key)) await loadFlags();
+        else applyFlagResult(key, result);
         if (result.requiresRestart) {
           setPendingRestartKeys((prev) => new Set(prev).add(key));
         }
@@ -204,7 +243,7 @@ export default function FeatureFlagsGrid() {
         });
       }
     },
-    [applyFlagResult, t]
+    [applyFlagResult, loadFlags, t]
   );
 
   const handleRestart = useCallback(async () => {
@@ -265,101 +304,107 @@ export default function FeatureFlagsGrid() {
   }, [loadFlags, t]);
 
   return (
-    <div className="space-y-4">
-      {/* Header */}
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          {summary && (
-            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-              <span className="font-medium text-text-main tabular-nums">
+    <div className="space-y-6">
+      <PageHeader
+        compact
+        title={t("title")}
+        description={
+          summary ? (
+            <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="font-medium text-success">
                 {t("activeCount", { count: summary.active })}
               </span>
-              <span className="text-text-muted">·</span>
-              <span className="text-text-muted tabular-nums">
-                {t("inactiveCount", { count: summary.inactive })}
-              </span>
-              <span className="text-text-muted">·</span>
-              <span className="text-text-muted tabular-nums">
+              <span aria-hidden="true">·</span>
+              <span>{t("inactiveCount", { count: summary.inactive })}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-medium text-info">
                 {t("dbOverrideCount", { count: summary.overriddenByDb })}
               </span>
-            </div>
-          )}
-        </div>
-
-        {/* Search + Filter */}
-        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
-          {/* Search input with search icon */}
-          <div className="relative">
-            <span className="material-symbols-outlined pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-text-muted">
-              search
             </span>
-            <input
-              type="text"
-              placeholder={t("searchPlaceholder")}
+          ) : undefined
+        }
+        actions={
+          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
+            <SidebarPinButton itemId="settings-feature-flags" />
+            {/* Description view: compact with hover tooltip vs always full text */}
+            <div title={t("descriptionModeHint")}>
+              <SegmentedControl
+                semantics="radio"
+                size="sm"
+                aria-label={t("descriptionModeLabel")}
+                value={descriptionMode}
+                onChange={(next) => setDescriptionMode(next as DescriptionMode)}
+                options={[
+                  { value: "clamp", label: t("descriptionModeHover") },
+                  { value: "full", label: t("descriptionModeFull") },
+                ]}
+              />
+            </div>
+
+            <Input
+              type="search"
+              icon="search"
               aria-label={t("searchPlaceholder")}
+              placeholder={t("searchPlaceholder")}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="w-full rounded-control border border-border bg-surface min-h-11 py-1.5 pl-10 pr-4 text-sm text-text-main placeholder:text-text-muted focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15 sm:w-64"
+              className="w-full sm:w-64"
+            />
+
+            <Select
+              native
+              compact
+              aria-label={t("categoryLabel", {
+                category: t(
+                  `categories.${CATEGORIES.find((cat) => cat.value === category)?.labelKey ?? "all"}`
+                ),
+              })}
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+              options={CATEGORIES.map((cat) => ({
+                value: cat.value,
+                label: t(`categories.${cat.labelKey}`),
+              }))}
+              className="w-full sm:w-auto"
             />
           </div>
-
-          {/* Category filter */}
-          <select
-            value={category}
-            aria-label={t("categoryLabel", {
-              category: t(
-                `categories.${CATEGORIES.find((c) => c.value === category)?.labelKey ?? "all"}`
-              ),
-            })}
-            onChange={(e) => setCategory(e.target.value)}
-            className="w-full rounded-control border border-border bg-surface px-3 py-1.5 min-h-11 text-sm text-text-main focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/15 sm:w-auto"
-          >
-            {CATEGORIES.map((cat) => (
-              <option key={cat.value} value={cat.value} className="bg-card text-text-primary">
-                {t(`categories.${cat.labelKey}`)}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
+        }
+      />
 
       {/* Pending-restart banner — shown when at least one requiresRestart flag
           was toggled in this session. */}
       {pendingRestartKeys.size > 0 && (
-        <div className="rounded-card border border-warning/30 bg-warning/10 p-4 dark:border-warning/40">
-          <div className="flex items-center justify-between gap-4">
+        <div className="rounded-card border border-warning/40 bg-warning-bg p-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
             <div className="flex items-start gap-3">
-              <span className="material-symbols-outlined text-warning">restart_alt</span>
+              <Icon name="restart_alt" className="text-warning" />
               <div>
-                <p className="text-sm font-medium text-warning">
+                <p className="text-sm font-medium text-text-main">
                   {t("restartRequiredCount", { count: pendingRestartKeys.size })}
                 </p>
-                <p className="mt-0.5 text-xs text-warning">{t("restartRequiredDescription")}</p>
+                <p className="mt-0.5 text-xs text-text-muted">{t("restartRequiredDescription")}</p>
               </div>
             </div>
             {!showRestartConfirm ? (
-              <button
+              <Button
+                variant="warning"
+                className="shrink-0"
                 onClick={() => setShowRestartConfirm(true)}
-                className="shrink-0 rounded-control border border-warning/30 bg-transparent px-4 py-2 text-sm font-medium text-warning transition-colors hover:bg-warning/10"
               >
                 {t("restartServer")}
-              </button>
+              </Button>
             ) : (
               <div className="flex items-center gap-3">
-                <button
+                <Button
+                  variant="ghost"
                   onClick={() => setShowRestartConfirm(false)}
-                  className="text-sm text-warning hover:text-warning"
                   disabled={restarting}
                 >
                   {t("cancel")}
-                </button>
-                <button
-                  onClick={handleRestart}
-                  disabled={restarting}
-                  className="rounded-control border border-warning/40 bg-warning/15 px-4 py-2 text-sm font-medium text-warning transition-colors hover:bg-warning/25 disabled:opacity-50"
-                >
+                </Button>
+                <Button variant="warning" onClick={handleRestart} disabled={restarting}>
                   {restarting ? t("restarting") : t("confirmRestart")}
-                </button>
+                </Button>
               </div>
             )}
           </div>
@@ -368,9 +413,9 @@ export default function FeatureFlagsGrid() {
 
       {/* Explanation banner for the synthetic "Requires Restart" view */}
       {category === "__restart" && (
-        <div className="rounded-card border border-primary/30 bg-primary/10 p-3 text-sm text-primary-text">
+        <div className="rounded-card border border-info/30 bg-info-bg p-3 text-sm text-text-main">
           <div className="flex items-start gap-2">
-            <span className="material-symbols-outlined text-primary-text">info</span>
+            <Icon name="info" className="text-info" />
             <p>
               {t.rich("restartViewDescription", { strong: (chunks) => <strong>{chunks}</strong> })}
             </p>
@@ -385,91 +430,73 @@ export default function FeatureFlagsGrid() {
           style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 320px), 1fr))" }}
         >
           {Array.from({ length: 9 }).map((_, i) => (
-            <div key={i} className="h-36 animate-pulse rounded-card bg-surface-2" />
+            <Skeleton key={i} className="h-36 w-full rounded-card" />
           ))}
         </div>
       )}
 
       {/* Error state */}
       {!loading && error && (
-        <div className="flex items-center justify-between rounded-card border border-error/30 bg-error/10 p-4">
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-card border border-error/30 bg-error-bg p-4"
+        >
           <p className="text-sm text-error">{error}</p>
-          <button
-            onClick={loadFlags}
-            className="text-sm font-medium text-error underline hover:no-underline"
-          >
+          <Button variant="outline" size="sm" icon="refresh" onClick={loadFlags}>
             {t("retry")}
-          </button>
+          </Button>
         </div>
       )}
 
-      {/* Rows, one titled group per category */}
+      {/* Grid */}
       {!loading && !error && (
         <>
           {filteredFlags.length === 0 ? (
-            <div className="py-16 text-center text-text-muted">
-              <span className="material-symbols-outlined text-4xl">search_off</span>
-              <p className="mt-2 text-sm">{t("noSearchResults")}</p>
-            </div>
+            <EmptyState icon="search_off" title={t("noSearchResults")} />
           ) : (
-            GROUP_ORDER.map((cat) => {
-              const inGroup = filteredFlags.filter((f) => f.category === cat);
-              if (inGroup.length === 0) return null;
-              return (
-                <section key={cat}>
-                  <GroupHead title={t(`categories.${cat}`)} count={inGroup.length} id={cat} />
-                  <Rows>
-                    {inGroup.map((flag) => (
-                      <FeatureFlagCard
-                        key={flag.key}
-                        flag={{
-                          ...flag,
-                          label: t.has(`definitions.${flag.key}.label`)
-                            ? t(`definitions.${flag.key}.label`)
-                            : flag.label,
-                          description: t.has(`definitions.${flag.key}.description`)
-                            ? t(`definitions.${flag.key}.description`)
-                            : flag.description,
-                        }}
-                        onToggle={handleToggle}
-                        onReset={handleReset}
-                        saving={savingKeys.has(flag.key)}
-                      />
-                    ))}
-                  </Rows>
-                </section>
-              );
-            })
+            <div
+              className="grid gap-4"
+              style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 320px), 1fr))" }}
+            >
+              {filteredFlags.map((flag) => (
+                <FeatureFlagCard
+                  key={flag.key}
+                  flag={{
+                    ...flag,
+                    label: t.has(`definitions.${flag.key}.label`)
+                      ? t(`definitions.${flag.key}.label`)
+                      : flag.label,
+                    description: t.has(`definitions.${flag.key}.description`)
+                      ? t(`definitions.${flag.key}.description`)
+                      : flag.description,
+                  }}
+                  onToggle={handleToggle}
+                  onReset={handleReset}
+                  saving={savingKeys.has(flag.key)}
+                  descriptionMode={descriptionMode}
+                />
+              ))}
+            </div>
           )}
 
           {/* Reset All button */}
           {summary && summary.overriddenByDb > 0 && (
             <div className="flex justify-end border-t border-border pt-4">
               {!showResetConfirm ? (
-                <button
-                  onClick={() => setShowResetConfirm(true)}
-                  className="rounded-control border border-error/30 bg-transparent px-4 py-2 text-sm font-medium text-error transition-colors hover:bg-error/10"
-                >
+                <Button variant="danger" onClick={() => setShowResetConfirm(true)}>
                   {t("resetAllOverrides")}
-                </button>
+                </Button>
               ) : (
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center justify-end gap-3">
                   <p className="text-sm text-text-muted">
                     {t("confirmResetOverrides", { count: summary.overriddenByDb })}
                   </p>
-                  <button
-                    onClick={() => setShowResetConfirm(false)}
-                    className="text-sm text-text-muted hover:text-text-primary"
-                  >
+                  <Button variant="ghost" onClick={() => setShowResetConfirm(false)}>
                     {t("cancel")}
-                  </button>
-                  <button
-                    onClick={handleResetAll}
-                    disabled={resettingAll}
-                    className="rounded-control border border-error/40 bg-error/15 px-4 py-2 text-sm font-medium text-error transition-colors hover:bg-error/25 disabled:opacity-50"
-                  >
+                  </Button>
+                  <Button variant="danger" onClick={handleResetAll} loading={resettingAll}>
                     {resettingAll ? t("resetting") : t("confirmReset")}
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>

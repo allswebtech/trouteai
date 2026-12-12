@@ -3,6 +3,12 @@ import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 
 import { attachTRouteAIMetaHeaders } from "@/domain/trouteaiResponseMeta";
 import { calculateModalCost } from "@/lib/usage/costCalculator";
+import { recordModalCallCost } from "@/domain/costRules";
+import {
+  attachMediaResponseMeta,
+  priceMediaRequest,
+  recordMediaRequest,
+} from "@/lib/usage/mediaRequestAccounting";
 import { generateRequestId } from "@/shared/utils/requestId";
 import { toJsonErrorPayload } from "@/shared/utils/upstreamError";
 import { v1ImageGenerationSchema } from "@/shared/validation/schemas";
@@ -15,6 +21,21 @@ type MediaModelListEntry = {
 
 type MediaGenerationResult =
   { success: true; data: unknown } | { success: false; error: unknown; status: number };
+
+type MediaGenerationFailure = Extract<MediaGenerationResult, { success: false }>;
+
+export type MediaGenerationResultLike = {
+  success: boolean;
+  data?: unknown;
+  error?: unknown;
+  status?: number;
+};
+
+export function isMediaGenerationFailure(
+  result: MediaGenerationResultLike
+): result is MediaGenerationFailure {
+  return result.success === false && "error" in result && typeof result.status === "number";
+}
 
 type MediaGenerationBody = {
   model: string;
@@ -97,6 +118,10 @@ export async function successfulMediaGenerationResponse({
   model,
   startTime,
   duration,
+  strategy,
+  fallbackAttempts,
+  apiKeyId,
+  musicAccounting,
 }: {
   result: { data: unknown };
   billingMode: "audio" | "video";
@@ -104,28 +129,74 @@ export async function successfulMediaGenerationResponse({
   model: string;
   startTime: number;
   duration: unknown;
+  // Set by combo execution so the response reports which strategy picked the
+  // target and how many earlier targets were skipped. Omitted on the direct
+  // single-model path, where neither is meaningful.
+  strategy?: string;
+  fallbackAttempts?: number;
+  /** The caller's API key: the priced call is charged to its dollar budget. */
+  apiKeyId?: string | null;
+  musicAccounting?: { apiKeyName?: string | null; connectionId?: string | null; usage?: unknown };
 }) {
   const seconds = Number(duration) || 0;
-  const costUsd = await calculateModalCost(billingMode, provider, model, { seconds });
+  const bill = musicAccounting
+    ? await priceMediaRequest({
+        provider,
+        model,
+        unit: "second",
+        quantity: seconds > 0 ? seconds : null,
+        usage: musicAccounting.usage,
+      })
+    : null;
+  const costUsd = bill
+    ? bill.costUsd
+    : await calculateModalCost(billingMode, provider, model, { seconds });
+  const requestId = generateRequestId();
+  if (bill) {
+    await recordMediaRequest(
+      {
+        provider,
+        model,
+        endpoint: "/v1/music/generations",
+        apiKeyId,
+        apiKeyName: musicAccounting?.apiKeyName,
+        connectionId: musicAccounting?.connectionId,
+        startTime,
+        requestId,
+      },
+      bill,
+      { enforceUnpricedBudget: false }
+    );
+  } else {
+    recordModalCallCost(apiKeyId, { provider, model, costUsd });
+  }
+
   const headers = new Headers({ "Content-Type": "application/json" });
-  attachTRouteAIMetaHeaders(headers, {
+  const meta = {
     provider,
     model,
     costUsd,
     latencyMs: Date.now() - startTime,
-    requestId: generateRequestId(),
-  });
-
-  return new Response(JSON.stringify(result.data), {
-    status: 200,
-    headers,
-  });
+    requestId,
+    ...(strategy ? { strategy } : {}),
+    ...(fallbackAttempts !== undefined ? { fallbackAttempts } : {}),
+  };
+  const response = new Response(JSON.stringify(result.data), { status: 200, headers });
+  if (bill) return attachMediaResponseMeta(response, meta);
+  attachTRouteAIMetaHeaders(response.headers, meta);
+  return response;
 }
 
 export function failedMediaGenerationResponse(
-  result: MediaGenerationResult,
+  result: MediaGenerationResultLike,
   fallbackMessage: string
 ) {
+  if (!isMediaGenerationFailure(result)) {
+    return new Response(JSON.stringify(toJsonErrorPayload(undefined, fallbackMessage)), {
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
   const errorPayload = toJsonErrorPayload(result.error, fallbackMessage);
   return new Response(JSON.stringify(errorPayload), {
     status: result.status,

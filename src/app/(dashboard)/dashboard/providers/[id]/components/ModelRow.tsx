@@ -1,6 +1,9 @@
 "use client";
+
+import Icon from "@/shared/components/Icon";
+import { Spinner } from "@/shared/components/Loading";
 /**
- * ModelRow
+ * ModelRow — Phase 1e
  *
  * Extracted from ProviderDetailPageClient.tsx. Contains:
  *   - ModelSourceBadge (tiny utility)
@@ -16,8 +19,16 @@ import {
   normalizeModelCatalogSource,
 } from "@/shared/utils/modelCatalogSearch";
 import { providerText } from "../providerPageHelpers";
+import { Input as KitInput } from "@trouteai/ui-kit/input";
+import { Badge, Button, Checkbox, FilterPills } from "@/shared/components";
+import ModelComboBadge from "./ModelComboBadge";
 import ModelCompatPopover from "./ModelCompatPopover";
-import ModelSwitch from "./ModelSwitch";
+import {
+  ContextWindowOverrideEditButton,
+  ContextWindowOverrideField,
+  useContextWindowOverrideEditor,
+} from "./ContextWindowOverrideEditor";
+import ModelEndpointTagsEditor, { type ModelEndpointEditorInfo } from "./ModelEndpointTagsEditor";
 
 // ---------------------------------------------------------------------------
 // Shared prop types
@@ -43,31 +54,36 @@ export type ModelCompatSavePatch = {
 // ModelSourceBadge
 // ---------------------------------------------------------------------------
 
-function getModelSourceBadgeClass(source?: string): string {
+type ModelSourceBadgeTone = {
+  variant?: "default" | "info" | "success" | "warning";
+  tone?: "chart-3";
+};
+
+function getModelSourceBadgeTone(source?: string): ModelSourceBadgeTone {
   switch (normalizeModelCatalogSource(source)) {
     case "imported":
-      return "border-info/30 bg-info/10 text-info";
+      return { variant: "info" };
     case "custom":
-      return "border-success/30 bg-success/10 text-success";
+      return { variant: "success" };
     case "fallback":
-      return "border-warning/30 bg-warning/10 text-warning";
+      return { variant: "warning" };
     case "alias":
-      return "border-primary/30 bg-primary/10 text-primary-text";
+      return { tone: "chart-3" };
     case "system":
     default:
-      return "border-border bg-sidebar/70 text-text-muted";
+      return { variant: "default" };
   }
 }
 
 export function ModelSourceBadge({ source }: { source?: string }) {
   return (
-    <span
-      className={`rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide ${getModelSourceBadgeClass(
-        source
-      )}`}
+    <Badge
+      size="sm"
+      {...getModelSourceBadgeTone(source)}
+      className="shrink-0 whitespace-nowrap uppercase"
     >
       {getModelCatalogSourceLabel(source)}
-    </span>
+    </Badge>
   );
 }
 
@@ -122,208 +138,111 @@ export function ModelVisibilityToolbar({
   sortFreeFirst,
   onSortFreeFirstChange,
 }: ModelVisibilityToolbarProps) {
-  const [moreOpen, setMoreOpen] = useState(false);
-  const moreRef = useRef<HTMLDivElement>(null);
-  const hasMore = Boolean(
-    (freeFilter !== undefined && onFreeFilterChange) ||
-    onSortFreeFirstChange ||
-    onAutoHideFailedChange ||
-    onTestAll
-  );
-
-  useEffect(() => {
-    if (!moreOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (moreRef.current && !moreRef.current.contains(e.target as Node)) setMoreOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMoreOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [moreOpen]);
-
   return (
     <div className="mb-3 flex flex-wrap items-center gap-2">
-      <div className="relative min-w-[220px] flex-1">
-        <span
-          className="material-symbols-outlined pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-[15px] text-text-muted"
-          aria-hidden="true"
-        >
-          search
-        </span>
-        <input
+      <div className="w-full min-w-0 flex-1 sm:w-auto sm:min-w-[220px]">
+        <KitInput
           type="text"
+          size="sm"
           value={filterValue}
           onChange={(e) => onFilterChange(e.target.value)}
           placeholder={providerText(t, "filterModels", "Filter models…")}
           aria-label={providerText(t, "filterModels", "Filter models…")}
-          className="w-full rounded-lg border border-border bg-sidebar/50 py-1.5 pl-7 pr-3 text-xs text-text-main placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-primary"
+          leadingIcon={<Icon name="search" size={15} />}
+          className="text-xs"
         />
       </div>
       {visibilityFilter !== undefined && onVisibilityFilterChange && (
-        <div
-          role="group"
-          aria-label={providerText(t, "modelOnOff", "Model on/off")}
-          className="flex items-center gap-1 rounded-lg border border-border bg-sidebar/50 p-0.5"
-        >
-          {(["all", "visible", "hidden"] as const).map((f) => (
-            <button
-              key={f}
-              type="button"
-              aria-pressed={visibilityFilter === f}
-              onClick={() => onVisibilityFilterChange(f)}
-              className={`rounded px-2 py-1 text-xs [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11 ${
-                visibilityFilter === f
-                  ? "bg-primary text-primary-foreground"
-                  : "text-text-muted hover:text-text-main"
-              }`}
-            >
-              {f === "all"
-                ? providerText(t, "modelFilterAll", "All")
-                : f === "visible"
-                  ? providerText(t, "modelFilterOn", "On")
-                  : providerText(t, "modelFilterOff", "Off")}
-            </button>
-          ))}
-        </div>
+        <FilterPills
+          options={[
+            { value: "all", label: providerText(t, "showAllModels", "All") },
+            { value: "visible", label: providerText(t, "showVisibleOnly", "Visible") },
+            { value: "hidden", label: providerText(t, "showHiddenOnly", "Hidden") },
+          ]}
+          value={visibilityFilter}
+          onChange={(v) => onVisibilityFilterChange(v as "all" | "visible" | "hidden")}
+        />
       )}
-      <button
-        type="button"
+      {freeFilter !== undefined && onFreeFilterChange && (
+        <FilterPills
+          options={[
+            { value: "all", label: providerText(t, "freeFilterAll", "All") },
+            { value: "free", label: providerText(t, "freeFilterFreeOnly", "Free only") },
+            { value: "paid", label: providerText(t, "freeFilterPaidOnly", "Paid only") },
+          ]}
+          value={freeFilter}
+          onChange={(v) => onFreeFilterChange(v as "all" | "free" | "paid")}
+        />
+      )}
+      {onSortFreeFirstChange && (
+        <Button
+          size="sm"
+          variant={sortFreeFirst ? "secondary" : "outline"}
+          icon="sort"
+          onClick={() => onSortFreeFirstChange(!sortFreeFirst)}
+          aria-pressed={!!sortFreeFirst}
+          title={providerText(t, "sortFreeFirst", "Free first")}
+        >
+          <span>{providerText(t, "sortFreeFirst", "Free first")}</span>
+        </Button>
+      )}
+      {onAutoHideFailedChange && (
+        <span
+          className="inline-flex"
+          title={providerText(
+            t,
+            "autoHideFailedHint",
+            "When enabled, Test all hides non-transient failures from public catalogs such as /v1/models. Single-model tests never auto-hide."
+          )}
+        >
+          <Checkbox
+            checked={autoHideFailed ?? false}
+            onChange={(e) => onAutoHideFailedChange(e.target.checked)}
+            label={
+              <span className="text-xs text-text-muted">
+                {providerText(t, "hideFailedAuto", "Auto-hide failed")}
+              </span>
+            }
+          />
+        </span>
+      )}
+      {onTestAll && (
+        <Button
+          size="sm"
+          variant="outline"
+          icon="science"
+          loading={!!testingAll}
+          onClick={onTestAll}
+          disabled={testingAll}
+          title={providerText(t, "testAllModels", "Test all")}
+        >
+          <span>
+            {testingAll && testProgress
+              ? providerText(t, "testingAllModels", "Testing {done}/{total}", testProgress)
+              : providerText(t, "testAllModels", "Test all")}
+          </span>
+        </Button>
+      )}
+      <Button
+        size="sm"
+        variant="outline"
+        icon="visibility"
         onClick={onSelectAll}
         disabled={selectAllDisabled}
-        className="flex items-center gap-1.5 rounded-lg border border-border bg-transparent px-2.5 py-1 text-[12px] [@media(pointer:coarse)]:min-h-11 text-text-main disabled:cursor-not-allowed disabled:opacity-50"
-        title={providerText(t, "allModelsOn", "All on")}
+        title={providerText(t, "showAllModels", "Show all")}
       >
-        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-          toggle_on
-        </span>
-        <span>{providerText(t, "allModelsOn", "All on")}</span>
-      </button>
-      <button
-        type="button"
+        <span>{providerText(t, "showAllModels", "Show all")}</span>
+      </Button>
+      <Button
+        size="sm"
+        variant="outline"
+        icon="visibility_off"
         onClick={onDeselectAll}
         disabled={deselectAllDisabled}
-        className="flex items-center gap-1.5 rounded-lg border border-border bg-transparent px-2.5 py-1 text-[12px] [@media(pointer:coarse)]:min-h-11 text-text-main disabled:cursor-not-allowed disabled:opacity-50"
-        title={providerText(t, "allModelsOff", "All off")}
+        title={providerText(t, "hideAllModels", "Hide all")}
       >
-        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-          toggle_off
-        </span>
-        <span>{providerText(t, "allModelsOff", "All off")}</span>
-      </button>
-      {hasMore && (
-        <div ref={moreRef} className="relative">
-          <button
-            type="button"
-            aria-haspopup="menu"
-            aria-expanded={moreOpen}
-            onClick={() => setMoreOpen((open) => !open)}
-            className="flex items-center gap-1.5 rounded-lg border border-border bg-transparent px-2.5 py-1 text-[12px] [@media(pointer:coarse)]:min-h-11 text-text-main"
-          >
-            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-              {testingAll ? "progress_activity" : "tune"}
-            </span>
-            <span>
-              {testingAll && testProgress
-                ? providerText(t, "testingAllModels", "Testing {done}/{total}", testProgress)
-                : providerText(t, "modelsMore", "More")}
-            </span>
-          </button>
-          {moreOpen && (
-            <div
-              role="menu"
-              className="absolute right-0 z-20 mt-1 flex w-60 flex-col gap-3 rounded-lg border border-border bg-surface p-3 shadow-elevated"
-            >
-              {onTestAll && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  autoFocus
-                  onClick={() => {
-                    setMoreOpen(false);
-                    onTestAll();
-                  }}
-                  disabled={testingAll}
-                  className="flex items-center gap-1.5 rounded-lg border border-border bg-transparent px-2.5 py-1 text-[12px] [@media(pointer:coarse)]:min-h-11 text-text-main disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                    science
-                  </span>
-                  <span>{providerText(t, "testAllModels", "Test all")}</span>
-                </button>
-              )}
-              {onAutoHideFailedChange && (
-                <label
-                  className="flex items-center gap-1.5 text-xs text-text-muted"
-                  title={providerText(
-                    t,
-                    "autoHideFailedHint",
-                    "When enabled, Test all turns off non-transient failures so they disappear from /v1/models. Single-model tests never auto-turn-off."
-                  )}
-                >
-                  <input
-                    type="checkbox"
-                    checked={autoHideFailed ?? false}
-                    onChange={(e) => onAutoHideFailedChange(e.target.checked)}
-                    className="size-5 rounded border-border bg-sidebar"
-                  />
-                  {providerText(t, "hideFailedAuto", "Auto-hide failed")}
-                </label>
-              )}
-              {freeFilter !== undefined && onFreeFilterChange && (
-                <div
-                  role="group"
-                  aria-label={providerText(t, "freeFilterGroup", "Price")}
-                  className="flex items-center gap-1 rounded-lg border border-border bg-sidebar/50 p-0.5"
-                >
-                  {(["all", "free", "paid"] as const).map((f) => (
-                    <button
-                      key={f}
-                      type="button"
-                      aria-pressed={freeFilter === f}
-                      onClick={() => onFreeFilterChange(f)}
-                      className={`flex-1 rounded px-2 py-1 text-xs ${
-                        freeFilter === f
-                          ? "bg-primary text-primary-foreground"
-                          : "text-text-muted hover:text-text-main"
-                      }`}
-                    >
-                      {f === "all"
-                        ? providerText(t, "freeFilterAll", "All")
-                        : f === "free"
-                          ? providerText(t, "freeFilterFreeOnly", "Free only")
-                          : providerText(t, "freeFilterPaidOnly", "Paid only")}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {onSortFreeFirstChange && (
-                <button
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={!!sortFreeFirst}
-                  onClick={() => onSortFreeFirstChange(!sortFreeFirst)}
-                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] [@media(pointer:coarse)]:min-h-11 ${
-                    sortFreeFirst
-                      ? "border-primary bg-primary/10 text-primary"
-                      : "border-border bg-transparent text-text-main"
-                  }`}
-                >
-                  <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                    sort
-                  </span>
-                  <span>{providerText(t, "sortFreeFirst", "Free first")}</span>
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+        <span>{providerText(t, "hideAllModels", "Hide all")}</span>
+      </Button>
       <span className="whitespace-nowrap text-xs text-text-muted">
         {providerText(t, "modelsActiveCount", "{active}/{total} active", {
           active: activeCount,
@@ -343,6 +262,8 @@ export interface ModelRowProps {
   fullModel: string;
   provider: string;
   alias?: string;
+  /** Combo names that reference this model, for the "used in combo" badge. */
+  combos?: string[];
   copied?: string;
   onCopy: (text: string, key: string) => void;
   onSetAlias?: (alias: string) => void;
@@ -357,8 +278,14 @@ export interface ModelRowProps {
   onToggleHidden?: (modelId: string, hidden: boolean) => Promise<void>;
   togglingHidden?: boolean;
   onTestModel?: (modelId: string, fullModel: string) => Promise<void>;
-  testStatus?: "ok" | "error" | null;
+  testStatus?: "ok" | "error" | "quota" | null;
   testingModel?: boolean;
+  // Manual context-window override for catalog models. Opt-in: without the
+  // callback the row renders exactly as before (no badge, no editor).
+  contextWindowOverride?: number | null;
+  onSaveContextWindowOverride?: (modelId: string, value: number | null) => Promise<void>;
+  savingContextOverride?: boolean;
+  endpointInfo?: ModelEndpointEditorInfo;
 }
 
 export default function ModelRow({
@@ -366,6 +293,7 @@ export default function ModelRow({
   fullModel,
   provider,
   alias,
+  combos,
   copied,
   onCopy,
   onSetAlias,
@@ -382,8 +310,17 @@ export default function ModelRow({
   onTestModel,
   testStatus,
   testingModel,
+  contextWindowOverride,
+  onSaveContextWindowOverride,
+  savingContextOverride,
+  endpointInfo,
 }: ModelRowProps) {
   const isHidden = Boolean(model.isHidden);
+  const contextEditor = useContextWindowOverrideEditor({
+    modelId: model.id,
+    override: contextWindowOverride,
+    onSave: onSaveContextWindowOverride,
+  });
   const [editing, setEditing] = useState(false);
   const [aliasValue, setAliasValue] = useState(alias || "");
   const inputRef = useRef<HTMLInputElement>(null);
@@ -422,38 +359,62 @@ export default function ModelRow({
   };
 
   return (
-    <div className="flex min-w-[220px] max-w-md items-center gap-2 rounded-lg border border-border px-3 py-2 hover:bg-sidebar/50">
-      <div
-        className={`flex min-w-0 flex-1 flex-wrap items-center gap-2 transition-opacity ${
-          isHidden ? "opacity-50" : ""
-        }`}
-      >
-        <span
-          className="material-symbols-outlined shrink-0 text-base"
-          style={{ color: isHidden ? "var(--color-text-muted)" : undefined }}
-        >
-          smart_toy
-        </span>
-        <code className="rounded bg-sidebar px-1.5 py-0.5 font-mono text-xs text-text-muted">
+    <div
+      className={`relative flex h-full w-full min-w-0 flex-col gap-1.5 rounded-lg border border-border px-3 py-2 hover:bg-sidebar/50 transition-opacity ${
+        isHidden ? "opacity-50" : ""
+      }`}
+    >
+      {/* Line 1: icon + full model name (wraps, never cut); copy pinned to the top-right corner. */}
+      <div className="flex min-w-0 items-start gap-2 pr-7">
+        <Icon
+          name="smart_toy"
+          size={16}
+          className={isHidden ? "mt-0.5 text-text-muted" : "mt-0.5"}
+        />
+        <code className="min-w-0 break-all pt-px font-mono text-xs leading-5 text-text-main">
           {fullModel}
         </code>
+      </div>
+      <Button
+        variant="ghost"
+        size="icon-2xs"
+        tone="muted"
+        icon={copied === `model-${model.id}` ? "check" : "content_copy"}
+        onClick={() => onCopy(fullModel, `model-${model.id}`)}
+        className="absolute right-2 top-2"
+        title={t("copyModel")}
+        aria-label={t("copyModel")}
+      />
+      {/* Line 2: source, alias (truncates) and the actions, in the name's column. It wraps
+          (the actions drop to their own row) instead of spilling into the next card. */}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-6">
         <ModelSourceBadge source={model.source} />
+        {onSaveContextWindowOverride && (
+          <ContextWindowOverrideField
+            editor={contextEditor}
+            override={contextWindowOverride}
+            saving={savingContextOverride}
+            t={t}
+          />
+        )}
         {onSetAlias && (
-          <span className="flex min-w-0 items-center text-[10px] gap-1">
+          <span className="flex min-w-0 flex-1 basis-16 items-center text-3xs gap-1">
             {editing ? (
-              <input
+              <KitInput
                 ref={inputRef}
                 type="text"
+                size="sm"
                 value={aliasValue}
                 onChange={(e) => setAliasValue(e.target.value)}
                 onBlur={handleAliasSubmit}
                 onKeyDown={handleKeyDown}
                 placeholder={providerText(t, "aliasInputPlaceholder", "alias name")}
-                className="bg-surface border border-primary/50 rounded px-1 py-0.5 text-[10px] text-text-main outline-none w-24"
+                aria-label={providerText(t, "aliasInputPlaceholder", "alias name")}
+                className="h-5 min-h-0 w-24 px-1 text-3xs"
               />
             ) : (
               <span
-                className={`truncate text-[10px] italic cursor-pointer hover:text-primary transition-colors ${alias ? "text-primary/80" : "text-text-muted"}`}
+                className={`min-w-0 truncate text-3xs italic cursor-pointer hover:text-primary transition-colors ${alias ? "text-primary/80" : "text-text-muted/70"}`}
                 onClick={startEditing}
                 title={
                   alias
@@ -468,72 +429,123 @@ export default function ModelRow({
             )}
           </span>
         )}
-        <button
-          onClick={() => onCopy(fullModel, `model-${model.id}`)}
-          className="inline-flex items-center justify-center rounded p-0.5 text-text-muted hover:bg-sidebar hover:text-primary [@media(pointer:coarse)]:size-11"
-          title={t("copyModel")}
-        >
-          <span className="material-symbols-outlined text-sm">
-            {copied === `model-${model.id}` ? "check" : "content_copy"}
-          </span>
-        </button>
-      </div>
-      <div className="flex shrink-0 items-center gap-1">
-        {onTestModel && (
-          <button
-            onClick={() => onTestModel(model.id, fullModel)}
-            disabled={testingModel}
-            className={`inline-flex items-center justify-center [@media(pointer:coarse)]:size-11 rounded p-0.5 hover:bg-sidebar transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${testStatus === "ok" ? "text-success" : testStatus === "error" ? "text-error" : "text-text-muted hover:text-primary"}`}
-            title={
-              testingModel
-                ? t("testingModel")
-                : testStatus === "ok"
-                  ? "OK"
-                  : testStatus === "error"
-                    ? "Error"
-                    : t("testModel")
+        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
+          {onToggleHidden && testStatus === "error" && (
+            <Button
+              variant="ghost"
+              size="2xs"
+              icon="block"
+              loading={!!togglingHidden}
+              onClick={() => onToggleHidden(model.id, true)}
+              disabled={togglingHidden}
+              className="text-error"
+              title={providerText(
+                t,
+                "blacklistModelTooltip",
+                "Blacklist this model — hide it from the catalog"
+              )}
+            >
+              <span>{providerText(t, "blacklistModel", "Blacklist")}</span>
+            </Button>
+          )}
+          {onSaveContextWindowOverride && (
+            <ContextWindowOverrideEditButton editor={contextEditor} t={t} />
+          )}
+          {onTestModel && (
+            <Button
+              variant="ghost"
+              size="icon-2xs"
+              tone="muted"
+              onClick={() => onTestModel(model.id, fullModel)}
+              disabled={testingModel}
+              className={
+                testStatus === "ok"
+                  ? "text-success"
+                  : testStatus === "quota"
+                    ? "text-warning"
+                    : testStatus === "error"
+                      ? "text-error"
+                      : undefined
+              }
+              title={
+                testingModel
+                  ? t("testingModel")
+                  : testStatus === "ok"
+                    ? "OK"
+                    : testStatus === "quota"
+                      ? t("modelTestQuotaTooltip")
+                      : testStatus === "error"
+                        ? `${t("testModel")} (${providerText(t, "modelTestFailed", "Model test failed")})`
+                        : t("testModel")
+              }
+              aria-label={
+                testingModel
+                  ? t("testingModel")
+                  : testStatus === "ok"
+                    ? "OK"
+                    : testStatus === "quota"
+                      ? t("modelTestQuotaTooltip")
+                      : t("testModel")
+              }
+            >
+              {testingModel ? (
+                <Spinner decorative size="xs" />
+              ) : testStatus === "ok" ? (
+                <Icon name="check_circle" size={14} />
+              ) : testStatus === "quota" ? (
+                <Icon name="warning" size={14} />
+              ) : (
+                <Icon name="play_circle" size={14} />
+              )}
+            </Button>
+          )}
+          {onToggleHidden && (
+            <Button
+              variant="ghost"
+              size="icon-2xs"
+              tone="muted"
+              icon={isHidden ? "visibility_off" : "visibility"}
+              onClick={() => onToggleHidden(model.id, !isHidden)}
+              disabled={togglingHidden}
+              title={
+                isHidden
+                  ? providerText(t, "showModel", "Show model")
+                  : providerText(t, "hideModel", "Hide model")
+              }
+              aria-label={
+                isHidden
+                  ? providerText(t, "showModel", "Show model")
+                  : providerText(t, "hideModel", "Hide model")
+              }
+            ></Button>
+          )}
+          <ModelCompatPopover
+            t={t}
+            providerId={provider}
+            modelId={model.id}
+            effectiveModelNormalize={(p) => effectiveModelNormalize(model.id, p)}
+            effectiveModelPreserveDeveloper={(p) => effectiveModelPreserveDeveloper(model.id, p)}
+            getUpstreamHeadersRecord={getUpstreamHeadersRecord}
+            onCompatPatch={(protocol, payload) =>
+              saveModelCompatFlags(model.id, { compatByProtocol: { [protocol]: payload } })
             }
-          >
-            {testingModel ? (
-              <span className="material-symbols-outlined text-sm animate-spin">
-                progress_activity
-              </span>
-            ) : testStatus === "ok" ? (
-              <span className="material-symbols-outlined text-sm">check_circle</span>
-            ) : testStatus === "error" ? (
-              <span className="material-symbols-outlined text-sm">error</span>
-            ) : (
-              <span className="material-symbols-outlined text-sm">play_circle</span>
-            )}
-          </button>
-        )}
-        {onToggleHidden && (
-          <ModelSwitch
-            isOn={!isHidden}
-            onToggle={() => onToggleHidden(model.id, !isHidden)}
-            disabled={togglingHidden}
-            label={providerText(t, "modelOnOff", "Model on/off")}
-            title={
-              isHidden
-                ? providerText(t, "turnModelOn", "Turn on")
-                : providerText(t, "turnModelOff", "Turn off")
-            }
+            showDeveloperToggle={showDeveloperToggle}
+            disabled={compatDisabled}
           />
-        )}
-        <ModelCompatPopover
-          t={t}
-          providerId={provider}
-          modelId={model.id}
-          effectiveModelNormalize={(p) => effectiveModelNormalize(model.id, p)}
-          effectiveModelPreserveDeveloper={(p) => effectiveModelPreserveDeveloper(model.id, p)}
-          getUpstreamHeadersRecord={getUpstreamHeadersRecord}
-          onCompatPatch={(protocol, payload) =>
-            saveModelCompatFlags(model.id, { compatByProtocol: { [protocol]: payload } })
-          }
-          showDeveloperToggle={showDeveloperToggle}
-          disabled={compatDisabled}
-        />
+        </div>
       </div>
+      {/* Combo badges get their own line: several of them never fit beside the actions. */}
+      {combos && combos.length > 0 && (
+        <div className="min-w-0 pl-6">
+          <ModelComboBadge combos={combos} t={t} />
+        </div>
+      )}
+      {/* Line 3: endpoint capability tags wrap freely. */}
+      {endpointInfo && (
+        <div className="min-w-0 pl-6">
+          <ModelEndpointTagsEditor provider={provider} modelId={model.id} t={t} {...endpointInfo} />
+        </div>
+      )}
     </div>
   );
 }

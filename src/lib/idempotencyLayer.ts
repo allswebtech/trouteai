@@ -10,7 +10,7 @@
  * @module lib/idempotencyLayer
  */
 
-import { getCachedSettings } from "@/lib/localDb";
+import { getCachedSettings } from "@/lib/db/readCache";
 import { setIdleAwareInterval } from "@/lib/idleState";
 import { estimateSizeFast } from "@trouteai/open-sse/utils/estimateSize.ts";
 

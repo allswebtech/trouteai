@@ -1,37 +1,92 @@
 "use client";
 
-import { confirmDialog } from "@/shared/components/ConfirmDialog";
-import { useState, useEffect, useCallback, useMemo, useRef, memo } from "react";
+import { InlineCode } from "@trouteai/ui-kit/inline-code";
+import { Progress } from "@trouteai/ui-kit/progress";
+import Icon from "@/shared/components/Icon";
+import { Spinner } from "@/shared/components/Loading";
+
+import {
+  useState,
+  useEffect,
+  useCallback,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+  useId,
+  memo,
+  Suspense,
+} from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
+import { buttonVariants } from "@trouteai/ui-kit/button";
+import { PageHeader } from "@trouteai/ui-kit/page-header";
+import { Field } from "@trouteai/ui-kit/field";
+import { Input as KitInput } from "@trouteai/ui-kit/input";
+import { ChoiceCard } from "@trouteai/ui-kit/onboarding-patterns";
+import { RadioGroup } from "@trouteai/ui-kit/radio-group";
+import { Tile } from "@trouteai/ui-kit/tile";
+import Badge from "@/shared/components/Badge";
 import Button from "@/shared/components/Button";
+import GlobalModelSearchPanel from "./GlobalModelSearchPanel";
 import Card from "@/shared/components/Card";
 import { CardSkeleton } from "@/shared/components/Loading";
+import EmptyState from "@/shared/components/EmptyState";
+import Checkbox from "@/shared/components/Checkbox";
+import FilterPills from "@/shared/components/FilterPills";
+import InfoTooltip from "@/shared/components/InfoTooltip";
 import Input from "@/shared/components/Input";
 import Modal from "@/shared/components/Modal";
+import Select from "@/shared/components/Select";
+import ComboStepSelectors from "./ComboStepSelectors";
+import Textarea from "@/shared/components/Textarea";
 import Toggle from "@/shared/components/Toggle";
 import Tooltip from "@/shared/components/Tooltip";
 import { ComboCompressionModeSelect } from "@/shared/components/compression/ComboCompressionModeSelect";
+import IconChip from "@/shared/components/IconChip";
+import Notice from "@/shared/components/Notice";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { FieldLabelWithHelp, WeightTotalBar } from "./parts";
+import { ComboTargetOptions } from "./ComboQuotaOnlyFallbackToggle";
+import { ComboTargetScheduleEditor } from "./ComboTargetScheduleEditor";
+import { applyQuotaOnlyFallbackConfig, setQuotaOnlyFallback } from "./comboQuotaOnlyFallback";
+import { buildAgentFeaturePatch } from "./comboAgentFeatures";
 import { useComboProxyAssignments } from "./useComboProxyAssignments";
+import {
+  buildUnfilteredCombosHref,
+  comboListContains,
+  findComboPage,
+  scrollToComboCardWhenRendered,
+} from "./comboPagination";
+import { useComboPagination } from "./useComboPagination";
+import { ComboListToolbar, ComboPaginationNav } from "./ComboListControls";
+import ComboClientPresets from "./ComboClientPresets";
+import { useComboBulkActions } from "./useComboBulkActions";
 import { ResponseValidationEditor, type ResponseValidationValue } from "./ResponseValidationEditor";
 import ReasoningTokenBufferToggle from "./ReasoningTokenBufferToggle";
+import ComboTimeoutFields from "./ComboTimeoutFields";
+import ComboContextLengthField from "./ComboContextLengthField";
+import ComboRrLegibilityFields from "./ComboRrLegibilityFields";
+import { persistConnectionAwareExpansion, persistStickyRoundRobinLimit } from "./comboRrLegibility";
 import { pickDisplayValue } from "@/shared/utils/maskEmail";
+import { hideExposedEmailLabel } from "./comboAccountLabel";
+import { collectRemovableFailedStepIds, type ComboTestResultLike } from "./removeFailedComboModels";
+import { useRemoveFailedComboModels } from "./useRemoveFailedComboModels";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { useNotificationStore } from "@/store/notificationStore";
 import { ROUTING_STRATEGIES } from "@/shared/constants/routingStrategies";
-import { formatResetCountdown } from "@/shared/utils/formatting";
-import { comboAccountsReady } from "@/shared/utils/accountQuota";
 import {
   COMBO_BUILDER_AUTO_CONNECTION,
   COMBO_BUILDER_STAGES,
+  addAllGlobalSearchMatches,
+  addGlobalModelStep,
+  buildGlobalModelList,
   buildManualComboModelStep,
   buildPrecisionComboModelStep,
   canAccessComboBuilderStage,
   computeBatchAddModelSteps,
   computeBatchDeselectModelSteps,
+  filterGlobalModelList,
   findNextSuggestedConnectionId,
   getComboBuilderStageChecks,
   getComboBuilderStages,
@@ -42,11 +97,37 @@ import {
   isIntelligentBuilderStrategy,
   parseQualifiedModel,
   resolveComboBuilderProviderId,
+  type ComboBuilderStage,
 } from "@/lib/combos/builderDraft";
+import { isReservedComboName } from "@/shared/constants/autoComboNames";
+import { buildDuplicateComboPayload } from "@/lib/combos/duplicatePayload";
 import { normalizeComboConfigMode } from "@/shared/constants/comboConfigMode";
+import type { z } from "zod";
+import { comboRuntimeConfigSchema } from "@/shared/validation/schemas/combo";
 import AutoComboCatalog from "./AutoComboCatalog";
+import ComboHeaderActions from "./ComboHeaderActions";
+import { ComboTestSummaryNote, getComboStepKindLabel, getI18nOrFallback } from "./comboPageHelpers";
+import ComboReferencePicker from "./ComboReferencePicker";
+import ComboStepTestButton from "./ComboStepTestButton";
 import BuilderIntelligentStep from "./BuilderIntelligentStep";
 import IntelligentComboPanel from "./IntelligentComboPanel";
+import { ComboSortSelect } from "./ComboSortSelect";
+import {
+  HiddenComboStepBadge,
+  StaleModelBadge,
+  buildHiddenModelSet,
+  buildStaleModelSet,
+  isStaleComboStep,
+} from "./StaleModelBadge";
+import {
+  sortComboStepsSync,
+  sortComboStepsByScore,
+  fetchProviderRankings,
+  normalizeSortMethod,
+  isValidSortMethod,
+  type SortMethod,
+} from "@/lib/combos/comboSort";
+import type { ComboStep } from "@/lib/combos/steps";
 import {
   filterCombosByStrategyCategory,
   getStrategyCategory,
@@ -54,10 +135,28 @@ import {
   normalizeIntelligentRoutingFilter,
   normalizeIntelligentRoutingConfig,
 } from "@/lib/combos/intelligentRouting";
+import { getComboStepTarget } from "@/lib/combos/steps";
+import {
+  findComboStepConnectionLabel,
+  formatComboStepAccountLabel,
+  resolveComboStepAccountState,
+  resolveLiveConnectionIds,
+} from "@/lib/combos/stepAccountState";
+import { DEAD_COMBO_CONFIG_KEYS } from "@/lib/combos/deadConfigKeys";
+import { modelFamily } from "@/lib/combos/invariants";
+import { hasComboModelPricing } from "@/lib/combos/pricingCoverage";
+import { resolveProviderAlias } from "@trouteai/open-sse/services/providerAlias.ts";
 import { resolveServerErrorMessage } from "@/lib/api/serverErrorMessage";
 import { useTranslations } from "next-intl";
-import { PagePrimary } from "@/shared/components/layouts/PageHeadContext";
-import { COMBO_BUTTONS } from "@/shared/constants/pageTabs";
+import { cn } from "@/shared/utils/cn";
+import { strategyBadgeTone } from "./strategyPalette";
+import {
+  COMBO_ENDPOINTS,
+  COMBO_NON_CHAT_STRATEGIES,
+  type ComboEndpoint,
+} from "@trouteai/open-sse/config/comboEndpoints.ts";
+import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 const ModelSelectModal = dynamic(() => import("@/shared/components/ModelSelectModal"), {
   ssr: false,
@@ -68,6 +167,34 @@ const ProxyConfigModal = dynamic(() => import("@/shared/components/ProxyConfigMo
 
 const VALID_NAME_REGEX = /^[a-zA-Z0-9_/.\-\[\] ]+$/;
 
+const COMBO_ENDPOINT_MODEL_TAGS: Record<ComboEndpoint, string[]> = {
+  chat: ["chat", "responses", "messages", "completions"],
+  search: ["search"],
+  "web-fetch": ["web-fetch"],
+  embeddings: ["embeddings", "multimodal-embeddings"],
+  rerank: ["rerank"],
+  images: ["images"],
+  "image-edits": ["images", "image-edits"],
+  videos: ["videos"],
+  music: ["music"],
+  ocr: ["ocr"],
+  "audio-speech": ["audio-speech"],
+  "audio-transcriptions": ["audio-transcriptions"],
+  "audio-translations": ["audio-transcriptions", "audio-translations"],
+  "audio-generation": ["audio-generation", "sound-generation"],
+};
+
+/** Check whether a picker model advertises support for a capability tab. */
+function modelSupportsComboEndpoint(model: unknown, endpoint: ComboEndpoint): boolean {
+  const candidate =
+    model && typeof model === "object" ? (model as { supportedEndpoints?: unknown }) : null;
+  const supported = Array.isArray(candidate?.supportedEndpoints)
+    ? candidate.supportedEndpoints
+    : [];
+  if (supported.length === 0) return endpoint === "chat";
+  return COMBO_ENDPOINT_MODEL_TAGS[endpoint].some((tag) => supported.includes(tag));
+}
+
 const STRATEGY_OPTIONS = ROUTING_STRATEGIES.map((strategy) => ({
   value: strategy.value,
   labelKey: strategy.labelKey,
@@ -75,71 +202,16 @@ const STRATEGY_OPTIONS = ROUTING_STRATEGIES.map((strategy) => ({
   icon: strategy.icon,
 }));
 
-// Guided mode shows these as large, plain-language option cards. Every other strategy
-// lives under the collapsed "More strategies (advanced)" disclosure. Values are the real
-// strategy values; only the labels/layout differ from expert mode.
-const GUIDED_PRIMARY_STRATEGIES = [
-  {
-    value: "priority",
-    labelKey: "guidedStrategyPriorityLabel",
-    labelFallback: "In order (fallback)",
-    descKey: "guidedStrategyPriorityDesc",
-    descFallback:
-      "Tries your first model. If it fails or hits a limit, the next one answers. Best for most people.",
-    recommended: true,
-  },
-  {
-    value: "round-robin",
-    labelKey: "guidedStrategyRoundRobinLabel",
-    labelFallback: "Spread evenly (round-robin)",
-    descKey: "guidedStrategyRoundRobinDesc",
-    descFallback: "Takes turns between your models so each one gets a fair share.",
-    recommended: false,
-  },
-  {
-    value: "cost-optimized",
-    labelKey: "guidedStrategyCostLabel",
-    labelFallback: "Cheapest first",
-    descKey: "guidedStrategyCostDesc",
-    descFallback: "Uses the lowest-cost model that can answer.",
-    recommended: false,
-  },
-  {
-    value: "weighted",
-    labelKey: "guidedStrategyWeightedLabel",
-    labelFallback: "Split by percentage (weighted)",
-    descKey: "guidedStrategyWeightedDesc",
-    descFallback: "You decide what share of requests each model gets.",
-    recommended: false,
-  },
-];
-
-const GUIDED_PRIMARY_STRATEGY_VALUES = new Set<string>(
-  GUIDED_PRIMARY_STRATEGIES.map((option) => option.value)
-);
-
-const GUIDED_ADVANCED_STRATEGY_OPTIONS = STRATEGY_OPTIONS.filter(
-  (option) => !GUIDED_PRIMARY_STRATEGY_VALUES.has(option.value)
-);
-
-function isGuidedAdvancedStrategy(strategy) {
-  return !GUIDED_PRIMARY_STRATEGY_VALUES.has(strategy || "priority");
-}
-
-// Plain-language label for guided mode; advanced strategies keep their normal label.
-function getGuidedStrategyLabel(t, strategy) {
-  const option = GUIDED_PRIMARY_STRATEGIES.find((candidate) => candidate.value === strategy);
-  return option
-    ? getI18nOrFallback(t, option.labelKey, option.labelFallback)
-    : getStrategyLabel(t, strategy);
-}
+const MODALITY_SAFE_STRATEGIES = new Set<string>(COMBO_NON_CHAT_STRATEGIES);
 
 const STRATEGY_LABEL_FALLBACK = {
+  priority: "Priority",
   "context-relay": "Context Relay",
   "reset-aware": "Reset-Aware RR",
 };
 
 const STRATEGY_DESC_FALLBACK = {
+  priority: "Use one primary model and keep the fallback chain short and reliable.",
   "context-relay":
     "Priority-style routing with automatic context handoffs when account rotation happens.",
   "reset-aware":
@@ -218,6 +290,12 @@ const STRATEGY_GUIDANCE_FALLBACK = {
     avoid: "Avoid when models have similar context lengths or simple tasks.",
     example: "Example: Distribute long conversations across models with large context windows.",
   },
+  "quota-weighted": {
+    when: "Use when several accounts of the same model have quota snapshots and concurrent traffic should land on accounts that still have leftover.",
+    avoid: "Avoid when most accounts have no quota snapshots.",
+    example:
+      "Example: 10 Antigravity Gemini accounts with different 5h/weekly resets; skip empty ones and pick among the rest in proportion to leftover.",
+  },
 };
 
 const ADVANCED_FIELD_HELP_FALLBACK = {
@@ -233,57 +311,39 @@ const ADVANCED_FIELD_HELP_FALLBACK = {
     "Weighted sticky batch size: consecutive successful requests sent to the selected weighted target before drawing again. Empty or 1 keeps the current per-request weighted draw.",
   failoverBeforeRetry:
     "When enabled, a 429 from the upstream triggers immediate target failover instead of retrying the same URL first.",
-  targetTimeoutMs:
-    "Optional combo target timeout. Empty inherits the current request timeout; larger values are capped to that timeout.",
   maxSetRetries:
     "Number of times to retry the full target set when every target fails. 0 = no set-level retry.",
   setRetryDelayMs:
     "Delay between set-level retry attempts, giving transient issues time to resolve.",
   nestedComboMode:
     "How references to other combos are handled. Flatten expands a combo ref into this combo's target list (legacy). Execute treats a combo ref as a black-box target: the parent strategy selects the child combo, then the child runs its own strategy and retries.",
+  reasoningTransportFallback:
+    "What to do when the next combo target cannot accept the original reasoning transport. Drop is the default: it removes reasoning state and tries the target. Skip leaves the request body untouched and falls through.",
 };
 
-const LEGACY_COMBO_RESILIENCE_KEYS = new Set([
+// UI-only keys the modal manages itself (never persisted by this path):
+// timeoutMs, healthCheckEnabled, healthCheckTimeoutMs.
+const NON_PERSISTED_COMBO_CONFIG_KEYS = new Set([
+  ...DEAD_COMBO_CONFIG_KEYS,
   "timeoutMs",
   "healthCheckEnabled",
   "healthCheckTimeoutMs",
-  "queueTimeoutMs",
-  "queueDepth",
-  "fallbackDelayMs",
-  "handoffProviders",
-  "maxComboDepth",
-  "manifestRouting",
-  "complexityAwareRouting",
-  "pipeline_enabled",
-  "pipelineConcurrency",
-  "shadowRouting",
-  "evalRouting",
-  "resetAwareEnabled",
-  "resetAwareWindow",
 ]);
-const MS_PER_SECOND = 1000;
 
-function msToOptionalSecondsInput(value) {
-  const ms = Number(value);
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  return String(Math.round(ms / MS_PER_SECOND));
-}
+/**
+ * The combo runtime config as the API validates it. Named from the zod schema
+ * rather than hand-written so the client and the request validator cannot drift.
+ */
+type ComboRuntimeConfig = z.infer<typeof comboRuntimeConfigSchema>;
 
-function secondsInputToOptionalMs(value, maxSeconds = 86400) {
-  if (!value) return undefined;
-  const seconds = Number(value);
-  if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
-  return Math.min(maxSeconds, Math.round(seconds)) * MS_PER_SECOND;
-}
-
-function sanitizeComboRuntimeConfig(config) {
+function sanitizeComboRuntimeConfig(config?: Record<string, unknown> | null): ComboRuntimeConfig {
   if (!config || typeof config !== "object") return {};
   return Object.fromEntries(
     Object.entries(config).filter(
       ([key, value]) =>
-        value !== undefined && value !== null && !LEGACY_COMBO_RESILIENCE_KEYS.has(key)
+        value !== undefined && value !== null && !NON_PERSISTED_COMBO_CONFIG_KEYS.has(key)
     )
-  );
+  ) as ComboRuntimeConfig;
 }
 
 function updateFusionTuning(config, field, rawValue) {
@@ -424,49 +484,100 @@ const STRATEGY_RECOMMENDATIONS_FALLBACK = {
       "Use when context limits are a bottleneck for your workload.",
     ],
   },
+  "quota-weighted": {
+    title: "Quota-weighted account spread",
+    description:
+      "Drops exhausted accounts, keeps a 1% soft floor, then picks the first target in proportion to leftover divided by in-flight load. Existing conversations stay pinned.",
+    tips: [
+      "Keep session stickiness on (the default). New conversations spread by leftover and in-flight load; an existing conversation stays on its account until that account is empty, then rebinds.",
+      "Needs per-account quota snapshots. Missing snapshots stay eligible but only at the reset-aware missing-quota score (0.5).",
+      "The 1% floor is a last-resort pool. An empty A pool still serves B instead of returning 404.",
+    ],
+  },
 };
 
-// Guided-mode stage cards. `labelKey`/`descriptionKey` hold plain-language wording for
-// non-technical users (the older `builderStage.<id>.*` keys are no longer read here).
-const COMBO_FORM_STAGE_META = [
+const COMBO_USAGE_GUIDE_STORAGE_KEY = "trouteai:combos:hide-usage-guide";
+
+// The dismissal lives in localStorage, which SSR cannot read: a lazy useState
+// initializer would render "not dismissed" on the server and the real value on
+// the client, and correcting that in an effect is a synchronous setState inside
+// an effect (react-hooks/set-state-in-effect) that costs an extra commit of this
+// whole tree. useSyncExternalStore is the sanctioned shape for exactly this —
+// getServerSnapshot supplies the SSR-safe default, getSnapshot reads the store
+// after hydration, and the two handlers below notify subscribers instead of
+// setting state. The `storage` listener keeps other tabs in sync for free.
+const usageGuideListeners = new Set<() => void>();
+
+function subscribeUsageGuide(onStoreChange: () => void): () => void {
+  usageGuideListeners.add(onStoreChange);
+  globalThis.addEventListener?.("storage", onStoreChange);
+  return () => {
+    usageGuideListeners.delete(onStoreChange);
+    globalThis.removeEventListener?.("storage", onStoreChange);
+  };
+}
+
+function emitUsageGuideChange(): void {
+  for (const listener of usageGuideListeners) listener();
+}
+
+function getUsageGuideSnapshot(): boolean {
+  try {
+    return globalThis.localStorage?.getItem(COMBO_USAGE_GUIDE_STORAGE_KEY) !== "1";
+  } catch {
+    // Storage access errors (privacy mode / restricted environments) show the guide.
+    return true;
+  }
+}
+
+function getUsageGuideServerSnapshot(): boolean {
+  return true;
+}
+
+// Pure predicate hoisted out of the page component to keep its cyclomatic budget flat
+// (check:complexity new-code mode).
+function isStaleIntelligentSelection(
+  intelligentCombos: Array<{ id: string }>,
+  selectedId: string | null
+): boolean {
+  if (selectedId === null) return false;
+  if (intelligentCombos.length === 0) return true;
+  return !intelligentCombos.some((combo) => combo.id === selectedId);
+}
+const COMBO_FORM_STAGE_META: ReadonlyArray<{
+  id: ComboBuilderStage;
+  fallbackLabel: string;
+  fallbackDescription: string;
+  icon: string;
+}> = [
   {
     id: "basics",
-    labelKey: "stageSimpleBasicsLabel",
-    descriptionKey: "stageSimpleBasicsDesc",
-    fallbackLabel: "Name",
-    fallbackDescription: "Pick a name for your combo.",
+    fallbackLabel: "Basics",
+    fallbackDescription: "Name and starting template.",
     icon: "looks_one",
   },
   {
     id: "steps",
-    labelKey: "stageSimpleStepsLabel",
-    descriptionKey: "stageSimpleStepsDesc",
-    fallbackLabel: "Models",
-    fallbackDescription: "Add models in the order you want.",
+    fallbackLabel: "Steps",
+    fallbackDescription: "Provider, model and account selection.",
     icon: "looks_two",
   },
   {
     id: "strategy",
-    labelKey: "stageSimpleStrategyLabel",
-    descriptionKey: "stageSimpleStrategyDesc",
-    fallbackLabel: "How to pick",
-    fallbackDescription: "Choose how a model is picked for each request.",
+    fallbackLabel: "Strategy",
+    fallbackDescription: "Routing behavior and advanced settings.",
     icon: "looks_3",
   },
   {
     id: "intelligent",
-    labelKey: "stageSimpleIntelligentLabel",
-    descriptionKey: "stageSimpleIntelligentDesc",
-    fallbackLabel: "Smart routing",
-    fallbackDescription: "Let TRouteAI pick the best model for each request.",
+    fallbackLabel: "Intelligent",
+    fallbackDescription: "Auto-routing candidate pool, presets and scoring.",
     icon: "auto_awesome",
   },
   {
     id: "review",
-    labelKey: "stageSimpleReviewLabel",
-    descriptionKey: "stageSimpleReviewDesc",
     fallbackLabel: "Review",
-    fallbackDescription: "Check everything, then save.",
+    fallbackDescription: "Final verification before saving.",
     icon: "fact_check",
   },
 ];
@@ -581,26 +692,7 @@ function getStrategyDescription(t, strategy) {
   );
 }
 
-function getStrategyBadgeClass(strategy) {
-  if (strategy === "weighted") return "bg-warning/15 text-warning";
-  if (strategy === "round-robin") return "bg-success/15 text-success";
-  if (strategy === "context-relay") return "bg-primary/15 text-primary-text";
-  if (strategy === "random") return "bg-primary/15 text-primary-text";
-  if (strategy === "least-used") return "bg-primary/15 text-primary-text";
-  if (strategy === "cost-optimized") return "bg-primary/15 text-primary-text";
-  if (strategy === "reset-aware") return "bg-success/15 text-success";
-  if (strategy === "fill-first") return "bg-warning/15 text-warning";
-  if (strategy === "p2c") return "bg-primary/15 text-primary-text";
-  return "bg-primary/15 text-primary-text";
-}
-
-function getI18nOrFallback(t, key, fallback) {
-  try {
-    if (typeof t.has === "function" && t.has(key)) return t(key);
-  } catch {}
-  return fallback;
-}
-
+// Strategy badge colour: one shared palette on the kit chart tokens (strategyPalette.ts, P8).
 function moveArrayItem(items, fromIndex, toIndex) {
   const nextItems = [...items];
   const [movedItem] = nextItems.splice(fromIndex, 1);
@@ -641,6 +733,13 @@ function normalizeModelEntry(entry) {
       weight: entry.weight || 0,
     };
   }
+  if (entry?.kind === "provider-wildcard") {
+    return {
+      ...entry,
+      model: getComboStepTarget(entry),
+      weight: entry.weight || 0,
+    };
+  }
   return {
     ...entry,
     model: entry.model,
@@ -648,9 +747,58 @@ function normalizeModelEntry(entry) {
   };
 }
 
+/**
+ * On an existing-combo edit, work out how the dashboard save should synchronize
+ * `allowedProviders` / `allowedModelFamilies` against the combo's new step list so
+ * adding a step across providers never triggers COMBO_008. Both restrictions
+ * are only ever WIDENED or left untouched here — never synthesized from no restriction,
+ * and never wiped just because the combo happens to have one.
+ */
+function computeAllowedRestrictionSync(
+  isEdit: boolean,
+  combo: { allowedProviders?: unknown; allowedModelFamilies?: unknown } | null | undefined,
+  models: Array<{ providerId?: string; model?: string }>
+): { allowedProviders?: string[]; allowedModelFamilies?: null; overrideAllowedProviders?: true } {
+  if (!isEdit) return {};
+  const result: {
+    allowedProviders?: string[];
+    allowedModelFamilies?: null;
+    overrideAllowedProviders?: true;
+  } = { overrideAllowedProviders: true };
+
+  const existingProviders = Array.isArray(combo?.allowedProviders) ? combo.allowedProviders : [];
+  if (existingProviders.length > 0) {
+    const stepProviders = models
+      .map((m) => {
+        if (m.providerId) return m.providerId;
+        if (typeof m.model !== "string" || !m.model.includes("/")) return "";
+        const [aliasOrProvider] = m.model.split("/");
+        return resolveProviderAlias(aliasOrProvider) || "";
+      })
+      .filter((p): p is string => Boolean(p));
+    result.allowedProviders = Array.from(new Set([...existingProviders, ...stepProviders]));
+  }
+
+  // Only clear the family restriction when a new step actually violates it.
+  const existingFamilies = Array.isArray(combo?.allowedModelFamilies)
+    ? combo.allowedModelFamilies
+    : [];
+  if (existingFamilies.length > 0) {
+    const allowedFamilies = new Set(existingFamilies);
+    const stepViolatesFamilies = models.some((m) => {
+      const family = typeof m.model === "string" ? modelFamily(m.model) : null;
+      return !family || !allowedFamilies.has(family);
+    });
+    if (stepViolatesFamilies) result.allowedModelFamilies = null;
+  }
+
+  return result;
+}
+
 function getModelString(entry) {
   if (typeof entry === "string") return entry;
   if (entry?.kind === "combo-ref") return entry.comboName;
+  if (entry?.kind === "provider-wildcard") return getComboStepTarget(entry);
   return entry.model;
 }
 
@@ -667,6 +815,109 @@ function findBuilderProviderByIdentifier(builderProviders, providerIdentifier) {
       provider.alias === providerIdentifier ||
       provider.prefix === providerIdentifier
   );
+}
+
+/**
+ * Connection ids this provider currently has. Unknown until the builder payload
+ * has loaded; after that, an absent provider means it has no connections left.
+ */
+function listProviderConnectionIds(builderProviders, builderProvider) {
+  return resolveLiveConnectionIds({
+    providersLoaded: Array.isArray(builderProviders) && builderProviders.length > 0,
+    providerConnections: builderProvider?.connections,
+  });
+}
+
+/**
+ * `prefix · <account state>` for a step, or null when the step pins nothing and
+ * its scope is not dead (the caller keeps its own "dynamic account" wording).
+ * Shared by the model and provider-wildcard branches so the two never drift.
+ */
+function formatComboStepWithAccount(
+  prefix,
+  step,
+  { builderProviders, builderProvider, showFullEmails }
+) {
+  const connectionId = step.connectionId || null;
+  const liveConnectionIds = listProviderConnectionIds(builderProviders, builderProvider);
+  const rawConnectionLabel =
+    findComboStepConnectionLabel(builderProvider?.connections, connectionId) || step.label || null;
+  const connectionLabel = hideExposedEmailLabel(
+    rawConnectionLabel,
+    rawConnectionLabel
+      ? pickDisplayValue([rawConnectionLabel], showFullEmails, rawConnectionLabel)
+      : null,
+    showFullEmails
+  );
+
+  const accountState = resolveComboStepAccountState(step, liveConnectionIds);
+  if (!connectionId && accountState !== "unroutable") return null;
+
+  return `${prefix} · ${formatComboStepAccountLabel(accountState, {
+    connectionId,
+    connectionLabel,
+  })}`;
+}
+
+type CapabilityDraft = {
+  models: ComboStep[];
+  strategy: string;
+  config: Record<string, unknown>;
+};
+type CapabilityDrafts = Partial<Record<ComboEndpoint, CapabilityDraft>>;
+
+/** A weighted route with targets must add up to exactly 100%. */
+function hasInvalidWeightedRoute(drafts: CapabilityDrafts): boolean {
+  return Object.values(drafts).some(
+    (draft) =>
+      draft &&
+      draft.models.length > 0 &&
+      draft.strategy === "weighted" &&
+      draft.models.reduce((sum, entry) => sum + (entry.weight || 0), 0) !== 100
+  );
+}
+
+/** Every target of every capability route, for the allowed-provider restriction sync. */
+function routeTargets(routes: CapabilityDrafts): Array<{ providerId?: string; model?: string }> {
+  return Object.values(routes).flatMap((route) => route?.models || []) as Array<{
+    providerId?: string;
+    model?: string;
+  }>;
+}
+
+/** Serialize the configured capability tabs; empty ones are not persisted. */
+function buildCapabilityRoutes(drafts: CapabilityDrafts, isExpertMode: boolean): CapabilityDrafts {
+  return Object.fromEntries(
+    COMBO_ENDPOINTS.flatMap((endpoint) => {
+      const draft = drafts[endpoint];
+      if (!draft || draft.models.length === 0) return [];
+      const routeConfig = applyQuotaOnlyFallbackConfig(
+        draft.strategy,
+        draft.models,
+        sanitizeComboRuntimeConfig(draft.config)
+      );
+      persistStickyRoundRobinLimit(draft.strategy, routeConfig, draft.config);
+      persistConnectionAwareExpansion(draft.strategy, routeConfig, draft.config);
+      if (
+        isIntelligentBuilderStrategy(draft.strategy) &&
+        !isExpertMode &&
+        (!Array.isArray(routeConfig.candidatePool) || routeConfig.candidatePool.length === 0)
+      ) {
+        const candidates = deriveCandidatePoolFromModels(draft.models);
+        if (candidates.length > 0) routeConfig.candidatePool = candidates;
+      }
+      return [
+        [
+          endpoint,
+          {
+            models: draft.models,
+            strategy: draft.strategy,
+            ...(Object.keys(routeConfig).length > 0 ? { config: routeConfig } : {}),
+          },
+        ],
+      ];
+    })
+  ) as CapabilityDrafts;
 }
 
 function deriveCandidatePoolFromModels(models) {
@@ -706,6 +957,28 @@ function formatComboEntryDisplay(
     return `Combo → ${normalizedEntry.comboName}`;
   }
 
+  if (normalizedEntry.kind === "provider-wildcard") {
+    const providerIdentifier = normalizedEntry.providerId;
+    const builderProvider = findBuilderProviderByIdentifier(builderProviders, providerIdentifier);
+    const providerNode = findProviderNodeByIdentifier(providerNodes, providerIdentifier);
+    const providerLabel =
+      builderProvider?.displayName || providerNode?.name || providerIdentifier || "provider";
+    const patternLabel = normalizedEntry.modelPattern || "*";
+    const wildcardLabel = `${providerLabel}/${patternLabel}`;
+
+    if (!includeConnection) {
+      return wildcardLabel;
+    }
+
+    const withAccount = formatComboStepWithAccount(wildcardLabel, normalizedEntry, {
+      builderProviders,
+      builderProvider,
+      showFullEmails,
+    });
+
+    return withAccount ?? `${wildcardLabel} · dynamic account`;
+  }
+
   const parsed = parseQualifiedModel(normalizedEntry.model);
   if (!parsed) return normalizedEntry.model;
 
@@ -720,19 +993,16 @@ function formatComboEntryDisplay(
     return `${providerLabel}/${modelLabel}`;
   }
 
-  const connectionId = normalizedEntry.connectionId || null;
-  const rawConnectionLabel =
-    (connectionId &&
-      builderProvider?.connections?.find((connection) => connection.id === connectionId)?.label) ||
-    normalizedEntry.label ||
-    null;
-  const connectionLabel = rawConnectionLabel
-    ? pickDisplayValue([rawConnectionLabel], showFullEmails, rawConnectionLabel)
-    : null;
-
-  if (connectionId) {
-    return `${providerLabel}/${modelLabel} · ${connectionLabel || `acct ${connectionId.slice(0, 8)}`}`;
-  }
+  const withAccount = formatComboStepWithAccount(
+    `${providerLabel}/${modelLabel}`,
+    normalizedEntry,
+    {
+      builderProviders,
+      builderProvider,
+      showFullEmails,
+    }
+  );
+  if (withAccount) return withAccount;
 
   if (normalizedEntry.providerId || builderProvider) {
     return `${providerLabel}/${modelLabel} · dynamic account`;
@@ -741,13 +1011,12 @@ function formatComboEntryDisplay(
   return `${providerLabel}/${modelLabel}`;
 }
 
-export default function CombosPage() {
+function CombosPageContent() {
   const t = useTranslations("combos");
   const tc = useTranslations("common");
-  const te = useTranslations("easy");
-  const emailsVisible = useEmailPrivacyStore((s) => s.emailsVisible);
   const router = useRouter();
   const searchParams = useSearchParams();
+  const activeFilter = normalizeIntelligentRoutingFilter(searchParams.get("filter"));
   const [combos, setCombos] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -758,33 +1027,38 @@ export default function CombosPage() {
   const [testingCombo, setTestingCombo] = useState(null);
   const { copied, copy } = useCopyToClipboard();
   const notify = useNotificationStore();
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const [proxyTargetCombo, setProxyTargetCombo] = useState(null);
   const [proxyConfig, setProxyConfig] = useState(null);
   const { comboProxyAssignedIds, fetchComboProxyAssignments } = useComboProxyAssignments();
   const [providerNodes, setProviderNodes] = useState([]);
-  // connection id → when its usage limit / cooldown ends (ISO); shown on combo steps
-  const [connectionLimits, setConnectionLimits] = useState({});
-  const [allConnections, setAllConnections] = useState([]);
-  // Re-render the "resets in" badges once a minute while any account is limited; a passed
-  // reset then drops its badge (the timer stops when nothing is limited).
-  const [limitClock, setLimitClock] = useState(0);
-  const hasConnectionLimits = Object.keys(connectionLimits).length > 0;
-  useEffect(() => {
-    if (!hasConnectionLimits) return;
-    const timer = setInterval(() => setLimitClock((tick) => tick + 1), 60_000);
-    return () => clearInterval(timer);
-  }, [hasConnectionLimits]);
+  // SSR has no localStorage, so a lazy initializer reading it here returns a
+  // different value server-side (always "not dismissed") than the client's
+  // real stored value -- exactly the kind of source React's hydration
+  // mismatch check is built to catch, and in dev mode a mismatch forces a
+  // full client-only re-render of this tree, discarding whatever the fetch
+  // effects below had already populated. useSyncExternalStore renders the
+  // SSR-safe default on both passes and switches to the stored value at
+  // hydration, without a second commit — see the store helpers above.
+  const usageGuideNotDismissed = useSyncExternalStore(
+    subscribeUsageGuide,
+    getUsageGuideSnapshot,
+    getUsageGuideServerSnapshot
+  );
+  // "Hide" (as opposed to "hide forever") is intentionally per-mount: it is not
+  // persisted, and remounting the page brings the guide back — same as before.
+  const [usageGuideHiddenForNow, setUsageGuideHiddenForNow] = useState(false);
+  const showUsageGuide = usageGuideNotDismissed && !usageGuideHiddenForNow;
   const [recentlyCreatedCombo, setRecentlyCreatedCombo] = useState("");
   const [comboDragIndex, setComboDragIndex] = useState(null);
   const [comboDragOverIndex, setComboDragOverIndex] = useState(null);
   const [savingComboOrder, setSavingComboOrder] = useState(false);
+  const [reorderingAllCombos, setReorderingAllCombos] = useState(false);
   const [comboConfigMode, setComboConfigMode] = useState("guided");
+  const [routingSettings, setRoutingSettings] = useState(null);
   const [promptCompressionEnabled, setPromptCompressionEnabled] = useState(false);
-  const [modelsCombosOnly, setModelsCombosOnly] = useState(false);
-  const [savingCombosOnly, setSavingCombosOnly] = useState(false);
   const [selectedIntelligentComboId, setSelectedIntelligentComboId] = useState<string | null>(null);
   const comboDragIndexRef = useRef<number | null>(null);
-  const activeFilter = normalizeIntelligentRoutingFilter(searchParams.get("filter"));
   const intelligentCombos = useMemo(
     () => combos.filter((combo) => isIntelligentStrategy(combo?.strategy)),
     [combos]
@@ -793,6 +1067,15 @@ export default function CombosPage() {
     () => filterCombosByStrategyCategory(combos, activeFilter),
     [combos, activeFilter]
   );
+  const {
+    page: visibleComboPage,
+    setPage: setComboPage,
+    pageCount: comboPageCount,
+    pageItems: pagedCombos,
+    pageStart: comboPageStart,
+    pageEnd: comboPageEnd,
+  } = useComboPagination(filteredCombos, activeFilter);
+  const visibleCombos = reorderingAllCombos ? combos : pagedCombos;
   const selectedIntelligentCombo = useMemo(() => {
     if (intelligentCombos.length === 0) return null;
 
@@ -806,38 +1089,11 @@ export default function CombosPage() {
     return activeFilter === "intelligent" ? intelligentCombos[0] : null;
   }, [activeFilter, intelligentCombos, selectedIntelligentComboId]);
 
-  useEffect(() => {
-    if (intelligentCombos.length === 0) {
-      setSelectedIntelligentComboId(null);
-      return;
-    }
-
-    if (
-      selectedIntelligentComboId &&
-      !intelligentCombos.some((combo) => combo.id === selectedIntelligentComboId)
-    ) {
-      setSelectedIntelligentComboId(null);
-    }
-  }, [intelligentCombos, selectedIntelligentComboId]);
-
-  useEffect(() => {
-    fetchData();
-    fetch("/api/settings")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((settings) => {
-        setComboConfigMode(normalizeComboConfigMode(settings?.comboConfigMode));
-        setModelsCombosOnly(settings?.modelsCombosOnly === true);
-      })
-      .catch(() => setComboConfigMode("guided"));
-    fetch("/api/settings/compression")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((settings) => setPromptCompressionEnabled(settings?.enabled === true))
-      .catch(() => setPromptCompressionEnabled(false));
-    fetch("/api/settings/proxy")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((c) => setProxyConfig(c))
-      .catch(() => {});
-  }, []);
+  // Drop a stale selection when the list no longer contains it — state adjustment
+  // during render (react-hooks/set-state-in-effect).
+  if (isStaleIntelligentSelection(intelligentCombos, selectedIntelligentComboId)) {
+    setSelectedIntelligentComboId(null);
+  }
 
   const fetchData = async () => {
     try {
@@ -852,26 +1108,54 @@ export default function CombosPage() {
       const metricsData = await metricsRes.json();
       const nodesData = nodesRes.ok ? await nodesRes.json() : { nodes: [] };
 
-      if (combosRes.ok) setCombos((combosData.combos || []).filter((c) => !c.isHidden));
+      const nextCombos = combosRes.ok ? (combosData.combos || []).filter((c) => !c.isHidden) : null;
+      if (nextCombos) setCombos(nextCombos);
       if (providersRes.ok) {
         const active = (providersData.connections || []).filter(isEligibleActiveConnection);
         setActiveProviders(active);
-        const limits = {};
-        setAllConnections(providersData.connections || []);
-        for (const connection of providersData.connections || []) {
-          const until = connection?.rateLimitedUntil;
-          if (until && new Date(until).getTime() > Date.now()) limits[connection.id] = until;
-        }
-        setConnectionLimits(limits);
       }
       if (metricsRes.ok) setMetrics(metricsData.metrics || {});
       setProviderNodes(nodesData.nodes || []);
+      return nextCombos;
     } catch (error) {
       console.log("Error fetching data:", error);
+      return null;
     } finally {
       setLoading(false);
     }
   };
+
+  const bulk = useComboBulkActions(
+    filteredCombos,
+    (count) =>
+      requestConfirm({ message: t("bulkDeleteConfirm", { count }), confirmText: tc("delete") }),
+    fetchData
+  );
+
+  // Mount load — placed after fetchData so the effect does not read the binding in its
+  // TDZ (react-hooks/immutability); the call sits behind an async boundary
+  // (react-hooks/set-state-in-effect).
+  useEffect(() => {
+    void (async () => {
+      await fetchData();
+    })();
+    fetch("/api/settings")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((settings) => {
+        if (!settings) return;
+        setComboConfigMode(normalizeComboConfigMode(settings.comboConfigMode));
+        setRoutingSettings(settings);
+      })
+      .catch(() => setComboConfigMode("guided"));
+    fetch("/api/settings/compression")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((settings) => setPromptCompressionEnabled(settings?.enabled === true))
+      .catch(() => setPromptCompressionEnabled(false));
+    fetch("/api/settings/proxy")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((c) => setProxyConfig(c))
+      .catch(() => {});
+  }, []);
 
   const handleCreate = async (data) => {
     try {
@@ -881,15 +1165,22 @@ export default function CombosPage() {
         body: JSON.stringify(data),
       });
       if (res.ok) {
-        await fetchData();
+        const createdCombo = await res.json();
+        const nextCombos = await fetchData();
         setShowCreateModal(false);
         setRecentlyCreatedCombo(data.name?.trim() || "");
+        revealCreatedCombo(nextCombos, String(createdCombo.id));
         notify.success(t("comboCreated"));
       } else {
         const err = await res.json();
-        notify.error(err.error?.message || err.error || t("failedCreate"));
+        notify.error(
+          resolveServerErrorMessage(
+            err,
+            typeof err?.error === "string" ? err.error : t("failedCreate")
+          )
+        );
       }
-    } catch (error) {
+    } catch {
       notify.error(t("errorCreating"));
     }
   };
@@ -905,26 +1196,39 @@ export default function CombosPage() {
         await fetchData();
         setEditingCombo(null);
         notify.success(t("comboUpdated"));
+        return true;
       } else {
         const err = await res.json();
-        notify.error(err.error?.message || err.error || t("failedUpdate"));
+        notify.error(
+          resolveServerErrorMessage(
+            err,
+            typeof err?.error === "string" ? err.error : t("failedUpdate")
+          )
+        );
       }
-    } catch (error) {
+    } catch {
       notify.error(t("errorUpdating"));
     }
+    return false;
+  };
+
+  const handleComboCreated = async (comboId: string) => {
+    const nextCombos = await fetchData();
+    revealCreatedCombo(nextCombos, comboId);
   };
 
   const handleDelete = async (id) => {
-    if (!(await confirmDialog({ message: t("deleteConfirm") }))) return;
+    if (!(await requestConfirm(t("deleteConfirm")))) return;
     try {
       const res = await fetch(`/api/combos/${id}`, { method: "DELETE" });
       if (res.ok) {
         setCombos(combos.filter((c) => c.id !== id));
         notify.success(t("comboDeleted"));
       } else {
-        notify.error(t("errorDeleting"));
+        const err = await res.json().catch(() => null);
+        notify.error(extractApiErrorMessage(err, t("errorDeleting")));
       }
-    } catch (error) {
+    } catch {
       notify.error(t("errorDeleting"));
     }
   };
@@ -939,12 +1243,11 @@ export default function CombosPage() {
       newName = `${baseName}-copy-${counter}`;
     }
 
-    const data = {
-      name: newName,
-      models: combo.models,
-      strategy: combo.strategy || "priority",
-      config: sanitizeComboRuntimeConfig(combo.config),
-    };
+    const data = buildDuplicateComboPayload(
+      combo,
+      newName,
+      sanitizeComboRuntimeConfig(combo.config)
+    );
 
     await handleCreate(data);
   };
@@ -960,34 +1263,24 @@ export default function CombosPage() {
       });
       const data = await res.json();
       setTestResults(data);
-    } catch (error) {
+    } catch {
       setTestResults({ error: t("testFailed") });
       notify.error(t("testFailed"));
     }
   };
 
-  // "Only combos as models": /v1/models then lists only these combos.
-  const handleToggleCombosOnly = async (next) => {
-    setSavingCombosOnly(true);
-    try {
-      const res = await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ modelsCombosOnly: next }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setModelsCombosOnly(next);
-      notify.success(
-        next
-          ? getI18nOrFallback(t, "combosOnlyOn", "Apps now see only your combos as models")
-          : getI18nOrFallback(t, "combosOnlyOff", "Apps now see all models again")
-      );
-    } catch {
-      notify.error(getI18nOrFallback(t, "combosOnlyFailed", "Could not save. Try again."));
-    } finally {
-      setSavingCombosOnly(false);
-    }
-  };
+  const { removing: removingErrorModels, removeFailedModels: handleRemoveErrorModels } =
+    useRemoveFailedComboModels({
+      combo: combos.find((c) => c.name === testingCombo),
+      updateCombo: handleUpdate,
+      onRemoved: () => {
+        setTestResults(null);
+        setTestingCombo(null);
+      },
+      notify,
+      requestConfirm,
+      t,
+    });
 
   const handleToggleCombo = async (combo) => {
     const newActive = combo.isActive === false ? true : false;
@@ -1009,7 +1302,7 @@ export default function CombosPage() {
         );
         notify.error(resolveServerErrorMessage(errorBody, t("failedToggle")));
       }
-    } catch (error) {
+    } catch {
       // Revert on network error
       setCombos((prev) =>
         prev.map((c) => (c.id === combo.id ? { ...c, isActive: previousActive } : c))
@@ -1018,7 +1311,26 @@ export default function CombosPage() {
     }
   };
 
+  const handleHideUsageGuideForever = () => {
+    try {
+      globalThis.localStorage?.setItem(COMBO_USAGE_GUIDE_STORAGE_KEY, "1");
+    } catch {}
+    emitUsageGuideChange();
+  };
+
+  const handleShowUsageGuide = () => {
+    try {
+      globalThis.localStorage?.removeItem(COMBO_USAGE_GUIDE_STORAGE_KEY);
+    } catch {}
+    setUsageGuideHiddenForNow(false);
+    emitUsageGuideChange();
+  };
+
   const handleFilterChange = (nextFilter) => {
+    bulk.clear();
+    setComboPage(1);
+    setReorderingAllCombos(false);
+    resetComboDragState();
     const params = new URLSearchParams(searchParams.toString());
 
     if (nextFilter === "all") {
@@ -1043,8 +1355,28 @@ export default function CombosPage() {
     setComboDragOverIndex(null);
   };
 
+  const revealCreatedCombo = (nextCombos, comboId) => {
+    if (!comboListContains(nextCombos, comboId)) return;
+
+    // Creation can happen while a strategy filter is active. Return to the complete
+    // inventory so the created card is guaranteed to be present, select its page,
+    // and only then wait for React to render before scrolling.
+    if (activeFilter !== "all") {
+      router.replace(buildUnfilteredCombosHref(searchParams.toString()), { scroll: false });
+    }
+    setReorderingAllCombos(false);
+    setComboPage(findComboPage(nextCombos, comboId));
+    scrollToComboCardWhenRendered(comboId);
+  };
+
+  const handleReorderAllToggle = () => {
+    bulk.clear();
+    resetComboDragState();
+    setReorderingAllCombos((enabled) => !enabled);
+  };
+
   const handleComboDragStart = (e, index) => {
-    if (savingComboOrder || activeFilter !== "all" || combos.length < 2) {
+    if (savingComboOrder || !reorderingAllCombos || combos.length < 2) {
       e.preventDefault();
       return;
     }
@@ -1095,7 +1427,7 @@ export default function CombosPage() {
       const data = await res.json();
 
       if (!res.ok) {
-        throw new Error(data.error?.message || data.error || "Failed to reorder combos");
+        throw new Error(extractApiErrorMessage(data, "Failed to reorder combos"));
       }
 
       if (Array.isArray(data.combos)) {
@@ -1120,43 +1452,37 @@ export default function CombosPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      {combos.length > 0 && (
-        <PagePrimary>
-          <Button icon="add" onClick={() => setShowCreateModal(true)} data-testid="combos-new">
-            {getI18nOrFallback(t, "newCombo", "New combo")}
-          </Button>
-        </PagePrimary>
-      )}
+      <PageHeader
+        compact
+        title={t("title")}
+        description={t("description")}
+        actions={
+          <>
+            {!showUsageGuide && (
+              <Button size="sm" variant="ghost" onClick={handleShowUsageGuide}>
+                {getI18nOrFallback(t, "usageGuideShow", "Show guide")}
+              </Button>
+            )}
+            <ComboHeaderActions onImported={fetchData} onCreate={() => setShowCreateModal(true)} />
+          </>
+        }
+      />
 
-      <div className="grid grid-cols-3 gap-2" data-testid="combos-buttons">
-        {COMBO_BUTTONS.map((button) => (
-          <Link
-            key={button.id}
-            href={button.href}
-            prefetch={false}
-            className="inline-flex min-h-11 items-center justify-center gap-1 rounded-control border border-border-strong bg-surface px-1.5 text-[12.5px] font-semibold text-text-main hover:bg-surface-2 wide:justify-start wide:px-3.5 wide:text-sm"
-          >
-            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-              {button.icon}
-            </span>
-            <span className="truncate">{te(button.labelKey)}</span>
-          </Link>
-        ))}
-      </div>
+      <AutoComboCatalog
+        onComboCreated={handleComboCreated}
+        onTestCombo={handleTestCombo}
+        testingName={testingCombo}
+      />
 
-      <Card padding="sm" data-testid="combos-only-models">
-        <Toggle
-          checked={modelsCombosOnly}
-          disabled={savingCombosOnly}
-          onChange={handleToggleCombosOnly}
-          label={getI18nOrFallback(t, "combosOnlyLabel", "Only combos as models")}
-          description={getI18nOrFallback(
-            t,
-            "combosOnlyDescription",
-            "When on, the model list your apps get (/v1/models) shows only your combos."
-          )}
+      <ComboClientPresets onApplied={fetchData} />
+
+      {showUsageGuide && (
+        <ComboUsageGuide
+          onHide={() => setUsageGuideHiddenForNow(true)}
+          onHideForever={handleHideUsageGuideForever}
+          onCreateCombo={() => setShowCreateModal(true)}
         />
-      </Card>
+      )}
 
       {recentlyCreatedCombo && (
         <Card padding="sm" className="border border-success/20 bg-success/[0.04]">
@@ -1169,9 +1495,7 @@ export default function CombosPage() {
                   `Combo "${recentlyCreatedCombo}" ready to validate`
                 )}
               </p>
-              <code className="inline-block text-[11px] mt-0.5 px-1.5 py-0.5 rounded bg-success/15 text-success">
-                {recentlyCreatedCombo}
-              </code>
+              <InlineCode className="mt-0.5 inline-block">{recentlyCreatedCombo}</InlineCode>
               <p className="text-xs text-text-muted mt-0.5">
                 {getI18nOrFallback(
                   t,
@@ -1199,57 +1523,34 @@ export default function CombosPage() {
           </div>
         </Card>
       )}
-      {combos.length > 0 && (
-        <div
-          className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain rounded-card border border-border bg-surface-2/50 p-1"
-          data-testid="combos-filters"
-        >
-          {[
-            {
-              id: "all",
-              icon: "layers",
-              label: getI18nOrFallback(t, "filterAll", "All"),
-              count: combos.length,
-            },
-            {
-              id: "intelligent",
-              icon: "auto_awesome",
-              label: getI18nOrFallback(t, "filterIntelligent", "Intelligent"),
-              count: combos.filter(
-                (combo) => getStrategyCategory(combo?.strategy) === "intelligent"
-              ).length,
-            },
-            {
-              id: "deterministic",
-              icon: "sort",
-              label: getI18nOrFallback(t, "filterDeterministic", "Deterministic"),
-              count: combos.filter(
-                (combo) => getStrategyCategory(combo?.strategy) === "deterministic"
-              ).length,
-            },
-          ].map((tab) => {
-            const isActive = activeFilter === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => handleFilterChange(tab.id)}
-                className={`inline-flex min-h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-sm transition-all sm:gap-2 sm:px-3 ${
-                  isActive
-                    ? "border border-primary/20 bg-primary/10 text-primary-text"
-                    : "border border-transparent text-text-muted hover:bg-surface-2 hover:text-text-main"
-                }`}
-              >
-                <span className="material-symbols-outlined hidden text-[16px] sm:inline">{tab.icon}</span>
-                <span>{tab.label}</span>
-                <span className="rounded-full bg-surface-2 px-1.5 py-0.5 text-[11px] text-text-muted">
-                  {tab.count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <FilterPills
+        aria-label={t("routingStrategy")}
+        value={activeFilter}
+        onChange={handleFilterChange}
+        options={[
+          {
+            value: "all",
+            icon: "layers",
+            label: getI18nOrFallback(t, "filterAll", "All"),
+            count: combos.length,
+          },
+          {
+            value: "intelligent",
+            icon: "auto_awesome",
+            label: getI18nOrFallback(t, "filterIntelligent", "Intelligent"),
+            count: combos.filter((combo) => getStrategyCategory(combo?.strategy) === "intelligent")
+              .length,
+          },
+          {
+            value: "deterministic",
+            icon: "sort",
+            label: getI18nOrFallback(t, "filterDeterministic", "Deterministic"),
+            count: combos.filter(
+              (combo) => getStrategyCategory(combo?.strategy) === "deterministic"
+            ).length,
+          },
+        ]}
+      />
 
       {activeFilter === "intelligent" && selectedIntelligentCombo && (
         <IntelligentComboPanel
@@ -1261,59 +1562,39 @@ export default function CombosPage() {
         />
       )}
 
+      {combos.length > 0 && (
+        <ComboListToolbar
+          t={t}
+          comboCount={combos.length}
+          filteredCount={filteredCombos.length}
+          pageStart={comboPageStart}
+          pageEnd={comboPageEnd}
+          reordering={reorderingAllCombos}
+          savingOrder={savingComboOrder}
+          onToggleReorder={handleReorderAllToggle}
+          bulk={{
+            count: bulk.count,
+            busy: bulk.busy,
+            onToggleAll: bulk.toggleAll,
+            onApply: (strategy) => void bulk.run({ kind: "strategy", strategy }),
+            onDelete: () => void bulk.run({ kind: "delete" }),
+          }}
+        />
+      )}
+
       {combos.length === 0 ? (
-        <Card padding="lg" data-testid="combos-empty-state">
-          <div className="mx-auto flex max-w-2xl flex-col items-center gap-5 text-center">
-            <div className="flex size-12 items-center justify-center rounded-full bg-primary/10">
-              <span
-                className="material-symbols-outlined text-[26px] text-primary-text"
-                aria-hidden="true"
-              >
-                layers
-              </span>
-            </div>
-            <div className="flex flex-col gap-2">
-              <h2 className="text-lg font-semibold text-text-main">{t("noCombosYet")}</h2>
-              <p className="text-sm leading-6 text-text-muted">
-                {getI18nOrFallback(
-                  t,
-                  "emptyStateExplainer",
-                  "A combo is one model name your apps use. Behind it, TRouteAI tries your chosen models in order — if one fails or hits a limit, the next one answers."
-                )}
-              </p>
-            </div>
-            <ol className="grid w-full grid-cols-1 gap-2 text-left sm:grid-cols-3">
-              {COMBO_EMPTY_STATE_STEPS.map((step, index) => (
-                <li
-                  key={step.key}
-                  className="flex items-start gap-2.5 rounded-control border border-border bg-bg-subtle p-3"
-                >
-                  <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-bold text-primary-text">
-                    {index + 1}
-                  </span>
-                  <span className="text-sm leading-6 text-text-main">
-                    {getI18nOrFallback(t, step.key, step.fallback)}
-                  </span>
-                </li>
-              ))}
-            </ol>
-            <Button
-              size="lg"
-              icon="add"
-              onClick={() => setShowCreateModal(true)}
-              data-testid="combos-empty-create"
-            >
-              {getI18nOrFallback(t, "emptyStateCreateFirstCombo", "Create your first combo")}
-            </Button>
-          </div>
-        </Card>
-      ) : filteredCombos.length === 0 ? (
+        <EmptyState
+          icon="extension"
+          title={t("noCombosYet")}
+          description={t("description")}
+          actionLabel={t("createCombo")}
+          onAction={() => setShowCreateModal(true)}
+        />
+      ) : !reorderingAllCombos && filteredCombos.length === 0 ? (
         <Card padding="sm">
           <div className="flex flex-col gap-2">
             <div className="flex items-center gap-2">
-              <span className="material-symbols-outlined text-primary-text text-[18px]">
-                filter_alt
-              </span>
+              <Icon name="filter_alt" size={18} className="text-primary" />
               <p className="text-sm font-semibold text-text-main">
                 {getI18nOrFallback(t, "filterEmptyTitle", "No combos match this strategy filter.")}
               </p>
@@ -1340,7 +1621,7 @@ export default function CombosPage() {
         </Card>
       ) : (
         <div className="flex flex-col gap-4">
-          {filteredCombos.map((combo, index) => (
+          {visibleCombos.map((combo, index) => (
             <div
               key={combo.id}
               data-testid={`combo-card-${combo.id}`}
@@ -1349,17 +1630,16 @@ export default function CombosPage() {
                   setSelectedIntelligentComboId(combo.id);
                 }
               }}
-              onDragOver={(e) => handleComboDragOver(e, index)}
-              onDrop={(e) => handleComboDrop(e, index)}
+              onDragOver={
+                reorderingAllCombos ? (event) => handleComboDragOver(event, index) : undefined
+              }
+              onDrop={reorderingAllCombos ? (event) => handleComboDrop(event, index) : undefined}
             >
               <ComboCard
                 combo={combo}
                 metrics={metrics[combo.name]}
                 compressionEnabled={promptCompressionEnabled}
                 providerNodes={providerNodes}
-                connectionLimits={connectionLimits}
-                connections={allConnections}
-                limitClock={limitClock}
                 copied={copied}
                 onCopy={copy}
                 onEdit={() => setEditingCombo(combo)}
@@ -1370,19 +1650,36 @@ export default function CombosPage() {
                 onProxy={() => setProxyTargetCombo(combo)}
                 hasProxy={comboProxyAssignedIds.has(combo.id) || !!proxyConfig?.combos?.[combo.id]}
                 onToggle={() => handleToggleCombo(combo)}
-                dragDisabled={savingComboOrder || activeFilter !== "all" || combos.length < 2}
+                showDragHandle={reorderingAllCombos}
+                dragDisabled={savingComboOrder || combos.length < 2}
                 isDragged={comboDragIndex === index}
                 isDropTarget={comboDragOverIndex === index && comboDragIndex !== index}
                 isSelected={selectedIntelligentCombo?.id === combo.id}
+                bulkSelection={
+                  reorderingAllCombos
+                    ? null
+                    : {
+                        checked: bulk.selection.has(combo.id),
+                        disabled: bulk.busy !== null,
+                        toggle: () => bulk.toggle(combo.id),
+                      }
+                }
                 onDragStart={(e) => handleComboDragStart(e, index)}
                 onDragEnd={handleComboDragEnd}
               />
             </div>
           ))}
+          {!reorderingAllCombos && comboPageCount > 1 && (
+            <ComboPaginationNav
+              t={t}
+              tc={tc}
+              page={visibleComboPage}
+              pageCount={comboPageCount}
+              onPageChange={setComboPage}
+            />
+          )}
         </div>
       )}
-
-      <AutoComboCatalog />
 
       {testResults && (
         <Modal
@@ -1393,7 +1690,11 @@ export default function CombosPage() {
           }}
           title={t("testResults", { name: testingCombo })}
         >
-          <TestResultsView results={testResults} />
+          <TestResultsView
+            results={testResults}
+            onRemoveErrorModels={handleRemoveErrorModels}
+            removingErrorModels={removingErrorModels}
+          />
         </Modal>
       )}
 
@@ -1405,6 +1706,7 @@ export default function CombosPage() {
         activeProviders={activeProviders}
         combo={null}
         comboConfigMode={comboConfigMode}
+        routingSettings={routingSettings}
       />
 
       <ComboFormModal
@@ -1415,6 +1717,7 @@ export default function CombosPage() {
         onSave={(data) => handleUpdate(editingCombo.id, data)}
         activeProviders={activeProviders}
         comboConfigMode={comboConfigMode}
+        routingSettings={routingSettings}
       />
 
       {proxyTargetCombo && (
@@ -1426,24 +1729,155 @@ export default function CombosPage() {
           levelLabel={proxyTargetCombo.name}
         />
       )}
+      {confirmDialog}
     </div>
   );
 }
 
-const COMBO_EMPTY_STATE_STEPS = [
-  { key: "emptyStateStepName", fallback: "Pick a name" },
-  { key: "emptyStateStepModels", fallback: "Add models in the order you want" },
-  { key: "emptyStateStepUse", fallback: "Use that name as the model in your app" },
+export default function CombosPage() {
+  return (
+    <Suspense fallback={null}>
+      <CombosPageContent />
+    </Suspense>
+  );
+}
+
+const COMBO_WIZARD_STEPS = [
+  {
+    step: 1,
+    icon: "badge",
+    titleKey: "wizardStep1Title",
+    descKey: "wizardStep1Desc",
+  },
+  {
+    step: 2,
+    icon: "hub",
+    titleKey: "wizardStep2Title",
+    descKey: "wizardStep2Desc",
+  },
+  {
+    step: 3,
+    icon: "route",
+    titleKey: "wizardStep3Title",
+    descKey: "wizardStep3Desc",
+  },
+  {
+    step: 4,
+    icon: "check_circle",
+    titleKey: "wizardStep4Title",
+    descKey: "wizardStep4Desc",
+  },
 ];
+
+function ComboUsageGuide({ onHide, onHideForever, onCreateCombo }) {
+  const t = useTranslations("combos");
+
+  return (
+    <Card padding="sm">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <IconChip tone="accent" size="sm" className="shrink-0">
+            <Icon name="tips_and_updates" />
+          </IconChip>
+          <div className="min-w-0">
+            <h2 className="ci-heading" data-size="sm">
+              {getI18nOrFallback(t, "wizardGuideTitle", "Getting Started with Combos")}
+            </h2>
+            <p className="text-xs text-text-muted mt-0.5">
+              {getI18nOrFallback(
+                t,
+                "wizardGuideDesc",
+                "Create model combos to route AI traffic intelligently"
+              )}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <Button size="2xs" variant="ghost" onClick={onHide}>
+            {getI18nOrFallback(t, "usageGuideHide", "Hide")}
+          </Button>
+          <Button size="2xs" variant="ghost" onClick={onHideForever}>
+            {getI18nOrFallback(t, "usageGuideDontShowAgain", "Don't show again")}
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mt-3">
+        {COMBO_WIZARD_STEPS.map((step, index) => {
+          return (
+            <div
+              key={step.step}
+              className="relative rounded-lg border border-border bg-bg-subtle p-2.5"
+            >
+              <div className="flex items-center gap-1.5 mb-1.5">
+                <span className="inline-flex size-5 items-center justify-center rounded-full bg-primary/10 text-3xs font-semibold text-primary">
+                  {step.step}
+                </span>
+                <Icon name={step.icon} size={14} className="text-primary" />
+              </div>
+              <p className="text-xs font-medium">
+                {getI18nOrFallback(t, step.titleKey, step.titleKey)}
+              </p>
+              <p className="mt-1 text-xs leading-4 text-text-muted">
+                {getI18nOrFallback(t, step.descKey, step.descKey)}
+              </p>
+              {index < COMBO_WIZARD_STEPS.length - 1 && (
+                <span className="absolute -right-2.5 top-1/2 z-10 hidden -translate-y-1/2 text-text-muted md:block">
+                  <Icon name="arrow_forward" size={14} />
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="mt-3 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2">
+        <p className="text-2xs font-semibold text-primary">
+          {getI18nOrFallback(t, "usageGuideInvokeTitle", "How to call this combo")}
+        </p>
+        <p className="mt-1 text-xs leading-4 text-text-muted">
+          {getI18nOrFallback(
+            t,
+            "usageGuideInvokeDesc",
+            'Send the combo\'s exact name as the model, e.g. model: "my-combo" (or combo/my-combo).'
+          )}
+        </p>
+        <p className="mt-1 text-xs leading-4 text-text-muted">
+          {getI18nOrFallback(
+            t,
+            "usageGuideInvokeAutoNote",
+            "auto and auto/* are a separate zero-config router that does not use your combos (unless a combo is literally named auto)."
+          )}
+        </p>
+        <p className="mt-1 text-xs leading-4 text-text-muted">
+          {getI18nOrFallback(
+            t,
+            "usageGuideInvokeOpenrouterNote",
+            "openrouter/auto is a real paid OpenRouter product (Auto Best Available), not an TRouteAI alias — exclude it via Settings → Routing → Hide paid models."
+          )}
+        </p>
+      </div>
+
+      <div className="mt-3 flex items-center gap-2">
+        <Button size="sm" icon="add" onClick={onCreateCombo}>
+          {getI18nOrFallback(t, "createFirstCombo", "Create Your First Combo")}
+        </Button>
+        <span className="text-3xs text-text-muted">
+          {getI18nOrFallback(t, "wizardGuideHint", "or click + Create Combo above")}
+        </span>
+      </div>
+    </Card>
+  );
+}
 
 function StrategyGuidanceCard({ strategy }) {
   const t = useTranslations("combos");
   return (
-    <div className="rounded-lg border border-border bg-surface-2/50 p-2.5">
-      <div className="text-[11px] text-text-muted">
+    <Card.Section>
+      <div className="text-2xs text-text-muted">
         {getI18nOrFallback(t, "strategyGuideTitle", "How to use this strategy")}
       </div>
-      <div className="mt-1.5 flex flex-col gap-1.5 text-[11px]">
+      <div className="mt-1.5 flex flex-col gap-1.5 text-xs">
         <p className="text-text-main">
           <span className="font-semibold">
             {getI18nOrFallback(t, "strategyGuideWhen", "When to use")}:
@@ -1463,7 +1897,7 @@ function StrategyGuidanceCard({ strategy }) {
           {getStrategyGuideText(t, strategy, "example")}
         </p>
       </div>
-    </div>
+    </Card.Section>
   );
 }
 
@@ -1475,18 +1909,18 @@ function StrategyRecommendationsPanel({ strategy, onApply, showNudge }) {
   const tips = getStrategyRecommendationText(t, strategy, "tips");
 
   return (
-    <div className="rounded-lg border border-border bg-surface p-2.5">
+    <Card.Section>
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <p className="text-[11px] text-text-muted">
+          <p className="text-2xs text-text-muted">
             {getI18nOrFallback(t, "recommendationsLabel", "Recommended setup")}
           </p>
           <p className="text-xs font-semibold text-text-main mt-0.5">
-            {title} · <span className="text-primary-text">{strategyLabel}</span>
+            {title} · <span className="text-primary">{strategyLabel}</span>
           </p>
-          <p className="text-[10px] text-text-muted mt-0.5">{description}</p>
+          <p className="text-xs text-text-muted mt-0.5">{description}</p>
         </div>
-        <Button size="sm" variant="ghost" onClick={onApply} className="!h-6 px-2 text-[10px]">
+        <Button size="2xs" variant="ghost" onClick={onApply}>
           {getI18nOrFallback(t, "applyRecommendations", "Apply recommendations")}
         </Button>
       </div>
@@ -1495,29 +1929,25 @@ function StrategyRecommendationsPanel({ strategy, onApply, showNudge }) {
         {tips.map((tip, index) => (
           <div
             key={`${strategy}-tip-${index + 1}`}
-            className="flex items-start gap-1 rounded-md bg-surface-2/50 px-1.5 py-1"
+            className="flex items-start gap-1 rounded-md bg-bg-subtle px-1.5 py-1"
           >
-            <span className="material-symbols-outlined text-[12px] text-primary-text mt-0.5">
-              check
-            </span>
-            <p className="text-[10px] text-text-main">{tip}</p>
+            <Icon name="check" size={12} className="text-primary mt-0.5" />
+            <p className="text-xs text-text-main">{tip}</p>
           </div>
         ))}
       </div>
 
       {showNudge && (
-        <div
-          data-testid="strategy-change-nudge"
-          className="mt-2 rounded-md border border-primary/20 bg-primary/10 px-2 py-1 text-[10px] text-primary-text"
-        >
+        <Notice variant="info" data-testid="strategy-change-nudge" className="mt-2">
           {getI18nOrFallback(
             t,
             "recommendationsUpdated",
-            "Recommendations updated for {strategy}."
+            "Recommendations updated for {strategy}.",
+            { strategy: strategyLabel }
           ).replace("{strategy}", strategyLabel)}
-        </div>
+        </Notice>
       )}
-    </div>
+    </Card.Section>
   );
 }
 
@@ -1533,20 +1963,18 @@ function ComboReadinessPanel({ checks, blockers, showDescription = true }) {
       }`}
     >
       <div className="flex items-center gap-1.5">
-        <span
-          className={`material-symbols-outlined text-[14px] ${
-            hasBlockers ? "text-warning" : "text-success"
-          }`}
-        >
-          {hasBlockers ? "rule" : "check_circle"}
-        </span>
-        <p className="text-[11px] font-medium text-text-main">
+        <Icon
+          name={hasBlockers ? "rule" : "check_circle"}
+          size={14}
+          className={hasBlockers ? "text-warning" : "text-success"}
+        />
+        <p className="text-2xs font-medium text-text-main">
           {getI18nOrFallback(t, "readinessTitle", "Ready to save?")}
         </p>
       </div>
 
       {showDescription && (
-        <p className="text-[10px] text-text-muted mt-0.5">
+        <p className="text-xs text-text-muted mt-0.5">
           {getI18nOrFallback(
             t,
             "readinessDescription",
@@ -1559,16 +1987,14 @@ function ComboReadinessPanel({ checks, blockers, showDescription = true }) {
         {checks.map((check) => (
           <div
             key={check.id}
-            className="flex items-center gap-1 rounded-md px-1.5 py-1 bg-surface-2/50"
+            className="flex items-center gap-1 rounded-md px-1.5 py-1 bg-bg-subtle"
           >
-            <span
-              className={`material-symbols-outlined text-[12px] ${
-                check.ok ? "text-success" : "text-warning"
-              }`}
-            >
-              {check.ok ? "task_alt" : "pending"}
-            </span>
-            <span className="text-[10px] text-text-main">{check.label}</span>
+            <Icon
+              name={check.ok ? "task_alt" : "pending"}
+              size={12}
+              className={check.ok ? "text-success" : "text-warning"}
+            />
+            <span className="text-3xs text-text-main">{check.label}</span>
           </div>
         ))}
       </div>
@@ -1578,7 +2004,7 @@ function ComboReadinessPanel({ checks, blockers, showDescription = true }) {
           data-testid="combo-save-blockers"
           className="mt-2 rounded-md border border-warning/30 bg-warning/10 px-2 py-1.5"
         >
-          <p className="text-[10px] font-medium text-warning">
+          <p className="text-xs font-medium text-warning">
             {getI18nOrFallback(
               t,
               "saveBlockedTitle",
@@ -1587,7 +2013,7 @@ function ComboReadinessPanel({ checks, blockers, showDescription = true }) {
           </p>
           <div className="mt-1 flex flex-col gap-0.5">
             {blockers.map((blocker, index) => (
-              <p key={`${blocker}-${index}`} className="text-[10px] text-warning">
+              <p key={`${blocker}-${index}`} className="text-xs text-warning">
                 • {blocker}
               </p>
             ))}
@@ -1613,25 +2039,23 @@ function ComboCardInner({
   hasProxy,
   onToggle,
   providerNodes,
-  connectionLimits = {},
-  connections = [],
-  // changes once a minute while a limit is shown, so the memoized card re-renders
-  limitClock: _limitClock = 0,
+  showDragHandle,
   dragDisabled,
   isDragged,
   isDropTarget,
   isSelected,
+  bulkSelection,
   onDragStart,
   onDragEnd,
 }) {
   const strategy = combo.strategy || "priority";
   const models = combo.models || [];
+  const hiddenChatModels = buildHiddenModelSet(combo.hiddenMembers, "chat");
   const isDisabled = combo.isActive === false;
   const t = useTranslations("combos");
   const tc = useTranslations("common");
   const emailsVisible = useEmailPrivacyStore((s) => s.emailsVisible);
   const strategyDescription = getStrategyDescription(t, strategy);
-  const [actionsOpen, setActionsOpen] = useState(false);
 
   return (
     <Card
@@ -1644,61 +2068,77 @@ function ComboCardInner({
     >
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 md:gap-0">
         <div className="flex items-center gap-2 md:gap-3 flex-1 min-w-0 w-full">
-          <button
-            type="button"
-            draggable={!dragDisabled}
-            onDragStart={onDragStart}
-            onDragEnd={onDragEnd}
-            data-testid={`combo-drag-handle-${combo.id}`}
-            className={`hidden md:block p-1 rounded-md transition-colors shrink-0 ${
-              dragDisabled
-                ? "cursor-not-allowed text-text-muted/50"
-                : "cursor-grab active:cursor-grabbing text-text-muted hover:text-primary-text hover:bg-surface-2"
-            }`}
-            title={getI18nOrFallback(t, "reorderHandle", "Drag to reorder combo")}
-            aria-label={getI18nOrFallback(t, "reorderHandle", "Drag to reorder combo")}
-          >
-            <span className="material-symbols-outlined text-[18px]">drag_indicator</span>
-          </button>
+          {bulkSelection && (
+            <Checkbox
+              aria-label={t("bulkSelectCombo", { name: combo.name })}
+              checked={bulkSelection.checked}
+              disabled={bulkSelection.disabled}
+              onChange={bulkSelection.toggle}
+              onClick={(event) => event.stopPropagation()}
+              className="shrink-0"
+            />
+          )}
+          {showDragHandle && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              draggable={!dragDisabled}
+              onDragStart={onDragStart}
+              onDragEnd={onDragEnd}
+              disabled={dragDisabled}
+              data-testid={`combo-drag-handle-${combo.id}`}
+              tone="muted"
+              className={cn(
+                "shrink-0",
+                dragDisabled
+                  ? "cursor-not-allowed text-text-muted/40"
+                  : "cursor-grab active:cursor-grabbing"
+              )}
+              title={getI18nOrFallback(t, "reorderHandle", "Drag to reorder combo")}
+              aria-label={getI18nOrFallback(t, "reorderHandle", "Drag to reorder combo")}
+            >
+              <Icon name="drag_indicator" size={18} />
+            </Button>
+          )}
 
-          <div className="size-8 rounded-lg bg-primary/10 flex items-center justify-center shrink-0">
-            <span className="material-symbols-outlined text-primary-text text-[18px]">layers</span>
-          </div>
+          <IconChip tone="accent" size="sm" className="shrink-0">
+            <Icon name="layers" />
+          </IconChip>
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <code className="text-sm font-medium font-mono truncate max-w-full">
-                {combo.name}
-              </code>
+            <div className="flex items-center gap-2">
+              <code className="text-sm font-medium font-mono truncate">{combo.name}</code>
               <Tooltip content={strategyDescription}>
-                <span
-                  className={`text-[10px] uppercase font-semibold px-1.5 py-0.5 rounded-full ${getStrategyBadgeClass(
-                    strategy
-                  )}`}
-                >
+                <Badge size="sm" tone={strategyBadgeTone(strategy)}>
                   {getStrategyLabel(t, strategy)}
-                </span>
+                </Badge>
               </Tooltip>
               {hasProxy && (
-                <span
-                  className="text-[10px] uppercase font-semibold px-1.5 py-0.5 rounded-full bg-primary/15 text-primary-text flex items-center gap-0.5"
+                <Badge
+                  size="sm"
+                  variant="primary"
+                  icon={<Icon name="vpn_lock" size={11} />}
+                  className="uppercase font-semibold"
                   title={t("proxyConfigured")}
                 >
-                  <span className="material-symbols-outlined text-[11px]">vpn_lock</span>
                   proxy
-                </span>
+                </Badge>
               )}
-              <button
+              <Button
+                variant="ghost"
+                size="icon-sm"
                 onClick={(e) => {
                   e.stopPropagation();
                   onCopy(combo.name, `combo-${combo.id}`);
                 }}
-                className="hidden md:block p-0.5 hover:bg-surface-2 rounded text-text-muted hover:text-primary-text transition-colors md:opacity-0 md:group-hover:opacity-100"
+                className="opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+                tone="muted"
+                // The kit tooltip names this icon button (aria-label "Copy combo name"), which a
+                // label lookup for the "Combo name" field of the editor also matches: find that
+                // field by role.
                 title={t("copyComboName")}
               >
-                <span className="material-symbols-outlined text-[14px]">
-                  {copied === `combo-${combo.id}` ? "check" : "content_copy"}
-                </span>
-              </button>
+                <Icon name={copied === `combo-${combo.id}` ? "check" : "content_copy"} size={14} />
+              </Button>
             </div>
 
             <div className="flex items-center gap-1 mt-0.5 flex-wrap">
@@ -1706,81 +2146,58 @@ function ComboCardInner({
                 <span className="text-xs text-text-muted italic">{t("noModels")}</span>
               ) : (
                 models.slice(0, 3).map((entry, index) => {
-                  const { weight, connectionId } = normalizeModelEntry(entry);
+                  const { weight } = normalizeModelEntry(entry);
+                  // A step turned off is skipped by routing; it stays listed, struck through.
                   const stepOff = typeof entry === "object" && entry?.enabled === false;
-                  const limitUntil = connectionId ? connectionLimits[connectionId] : null;
-                  // null once the reset time has passed: the step is usable again
-                  const resetIn = limitUntil ? formatResetCountdown(limitUntil) : null;
-                  const limitText = resetIn
-                    ? getI18nOrFallback(
-                        t,
-                        "limitReachedResets",
-                        "Limit reached · resets in {time}"
-                      ).replace("{time}", resetIn)
-                    : null;
                   return (
-                    <code
+                    <span
                       key={index}
-                      className={`text-[10px] font-mono bg-surface-2 px-1.5 py-0.5 rounded text-text-muted ${
-                        stepOff ? "line-through opacity-60" : ""
-                      } ${limitText && !stepOff ? "border border-warning/40 text-warning" : ""}`}
-                      title={
-                        stepOff
-                          ? getI18nOrFallback(t, "stepOff", "Turned off")
-                          : (limitText ?? undefined)
-                      }
+                      className="inline-flex items-center gap-1 max-w-full"
+                      title={stepOff ? getI18nOrFallback(t, "stepOff", "Turned off") : undefined}
                     >
-                      {limitText && !stepOff ? (
-                        <span
-                          className="material-symbols-outlined mr-0.5 align-[-2px]"
-                          style={{ fontSize: 11 }}
-                          aria-hidden="true"
-                        >
-                          hourglass_top
-                        </span>
-                      ) : null}
-                      {formatComboEntryDisplay(entry, {
-                        providerNodes,
-                        includeConnection: true,
-                        showFullEmails: emailsVisible,
-                      })}
-                      {strategy === "weighted" && weight > 0 ? ` (${weight}%)` : ""}
-                      {limitText && !stepOff ? ` · ${resetIn}` : ""}
-                    </code>
+                      <InlineCode
+                        className={`text-text-muted ${stepOff ? "line-through opacity-60" : ""}`}
+                      >
+                        {formatComboEntryDisplay(entry, {
+                          providerNodes,
+                          includeConnection: true,
+                          showFullEmails: emailsVisible,
+                        })}
+                        {strategy === "weighted" && weight > 0 ? ` (${weight}%)` : ""}
+                      </InlineCode>
+                      <HiddenComboStepBadge
+                        entry={entry}
+                        hiddenModels={hiddenChatModels}
+                        label={getI18nOrFallback(t, "builderHiddenModel", "Hidden")}
+                      />
+                    </span>
                   );
                 })
               )}
               {models.length > 3 && (
-                <span className="text-[10px] text-text-muted">
+                <span className="text-3xs text-text-muted">
                   {t("more", { count: models.length - 3 })}
                 </span>
               )}
             </div>
 
-            {models.length > 0 &&
-              (() => {
-                const { ready, total } = comboAccountsReady(models, connections);
-                return total > 0 ? (
-                  <p
-                    className={`mt-1 text-[10px] ${ready === 0 ? "text-warning" : "text-text-muted"}`}
-                  >
-                    {t("accountsReady", { ready, total })}
-                  </p>
-                ) : null;
-              })()}
-
             {metrics && (
               <div className="flex items-center gap-3 mt-1">
-                <span className="text-[10px] text-text-muted">
+                <span className="text-3xs text-text-muted">
                   <span className="text-success">{metrics.totalSuccesses}</span>/
                   {metrics.totalRequests} {t("reqs")}
                 </span>
-                <span className="text-[10px] text-text-muted">
+                <span className="text-3xs text-text-muted">
                   {metrics.successRate}% {t("success")}
                 </span>
-                <span className="text-[10px] text-text-muted">~{metrics.avgLatencyMs}ms</span>
+                <span className="text-3xs text-text-muted">~{metrics.avgLatencyMs}ms</span>
                 {metrics.fallbackRate > 0 && (
-                  <span className="text-[10px] text-warning">{metrics.fallbackRate}% fallback</span>
+                  <span className="text-3xs text-warning">
+                    {t("fallbackSummary", {
+                      rate: metrics.fallbackRate,
+                      skips: metrics.skipsPerRequest,
+                    })}
+                  </span>
                 )}
               </div>
             )}
@@ -1795,200 +2212,263 @@ function ComboCardInner({
               onChange={onToggle}
               title={isDisabled ? t("enableCombo") : t("disableCombo")}
             />
-            <span className="text-xs text-text-muted">{isDisabled ? "Off" : "Active"}</span>
+            <span className="text-3xs text-text-muted md:hidden">
+              {isDisabled ? "Disabled" : "Active"}
+            </span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
+          <div className="flex items-center gap-1.5 transition-opacity">
+            {compressionEnabled && (
+              <ComboCompressionModeSelect
+                combo={combo}
+                title={t("compressionOverride")}
+                className="text-xs max-w-[130px] md:max-w-none"
+              />
+            )}
+            <Link
+              href={`/dashboard/combos/${combo.id}`}
+              prefetch={false}
+              onClick={(e) => e.stopPropagation()}
+              className={buttonVariants({
+                variant: "ghost",
+                size: "icon",
+                className: "text-text-muted",
+              })}
+              title={getI18nOrFallback(t, "controlCenter", "Control Center")}
+              aria-label={getI18nOrFallback(t, "controlCenter", "Control Center")}
+            >
+              <Icon name="monitoring" size={16} />
+            </Link>
+            <Button
+              variant="ghost"
+              size="icon"
               onClick={onTest}
               disabled={testing}
-              data-testid={`combo-test-${combo.id}`}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-border px-3 text-sm text-text-main transition-colors hover:bg-surface-2 disabled:opacity-50"
+              className="hover:text-success"
+              tone="muted"
+              title={t("testCombo")}
+              aria-label={t("testCombo")}
             >
-              <span
-                className={`material-symbols-outlined text-[18px] ${testing ? "animate-spin" : ""}`}
-                aria-hidden="true"
-              >
-                {testing ? "progress_activity" : "play_arrow"}
-              </span>
-              {t("testCombo")}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActionsOpen((v) => !v)}
-              aria-expanded={actionsOpen}
-              aria-label={getI18nOrFallback(t, "moreActions", "More actions")}
-              data-testid={`combo-more-${combo.id}`}
-              className="inline-flex size-11 items-center justify-center rounded-lg text-text-muted hover:bg-surface-2 hover:text-primary-text transition-colors"
+              {testing ? <Spinner decorative size="sm" /> : <Icon name="play_arrow" size={16} />}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={onDuplicate}
+              tone="muted"
+              title={t("duplicate")}
+              aria-label={t("duplicate")}
             >
-              <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
-                more_horiz
-              </span>
-            </button>
+              <Icon name="content_copy" size={16} />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={onProxy}
+              tone="muted"
+              title={t("proxyConfig")}
+              aria-label={t("proxyConfig")}
+            >
+              <Icon name="vpn_lock" size={16} />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={onEdit}
+              tone="muted"
+              title={tc("edit")}
+              aria-label={tc("edit")}
+            >
+              <Icon name="edit" size={16} />
+            </Button>
+            <Button
+              variant="destructive-ghost"
+              size="icon"
+              onClick={onDelete}
+              title={tc("delete")}
+              aria-label={tc("delete")}
+            >
+              <Icon name="delete" size={16} />
+            </Button>
           </div>
         </div>
       </div>
-      {actionsOpen && (
-          <div
-            className="grid grid-cols-2 gap-2 pt-2 md:grid-cols-3"
-            data-testid={`combo-actions-${combo.id}`}
-          >
-            {compressionEnabled && (
-              <div className="col-span-2">
-                <ComboCompressionModeSelect
-                  combo={combo}
-                  title={t("compressionOverride")}
-                  className="min-h-11 w-full text-sm py-1 px-2 rounded border border-border bg-surface text-text-main focus:border-primary focus:outline-none transition-colors disabled:opacity-50"
-                />
-              </div>
-            )}
-            {[
-              {
-                key: "copy",
-                icon: copied === `combo-${combo.id}` ? "check" : "content_copy",
-                label: t("copyComboName"),
-                run: () => onCopy(combo.name, `combo-${combo.id}`),
-              },
-              {
-                key: "test",
-                icon: testing ? "progress_activity" : "play_arrow",
-                label: t("testCombo"),
-                run: onTest,
-                disabled: testing,
-              },
-              { key: "edit", icon: "edit", label: tc("edit"), run: onEdit },
-              { key: "duplicate", icon: "content_copy", label: t("duplicate"), run: onDuplicate },
-              { key: "proxy", icon: "vpn_lock", label: t("proxyConfig"), run: onProxy },
-              {
-                key: "delete",
-                icon: "delete",
-                label: tc("delete"),
-                run: onDelete,
-                danger: true,
-              },
-            ].map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                onClick={item.run}
-                disabled={item.disabled}
-                className={`inline-flex min-h-11 items-center gap-2 py-1.5 rounded-lg border border-border px-3 text-sm transition-colors hover:bg-surface-2 ${
-                  item.danger ? "text-error" : "text-text-main"
-                }`}
-              >
-                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                  {item.icon}
-                </span>
-                <span className="min-w-0 break-words text-left leading-tight">{item.label}</span>
-              </button>
-            ))}
-            <Link
-              href={`/dashboard/combos/${combo.id}`}
-              className="col-span-2 inline-flex min-h-11 items-center gap-2 py-1.5 rounded-lg border border-border px-3 text-sm text-text-main hover:bg-surface-2"
-            >
-              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                monitoring
-              </span>
-              <span className="min-w-0 break-words text-left leading-tight">
-                {getI18nOrFallback(t, "controlCenter", "Control Center")}
-              </span>
-            </Link>
-          </div>
-        )}
+      {isReservedComboName(combo.name.trim()) && (
+        <Notice variant="warning" className="mt-2">
+          {t("reservedNameWarning")}
+        </Notice>
+      )}
     </Card>
   );
 }
 const ComboCard = memo(ComboCardInner);
 
-function TestResultsView({ results }) {
+function comboTestStatusTone(status: string | undefined) {
+  if (status === "ok") return "text-success";
+  if (status === "skipped") return "text-text-muted";
+  return "text-error";
+}
+
+type ComboTestResultRowData = ComboTestResultLike & {
+  model?: string;
+  label?: string | null;
+  connectionId?: string | null;
+  error?: string;
+  latencyMs?: number;
+};
+
+function ComboTestResultRow({
+  result: r,
+  emailsVisible,
+}: {
+  result: ComboTestResultRowData;
+  emailsVisible: boolean;
+}) {
+  const displayLabel = hideExposedEmailLabel(
+    r.label,
+    r.label ? pickDisplayValue([r.label], emailsVisible, r.label) : null,
+    emailsVisible
+  );
+  const accountStr = r.connectionId ? `acct ${r.connectionId.slice(0, 8)}` : "dynamic account";
+  const tone = comboTestStatusTone(r.status);
+
+  return (
+    <div
+      title={r.error || undefined}
+      className="flex items-center gap-2 text-xs px-2 py-1.5 rounded bg-bg-subtle"
+    >
+      <Icon
+        name={r.status === "ok" ? "check_circle" : r.status === "skipped" ? "skip_next" : "error"}
+        size={14}
+        className={cn("shrink-0", tone)}
+      />
+      <div className="min-w-0 flex-1">
+        <code className="font-mono font-medium block truncate text-text-main">{r.model}</code>
+        <div className="mt-0.5 text-3xs text-text-muted truncate">
+          {displayLabel ? `${displayLabel} · ` : ""}
+          {accountStr}
+        </div>
+        {r.error && (
+          <p className="mt-2 whitespace-pre-wrap break-words text-error">
+            {r.statusCode ? `HTTP ${r.statusCode}: ` : ""}
+            {r.error}
+          </p>
+        )}
+      </div>
+      {r.latencyMs !== undefined && (
+        <span className="text-text-muted shrink-0">{r.latencyMs}ms</span>
+      )}
+      <span data-size="3xs" data-weight="medium" className={cn("ci-eyebrow shrink-0", tone)}>
+        {r.status}
+      </span>
+    </div>
+  );
+}
+
+function ComboTestResolvedBy({ results, emailsVisible }: { results: any; emailsVisible: boolean }) {
+  if (!results.resolvedBy) return null;
+  const target = results.resolvedByTarget;
+  const connectionId = target?.connectionId;
+  const displayLabel = hideExposedEmailLabel(
+    target?.label,
+    target?.label ? pickDisplayValue([target.label], emailsVisible, target.label) : null,
+    emailsVisible
+  );
+  return (
+    <div className="flex items-center gap-2 text-sm">
+      <Icon name="check_circle" size={18} className="text-success" />
+      <div className="min-w-0">
+        <div>
+          First healthy target in combo order: <InlineCode>{results.resolvedBy}</InlineCode>
+        </div>
+        {connectionId || target?.label ? (
+          <div className="mt-1 text-xs text-text-muted">
+            {displayLabel ??
+              (connectionId ? `account ${connectionId.slice(0, 8)}` : "dynamic account")}
+            {connectionId && displayLabel ? ` (acct ${connectionId.slice(0, 8)})` : ""}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function RemoveFailedModelsButton({
+  count,
+  removing,
+  onClick,
+}: {
+  count: number;
+  removing: boolean;
+  onClick: () => void;
+}) {
+  const t = useTranslations("combos");
+  return (
+    <div className="mt-3 pt-3 border-t border-border">
+      <Button
+        variant="danger"
+        fullWidth
+        icon="delete_sweep"
+        loading={removing}
+        disabled={removing}
+        onClick={onClick}
+      >
+        {removing ? t("removingErrorModels") : t("removeErrorModels", { count })}
+      </Button>
+    </div>
+  );
+}
+
+function TestResultsView({
+  results,
+  onRemoveErrorModels,
+  removingErrorModels,
+}: {
+  // Untyped JSON from POST /api/combos/test (the pre-existing view took it untyped too).
+  results: any;
+  onRemoveErrorModels?: (failedStepIds: string[]) => void;
+  removingErrorModels?: boolean;
+}) {
   const emailsVisible = useEmailPrivacyStore((s) => s.emailsVisible);
 
   if (results.error) {
     return (
       <div className="flex items-center gap-2 text-error text-sm">
-        <span className="material-symbols-outlined text-[18px]">error</span>
+        <Icon name="error" size={18} />
         {typeof results.error === "string" ? results.error : JSON.stringify(results.error)}
       </div>
     );
   }
 
+  const failedStepIds = collectRemovableFailedStepIds(results.results);
+
   return (
     <div className="flex flex-col gap-2">
-      {results.resolvedBy && (
-        <div className="flex items-center gap-2 text-sm">
-          <span className="material-symbols-outlined text-success text-[18px]">check_circle</span>
-          <div className="min-w-0">
-            <div>
-              Resolved by:{" "}
-              <code className="text-xs bg-success/10 text-success px-1.5 py-0.5 rounded">
-                {results.resolvedBy}
-              </code>
-            </div>
-            {results.resolvedByTarget?.connectionId || results.resolvedByTarget?.stepId ? (
-              <div className="mt-1 text-xs text-text-muted">
-                {results.resolvedByTarget?.connectionId
-                  ? `account ${results.resolvedByTarget.connectionId.slice(0, 8)}`
-                  : "dynamic account"}
-                {results.resolvedByTarget?.stepId
-                  ? ` · step ${results.resolvedByTarget.stepId}`
-                  : ""}
-              </div>
-            ) : null}
-          </div>
-        </div>
-      )}
+      <ComboTestSummaryNote results={results} />
+      <ComboTestResolvedBy results={results} emailsVisible={emailsVisible} />
       {results.results?.map((r, i) => (
-        <div
-          key={i}
-          title={r.error || undefined}
-          className="flex items-center gap-2 text-xs px-2 py-1.5 rounded bg-surface-2/50"
-        >
-          <span
-            className={`material-symbols-outlined text-[14px] ${
-              r.status === "ok"
-                ? "text-success"
-                : r.status === "skipped"
-                  ? "text-text-muted"
-                  : "text-error"
-            }`}
-          >
-            {r.status === "ok" ? "check_circle" : r.status === "skipped" ? "skip_next" : "error"}
-          </span>
-          <div className="min-w-0 flex-1">
-            <code className="font-mono block truncate">
-              {pickDisplayValue([r.label], emailsVisible, r.model)}
-            </code>
-            {r.connectionId || r.stepId ? (
-              <div className="mt-0.5 text-[10px] text-text-muted">
-                {r.connectionId ? `acct ${r.connectionId.slice(0, 8)}` : "dynamic account"}
-                {r.stepId ? ` · ${r.stepId}` : ""}
-              </div>
-            ) : null}
-            {r.status !== "ok" && r.error ? (
-              <div className="mt-1 text-[11px] leading-snug text-error break-words">
-                {typeof r.error === "string" ? r.error : JSON.stringify(r.error)}
-              </div>
-            ) : null}
-          </div>
-          {r.latencyMs !== undefined && <span className="text-text-muted">{r.latencyMs}ms</span>}
-          <span
-            className={`text-[10px] uppercase font-medium ${
-              r.status === "ok"
-                ? "text-success"
-                : r.status === "skipped"
-                  ? "text-text-muted"
-                  : "text-error"
-            }`}
-          >
-            {r.status}
-          </span>
-        </div>
+        <ComboTestResultRow key={i} result={r} emailsVisible={emailsVisible} />
       ))}
+
+      {failedStepIds.length > 0 && onRemoveErrorModels && (
+        <RemoveFailedModelsButton
+          count={failedStepIds.length}
+          removing={!!removingErrorModels}
+          onClick={() => onRemoveErrorModels(failedStepIds)}
+        />
+      )}
     </div>
   );
 }
 
-function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, comboConfigMode }) {
+function ComboFormModal({
+  isOpen,
+  combo,
+  onClose,
+  onSave,
+  activeProviders,
+  comboConfigMode,
+  routingSettings,
+}) {
   type CreateDraftSnapshot = {
     name: string;
     models: unknown[];
@@ -2020,45 +2500,123 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
 
   const t = useTranslations("combos");
   const tc = useTranslations("common");
-  const tTerm = useTranslations("strategyTerms");
   const emailsVisible = useEmailPrivacyStore((s) => s.emailsVisible);
   const notify = useNotificationStore();
   const isExpertMode = normalizeComboConfigMode(comboConfigMode) === "expert";
   const createDraftStateRef = useRef<CreateDraftSnapshot>(getEmptyCreateDraftSnapshot());
+  const initialChatRoute = combo
+    ? {
+        models: combo.models,
+        strategy: combo.strategy,
+        config: combo.config,
+      }
+    : undefined;
   const [name, setName] = useState(combo?.name || "");
   const [description, setDescription] = useState<string>(combo?.description || "");
   const [models, setModels] = useState(() => {
-    return (combo?.models || []).map((m) => normalizeModelEntry(m));
+    return (initialChatRoute?.models || combo?.models || []).map((m) => normalizeModelEntry(m));
   });
-  const [strategy, setStrategy] = useState(combo?.strategy || "priority");
+  const [strategy, setStrategy] = useState(
+    initialChatRoute?.strategy || combo?.strategy || "priority"
+  );
+  const [activeEndpoint, setActiveEndpoint] = useState<ComboEndpoint>("chat");
+  const [configuredEndpoints, setConfiguredEndpoints] = useState<Set<ComboEndpoint>>(
+    () => new Set(initialChatRoute?.models?.length || combo?.models?.length ? ["chat"] : [])
+  );
+  const capabilityDraftsRef = useRef<Partial<Record<ComboEndpoint, CapabilityDraft>>>({});
   const [showModelSelect, setShowModelSelect] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [nameError, setNameError] = useState("");
+  const [nameFormatError, setNameError] = useState("");
+  const trimmedName = name.trim();
+  const hasDisallowedReservedName =
+    trimmedName !== combo?.name.trim() && isReservedComboName(trimmedName);
+  const nameError = hasDisallowedReservedName ? t("nameReserved") : nameFormatError;
   const [pricingByProvider, setPricingByProvider] = useState({});
   const [modelAliases, setModelAliases] = useState({});
   const [providerNodes, setProviderNodes] = useState([]);
   const [builderOptions, setBuilderOptions] = useState({ providers: [], comboRefs: [] });
+  const [staleModels, setStaleModels] = useState<Set<string>>(() => new Set());
+  // null until the builder payload arrives, so the list response can mark
+  // members immediately. A successful fetch replaces it, including with [].
+  const [hiddenComboRefs, setHiddenComboRefs] = useState<unknown[] | null>(null);
+  const hiddenModels = useMemo(
+    () => buildHiddenModelSet(hiddenComboRefs ?? combo?.hiddenMembers, activeEndpoint),
+    [hiddenComboRefs, combo?.hiddenMembers, activeEndpoint]
+  );
   const [builderLoading, setBuilderLoading] = useState(false);
+  const [builderLoadError, setBuilderLoadError] = useState(false);
   const [builderProviderId, setBuilderProviderId] = useState("");
   const [builderModelId, setBuilderModelId] = useState("");
   const [builderConnectionId, setBuilderConnectionId] = useState(COMBO_BUILDER_AUTO_CONNECTION);
-  // Optional account allowlist — scopes an auto-selecting step's round-robin
+  // optional account allowlist — scopes an auto-selecting step's round-robin
   // to a subset of the provider's connections. Empty = whole active pool.
   const [builderAllowedConnectionIds, setBuilderAllowedConnectionIds] = useState<string[]>([]);
   const [manualModelInput, setManualModelInput] = useState("");
   const [manualModelError, setManualModelError] = useState("");
   const [builderComboRefName, setBuilderComboRefName] = useState("");
   const [builderError, setBuilderError] = useState("");
-  const [builderStage, setBuilderStage] = useState<string>(COMBO_BUILDER_STAGES[0]);
+  const [builderStage, setBuilderStage] = useState<ComboBuilderStage>(COMBO_BUILDER_STAGES[0]);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  // Guided mode: "More strategies (advanced)" disclosure. Starts open when the combo
-  // already uses one of the advanced strategies so the selection is never hidden.
-  const [showMoreStrategies, setShowMoreStrategies] = useState(() =>
-    isGuidedAdvancedStrategy(combo?.strategy)
+  const [config, setConfig] = useState(
+    sanitizeComboRuntimeConfig(initialChatRoute?.config || combo?.config)
   );
-  // Guided mode: strategy tips + "Apply recommendations" stay collapsed until asked for.
-  const [showStrategyTips, setShowStrategyTips] = useState(false);
-  const [config, setConfig] = useState(sanitizeComboRuntimeConfig(combo?.config));
+  // Validate persisted enum; ensure reset on combo change not just first mount.
+  const initialSortMethod = normalizeSortMethod(
+    (config.modelSort as { method?: unknown } | undefined)?.method
+  );
+  const [sortMethod, setSortMethod] = useState<SortMethod>(initialSortMethod);
+  // Sync point: when the combo identity changes, re-derive sort method — state
+  // adjustment during render (react-hooks/set-state-in-effect). Manual edits via
+  // handleSortChange already set sortMethod inside resetFormForCombo; this guards the
+  // modal-reuse case (edit-A→close→edit-B without unmount).
+  const [prevSortComboId, setPrevSortComboId] = useState(combo?.id);
+  if (combo?.id !== prevSortComboId) {
+    setPrevSortComboId(combo?.id);
+    setSortMethod(normalizeSortMethod(combo?.config?.modelSort?.method));
+  }
+  const modelsRef = useRef(models);
+  const sortMethodRef = useRef<SortMethod>(sortMethod);
+  const resetSortGenerationRef = useRef(0);
+  useEffect(() => {
+    modelsRef.current = models;
+  }, [models]);
+  useEffect(() => {
+    sortMethodRef.current = sortMethod;
+  }, [sortMethod]);
+  const switchCapability = useCallback(
+    (endpoint: ComboEndpoint) => {
+      if (endpoint === activeEndpoint) return;
+      capabilityDraftsRef.current[activeEndpoint] = {
+        models: models as ComboStep[],
+        strategy,
+        config: sanitizeComboRuntimeConfig(config),
+      };
+      setConfiguredEndpoints((current) => {
+        const nextConfigured = new Set(current);
+        if (models.length > 0) nextConfigured.add(activeEndpoint);
+        else nextConfigured.delete(activeEndpoint);
+        return nextConfigured;
+      });
+      const next = capabilityDraftsRef.current[endpoint] || {
+        models: [],
+        strategy: "priority",
+        config: {},
+      };
+      setActiveEndpoint(endpoint);
+      setModels(next.models);
+      setStrategy(next.strategy);
+      setConfig(next.config);
+      const nextSort = normalizeSortMethod(
+        (next.config?.modelSort as { method?: unknown } | undefined)?.method
+      );
+      setSortMethod(nextSort);
+      sortMethodRef.current = nextSort;
+      setBuilderStage(next.models.length > 0 ? "strategy" : "steps");
+      setBuilderError("");
+      setManualModelError("");
+    },
+    [activeEndpoint, config, models, strategy]
+  );
   const [showStrategyNudge, setShowStrategyNudge] = useState(false);
   const strategyChangeMountedRef = useRef(false);
   // Agent features
@@ -2072,6 +2630,13 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
   );
   const [contextLengthError, setContextLengthError] = useState<string>("");
   const comboBuilderStages = useMemo(() => getComboBuilderStages({ strategy }), [strategy]);
+  const availableStrategyOptions = useMemo(
+    () =>
+      activeEndpoint === "chat"
+        ? STRATEGY_OPTIONS
+        : STRATEGY_OPTIONS.filter((option) => MODALITY_SAFE_STRATEGIES.has(option.value)),
+    [activeEndpoint]
+  );
   const visibleStageMeta = useMemo(
     () => COMBO_FORM_STAGE_META.filter((stageMeta) => comboBuilderStages.includes(stageMeta.id)),
     [comboBuilderStages]
@@ -2081,25 +2646,73 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
 
   const resetFormForCombo = useCallback(
     (nextCombo, comboDefaults = null) => {
+      const persistedRoutes =
+        nextCombo?.routes && typeof nextCombo.routes === "object" ? nextCombo.routes : {};
+      const nextDrafts: Partial<Record<ComboEndpoint, CapabilityDraft>> = {};
+      for (const endpoint of COMBO_ENDPOINTS) {
+        const route = persistedRoutes[endpoint];
+        if (!route || !Array.isArray(route.models) || route.models.length === 0) continue;
+        nextDrafts[endpoint] = {
+          models: route.models.map((entry) => normalizeModelEntry(entry)),
+          strategy: route.strategy || "priority",
+          config: sanitizeComboRuntimeConfig(route.config),
+        };
+      }
+      const nextChat = {
+        models: (nextCombo?.models || []).map((entry) => normalizeModelEntry(entry)),
+        strategy: nextCombo?.strategy || comboDefaults?.strategy || "priority",
+        config: sanitizeComboRuntimeConfig(nextCombo?.config),
+      };
+      nextDrafts.chat = nextChat;
+      capabilityDraftsRef.current = nextDrafts;
+      setConfiguredEndpoints(
+        new Set(
+          COMBO_ENDPOINTS.filter((endpoint) => (nextDrafts[endpoint]?.models.length ?? 0) > 0)
+        )
+      );
+      setActiveEndpoint("chat");
       const nextDefaults =
         nextCombo || comboDefaults
           ? {
               ...(comboDefaults || {}),
             }
           : {};
-      const nextConfig = nextCombo?.config
-        ? sanitizeComboRuntimeConfig(nextCombo.config)
-        : sanitizeComboRuntimeConfig(
-            Object.fromEntries(Object.entries(nextDefaults).filter(([key]) => key !== "strategy"))
-          );
+      const nextConfig =
+        Object.keys(nextChat.config).length > 0
+          ? sanitizeComboRuntimeConfig(nextChat.config)
+          : sanitizeComboRuntimeConfig(
+              Object.fromEntries(Object.entries(nextDefaults).filter(([key]) => key !== "strategy"))
+            );
 
+      // Validate persisted enum; tolerate hand-edited DB values.
+      const loadedMethod = normalizeSortMethod(nextChat.config?.modelSort?.method);
+      // Generation guard so a stale score fetch can't clobber the next combo.
+      const myGen = ++resetSortGenerationRef.current;
+      setSortMethod(loadedMethod);
+      sortMethodRef.current = loadedMethod;
       setName(nextCombo?.name || "");
       setDescription(nextCombo?.description || "");
-      setModels((nextCombo?.models || []).map((m) => normalizeModelEntry(m)));
-      const nextStrategy = nextCombo?.strategy || comboDefaults?.strategy || "priority";
-      setStrategy(nextStrategy);
-      setShowMoreStrategies(isGuidedAdvancedStrategy(nextStrategy));
-      setShowStrategyTips(false);
+      // Branch so only one setModels runs (no raw-then-sorted double set).
+      // Score branch is async; guard with generation + cancelled from the caller's effect.
+      if (loadedMethod === "manual") {
+        setModels(nextChat.models);
+      } else if (loadedMethod === "score") {
+        const base = nextChat.models;
+        fetchProviderRankings()
+          .then((rk) => sortComboStepsByScore(base, rk))
+          .then((sorted) => {
+            if (resetSortGenerationRef.current !== myGen) return;
+            setModels(sorted as typeof base);
+          })
+          .catch(() => {
+            if (resetSortGenerationRef.current !== myGen) return;
+            setModels(base);
+          });
+      } else {
+        const base = nextChat.models;
+        setModels(sortComboStepsSync(base, loadedMethod));
+      }
+      setStrategy(nextChat.strategy);
       setConfig(nextConfig);
       setShowAdvanced(isExpertMode);
       setNameError("");
@@ -2138,11 +2751,11 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
     contextLength,
   ]);
 
-  useEffect(() => {
-    if (!comboBuilderStages.includes(builderStage)) {
-      setBuilderStage("strategy");
-    }
-  }, [builderStage, comboBuilderStages]);
+  // Keep the stage on a real option — self-extinguishing state adjustment during
+  // render (react-hooks/set-state-in-effect).
+  if (!comboBuilderStages.includes(builderStage)) {
+    setBuilderStage("strategy");
+  }
 
   const hasPricingForModel = useCallback(
     (modelValue) => {
@@ -2151,22 +2764,48 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
 
       const { providerId: providerIdentifier, modelId } = parsed;
       const matchedNode = findProviderNodeByIdentifier(providerNodes, providerIdentifier);
-
-      const providerCandidates = [providerIdentifier];
-      if (matchedNode?.apiType) providerCandidates.push(matchedNode.apiType);
-      if (matchedNode?.name) providerCandidates.push(String(matchedNode.name).toLowerCase());
-
-      return providerCandidates.some((candidate) => !!pricingByProvider?.[candidate]?.[modelId]);
+      return hasComboModelPricing(pricingByProvider, providerIdentifier, modelId, matchedNode);
     },
     [pricingByProvider, providerNodes]
   );
 
   const [dragIndex, setDragIndex] = useState(null);
   const [dragOverIndex, setDragOverIndex] = useState(null);
+  const [builderSelectionMode, setBuilderSelectionMode] = useState<"step" | "global">("step");
+  const [globalSearchQuery, setGlobalSearchQuery] = useState("");
+
   const builderProviders = useMemo(
-    () => builderOptions.providers || [],
-    [builderOptions.providers]
+    () =>
+      (builderOptions.providers || [])
+        .map((provider) => ({
+          ...provider,
+          models: (provider.models || []).filter((model) =>
+            modelSupportsComboEndpoint(model, activeEndpoint)
+          ),
+        }))
+        .filter((provider) => provider.models.length > 0),
+    [activeEndpoint, builderOptions.providers]
   );
+  // Manual entry (expert mode) is how a model the catalog does not list gets added, so the typed
+  // prefix resolves against every configured provider — `builderProviders` drops a provider that
+  // has no catalog model for the active capability tab, which is right for the pickers only.
+  const manualEntryProviders = builderOptions.providers || [];
+
+  const allGlobalModels = useMemo(() => buildGlobalModelList(builderProviders), [builderProviders]);
+
+  const filteredGlobalModels = useMemo(
+    () => filterGlobalModelList(allGlobalModels, globalSearchQuery),
+    [allGlobalModels, globalSearchQuery]
+  );
+
+  const handleAddGlobalModelStep = (step: any) => {
+    setModels((prev) => addGlobalModelStep(prev, step) as typeof prev);
+  };
+
+  const handleAddAllGlobalSearchMatches = () => {
+    setModels((prev) => addAllGlobalSearchMatches(prev, filteredGlobalModels) as typeof prev);
+  };
+
   const builderComboRefs = (builderOptions.comboRefs || []).filter(
     (comboRef) => comboRef.name !== combo?.name && comboRef.name !== name.trim()
   );
@@ -2194,16 +2833,11 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
             builderConnectionId !== COMBO_BUILDER_AUTO_CONNECTION ? builderConnectionId : null,
           connectionLabel: selectedBuilderConnection?.label || null,
           allowedConnectionIds: builderEffectiveAllowedConnectionIds,
+          // use the already-corrected routing prefix (e.g. a no-auth
+          // provider's alias) instead of letting it default to the raw providerId.
+          modelPrefix: parseQualifiedModel(selectedBuilderModel.qualifiedModel)?.providerId,
         })
       : null;
-  const builderHasDuplicate =
-    builderCandidateStep && hasExactModelStepDuplicate(models, builderCandidateStep);
-  const manualModelStep = buildManualComboModelStep({
-    value: manualModelInput,
-    providers: builderProviders,
-  });
-  const manualModelHasDuplicate =
-    manualModelStep && hasExactModelStepDuplicate(models, manualModelStep);
   const weightTotal = models.reduce((sum, modelEntry) => sum + (modelEntry.weight || 0), 0);
   const pricedModelCount = models.reduce(
     (count, modelEntry) => count + (hasPricingForModel(modelEntry.model) ? 1 : 0),
@@ -2316,6 +2950,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
 
   const fetchModalData = async () => {
     setBuilderLoading(true);
+    setBuilderLoadError(false);
     try {
       const [aliasesRes, nodesRes, pricingRes, builderRes] = await Promise.all([
         fetch("/api/models/alias"),
@@ -2324,9 +2959,9 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
         fetch("/api/combos/builder/options"),
       ]);
 
-      if (!aliasesRes.ok || !nodesRes.ok) {
+      if (!aliasesRes.ok || !nodesRes.ok || !builderRes.ok) {
         throw new Error(
-          `Failed to fetch data: aliases=${aliasesRes.status}, nodes=${nodesRes.status}`
+          `Failed to fetch data: aliases=${aliasesRes.status}, nodes=${nodesRes.status}, builder=${builderRes.status}`
         );
       }
       const pricingData = pricingRes.ok ? await pricingRes.json() : {};
@@ -2344,45 +2979,55 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
         providers: builderData.providers || [],
         comboRefs: builderData.comboRefs || [],
       });
+      setStaleModels(buildStaleModelSet(builderData.staleComboRefs));
+      setHiddenComboRefs(
+        Array.isArray(builderData.hiddenComboRefs) ? builderData.hiddenComboRefs : []
+      );
     } catch (error) {
       console.error("Error fetching modal data:", error);
+      setBuilderLoadError(true);
       setBuilderOptions({ providers: [], comboRefs: [] });
+      setStaleModels(new Set());
+      setHiddenComboRefs(null);
     } finally {
       setBuilderLoading(false);
     }
   };
 
   useEffect(() => {
-    if (isOpen) fetchModalData();
+    // Async continuation — see react-hooks/set-state-in-effect.
+    if (isOpen) {
+      void (async () => {
+        await fetchModalData();
+      })();
+    }
   }, [isOpen]);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    setBuilderProviderId("");
-    setBuilderModelId("");
-    setBuilderConnectionId(COMBO_BUILDER_AUTO_CONNECTION);
-    setBuilderAllowedConnectionIds([]);
-    setManualModelInput("");
-    setManualModelError("");
-    setBuilderComboRefName("");
-    setBuilderError("");
-    setBuilderStage("basics");
-  }, [combo?.id, isOpen]);
+  // Reset the builder inputs whenever the modal (re)opens or switches combos —
+  // state adjustment during render (react-hooks/set-state-in-effect).
+  const [prevBuilderResetKey, setPrevBuilderResetKey] = useState<{
+    comboId: string | undefined;
+    isOpen: boolean;
+  }>({ comboId: combo?.id, isOpen });
+  if (prevBuilderResetKey.comboId !== combo?.id || prevBuilderResetKey.isOpen !== isOpen) {
+    setPrevBuilderResetKey({ comboId: combo?.id, isOpen });
+    if (isOpen) {
+      setBuilderProviderId("");
+      setBuilderModelId("");
+      setBuilderConnectionId(COMBO_BUILDER_AUTO_CONNECTION);
+      setBuilderAllowedConnectionIds([]);
+      setManualModelInput("");
+      setManualModelError("");
+      setBuilderComboRefName("");
+      setBuilderError("");
+      setBuilderStage("basics");
+    }
+  }
 
   useEffect(() => {
     if (!isOpen) return;
 
     let cancelled = false;
-
-    if (combo) {
-      resetFormForCombo(combo);
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    createDraftStateRef.current = getEmptyCreateDraftSnapshot();
-    resetFormForCombo(null, null);
 
     const loadDefaults = async () => {
       try {
@@ -2409,20 +3054,30 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
       }
     };
 
-    loadDefaults();
+    // Async continuation — the compiler rejects sync calls to setter-capturing
+    // callbacks from the effect body (react-hooks/set-state-in-effect).
+    void (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      if (combo) {
+        resetFormForCombo(combo);
+        return;
+      }
+      createDraftStateRef.current = getEmptyCreateDraftSnapshot();
+      resetFormForCombo(null, null);
+      await loadDefaults();
+    })();
 
     return () => {
       cancelled = true;
     };
   }, [combo, getEmptyCreateDraftSnapshot, isExpertMode, isOpen, resetFormForCombo]);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    if (builderProviderId) return;
-    if (builderProviders.length === 1) {
-      setBuilderProviderId(builderProviders[0].providerId);
-    }
-  }, [builderProviderId, builderProviders, isOpen]);
+  // Default to the only available provider — self-extinguishing state adjustment
+  // during render (react-hooks/set-state-in-effect).
+  if (isOpen && !builderProviderId && builderProviders.length === 1) {
+    setBuilderProviderId(builderProviders[0].providerId);
+  }
 
   useEffect(() => {
     if (!strategyChangeMountedRef.current) {
@@ -2455,8 +3110,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
     else setNameError("");
   };
 
-  const handleBuilderProviderChange = (e) => {
-    const nextProviderId = e.target.value;
+  const handleBuilderProviderChange = (nextProviderId: string) => {
     setBuilderProviderId(nextProviderId);
     setBuilderModelId("");
     setBuilderConnectionId(COMBO_BUILDER_AUTO_CONNECTION);
@@ -2473,8 +3127,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
     setBuilderError("");
   };
 
-  const handleBuilderModelChange = (e) => {
-    const nextModelId = e.target.value;
+  const handleBuilderModelChange = (nextModelId: string) => {
     setBuilderModelId(nextModelId);
     setBuilderError("");
 
@@ -2493,8 +3146,8 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
     );
   };
 
-  const handleBuilderConnectionChange = (e) => {
-    setBuilderConnectionId(e.target.value || COMBO_BUILDER_AUTO_CONNECTION);
+  const handleBuilderConnectionChange = (value: string) => {
+    setBuilderConnectionId(value || COMBO_BUILDER_AUTO_CONNECTION);
     setBuilderError("");
   };
 
@@ -2518,18 +3171,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
         builderConnectionId !== COMBO_BUILDER_AUTO_CONNECTION ? builderConnectionId : null,
       connectionLabel: selectedBuilderConnection?.label || null,
       allowedConnectionIds: builderEffectiveAllowedConnectionIds,
+      // use the already-corrected routing prefix (e.g. a no-auth
+      // provider's alias) instead of letting it default to the raw providerId.
+      modelPrefix: parseQualifiedModel(selectedBuilderModel.qualifiedModel)?.providerId,
     });
-
-    if (hasExactModelStepDuplicate(models, nextStep)) {
-      setBuilderError(
-        getI18nOrFallback(
-          t,
-          "builderDuplicateExact",
-          "This exact provider/model/account step is already in the combo."
-        )
-      );
-      return;
-    }
 
     const nextModels = [...models, nextStep];
     setModels(nextModels);
@@ -2556,7 +3201,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
 
     const resolvedProviderId = resolveComboBuilderProviderId(
       parsedManualModel.providerId,
-      builderProviders
+      manualEntryProviders
     );
     if (!resolvedProviderId) {
       setManualModelError(
@@ -2567,23 +3212,12 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
 
     const nextStep = buildManualComboModelStep({
       value: manualModelInput,
-      providers: builderProviders,
+      providers: manualEntryProviders,
     });
 
     if (!nextStep) {
       setManualModelError(
         getI18nOrFallback(t, "manualModelInvalid", "Enter a model as provider/model.")
-      );
-      return;
-    }
-
-    if (hasExactModelStepDuplicate(models, nextStep)) {
-      setManualModelError(
-        getI18nOrFallback(
-          t,
-          "builderDuplicateExact",
-          "This exact provider/model/account step is already in the combo."
-        )
       );
       return;
     }
@@ -2608,7 +3242,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
     setBuilderError("");
   };
 
-  const handleAddModel = (model) => {
+  const handleAddModel = async (model) => {
+    // Use refs to avoid stale closure when awaiting a score fetch.
+    const currentModels = (modelsRef.current ?? models) as typeof models;
+    const currentMethod = sortMethodRef.current;
     const qualifiedModel = typeof model?.value === "string" ? model.value : "";
     const parsedModel = parseQualifiedModel(qualifiedModel);
     const resolvedProviderId =
@@ -2622,7 +3259,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
       ...(resolvedProviderId ? { providerId: resolvedProviderId } : {}),
       weight: 0,
     };
-    if (hasExactModelStepDuplicate(models, nextEntry)) {
+    if (hasExactModelStepDuplicate(currentModels, nextEntry)) {
       setBuilderError(
         getI18nOrFallback(
           t,
@@ -2632,10 +3269,25 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
       );
       return;
     }
-    setModels([...models, nextEntry]);
+    const added = [...currentModels, nextEntry];
+    if (currentMethod === "manual") {
+      setModels(added);
+    } else if (currentMethod === "score") {
+      try {
+        const rankings = await fetchProviderRankings();
+        // Single-user modal; rapid double-add while fetch is in flight is low-probability.
+        const sorted = await sortComboStepsByScore(added, rankings);
+        setModels(sorted);
+      } catch {
+        setModels(added);
+      }
+    } else {
+      setModels(sortComboStepsSync(added, currentMethod as "provider" | "name"));
+    }
     setBuilderError("");
   };
 
+  // Per-step on/off: a step turned off stays in the combo and is skipped by routing.
   const handleToggleStep = (index) => {
     setModels(
       models.map((m, i) => {
@@ -2653,7 +3305,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
     setModels(models.filter((_, i) => i !== index));
   };
 
-  // Clicking a model that is
+  // Upstream PR $1: clicking a model that is
   // already in the combo, inside ModelSelectModal, deselects it in place. We
   // strip every step whose qualified model matches — duplicates with a
   // different providerId/weight that point at the same model id are all
@@ -2673,10 +3325,29 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
   // would each close over the same stale `models` snapshot and keep only the
   // last entry. Extracted so tests exercise this real implementation instead
   // of a hand-maintained mirror.
-  const handleAddModels = (selected) => {
-    const { next, addedAny } = computeBatchAddModelSteps(models, selected, builderProviders);
+  const handleAddModels = async (selected) => {
+    // Same ref discipline as handleAddModel — don't rely on closed-over render snapshot.
+    const currentModels = (modelsRef.current ?? models) as typeof models;
+    const currentMethod = sortMethodRef.current;
+    const { next, addedAny } = computeBatchAddModelSteps(currentModels, selected, builderProviders);
     if (!addedAny) return;
-    setModels(next);
+    if (currentMethod === "manual") {
+      setModels(next);
+    } else if (currentMethod === "score") {
+      try {
+        const rankings = await fetchProviderRankings();
+        // Functional note: `next` is the post-batch snapshot. Concurrent single-add
+        // racing this batch is low-probability single-user; last write wins.
+        const sorted = await sortComboStepsByScore(next as ComboStep[], rankings);
+        setModels(sorted as typeof next);
+      } catch {
+        setModels(next);
+      }
+    } else {
+      setModels(
+        sortComboStepsSync(next as ComboStep[], currentMethod as "provider" | "name") as typeof next
+      );
+    }
     setBuilderError("");
   };
 
@@ -2754,18 +3425,29 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
     );
   };
 
+  // these ids are a literal, so they drift whenever a provider catalog
+  // changes and the combo is created with targets that resolve to nothing. The
+  // three Qoder entries below replace `kimi-k2-thinking`, `qwen3-coder-plus` and
+  // `deepseek-v3.2`, which the Qoder registry no longer carries.
+  // `tests/unit/combo-preset-models-resolve-14077.test.ts` pins every entry
+  // against the registry so the next catalog change fails there instead of in a
+  // user's combo.
   const FREE_STACK_PRESET_MODELS = [
-    { model: "agy/gemini-3.5-flash-low", weight: 0 },
+    { model: "agy/gemini-3.7-flash-low", weight: 0 },
     { model: "kr/claude-sonnet-4.5", weight: 0 },
-    { model: "if/kimi-k2-thinking", weight: 0 },
-    { model: "if/qwen3-coder-plus", weight: 0 },
-    { model: "if/deepseek-v3.2", weight: 0 },
+    { model: "if/kimi-k2.7-code", weight: 0 },
+    { model: "if/qwen3.7-plus", weight: 0 },
+    { model: "if/deepseek-v4-pro", weight: 0 },
     { model: "nvidia/llama-3.3-70b-instruct", weight: 0 },
-    { model: "groq/llama-3.3-70b-versatile", weight: 0 },
+    { model: "groq/openai/gpt-oss-120b", weight: 0 },
   ];
 
+  // Found by the guard, not reported in the issue: Cursor carries no
+  // `claude-4.6-opus-*` at all — that generation is sonnet-only there, and opus
+  // lives under `claude-opus-5-*`. The sibling sonnet entry below resolves, which
+  // is why this one went unnoticed.
   const PAID_PREMIUM_PRESET_MODELS = [
-    { model: "cu/claude-4.6-opus-high", weight: 0 },
+    { model: "cu/claude-opus-5-high", weight: 0 },
     { model: "antigravity/claude-sonnet-4-6", weight: 0 },
     { model: "cu/claude-4.6-sonnet-high", weight: 0 },
     { model: "antigravity/gemini-pro-agent", weight: 0 },
@@ -2773,7 +3455,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
 
   const applyTemplate = (template) => {
     setStrategy(template.strategy);
-    if (isGuidedAdvancedStrategy(template.strategy)) setShowMoreStrategies(true);
     setConfig((prev) => ({ ...prev, ...template.config }));
     if (!name.trim()) setName(template.suggestedName);
     if (template.id === "free-stack") {
@@ -2808,6 +3489,30 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
     const newModels = [...models];
     [newModels[index], newModels[index + 1]] = [newModels[index + 1], newModels[index]];
     setModels(newModels);
+  };
+
+  const handleSortChange = async (next: SortMethod) => {
+    if (!isValidSortMethod(next)) return;
+    setSortMethod(next);
+    sortMethodRef.current = next;
+    setConfig((prev) => ({ ...prev, modelSort: { method: next } }));
+    if (next === "manual") return;
+    if (next === "score") {
+      try {
+        const rankings = await fetchProviderRankings();
+        // Capture snapshot; if a concurrent add lands while rankings fetch
+        // is in flight, modelsRef has the freshest value — prefer it at
+        // sort time. Single-user UI, low-probability race; fallback keeps
+        // previous models if the rankings fetch fails (mirrors load path).
+        const snapshot = (modelsRef.current ?? models) as ComboStep[];
+        const sorted = await sortComboStepsByScore(snapshot, rankings);
+        setModels(sorted as typeof models);
+      } catch {
+        // Keep previous models; same silent-fallback precedent as load path.
+      }
+      return;
+    }
+    setModels((prev) => sortComboStepsSync(prev as ComboStep[], next) as typeof prev);
   };
 
   // Drag and Drop handlers
@@ -2847,15 +3552,40 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
   };
 
   const handleSave = async () => {
-    if (!validateName(name)) return;
-    if (hasNoModels || hasInvalidWeightedTotal || hasCostOptimizedWithoutPricing) return;
+    if (hasDisallowedReservedName || !validateName(name)) return;
+    if (models.length > 0 && (hasInvalidWeightedTotal || hasCostOptimizedWithoutPricing)) return;
+    const drafts: Partial<Record<ComboEndpoint, CapabilityDraft>> = {
+      ...capabilityDraftsRef.current,
+      [activeEndpoint]: {
+        models: models as ComboStep[],
+        strategy,
+        config: sanitizeComboRuntimeConfig(config),
+      },
+    };
+    const chatDraft = drafts.chat;
+    if (!chatDraft || chatDraft.models.length === 0) {
+      setBuilderError(t("endpointChatTargetRequired"));
+      return;
+    }
+    if (hasInvalidWeightedRoute(drafts)) {
+      setBuilderError(t("endpointWeightedRouteTotalInvalid"));
+      return;
+    }
     setSaving(true);
+
+    const routes = buildCapabilityRoutes(drafts, isExpertMode);
+    const savedChat = routes.chat!;
 
     const saveData: any = {
       name: name.trim(),
-      models,
-      strategy,
+      models: savedChat.models,
+      strategy: savedChat.strategy,
+      routes,
     };
+
+    // When editing an existing combo from the dashboard form, synchronize allowedProviders
+    // and clear legacy family restrictions so adding steps across providers never triggers COMBO_008
+    Object.assign(saveData, computeAllowedRestrictionSync(isEdit, combo, routeTargets(routes)));
 
     // Per-combo description. Free-text, optional, persisted in combo data.
     if (description.trim()) {
@@ -2865,40 +3595,27 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
       saveData.description = null;
     }
 
-    const configToSave = sanitizeComboRuntimeConfig(config);
-    if (strategy === "round-robin") {
-      if (config.concurrencyPerModel !== undefined)
-        configToSave.concurrencyPerModel = config.concurrencyPerModel;
-      if (config.queueTimeoutMs !== undefined) configToSave.queueTimeoutMs = config.queueTimeoutMs;
-      if (config.stickyRoundRobinLimit !== undefined)
-        configToSave.stickyRoundRobinLimit = config.stickyRoundRobinLimit;
-    }
-    if (strategy === "weighted" && config.stickyWeightedLimit !== undefined) {
-      configToSave.stickyWeightedLimit = config.stickyWeightedLimit;
-    }
-    if (
-      usesIntelligentBuilderStage &&
-      !isExpertMode &&
-      (!Array.isArray(configToSave.candidatePool) || configToSave.candidatePool.length === 0)
-    ) {
-      const derivedCandidatePool = deriveCandidatePoolFromModels(models);
-      if (derivedCandidatePool.length > 0) {
-        configToSave.candidatePool = derivedCandidatePool;
-      }
-    }
+    const configToSave = sanitizeComboRuntimeConfig(savedChat.config);
     const hasConfigToSave = Object.keys(configToSave).length > 0;
     const hadExistingConfig = Object.keys(sanitizeComboRuntimeConfig(combo?.config)).length > 0;
     if (hasConfigToSave || (isEdit && hadExistingConfig)) {
       saveData.config = configToSave;
     }
 
-    // Agent features
-    if (agentSystemMessage.trim()) saveData.system_message = agentSystemMessage.trim();
-    else delete saveData.system_message;
-    if (agentToolFilter.trim()) saveData.tool_filter_regex = agentToolFilter.trim();
-    else delete saveData.tool_filter_regex;
-    if (agentContextCache) saveData.context_cache_protection = true;
-    else delete saveData.context_cache_protection;
+    // Agent features. A cleared field is sent as null on edit
+    // rather than omitted, because PUT merges over the stored record.
+    delete saveData.system_message;
+    delete saveData.tool_filter_regex;
+    delete saveData.context_cache_protection;
+    Object.assign(
+      saveData,
+      buildAgentFeaturePatch({
+        systemMessage: agentSystemMessage,
+        toolFilter: agentToolFilter,
+        contextCache: agentContextCache,
+        isEdit,
+      })
+    );
 
     // Validate and save context_length
     if (contextLength !== undefined && contextLength !== null) {
@@ -2934,9 +3651,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
     usesIntelligentBuilderStage && (isExpertMode || builderStage === "intelligent");
   const showReviewSection = !isExpertMode && builderStage === "review";
   const advancedConfigVisible = isExpertMode || showAdvanced;
-  const isAdvancedStrategySelected = isGuidedAdvancedStrategy(strategy);
-  // Derived so the selected strategy can never be hidden inside a collapsed disclosure.
-  const moreStrategiesExpanded = showMoreStrategies || isAdvancedStrategySelected;
+  const strategyLabelId = useId();
 
   return (
     <>
@@ -2947,9 +3662,55 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
         size="full"
       >
         <div className="flex flex-col gap-3">
+          <Card.Section>
+            <div className="mb-2">
+              <p className="text-xs font-semibold text-text-main">{t("endpointBehaviorTitle")}</p>
+              <p className="mt-0.5 text-xs text-text-muted">{t("endpointBehaviorDescription")}</p>
+            </div>
+            <div className="flex flex-wrap gap-2" role="tablist" aria-label={t("endpointTabsAria")}>
+              {COMBO_ENDPOINTS.map((endpoint) => {
+                const configured =
+                  endpoint === activeEndpoint
+                    ? models.length > 0
+                    : configuredEndpoints.has(endpoint);
+                return (
+                  <Button
+                    key={endpoint}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeEndpoint === endpoint}
+                    variant={activeEndpoint === endpoint ? "primary" : "secondary"}
+                    size="sm"
+                    onClick={() => switchCapability(endpoint)}
+                  >
+                    {t(`endpointTabs.${endpoint}`)}
+                    {configured ? " •" : ""}
+                  </Button>
+                );
+              })}
+            </div>
+          </Card.Section>
           {!isExpertMode && (
-            <div className="rounded-lg border border-border bg-surface-2/50 p-3">
-              <div className="grid grid-cols-1 md:grid-cols-5 gap-1.5">
+            <Card.Section>
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <div>
+                  <p className="text-xs font-semibold text-text-main">
+                    {getI18nOrFallback(t, "builderFlowTitle", "Combo Builder Flow")}
+                  </p>
+                  <p className="text-xs text-text-muted mt-0.5">
+                    {getI18nOrFallback(
+                      t,
+                      "builderStagesDescription",
+                      "Move through the stages in order to define the combo, build the steps, choose the routing strategy and review the result."
+                    )}
+                  </p>
+                </div>
+                <span className="ci-eyebrow" data-size="3xs">
+                  {Math.max(currentStageIndex + 1, 1)}/{visibleStageMeta.length}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
                 {visibleStageMeta.map((stageMeta, index) => {
                   const isActive = builderStage === stageMeta.id;
                   const canVisitStage = isActive
@@ -2966,57 +3727,60 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             ? usesIntelligentBuilderStage
                             : builderStageChecks.strategy;
 
+                  const stageStatus =
+                    index < currentStageIndex
+                      ? getI18nOrFallback(t, "builderStageVisited", "Visited")
+                      : isActive
+                        ? getI18nOrFallback(t, "builderStageCurrent", "Current")
+                        : canVisitStage
+                          ? getI18nOrFallback(t, "builderStagePending", "Pending")
+                          : getI18nOrFallback(t, "builderStageLocked", "Locked");
+
                   return (
-                    <button
+                    // A stage of the builder stepper: a kit Tile (action), with the current
+                    // stage marked by aria-current="step" rather than a pressed toggle.
+                    <Tile
                       key={stageMeta.id}
-                      type="button"
+                      aria-current={isActive ? "step" : undefined}
                       data-testid={`combo-builder-stage-${stageMeta.id}`}
                       onClick={() => {
                         if (!canVisitStage) return;
                         setBuilderStage(stageMeta.id);
                       }}
                       disabled={!canVisitStage}
-                      className={`text-left rounded-lg border px-3 py-2 min-h-11 transition-all ${
-                        isActive
-                          ? "border-primary bg-primary/8"
-                          : canVisitStage
-                            ? "border-border bg-surface hover:border-primary/40"
-                            : "border-border bg-surface-2/50 opacity-60 cursor-not-allowed"
+                      className={`gap-2 px-3 py-2 ${
+                        isActive ? "border-primary bg-primary/8 hover:border-primary" : ""
                       }`}
-                    >
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={`material-symbols-outlined text-[14px] ${
+                      icon={
+                        <Icon
+                          name={isCompleted && !isActive ? "check_circle" : stageMeta.icon}
+                          size={14}
+                          className={
                             isCompleted && !isActive
                               ? "text-success"
                               : isActive
-                                ? "text-primary-text"
+                                ? "text-primary"
                                 : "text-text-muted"
-                          }`}
-                        >
-                          {isCompleted && !isActive ? "check_circle" : stageMeta.icon}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-text-main">
-                          {getI18nOrFallback(t, stageMeta.labelKey, stageMeta.fallbackLabel)}
-                        </span>
-                        <span className="text-[10px] uppercase tracking-wide text-text-muted">
-                          {index + 1}/{visibleStageMeta.length}
-                        </span>
-                      </div>
-                      {isActive && (
-                        <p className="text-[11px] text-text-muted mt-1 leading-[1.45]">
-                          {getI18nOrFallback(
-                            t,
-                            stageMeta.descriptionKey,
-                            stageMeta.fallbackDescription
-                          )}
-                        </p>
+                          }
+                        />
+                      }
+                      title={getI18nOrFallback(
+                        t,
+                        `builderStage.${stageMeta.id}.label`,
+                        stageMeta.fallbackLabel
                       )}
-                    </button>
+                      description={getI18nOrFallback(
+                        t,
+                        `builderStage.${stageMeta.id}.description`,
+                        stageMeta.fallbackDescription
+                      )}
+                    >
+                      <span className="ci-eyebrow">{stageStatus}</span>
+                    </Tile>
                   );
                 })}
               </div>
-            </div>
+            </Card.Section>
           )}
 
           {showBasicsSection && (
@@ -3030,18 +3794,17 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                   onChange={handleNameChange}
                   placeholder={t("comboNamePlaceholder")}
                   error={nameError}
+                  hint={!isExpertMode ? t("nameHint") : undefined}
                 />
-                {!isExpertMode && (
-                  <p className="text-[10px] text-text-muted mt-0.5">{t("nameHint")}</p>
-                )}
               </div>
 
               {/* Description — optional free-text note for this combo */}
-              <div>
-                <label className="text-[11px] font-medium text-text-muted block mb-0.5">
-                  {getI18nOrFallback(t, "comboDescription", "Description")}
-                </label>
-                <textarea
+              <Field
+                htmlFor="combo-description-input"
+                label={getI18nOrFallback(t, "comboDescription", "Description")}
+              >
+                <Textarea
+                  id="combo-description-input"
                   rows={2}
                   data-testid="combo-description-input"
                   value={description}
@@ -3051,17 +3814,17 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                     "comboDescriptionPlaceholder",
                     "Optional note describing this combo"
                   )}
-                  className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none resize-none"
+                  className="resize-none"
                 />
-              </div>
+              </Field>
 
               {!isEdit && !isExpertMode && (
-                <div className="rounded-lg border border-border bg-surface-2/50 p-3">
+                <Card.Section>
                   <div className="mb-2">
                     <p className="text-xs font-medium">
                       {getI18nOrFallback(t, "templatesTitle", COMBO_TEMPLATE_FALLBACK.title)}
                     </p>
-                    <p className="text-[10px] text-text-muted mt-0.5">
+                    <p className="text-xs text-text-muted mt-0.5">
                       {getI18nOrFallback(
                         t,
                         "templatesDescription",
@@ -3071,44 +3834,38 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1">
                     {COMBO_TEMPLATES.map((template) => (
-                      <button
-                        type="button"
+                      // Kit Tile (a plain action): the featured template keeps its FREE badge.
+                      <Tile
                         key={template.id}
                         onClick={() => applyTemplate(template)}
                         data-testid={`combo-template-${template.id}`}
-                        className={`text-left rounded-md border px-3 py-2 transition-all ${
-                          template.isFeatured
-                            ? "border-success/50 bg-success/5 hover:border-success/80 hover:bg-success/10 ring-1 ring-success/20"
-                            : "border-border bg-surface hover:border-primary/40 hover:bg-primary/5"
-                        }`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`material-symbols-outlined text-[16px] ${template.isFeatured ? "text-success" : "text-primary-text"}`}
-                          >
-                            {template.icon}
-                          </span>
-                          <span className="text-[12px] font-semibold text-text-main">
-                            {getI18nOrFallback(t, template.titleKey, template.fallbackTitle)}
-                          </span>
-                          {template.isFeatured && (
-                            <span className="ml-auto text-[10px] font-bold uppercase tracking-wide bg-success/20 text-success px-1.5 py-0.5 rounded">
+                        className="px-3 py-2"
+                        icon={
+                          <Icon
+                            name={template.icon}
+                            size={16}
+                            className={template.isFeatured ? "text-success" : "text-primary"}
+                          />
+                        }
+                        title={getI18nOrFallback(t, template.titleKey, template.fallbackTitle)}
+                        meta={
+                          template.isFeatured ? (
+                            <Badge size="sm" variant="success" className="uppercase tracking-wide">
                               FREE
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[10px] text-text-muted mt-1.5 leading-[1.5]">
-                          {getI18nOrFallback(t, template.descKey, template.fallbackDesc)}
-                        </p>
-                        <p
-                          className={`text-[10px] mt-1.5 font-medium ${template.isFeatured ? "text-success" : "text-primary-text"}`}
+                            </Badge>
+                          ) : undefined
+                        }
+                        description={getI18nOrFallback(t, template.descKey, template.fallbackDesc)}
+                      >
+                        <span
+                          className={`text-xs font-medium ${template.isFeatured ? "text-success" : "text-primary"}`}
                         >
                           {getI18nOrFallback(t, "templateApply", COMBO_TEMPLATE_FALLBACK.apply)} →
-                        </p>
-                      </button>
+                        </span>
+                      </Tile>
                     ))}
                   </div>
-                </div>
+                </Card.Section>
               )}
             </>
           )}
@@ -3117,197 +3874,56 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
           {showStrategySection && (
             <div>
               <div className="flex items-center gap-1 mb-1.5">
-                <label className="text-sm font-medium">
-                  {isExpertMode
-                    ? t("routingStrategy")
-                    : getI18nOrFallback(
-                        t,
-                        "guidedStrategyHeading",
-                        "How should TRouteAI pick a model?"
-                      )}
-                </label>
-                {!isExpertMode && (
-                  <Tooltip content={getStrategyDescription(t, strategy)}>
-                    <span className="material-symbols-outlined text-[13px] text-text-muted cursor-help">
-                      help
-                    </span>
-                  </Tooltip>
-                )}
+                <span id={strategyLabelId} className="text-sm font-medium">
+                  {t("routingStrategy")}
+                </span>
+                {!isExpertMode && <InfoTooltip text={getStrategyDescription(t, strategy)} />}
               </div>
-              {isExpertMode ? (
-                <div className="grid grid-cols-3 gap-1 p-0.5 bg-surface-2 rounded-lg">
-                  {STRATEGY_OPTIONS.map((s) => (
-                    <button
-                      key={s.value}
-                      onClick={() => setStrategy(s.value)}
-                      data-testid={`strategy-option-${s.value}`}
-                      title={!isExpertMode ? getStrategyDescription(t, s.value) : undefined}
+              {/* Strategies are a single choice → kit RadioGroup + ChoiceCard (spec §3). The
+                  wrapper keeps the testid on the clickable card (the kit input is 1px). */}
+              <RadioGroup
+                aria-labelledby={strategyLabelId}
+                value={strategy}
+                onValueChange={setStrategy}
+                className="[&>.ci-radio-group__items]:grid-cols-2 [&>.ci-radio-group__items]:gap-1.5 sm:[&>.ci-radio-group__items]:grid-cols-3"
+              >
+                {availableStrategyOptions.map((s) => (
+                  <div
+                    key={s.value}
+                    data-testid={`strategy-option-${s.value}`}
+                    title={!isExpertMode ? getStrategyDescription(t, s.value) : undefined}
+                    className="min-w-0"
+                  >
+                    <ChoiceCard
+                      value={s.value}
+                      tone={strategy === s.value ? "accent" : "neutral"}
+                      icon={<Icon name={s.icon} size={14} />}
+                      title={getStrategyLabel(t, s.value)}
                       aria-label={
                         isExpertMode
                           ? getStrategyLabel(t, s.value)
                           : `${getStrategyLabel(t, s.value)}. ${getStrategyDescription(t, s.value)}`
                       }
-                      className={`py-1.5 px-2 rounded-md text-xs font-medium transition-all ${
-                        strategy === s.value
-                          ? "bg-surface border border-border text-primary-text"
-                          : "text-text-muted hover:text-text-main"
-                      }`}
-                    >
-                      <span className="material-symbols-outlined text-[14px] align-middle mr-0.5">
-                        {s.icon}
-                      </span>
-                      {getStrategyLabel(t, s.value)}
-                      {typeof tTerm.has === "function" &&
-                      tTerm.has(s.value) &&
-                      tTerm(s.value).toLowerCase() !== getStrategyLabel(t, s.value).toLowerCase() ? (
-                        <span className="block text-[10px] font-normal leading-tight opacity-70">
-                          {tTerm(s.value)}
-                        </span>
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <>
-                  <div className="flex flex-col gap-2">
-                    {GUIDED_PRIMARY_STRATEGIES.map((option) => {
-                      const isSelected = strategy === option.value;
-                      const optionLabel = getGuidedStrategyLabel(t, option.value);
-                      return (
-                        <button
-                          key={option.value}
-                          type="button"
-                          onClick={() => setStrategy(option.value)}
-                          data-testid={`strategy-option-${option.value}`}
-                          aria-pressed={isSelected}
-                          className={`flex w-full items-start gap-3 rounded-card border p-3 text-left transition-all ${
-                            isSelected
-                              ? "border-primary bg-primary/10"
-                              : "border-border bg-surface hover:border-primary/40 hover:bg-bg-subtle"
-                          }`}
-                        >
-                          <span
-                            className={`material-symbols-outlined mt-0.5 text-[20px] ${
-                              isSelected ? "text-primary-text" : "text-text-muted"
-                            }`}
-                            aria-hidden="true"
-                          >
-                            {isSelected ? "radio_button_checked" : "radio_button_unchecked"}
-                          </span>
-                          <span className="min-w-0 flex-1">
-                            <span className="flex flex-wrap items-center gap-2">
-                              <span className="text-sm font-semibold text-text-main">
-                                {optionLabel}
-                              </span>
-                              {option.recommended && (
-                                <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary-text">
-                                  {getI18nOrFallback(
-                                    t,
-                                    "guidedStrategyRecommendedBadge",
-                                    "Recommended"
-                                  )}
-                                </span>
-                              )}
-                            </span>
-                            <span className="mt-0.5 block text-xs leading-5 text-text-muted">
-                              {getI18nOrFallback(t, option.descKey, option.descFallback)}
-                            </span>
-                          </span>
-                        </button>
-                      );
-                    })}
+                      className="h-full px-3 py-2 [&_.ci-choice-card__heading]:text-xs [&_.ci-choice-card__heading]:font-medium"
+                    />
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (isAdvancedStrategySelected) return;
-                      setShowMoreStrategies((previous) => !previous);
-                    }}
-                    aria-expanded={moreStrategiesExpanded}
-                    aria-controls="combo-more-strategies"
-                    aria-disabled={isAdvancedStrategySelected || undefined}
-                    title={
-                      isAdvancedStrategySelected
-                        ? getI18nOrFallback(
-                            t,
-                            "moreStrategiesLockedHint",
-                            "Your selected strategy is in this list, so it stays open."
-                          )
-                        : undefined
-                    }
-                    data-testid="strategy-more-toggle"
-                    className={`mt-2 inline-flex items-center gap-1 rounded-control px-2 py-1 text-xs font-medium transition-colors ${
-                      isAdvancedStrategySelected
-                        ? "cursor-default text-text-muted"
-                        : "text-primary-text hover:bg-primary/10"
-                    }`}
-                  >
-                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                      {moreStrategiesExpanded ? "expand_less" : "expand_more"}
-                    </span>
-                    {getI18nOrFallback(t, "moreStrategiesToggle", "More strategies (advanced)")}
-                  </button>
-                  {moreStrategiesExpanded && (
-                    <div
-                      id="combo-more-strategies"
-                      className="mt-1 grid grid-cols-2 sm:grid-cols-3 gap-1 p-0.5 bg-surface-2 rounded-lg"
-                    >
-                      {GUIDED_ADVANCED_STRATEGY_OPTIONS.map((s) => (
-                        <button
-                          key={s.value}
-                          type="button"
-                          onClick={() => setStrategy(s.value)}
-                          data-testid={`strategy-option-${s.value}`}
-                          aria-pressed={strategy === s.value}
-                          title={getStrategyDescription(t, s.value)}
-                          aria-label={`${getStrategyLabel(t, s.value)}. ${getStrategyDescription(t, s.value)}`}
-                          className={`py-1.5 px-2 rounded-md text-xs font-medium transition-all ${
-                            strategy === s.value
-                              ? "bg-surface border border-border text-primary-text"
-                              : "text-text-muted hover:text-text-main"
-                          }`}
-                        >
-                          <span className="material-symbols-outlined text-[14px] align-middle mr-0.5">
-                            {s.icon}
-                          </span>
-                          {getStrategyLabel(t, s.value)}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
+                ))}
+              </RadioGroup>
               {!isExpertMode && (
                 <>
-                  {/* Primary choices already carry a plain description on their card. */}
-                  {isAdvancedStrategySelected && (
-                    <p className="text-[10px] text-text-muted mt-0.5">
-                      {getStrategyDescription(t, strategy)}
-                    </p>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setShowStrategyTips((previous) => !previous)}
-                    aria-expanded={showStrategyTips}
-                    aria-controls="combo-strategy-tips"
-                    data-testid="strategy-tips-toggle"
-                    className="mt-2 inline-flex items-center gap-1 rounded-control px-2 py-1 text-xs font-medium text-primary-text transition-colors hover:bg-primary/10"
-                  >
-                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                      {showStrategyTips ? "expand_less" : "expand_more"}
-                    </span>
-                    {getI18nOrFallback(t, "strategyTipsToggle", "Tips and recommended settings")}
-                  </button>
-                  {showStrategyTips && (
-                    <div id="combo-strategy-tips" className="mt-1 flex flex-col gap-2">
-                      <StrategyGuidanceCard strategy={strategy} />
-                      <StrategyRecommendationsPanel
-                        strategy={strategy}
-                        onApply={applyStrategyRecommendations}
-                        showNudge={showStrategyNudge}
-                      />
-                    </div>
-                  )}
+                  <p className="text-xs text-text-muted mt-0.5">
+                    {getStrategyDescription(t, strategy)}
+                  </p>
+                  <div className="mt-2">
+                    <StrategyGuidanceCard strategy={strategy} />
+                  </div>
+                  <div className="mt-2">
+                    <StrategyRecommendationsPanel
+                      strategy={strategy}
+                      onApply={applyStrategyRecommendations}
+                      showNudge={showStrategyNudge}
+                    />
+                  </div>
                 </>
               )}
             </div>
@@ -3316,6 +3932,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
           {showIntelligentSection && (
             <BuilderIntelligentStep
               t={t}
+              strategy={strategy}
               config={config}
               activeProviders={builderProviders}
               onChange={(nextIntelligentConfig: any) =>
@@ -3335,51 +3952,51 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
           {showStepsSection && (
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-sm font-medium">{t("models")}</label>
+                <h3 className="ci-heading" data-size="sm">
+                  {t("models")}
+                </h3>
                 {strategy === "weighted" && models.length > 1 && (
-                  <button
-                    onClick={handleAutoBalance}
-                    className="text-[10px] text-primary-text hover:text-primary-text/80 transition-colors"
-                  >
+                  <Button size="sm" variant="ghost" icon="balance" onClick={handleAutoBalance}>
                     {t("autoBalance")}
-                  </button>
+                  </Button>
                 )}
               </div>
 
-              <div className="rounded-lg border border-border bg-surface-2/50 p-3 mb-2">
+              <Card.Section className="mb-2">
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <p className="text-xs font-semibold text-text-main">
                       {getI18nOrFallback(t, "builderTitle", "Precision Builder")}
                     </p>
                     {!isExpertMode && (
-                      <p className="text-[10px] text-text-muted mt-0.5">
+                      <p className="text-xs text-text-muted mt-0.5">
                         {getI18nOrFallback(
                           t,
                           "builderStepsDescription",
-                          "Build each combo step in sequence: provider, model, then account. This allows repeating the same provider and model with different accounts."
+                          "Build each combo step in sequence: provider, model, then account. The same model can be added again, including on the same account."
                         )}
                       </p>
                     )}
                   </div>
                   {!isExpertMode && (
-                    <button
-                      type="button"
+                    <Button
+                      size="sm"
+                      variant="outline"
                       onClick={() => setShowModelSelect(true)}
-                      className="text-[10px] shrink-0 text-primary-text hover:text-primary-text/80 transition-colors"
+                      className="shrink-0"
                     >
                       {getI18nOrFallback(t, "builderBrowseCatalog", "Legacy model browser")}
-                    </button>
+                    </Button>
                   )}
                 </div>
 
                 {isExpertMode && (
                   <div className="mt-3 rounded-md border border-border bg-surface px-2.5 py-2">
-                    <label className="text-[10px] font-medium uppercase tracking-wide text-text-muted block mb-1">
-                      {getI18nOrFallback(t, "manualModel", "Manual model")}
-                    </label>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
+                    <div className="flex flex-col sm:flex-row sm:items-end gap-2">
+                      <Input
+                        className="flex-1"
+                        mono
+                        label={getI18nOrFallback(t, "manualModel", "Manual model")}
                         type="text"
                         value={manualModelInput}
                         onChange={(e) => {
@@ -3394,253 +4011,125 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                         }}
                         placeholder="provider/model"
                         data-testid="combo-manual-model-input"
-                        className="flex-1 text-xs py-2 px-2 rounded border border-border bg-surface text-text-main focus:border-primary focus:outline-none font-mono"
                       />
                       <Button
                         onClick={handleAddManualModel}
                         size="sm"
-                        disabled={!manualModelInput.trim() || !!manualModelHasDuplicate}
+                        disabled={!manualModelInput.trim()}
                         data-testid="combo-manual-model-add"
                       >
                         {getI18nOrFallback(t, "addModel", "Add model")}
                       </Button>
                     </div>
-                    {(manualModelError || manualModelHasDuplicate) && (
-                      <div className="mt-2 rounded-md border border-warning/20 bg-warning/10 px-2 py-1.5 text-[10px] text-warning">
-                        {manualModelError ||
-                          getI18nOrFallback(
-                            t,
-                            "builderDuplicateExact",
-                            "This exact provider/model/account step is already in the combo."
-                          )}
+                    {manualModelError && (
+                      <Notice variant="warning" className="mt-2">
+                        {manualModelError}
+                      </Notice>
+                    )}
+                  </div>
+                )}
+
+                <GlobalModelSearchPanel
+                  builderSelectionMode={builderSelectionMode}
+                  onSelectionModeChange={setBuilderSelectionMode}
+                  globalSearchQuery={globalSearchQuery}
+                  onGlobalSearchQueryChange={setGlobalSearchQuery}
+                  filteredGlobalModels={filteredGlobalModels}
+                  models={models}
+                  onAddOne={handleAddGlobalModelStep}
+                  onAddAll={handleAddAllGlobalSearchMatches}
+                  t={t}
+                />
+
+                {builderSelectionMode === "step" && (
+                  <>
+                    <ComboStepSelectors
+                      key={`${combo?.id ?? "new"}:${isOpen}`}
+                      providers={builderProviders}
+                      providerId={builderProviderId}
+                      modelId={builderModelId}
+                      connectionId={builderConnectionId}
+                      loading={builderLoading}
+                      error={builderLoadError ? tc("failedToLoad") : undefined}
+                      emailsVisible={emailsVisible}
+                      allowedConnectionIds={builderEffectiveAllowedConnectionIds}
+                      onProviderChange={handleBuilderProviderChange}
+                      onModelChange={handleBuilderModelChange}
+                      onConnectionChange={handleBuilderConnectionChange}
+                      onAllowedConnectionToggle={handleBuilderAllowedConnectionToggle}
+                    />
+
+                    {isExpertMode ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <Button
+                          onClick={handleAddBuilderStep}
+                          size="sm"
+                          disabled={!builderCandidateStep}
+                          data-testid="combo-builder-add-step"
+                        >
+                          {getI18nOrFallback(t, "builderAddStep", "Add detailed step")}
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="mt-2 rounded-md border border-border bg-surface px-2.5 py-2">
+                        <p className="ci-eyebrow" data-size="3xs">
+                          {getI18nOrFallback(t, "builderPreview", "Current step preview")}
+                        </p>
+                        <p className="text-xs text-text-main mt-1">
+                          {builderCandidateStep
+                            ? formatModelDisplay(builderCandidateStep)
+                            : getI18nOrFallback(
+                                t,
+                                "previewNextStep",
+                                "Choose provider and model to preview the next step."
+                              )}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                          <Button
+                            onClick={handleAddBuilderStep}
+                            size="sm"
+                            disabled={!builderCandidateStep}
+                            data-testid="combo-builder-add-step"
+                          >
+                            {getI18nOrFallback(t, "builderAddStep", "Add detailed step")}
+                          </Button>
+                        </div>
                       </div>
                     )}
-                  </div>
-                )}
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-2 mt-3">
-                  <div>
-                    <label className="text-[10px] font-medium uppercase tracking-wide text-text-muted block mb-1">
-                      1. {getI18nOrFallback(t, "builderProvider", "Provider")}
-                    </label>
-                    <select
-                      value={builderProviderId}
-                      onChange={handleBuilderProviderChange}
-                      data-testid="combo-builder-provider"
-                      className="w-full text-xs py-2 px-2 rounded border border-border bg-surface text-text-main focus:border-primary focus:outline-none"
-                    >
-                      <option value="">
-                        {builderLoading
-                          ? getI18nOrFallback(t, "builderLoadingProviders", "Loading providers…")
-                          : getI18nOrFallback(t, "builderSelectProvider", "Select provider")}
-                      </option>
-                      {builderProviders.map((provider) => (
-                        <option key={provider.providerId} value={provider.providerId}>
-                          {provider.displayName} ({provider.connectionCount} acct
-                          {provider.connectionCount === 1 ? "" : "s"})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-medium uppercase tracking-wide text-text-muted block mb-1">
-                      2. {getI18nOrFallback(t, "builderModel", "Model")}
-                    </label>
-                    <select
-                      value={builderModelId}
-                      onChange={handleBuilderModelChange}
-                      disabled={!selectedBuilderProvider}
-                      data-testid="combo-builder-model"
-                      className="w-full text-xs py-2 px-2 rounded border border-border bg-surface text-text-main focus:border-primary focus:outline-none disabled:opacity-50"
-                    >
-                      <option value="">
-                        {selectedBuilderProvider
-                          ? getI18nOrFallback(t, "builderSelectModel", "Select model")
-                          : getI18nOrFallback(t, "builderProviderFirst", "Choose provider first")}
-                      </option>
-                      {(selectedBuilderProvider?.models || []).map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {model.name}
-                          {model.source ? ` · ${model.source}` : ""}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="text-[10px] font-medium uppercase tracking-wide text-text-muted block mb-1">
-                      3. {getI18nOrFallback(t, "builderAccount", "Account")}
-                    </label>
-                    <select
-                      value={builderConnectionId}
-                      onChange={handleBuilderConnectionChange}
-                      disabled={!selectedBuilderModel}
-                      data-testid="combo-builder-account"
-                      className="w-full text-xs py-2 px-2 rounded border border-border bg-surface text-text-main focus:border-primary focus:outline-none disabled:opacity-50"
-                    >
-                      <option value={COMBO_BUILDER_AUTO_CONNECTION}>
-                        {getI18nOrFallback(
-                          t,
-                          "autoSelectAccount",
-                          "Auto-select account at runtime"
-                        )}
-                      </option>
-                      {selectedBuilderConnections.map((connection) => (
-                        <option key={connection.id} value={connection.id}>
-                          {pickDisplayValue([connection.label], emailsVisible, connection.label)}
-                          {connection.status !== "active" ? ` · ${connection.status}` : ""}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {builderConnectionId === COMBO_BUILDER_AUTO_CONNECTION &&
-                selectedBuilderConnections.length > 1 ? (
-                  <div className="mt-2 rounded-md border border-border bg-surface px-2.5 py-2">
-                    <label className="text-[10px] font-medium uppercase tracking-wide text-text-muted block mb-1.5">
-                      {getI18nOrFallback(
-                        t,
-                        "builderRestrictAccounts",
-                        "Restrict to accounts (optional)"
-                      )}
-                    </label>
-                    <div className="flex flex-wrap gap-1.5" data-testid="combo-builder-allowlist">
-                      {selectedBuilderConnections.map((connection) => {
-                        const checked = builderAllowedConnectionIds.includes(connection.id);
-                        return (
-                          <button
-                            type="button"
-                            key={connection.id}
-                            onClick={() => handleBuilderAllowedConnectionToggle(connection.id)}
-                            aria-pressed={checked}
-                            className={`text-[11px] px-2 py-1 rounded border transition-colors ${
-                              checked
-                                ? "border-primary bg-primary/10 text-primary-text"
-                                : "border-border text-text-muted hover:border-primary/40"
-                            }`}
-                          >
-                            {pickDisplayValue([connection.label], emailsVisible, connection.label)}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    <p className="text-[10px] text-text-muted mt-1.5">
-                      {getI18nOrFallback(
-                        t,
-                        "builderRestrictAccountsHint",
-                        "Leave empty to use the whole active pool. When selected, round-robin / weighted picks stay within this subset of accounts."
-                      )}
-                    </p>
-                  </div>
-                ) : null}
-
-                {isExpertMode ? (
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <Button
-                      onClick={handleAddBuilderStep}
-                      size="sm"
-                      disabled={!builderCandidateStep || !!builderHasDuplicate}
-                      data-testid="combo-builder-add-step"
-                    >
-                      {getI18nOrFallback(t, "builderAddStep", "Add detailed step")}
-                    </Button>
-                    {builderHasDuplicate && (
-                      <span className="text-[10px] text-warning">
-                        {getI18nOrFallback(
-                          t,
-                          "builderDuplicateExact",
-                          "This exact provider/model/account step is already in the combo."
-                        )}
-                      </span>
-                    )}
-                  </div>
-                ) : (
-                  <div className="mt-2 rounded-md border border-border bg-surface px-2.5 py-2">
-                    <p className="text-[10px] uppercase tracking-wide text-text-muted">
-                      {getI18nOrFallback(t, "builderPreview", "Current step preview")}
-                    </p>
-                    <p className="text-xs text-text-main mt-1">
-                      {builderCandidateStep
-                        ? formatModelDisplay(builderCandidateStep)
-                        : getI18nOrFallback(
-                            t,
-                            "previewNextStep",
-                            "Choose provider and model to preview the next step."
-                          )}
-                    </p>
-                    <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                      <Button
-                        onClick={handleAddBuilderStep}
-                        size="sm"
-                        disabled={!builderCandidateStep || !!builderHasDuplicate}
-                        data-testid="combo-builder-add-step"
-                      >
-                        {getI18nOrFallback(t, "builderAddStep", "Add detailed step")}
-                      </Button>
-                      {builderHasDuplicate && (
-                        <span className="text-[10px] text-warning">
-                          {getI18nOrFallback(
-                            t,
-                            "builderDuplicateExact",
-                            "This exact provider/model/account step is already in the combo."
-                          )}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <div className="mt-3 pt-3 border-t border-border">
-                  <label className="text-[10px] font-medium uppercase tracking-wide text-text-muted block mb-1">
-                    {getI18nOrFallback(t, "builderComboRef", "Reference another combo")}
-                  </label>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <select
+                    <ComboReferencePicker
+                      t={t}
+                      resetKey={`${combo?.id ?? "new"}:${isOpen}`}
                       value={builderComboRefName}
-                      onChange={(e) => setBuilderComboRefName(e.target.value)}
-                      className="flex-1 text-xs py-2 px-2 rounded border border-border bg-surface text-text-main focus:border-primary focus:outline-none"
-                    >
-                      <option value="">
-                        {getI18nOrFallback(
-                          t,
-                          "selectComboToReference",
-                          "Select an existing combo to reference"
-                        )}
-                      </option>
-                      {builderComboRefs.map((comboRef) => (
-                        <option key={comboRef.id} value={comboRef.name}>
-                          {comboRef.name} · {comboRef.strategy} · {comboRef.stepCount} step
-                          {comboRef.stepCount === 1 ? "" : "s"}
-                        </option>
-                      ))}
-                    </select>
-                    <Button
-                      onClick={handleAddComboReference}
-                      variant="ghost"
-                      size="sm"
-                      disabled={!builderComboRefName}
-                    >
-                      {getI18nOrFallback(t, "builderAddComboRef", "Add combo ref")}
-                    </Button>
-                  </div>
-                </div>
+                      onChange={setBuilderComboRefName}
+                      options={builderComboRefs}
+                      onAdd={handleAddComboReference}
+                    />
+                  </>
+                )}
 
                 {builderError && (
-                  <div className="mt-2 rounded-md border border-warning/20 bg-warning/10 px-2 py-1.5 text-[10px] text-warning">
+                  <Notice variant="warning" className="mt-2">
                     {builderError}
-                  </div>
+                  </Notice>
                 )}
+              </Card.Section>
+
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <ComboSortSelect
+                  value={sortMethod}
+                  onChange={handleSortChange}
+                  t={(k, f) => getI18nOrFallback(t, k, f)}
+                />
               </div>
 
               {models.length === 0 ? (
-                <div className="text-center py-4 border border-dashed border-border rounded-lg bg-surface-2/50">
-                  <span className="material-symbols-outlined text-text-muted text-xl mb-1">
-                    layers
-                  </span>
-                  <p className="text-xs text-text-muted">{t("noModelsYet")}</p>
-                </div>
+                <EmptyState
+                  layout="inline"
+                  border="dashed"
+                  icon="layers"
+                  title={t("noModelsYet")}
+                />
               ) : (
                 <div className="flex flex-col gap-1 max-h-[240px] overflow-y-auto">
                   {models.map((entry, index) => (
@@ -3654,103 +4143,123 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                       className={`group/item flex items-center gap-1.5 px-2 py-1.5 rounded-md transition-all cursor-grab active:cursor-grabbing ${
                         dragOverIndex === index && dragIndex !== index
                           ? "bg-primary/10 border border-primary/30"
-                          : "bg-surface-2/50 hover:bg-surface-2 border border-transparent"
+                          : "bg-bg-subtle hover:bg-bg-subtle border border-transparent"
                       } ${dragIndex === index ? "opacity-50" : ""} ${entry.enabled === false ? "opacity-60" : ""}`}
                     >
                       {/* Drag handle */}
-                      <span className="material-symbols-outlined text-[14px] text-text-muted/70 cursor-grab shrink-0">
-                        drag_indicator
-                      </span>
+                      <Icon
+                        name="drag_indicator"
+                        size={14}
+                        className="text-text-muted/40 cursor-grab"
+                      />
 
                       {/* Index badge */}
-                      <span className="text-[10px] font-medium text-text-muted w-3 text-center shrink-0">
+                      <span className="text-3xs font-medium text-text-muted w-3 text-center shrink-0">
                         {index + 1}
                       </span>
 
                       {/* Model display */}
                       <div className="flex-1 min-w-0 px-1">
-                        <div className="text-xs text-text-main truncate">
-                          {formatModelDisplay(entry)}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <div className="text-xs text-text-main truncate">
+                            {formatModelDisplay(entry)}
+                          </div>
+                          {isStaleComboStep(entry, staleModels) && (
+                            <StaleModelBadge
+                              label={getI18nOrFallback(
+                                t,
+                                "builderStaleModel",
+                                "Not in live catalog"
+                              )}
+                            />
+                          )}
+                          <HiddenComboStepBadge
+                            entry={entry}
+                            hiddenModels={hiddenModels}
+                            label={getI18nOrFallback(t, "builderHiddenModel", "Hidden")}
+                          />
                         </div>
-                        <div className="text-[10px] text-text-muted truncate">
-                          {entry.kind === "combo-ref"
-                            ? getI18nOrFallback(t, "builderComboRefStep", "Nested combo reference")
-                            : entry.connectionId
-                              ? getI18nOrFallback(t, "builderPinnedAccount", "Pinned account")
-                              : entry.providerId
-                                ? getI18nOrFallback(
-                                    t,
-                                    "builderDynamicAccountShort",
-                                    "Dynamic account"
-                                  )
-                                : getI18nOrFallback(t, "builderLegacyEntry", "Legacy model entry")}
+                        <div className="text-3xs text-text-muted truncate">
+                          {getComboStepKindLabel(t, entry)}
                         </div>
                       </div>
 
-                      {strategy === "cost-optimized" && (
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded-full uppercase font-semibold ${
-                            hasPricingForModel(entry.model)
-                              ? "bg-success/15 text-success"
-                              : "bg-warning/15 text-warning"
-                          }`}
-                          title={
-                            hasPricingForModel(entry.model)
-                              ? getI18nOrFallback(t, "pricingAvailable", "Pricing available")
-                              : getI18nOrFallback(t, "pricingMissing", "No pricing")
+                      <ComboTargetOptions
+                        strategy={strategy}
+                        entry={entry}
+                        index={index}
+                        onCheckedChange={(stepIndex, enabled) =>
+                          setModels(setQuotaOnlyFallback(models, stepIndex, enabled))
+                        }
+                        hasPricing={hasPricingForModel(entry.model)}
+                        translate={(key, fallback) => getI18nOrFallback(t, key, fallback)}
+                      />
+
+                      {entry.kind !== "provider-wildcard" && (
+                        <ComboTargetScheduleEditor
+                          schedule={entry.schedule}
+                          targetName={formatModelDisplay(entry)}
+                          translate={(key, fallback) => getI18nOrFallback(t, key, fallback)}
+                          onChange={(schedule) =>
+                            setModels((current) =>
+                              current.map((step, i) => (i === index ? { ...step, schedule } : step))
+                            )
                           }
-                        >
-                          {hasPricingForModel(entry.model)
-                            ? getI18nOrFallback(t, "pricingAvailableShort", "priced")
-                            : getI18nOrFallback(t, "pricingMissingShort", "no-price")}
-                        </span>
+                        />
                       )}
 
                       {/* Weight input (weighted mode only) */}
                       {strategy === "weighted" && (
                         <div className="flex items-center gap-0.5 shrink-0">
-                          <input
+                          {/* Kit Input in its `sm` size: the adapter does not expose `size`. */}
+                          <KitInput
+                            size="sm"
                             type="number"
                             min="0"
                             max="100"
                             value={entry.weight}
                             onChange={(e) => handleWeightChange(index, e.target.value)}
-                            className="w-10 text-[11px] text-center py-0.5 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
+                            aria-label={getI18nOrFallback(t, "weightPercent", "Weight (%)")}
+                            className="w-14 text-center"
                           />
-                          <span className="text-[10px] text-text-muted">%</span>
+                          <span className="text-3xs text-text-muted">%</span>
                         </div>
                       )}
 
                       {/* Reorder arrows (Mobile friendly) */}
                       <div className="flex items-center gap-0.5">
-                        <button
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
                           onClick={() => handleMoveUp(index)}
                           disabled={index === 0}
-                          className={`p-0.5 rounded ${index === 0 ? "text-text-muted/50 cursor-not-allowed" : "text-text-muted hover:text-primary-text hover:bg-surface-2"}`}
+                          tone="muted"
                           title={t("moveUp")}
+                          aria-label={t("moveUp")}
                         >
-                          <span className="material-symbols-outlined text-[12px]">
-                            arrow_upward
-                          </span>
-                        </button>
-                        <button
+                          <Icon name="arrow_upward" size={12} />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
                           onClick={() => handleMoveDown(index)}
                           disabled={index === models.length - 1}
-                          className={`p-0.5 rounded ${index === models.length - 1 ? "text-text-muted/50 cursor-not-allowed" : "text-text-muted hover:text-primary-text hover:bg-surface-2"}`}
+                          tone="muted"
                           title={t("moveDown")}
+                          aria-label={t("moveDown")}
                         >
-                          <span className="material-symbols-outlined text-[12px]">
-                            arrow_downward
-                          </span>
-                        </button>
+                          <Icon name="arrow_downward" size={12} />
+                        </Button>
                       </div>
+
+                      <ComboStepTestButton entry={entry} />
 
                       {/* Per-step ON/OFF */}
                       <Toggle
                         size="sm"
                         checked={entry.enabled !== false}
                         onChange={() => handleToggleStep(index)}
-                        title={
+                        ariaLabel={
                           entry.enabled === false
                             ? getI18nOrFallback(t, "enableStep", "Turn step on")
                             : getI18nOrFallback(t, "disableStep", "Turn step off")
@@ -3758,13 +4267,16 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                       />
 
                       {/* Remove */}
-                      <button
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
                         onClick={() => handleRemoveModel(index)}
-                        className="p-0.5 hover:bg-error/10 rounded text-text-muted hover:text-error transition-all"
+                        className="text-text-muted hover:bg-error/10 hover:text-error"
                         title={t("removeModel")}
+                        aria-label={t("removeModel")}
                       >
-                        <span className="material-symbols-outlined text-[12px]">close</span>
-                      </button>
+                        <Icon name="close" size={12} />
+                      </Button>
                     </div>
                   ))}
                 </div>
@@ -3774,8 +4286,8 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
               {strategy === "weighted" && models.length > 0 && <WeightTotalBar models={models} />}
 
               {strategy === "cost-optimized" && models.length > 0 && (
-                <div className="mt-2 rounded-md border border-border bg-surface-2/50 px-2 py-1.5">
-                  <div className="flex items-center justify-between text-[10px]">
+                <div className="mt-2 rounded-md border border-border bg-bg-subtle px-2 py-1.5">
+                  <div className="flex items-center justify-between text-3xs">
                     <span className="text-text-muted">
                       {getI18nOrFallback(t, "pricingCoverage", "Pricing coverage")}
                     </span>
@@ -3783,20 +4295,23 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                       {pricedModelCount}/{models.length} ({pricingCoveragePercent}%)
                     </span>
                   </div>
-                  <div className="h-1.5 mt-1 rounded-full bg-surface-2 overflow-hidden">
-                    <div
-                      className={`h-full transition-all duration-300 ${
-                        pricingCoveragePercent === 100
-                          ? "bg-success"
-                          : pricingCoveragePercent > 0
-                            ? "bg-warning"
-                            : "bg-error"
-                      }`}
-                      style={{ width: `${pricingCoveragePercent}%` }}
-                    />
-                  </div>
+                  <Progress
+                    className="mt-1"
+                    size="sm"
+                    semantics="meter"
+                    animate={false}
+                    value={pricingCoveragePercent}
+                    tone={
+                      pricingCoveragePercent === 100
+                        ? "success"
+                        : pricingCoveragePercent > 0
+                          ? "warning"
+                          : "danger"
+                    }
+                    aria-label={getI18nOrFallback(t, "pricingCoverage", "Pricing coverage")}
+                  />
                   {!isExpertMode && (
-                    <p className="text-[10px] text-text-muted mt-1">
+                    <p className="text-xs text-text-muted mt-1">
                       {getI18nOrFallback(
                         t,
                         "pricingCoverageHint",
@@ -3808,59 +4323,46 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
               )}
 
               {hasNoModels && (
-                <div className="mt-2 rounded-md border border-warning/20 bg-warning/10 px-2 py-1.5 text-[10px] text-warning flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[12px]">warning</span>
-                  <span>{t("noModelsYet")}</span>
-                </div>
+                <Notice variant="warning" icon="warning" className="mt-2">
+                  {t("noModelsYet")}
+                </Notice>
               )}
 
               {hasInvalidWeightedTotal && (
-                <div className="mt-2 rounded-md border border-warning/20 bg-warning/10 px-2 py-1.5 text-[10px] text-warning flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[12px]">warning</span>
-                  <span>
-                    {t("weighted")} {weightTotal}% {"\u2260"} 100%. {t("autoBalance")}
-                  </span>
-                </div>
+                <Notice variant="warning" icon="warning" className="mt-2">
+                  {t("weighted")} {weightTotal}% {"\u2260"} 100%. {t("autoBalance")}
+                </Notice>
               )}
 
               {!isExpertMode && hasRoundRobinSingleModel && (
-                <div className="mt-2 rounded-md border border-primary/20 bg-primary/10 px-2 py-1.5 text-[10px] text-primary-text flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[12px]">info</span>
-                  <span>
-                    {getI18nOrFallback(
-                      t,
-                      "warningRoundRobinSingleModel",
-                      "Round-robin is most useful with at least 2 models."
-                    )}
-                  </span>
-                </div>
+                <Notice variant="info" icon="info" className="mt-2">
+                  {getI18nOrFallback(
+                    t,
+                    "warningRoundRobinSingleModel",
+                    "Round-robin is most useful with at least 2 models."
+                  )}
+                </Notice>
               )}
 
               {hasCostOptimizedPartialPricing && (
-                <div className="mt-2 rounded-md border border-warning/20 bg-warning/10 px-2 py-1.5 text-[10px] text-warning flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[12px]">warning</span>
-                  <span>
-                    {typeof t.has === "function" && t.has("warningCostOptimizedPartialPricing")
-                      ? t("warningCostOptimizedPartialPricing", {
-                          priced: pricedModelCount,
-                          total: models.length,
-                        })
-                      : `Only ${pricedModelCount} of ${models.length} models have pricing. Routing may be partially cost-aware.`}
-                  </span>
-                </div>
+                <Notice variant="warning" icon="warning" className="mt-2">
+                  {typeof t.has === "function" && t.has("warningCostOptimizedPartialPricing")
+                    ? t("warningCostOptimizedPartialPricing", {
+                        priced: pricedModelCount,
+                        total: models.length,
+                      })
+                    : `Only ${pricedModelCount} of ${models.length} models have pricing. Routing may be partially cost-aware.`}
+                </Notice>
               )}
 
               {hasCostOptimizedWithoutPricing && (
-                <div className="mt-2 rounded-md border border-warning/20 bg-warning/10 px-2 py-1.5 text-[10px] text-warning flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[12px]">warning</span>
-                  <span>
-                    {getI18nOrFallback(
-                      t,
-                      "warningCostOptimizedNoPricing",
-                      "No pricing data found for this combo. Cost-optimized may route unexpectedly."
-                    )}
-                  </span>
-                </div>
+                <Notice variant="warning" icon="warning" className="mt-2">
+                  {getI18nOrFallback(
+                    t,
+                    "warningCostOptimizedNoPricing",
+                    "No pricing data found for this combo. Cost-optimized may route unexpectedly."
+                  )}
+                </Notice>
               )}
 
               {showInlineReadinessPanel && (
@@ -3873,14 +4375,17 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                 </div>
               )}
 
-              <button
+              <Button
+                variant="outline"
+                icon="travel_explore"
+                fullWidth
                 onClick={() => setShowModelSelect(true)}
-                className="w-full mt-2 py-2 border border-dashed border-border rounded-lg text-xs text-text-muted hover:text-primary-text hover:border-primary/30 transition-colors flex items-center justify-center gap-1"
+                className="mt-2 border-dashed"
+                tone="muted"
                 data-testid="combo-browse-catalog"
               >
-                <span className="material-symbols-outlined text-[16px]">travel_explore</span>
                 {getI18nOrFallback(t, "browseLegacyCatalog", "Browse legacy model catalog")}
-              </button>
+              </Button>
             </div>
           )}
 
@@ -3888,19 +4393,21 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
           {showStrategySection && (
             <>
               {!isExpertMode && (
-                <button
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={showAdvanced ? "expand_less" : "expand_more"}
+                  aria-expanded={showAdvanced}
                   onClick={() => setShowAdvanced(!showAdvanced)}
-                  className="flex items-center gap-1 text-xs text-text-muted hover:text-text-main transition-colors self-start"
+                  className="self-start"
+                  tone="muted"
                 >
-                  <span className="material-symbols-outlined text-[14px]">
-                    {showAdvanced ? "expand_less" : "expand_more"}
-                  </span>
                   {t("advancedSettings")}
-                </button>
+                </Button>
               )}
 
               {advancedConfigVisible && (
-                <div className="flex flex-col gap-2 p-3 bg-surface-2/50 rounded-lg border border-border">
+                <Card.Section className="flex flex-col gap-2">
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <FieldLabelWithHelp
@@ -3911,8 +4418,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                           ADVANCED_FIELD_HELP_FALLBACK.maxRetries
                         )}
                         showHelp={!isExpertMode}
+                        htmlFor="combo-cfg-max-retries"
                       />
-                      <input
+                      <Input
+                        id="combo-cfg-max-retries"
                         type="number"
                         min="0"
                         max="10"
@@ -3924,7 +4433,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             maxRetries: e.target.value ? Number(e.target.value) : undefined,
                           })
                         }
-                        className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                       />
                     </div>
                     <div>
@@ -3936,8 +4444,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                           ADVANCED_FIELD_HELP_FALLBACK.retryDelay
                         )}
                         showHelp={!isExpertMode}
+                        htmlFor="combo-cfg-retry-delay-ms"
                       />
-                      <input
+                      <Input
+                        id="combo-cfg-retry-delay-ms"
                         type="number"
                         min="0"
                         max="60000"
@@ -3950,43 +4460,19 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             retryDelayMs: e.target.value ? Number(e.target.value) : undefined,
                           })
                         }
-                        className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                       />
                     </div>
-                    <div>
-                      <FieldLabelWithHelp
-                        label={getI18nOrFallback(t, "targetTimeout", "Target timeout (seconds)")}
-                        help={getI18nOrFallback(
-                          t,
-                          "advancedHelp.targetTimeoutMs",
-                          ADVANCED_FIELD_HELP_FALLBACK.targetTimeoutMs
-                        )}
-                        showHelp={!isExpertMode}
-                        htmlFor="combo-target-timeout-ms"
-                      />
-                      <input
-                        id="combo-target-timeout-ms"
-                        type="number"
-                        min="1"
-                        max="86400"
-                        step="1"
-                        value={msToOptionalSecondsInput(config.targetTimeoutMs)}
-                        placeholder={getI18nOrFallback(t, "inheritRequestTimeout", "inherit")}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            targetTimeoutMs: secondsInputToOptionalMs(e.target.value),
-                          })
-                        }
-                        className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
-                      />
-                    </div>
+                    <ComboTimeoutFields
+                      config={config}
+                      setConfig={setConfig}
+                      t={t}
+                      showHelp={!isExpertMode}
+                    />
                   </div>
                   <div className="grid grid-cols-2 gap-2 pt-2 border-t border-border">
                     <div className="col-span-2">
                       <div className="flex items-center gap-2 py-1">
-                        <input
-                          type="checkbox"
+                        <Checkbox
                           id="failoverBeforeRetry"
                           checked={!!config.failoverBeforeRetry}
                           onChange={(e) =>
@@ -3995,30 +4481,62 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                               failoverBeforeRetry: e.target.checked || undefined,
                             })
                           }
-                          className="w-3.5 h-3.5 rounded border border-border accent-primary cursor-pointer"
+                          className="text-xs text-text-muted"
+                          label={t("failoverBeforeRetry")}
                         />
-                        <label
-                          htmlFor="failoverBeforeRetry"
-                          className="text-xs text-text-muted cursor-pointer select-none"
-                        >
-                          {t("failoverBeforeRetry")}
-                        </label>
-                        <Tooltip
-                          position="bottom"
-                          content={getI18nOrFallback(
+                        <InfoTooltip
+                          text={getI18nOrFallback(
                             t,
                             "advancedHelp.failoverBeforeRetry",
                             ADVANCED_FIELD_HELP_FALLBACK.failoverBeforeRetry
                           )}
-                        >
-                          <span className="material-symbols-outlined text-[12px] text-text-muted cursor-help">
-                            help
-                          </span>
-                        </Tooltip>
+                        />
                       </div>
                     </div>
                     <div className="col-span-2">
                       <ReasoningTokenBufferToggle config={config} setConfig={setConfig} t={t} />
+                    </div>
+                    <div>
+                      <FieldLabelWithHelp
+                        label={getI18nOrFallback(
+                          t,
+                          "reasoningTransportFallback",
+                          "Reasoning transport fallback"
+                        )}
+                        help={getI18nOrFallback(
+                          t,
+                          "advancedHelp.reasoningTransportFallback",
+                          ADVANCED_FIELD_HELP_FALLBACK.reasoningTransportFallback
+                        )}
+                        showHelp={!isExpertMode}
+                        htmlFor="combo-reasoning-transport-fallback"
+                      />
+                      <Select
+                        id="combo-reasoning-transport-fallback"
+                        value={config.reasoningTransportFallback === "skip" ? "skip" : "drop"}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            reasoningTransportFallback:
+                              e.target.value === "skip" ? "skip" : undefined,
+                          })
+                        }
+                      >
+                        <option value="skip">
+                          {getI18nOrFallback(
+                            t,
+                            "reasoningTransportFallbackSkip",
+                            "Skip incompatible target (fall through)"
+                          )}
+                        </option>
+                        <option value="drop">
+                          {getI18nOrFallback(
+                            t,
+                            "reasoningTransportFallbackDrop",
+                            "Drop reasoning and try target"
+                          )}
+                        </option>
+                      </Select>
                     </div>
                     <div>
                       <FieldLabelWithHelp
@@ -4029,8 +4547,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                           ADVANCED_FIELD_HELP_FALLBACK.maxSetRetries
                         )}
                         showHelp={!isExpertMode}
+                        htmlFor="combo-cfg-max-set-retries"
                       />
-                      <input
+                      <Input
+                        id="combo-cfg-max-set-retries"
                         type="number"
                         min="0"
                         max="10"
@@ -4042,7 +4562,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             maxSetRetries: e.target.value ? Number(e.target.value) : undefined,
                           })
                         }
-                        className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                       />
                     </div>
                     <div>
@@ -4054,8 +4573,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                           ADVANCED_FIELD_HELP_FALLBACK.setRetryDelayMs
                         )}
                         showHelp={!isExpertMode}
+                        htmlFor="combo-cfg-set-retry-delay-ms"
                       />
-                      <input
+                      <Input
+                        id="combo-cfg-set-retry-delay-ms"
                         type="number"
                         min="0"
                         max="60000"
@@ -4068,7 +4589,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             setRetryDelayMs: e.target.value ? Number(e.target.value) : undefined,
                           })
                         }
-                        className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                       />
                     </div>
                   </div>
@@ -4083,8 +4603,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             ADVANCED_FIELD_HELP_FALLBACK.concurrencyPerModel
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-concurrency-per-model"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-concurrency-per-model"
                           type="number"
                           min="1"
                           max="20"
@@ -4098,7 +4620,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                                 : undefined,
                             })
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                       <div>
@@ -4110,8 +4631,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             ADVANCED_FIELD_HELP_FALLBACK.queueTimeout
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-queue-timeout-ms"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-queue-timeout-ms"
                           type="number"
                           min="1000"
                           max="120000"
@@ -4124,34 +4647,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                               queueTimeoutMs: e.target.value ? Number(e.target.value) : undefined,
                             })
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
-                        />
-                      </div>
-                      <div className="col-span-2">
-                        <FieldLabelWithHelp
-                          label={getI18nOrFallback(t, "stickyLimit", "Sticky Limit")}
-                          help={getI18nOrFallback(
-                            t,
-                            "advancedHelp.stickyLimit",
-                            ADVANCED_FIELD_HELP_FALLBACK.stickyLimit
-                          )}
-                          showHelp={!isExpertMode}
-                        />
-                        <input
-                          type="number"
-                          min="0"
-                          max="1000"
-                          value={config.stickyRoundRobinLimit ?? ""}
-                          placeholder={getI18nOrFallback(t, "stickyLimitInherit", "inherit")}
-                          onChange={(e) =>
-                            setConfig({
-                              ...config,
-                              stickyRoundRobinLimit: e.target.value
-                                ? Number(e.target.value)
-                                : undefined,
-                            })
-                          }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                     </div>
@@ -4171,8 +4666,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             ADVANCED_FIELD_HELP_FALLBACK.stickyWeightedLimit
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-sticky-weighted-limit"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-sticky-weighted-limit"
                           type="number"
                           min="0"
                           max="1000"
@@ -4186,11 +4683,19 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                                 : undefined,
                             })
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                     </div>
                   )}
+                  <ComboRrLegibilityFields
+                    strategy={strategy}
+                    config={config}
+                    setConfig={setConfig}
+                    models={models}
+                    routingSettings={routingSettings}
+                    t={t}
+                    showHelp={!isExpertMode}
+                  />
                   <div className="grid grid-cols-1 gap-2 pt-2 border-t border-border">
                     <div>
                       <FieldLabelWithHelp
@@ -4201,8 +4706,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                           ADVANCED_FIELD_HELP_FALLBACK.nestedComboMode
                         )}
                         showHelp={!isExpertMode}
+                        htmlFor="combo-cfg-nested-combo-mode"
                       />
-                      <select
+                      <Select
+                        id="combo-cfg-nested-combo-mode"
                         value={config.nestedComboMode ?? "flatten"}
                         onChange={(e) =>
                           setConfig({
@@ -4210,7 +4717,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             nestedComboMode: e.target.value === "execute" ? "execute" : "flatten",
                           })
                         }
-                        className="w-full text-xs py-1.5 px-2 rounded border border-border bg-surface-1 focus:border-primary focus:outline-none"
                       >
                         <option value="flatten">
                           {getI18nOrFallback(t, "nestedComboFlatten", "Flatten nested combos")}
@@ -4222,9 +4728,9 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             "Execute nested combos as targets"
                           )}
                         </option>
-                      </select>
+                      </Select>
                     </div>
-                    {/* Per-combo session-stickiness override (tri-state so it can
+                    {/* per-combo session-stickiness override (tri-state so it can
                         force ON or OFF regardless of the global default; blank = inherit). */}
                     <div>
                       <FieldLabelWithHelp
@@ -4239,8 +4745,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                           "Rotate to a different connection on every request instead of pinning a whole conversation to one connection by the first-message hash. Overrides the global default. Leave on Inherit to preserve prompt-cache hits for multi-turn chats."
                         )}
                         showHelp={!isExpertMode}
+                        htmlFor="combo-cfg-disable-session-stickiness"
                       />
-                      <select
+                      <Select
+                        id="combo-cfg-disable-session-stickiness"
                         value={
                           config.disableSessionStickiness === true
                             ? "disabled"
@@ -4259,7 +4767,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                                   : undefined,
                           })
                         }
-                        className="w-full text-xs py-1.5 px-2 rounded border border-border bg-surface-1 focus:border-primary focus:outline-none"
                       >
                         <option value="inherit">
                           {getI18nOrFallback(t, "stickyLimitInherit", "inherit")}
@@ -4270,7 +4777,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                         <option value="disabled">
                           {getI18nOrFallback(t, "sessionStickinessDisabled", "Stickiness off")}
                         </option>
-                      </select>
+                      </Select>
                     </div>
                   </div>
                   {strategy === "context-relay" && (
@@ -4288,8 +4795,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             "When quota usage reaches this threshold, TRouteAI generates a structured handoff summary before the account is exhausted."
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-handoff-threshold"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-handoff-threshold"
                           type="number"
                           min="0.5"
                           max="0.94"
@@ -4302,7 +4811,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                               handoffThreshold: e.target.value ? Number(e.target.value) : undefined,
                             })
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                       <div>
@@ -4318,8 +4826,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             "Limits how much recent history is condensed into the relay summary."
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-max-messages-for-summary"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-max-messages-for-summary"
                           type="number"
                           min="5"
                           max="100"
@@ -4333,7 +4843,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                                 : undefined,
                             })
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                       <div>
@@ -4345,8 +4854,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             "Optional override model used only for generating the handoff summary. Leave empty to reuse the active combo model."
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-handoff-model"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-handoff-model"
                           type="text"
                           value={config.handoffModel ?? ""}
                           placeholder="codex/gpt-5.6-sol"
@@ -4356,12 +4867,11 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                               handoffModel: e.target.value || undefined,
                             })
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                       {!isExpertMode && (
-                        <div className="md:col-span-3 rounded-md border border-primary/20 bg-primary/5 px-2 py-1.5">
-                          <p className="text-[10px] text-primary-text">
+                        <div className="md:col-span-3 rounded-md border border-chart-3/20 bg-chart-3/5 px-2 py-1.5">
+                          <p className="text-xs text-chart-3-ink">
                             {getI18nOrFallback(
                               t,
                               "contextRelayProviderNote",
@@ -4383,15 +4893,16 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             "Model that synthesizes the panel answers into one final response. Leave empty to use the first panel model."
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-judge-model"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-judge-model"
                           type="text"
                           value={config.judgeModel ?? ""}
                           placeholder={models[0]?.model || "openai/gpt-5.5"}
                           onChange={(e) =>
                             setConfig({ ...config, judgeModel: e.target.value || undefined })
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                       <div>
@@ -4403,8 +4914,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             "Successful panel answers required before stragglers get a grace window (default 2)."
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-fusion-min-panel"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-fusion-min-panel"
                           type="number"
                           min="1"
                           max="50"
@@ -4413,7 +4926,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                           onChange={(e) =>
                             setConfig(updateFusionTuning(config, "minPanel", e.target.value))
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                       <div>
@@ -4429,8 +4941,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             "How long to wait for slow panel models once quorum is reached (default 8000)."
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-fusion-straggler-grace-ms"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-fusion-straggler-grace-ms"
                           type="number"
                           min="0"
                           max="120000"
@@ -4441,7 +4955,6 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                               updateFusionTuning(config, "stragglerGraceMs", e.target.value)
                             )
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                       <div className="md:col-span-2">
@@ -4457,8 +4970,10 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                             "Absolute cap so one hung model can't stall the whole panel (default 90000)."
                           )}
                           showHelp={!isExpertMode}
+                          htmlFor="combo-cfg-fusion-panel-hard-timeout-ms"
                         />
-                        <input
+                        <Input
+                          id="combo-cfg-fusion-panel-hard-timeout-ms"
                           type="number"
                           min="1000"
                           max="600000"
@@ -4469,26 +4984,21 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                               updateFusionTuning(config, "panelHardTimeoutMs", e.target.value)
                             )
                           }
-                          className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
                         />
                       </div>
                     </div>
                   )}
-                  {!isExpertMode && (
-                    <p className="text-[10px] text-text-muted">{t("advancedHint")}</p>
-                  )}
-                </div>
+                  {!isExpertMode && <p className="text-xs text-text-muted">{t("advancedHint")}</p>}
+                </Card.Section>
               )}
             </>
           )}
 
           {/* Response Validation (4985) */}
           {showStrategySection && (
-            <div className="flex flex-col gap-2 p-3 bg-surface-2/50 rounded-lg border border-border">
+            <Card.Section className="flex flex-col gap-2">
               <div className="flex items-center gap-1.5 mb-1">
-                <span className="material-symbols-outlined text-[14px] text-primary-text">
-                  rule
-                </span>
+                <Icon name="rule" size={14} className="text-primary" />
                 <p className="text-xs font-medium">
                   {getI18nOrFallback(t, "responseValidationTitle", "Response validation")}
                 </p>
@@ -4498,21 +5008,19 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                 onChange={(next) => setConfig({ ...config, responseValidation: next })}
                 t={t}
               />
-            </div>
+            </Card.Section>
           )}
 
           {/* Agent Features */}
           {showStrategySection && (
-            <div className="flex flex-col gap-2 p-3 bg-surface-2/50 rounded-lg border border-border">
+            <Card.Section className="flex flex-col gap-2">
               <div className="flex items-center gap-1.5 mb-1">
-                <span className="material-symbols-outlined text-[14px] text-primary-text">
-                  smart_toy
-                </span>
+                <Icon name="smart_toy" size={14} className="text-primary" />
                 <p className="text-xs font-medium">
                   {getI18nOrFallback(t, "agentFeaturesTitle", "Agent features")}
                 </p>
                 {!isExpertMode && (
-                  <span className="text-[10px] text-text-muted">
+                  <span className="text-xs text-text-muted">
                     {getI18nOrFallback(
                       t,
                       "agentFeaturesDescription",
@@ -4523,15 +5031,25 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
               </div>
 
               {/* System Message Override */}
-              <div>
-                <label className="text-[11px] font-medium text-text-muted block mb-0.5">
-                  {getI18nOrFallback(
-                    t,
-                    "agentFeaturesSystemMessageOverride",
-                    "System message override"
-                  )}
-                </label>
-                <textarea
+              <Field
+                htmlFor="combo-agent-system-message"
+                label={getI18nOrFallback(
+                  t,
+                  "agentFeaturesSystemMessageOverride",
+                  "System message override"
+                )}
+                hint={
+                  !isExpertMode
+                    ? getI18nOrFallback(
+                        t,
+                        "agentFeaturesSystemMessageHint",
+                        "Applied only when this combo is used as an agent."
+                      )
+                    : undefined
+                }
+              >
+                <Textarea
+                  id="combo-agent-system-message"
                   rows={2}
                   value={agentSystemMessage}
                   onChange={(e) => setAgentSystemMessage(e.target.value)}
@@ -4540,178 +5058,118 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                     "agentFeaturesSystemMessagePlaceholder",
                     "Optional system instructions for this combo"
                   )}
-                  className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none resize-none"
+                  className="resize-none"
                 />
-                {!isExpertMode && (
-                  <p className="text-[10px] text-text-muted mt-0.5">
-                    {getI18nOrFallback(
-                      t,
-                      "agentFeaturesSystemMessageHint",
-                      "Applied only when this combo is used as an agent."
-                    )}
-                  </p>
-                )}
-              </div>
+              </Field>
 
               {/* Tool Filter Regex */}
-              <div>
-                <label className="text-[11px] font-medium text-text-muted block mb-0.5">
-                  {getI18nOrFallback(t, "agentFeaturesToolFilterRegex", "Tool filter regex")}
-                </label>
-                <input
-                  type="text"
-                  value={agentToolFilter}
-                  onChange={(e) => setAgentToolFilter(e.target.value)}
-                  placeholder="e.g. ^(bash|computer)$"
-                  className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none font-mono"
-                />
-                {!isExpertMode && (
-                  <p className="text-[10px] text-text-muted mt-0.5">
-                    {getI18nOrFallback(
-                      t,
-                      "agentFeaturesToolFilterHint",
-                      "Limit agent tools by name with a regular expression."
-                    )}
-                  </p>
-                )}
-              </div>
+              <Input
+                label={getI18nOrFallback(t, "agentFeaturesToolFilterRegex", "Tool filter regex")}
+                type="text"
+                value={agentToolFilter}
+                onChange={(e) => setAgentToolFilter(e.target.value)}
+                placeholder="e.g. ^(bash|computer)$"
+                mono
+                hint={
+                  !isExpertMode
+                    ? getI18nOrFallback(
+                        t,
+                        "agentFeaturesToolFilterHint",
+                        "Limit agent tools by name with a regular expression."
+                      )
+                    : undefined
+                }
+              />
 
               {/* Context Cache Protection */}
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <label className="text-[11px] font-medium text-text-muted block">
-                    {getI18nOrFallback(
-                      t,
-                      "agentFeaturesContextCacheProtection",
-                      "Context cache protection"
-                    )}
-                  </label>
-                  {!isExpertMode && (
-                    <p className="text-[10px] text-text-muted">
-                      {getI18nOrFallback(
+              <Toggle
+                size="sm"
+                checked={agentContextCache}
+                onChange={setAgentContextCache}
+                label={getI18nOrFallback(
+                  t,
+                  "agentFeaturesContextCacheProtection",
+                  "Context cache protection"
+                )}
+                description={
+                  !isExpertMode
+                    ? getI18nOrFallback(
                         t,
                         "agentFeaturesContextCacheHint",
                         "Keep cached context isolated when provider state changes."
-                      )}
-                    </p>
-                  )}
-                </div>
-                <input
-                  type="checkbox"
-                  checked={agentContextCache}
-                  onChange={(e) => setAgentContextCache(e.target.checked)}
-                  className="accent-primary shrink-0"
-                />
-              </div>
+                      )
+                    : undefined
+                }
+              />
 
               {/* Context Length */}
-              <div>
-                <label className="text-[11px] font-medium text-text-muted block mb-0.5">
-                  {getI18nOrFallback(t, "agentFeaturesContextLength", "Context length")}
-                </label>
-                <input
-                  type="number"
-                  min="1000"
-                  max="2000000"
-                  step="1000"
-                  value={contextLength || ""}
-                  onChange={(e) => {
-                    const value = e.target.value;
-                    setContextLengthError("");
-                    if (value === "") {
-                      setContextLength(undefined);
-                      return;
-                    }
-                    const num = Number(value);
-                    if (isNaN(num) || !Number.isInteger(num)) {
-                      setContextLengthError(t("agentFeaturesContextLengthErrorInteger"));
-                      // Keep the raw input value so the user can correct it
-                    } else if (num < 1000 || num > 2000000) {
-                      setContextLengthError(t("agentFeaturesContextLengthErrorRange"));
-                      setContextLength(num);
-                    } else {
-                      setContextLength(num);
-                    }
-                  }}
-                  placeholder={getI18nOrFallback(
-                    t,
-                    "agentFeaturesContextLengthPlaceholder",
-                    "e.g. 128000"
-                  )}
-                  className="w-full text-xs py-1.5 px-2 rounded border border-border bg-transparent focus:border-primary focus:outline-none"
-                />
-                {contextLengthError && (
-                  <p className="text-[10px] text-error mt-0.5">{contextLengthError}</p>
-                )}
-                {!contextLengthError && !isExpertMode && (
-                  <p className="text-[10px] text-text-muted mt-0.5">
-                    {getI18nOrFallback(
-                      t,
-                      "agentFeaturesContextLengthHint",
-                      "Defines the context window for this combo in /v1/models."
-                    )}
-                  </p>
-                )}
-              </div>
-            </div>
+              <ComboContextLengthField
+                contextLength={contextLength}
+                setContextLength={setContextLength}
+                contextLengthError={contextLengthError}
+                setContextLengthError={setContextLengthError}
+                t={t}
+                showHint={!isExpertMode}
+              />
+            </Card.Section>
           )}
 
           {showReviewSection && (
             <div className="flex flex-col gap-3">
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-                <div className="rounded-lg border border-border bg-surface-2/50 p-3">
-                  <p className="text-[10px] uppercase tracking-wide text-text-muted">
+                <Card.Section>
+                  <p className="ci-eyebrow" data-size="3xs">
                     {getI18nOrFallback(t, "reviewName", "Name")}
                   </p>
                   <p className="text-sm font-semibold text-text-main mt-1 break-all">
                     {name || "—"}
                   </p>
-                </div>
-                <div className="rounded-lg border border-border bg-surface-2/50 p-3">
-                  <p className="text-[10px] uppercase tracking-wide text-text-muted">
+                </Card.Section>
+                <Card.Section>
+                  <p className="ci-eyebrow" data-size="3xs">
                     {getI18nOrFallback(t, "reviewStrategy", "Strategy")}
                   </p>
                   <p className="text-sm font-semibold text-text-main mt-1">
-                    {getGuidedStrategyLabel(t, strategy)}
+                    {getStrategyLabel(t, strategy)}
                   </p>
-                </div>
-                <div className="rounded-lg border border-border bg-surface-2/50 p-3">
-                  <p className="text-[10px] uppercase tracking-wide text-text-muted">
+                </Card.Section>
+                <Card.Section>
+                  <p className="ci-eyebrow" data-size="3xs">
                     {getI18nOrFallback(t, "reviewSteps", "Steps")}
                   </p>
                   <p className="text-sm font-semibold text-text-main mt-1">{models.length}</p>
-                </div>
-                <div className="rounded-lg border border-border bg-surface-2/50 p-3">
-                  <p className="text-[10px] uppercase tracking-wide text-text-muted">
+                </Card.Section>
+                <Card.Section>
+                  <p className="ci-eyebrow" data-size="3xs">
                     {getI18nOrFallback(t, "reviewAccounts", "Pinned accounts")}
                   </p>
                   <p className="text-sm font-semibold text-text-main mt-1">{pinnedAccountCount}</p>
-                </div>
+                </Card.Section>
               </div>
 
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-                <div className="rounded-lg border border-border bg-surface p-3">
-                  <p className="text-[10px] uppercase tracking-wide text-text-muted">
+                <Card.Section>
+                  <p className="ci-eyebrow" data-size="3xs">
                     {getI18nOrFallback(t, "reviewProviders", "Providers")}
                   </p>
                   <p className="text-sm font-semibold text-text-main mt-1">{uniqueProviderCount}</p>
-                </div>
-                <div className="rounded-lg border border-border bg-surface p-3">
-                  <p className="text-[10px] uppercase tracking-wide text-text-muted">
+                </Card.Section>
+                <Card.Section>
+                  <p className="ci-eyebrow" data-size="3xs">
                     {getI18nOrFallback(t, "reviewComboRefs", "Combo refs")}
                   </p>
                   <p className="text-sm font-semibold text-text-main mt-1">{comboRefCount}</p>
-                </div>
-                <div className="rounded-lg border border-border bg-surface p-3">
-                  <p className="text-[10px] uppercase tracking-wide text-text-muted">
+                </Card.Section>
+                <Card.Section>
+                  <p className="ci-eyebrow" data-size="3xs">
                     {getI18nOrFallback(t, "reviewAdvanced", "Advanced config")}
                   </p>
                   <p className="text-sm font-semibold text-text-main mt-1">
                     {Object.keys(config || {}).length}
                   </p>
-                </div>
-                <div className="rounded-lg border border-border bg-surface p-3">
-                  <p className="text-[10px] uppercase tracking-wide text-text-muted">
+                </Card.Section>
+                <Card.Section>
+                  <p className="ci-eyebrow" data-size="3xs">
                     {getI18nOrFallback(t, "reviewAgentFlags", "Agent flags")}
                   </p>
                   <p className="text-sm font-semibold text-text-main mt-1">
@@ -4723,34 +5181,32 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                       ].filter(Boolean).length
                     }
                   </p>
-                </div>
+                </Card.Section>
               </div>
 
               {usesIntelligentBuilderStage && (
                 <div className="rounded-lg border border-primary/15 bg-primary/[0.04] p-3">
                   <div className="flex items-center gap-2">
-                    <span className="material-symbols-outlined text-primary-text text-[16px]">
-                      auto_awesome
-                    </span>
+                    <Icon name="auto_awesome" size={16} className="text-primary" />
                     <p className="text-sm font-semibold text-text-main">
                       {getI18nOrFallback(t, "reviewIntelligentTitle", "Intelligent Routing Config")}
                     </p>
                   </div>
                   <dl className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-3 text-sm">
                     <div>
-                      <dt className="text-[10px] uppercase tracking-wide text-text-muted">
+                      <dt className="ci-eyebrow" data-size="3xs">
                         {getI18nOrFallback(t, "modePackLabel", "Mode Pack")}
                       </dt>
                       <dd className="text-text-main mt-1">{intelligentConfig.modePack}</dd>
                     </div>
                     <div>
-                      <dt className="text-[10px] uppercase tracking-wide text-text-muted">
+                      <dt className="ci-eyebrow" data-size="3xs">
                         {getI18nOrFallback(t, "routerStrategyLabel", "Router Strategy")}
                       </dt>
                       <dd className="text-text-main mt-1">{intelligentConfig.routerStrategy}</dd>
                     </div>
                     <div>
-                      <dt className="text-[10px] uppercase tracking-wide text-text-muted">
+                      <dt className="ci-eyebrow" data-size="3xs">
                         {getI18nOrFallback(t, "explorationRateLabel", "Exploration Rate")}
                       </dt>
                       <dd className="text-text-main mt-1">
@@ -4758,7 +5214,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                       </dd>
                     </div>
                     <div>
-                      <dt className="text-[10px] uppercase tracking-wide text-text-muted">
+                      <dt className="ci-eyebrow" data-size="3xs">
                         {getI18nOrFallback(t, "candidatePoolLabel", "Candidate Pool")}
                       </dt>
                       <dd className="text-text-main mt-1">
@@ -4768,7 +5224,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                       </dd>
                     </div>
                     <div>
-                      <dt className="text-[10px] uppercase tracking-wide text-text-muted">
+                      <dt className="ci-eyebrow" data-size="3xs">
                         {getI18nOrFallback(t, "budgetCapLabel", "Budget Cap (USD / request)")}
                       </dt>
                       <dd className="text-text-main mt-1">
@@ -4781,13 +5237,13 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                 </div>
               )}
 
-              <div className="rounded-lg border border-border bg-surface-2/50 p-3">
+              <Card.Section>
                 <p className="text-xs font-semibold text-text-main">
                   {getI18nOrFallback(t, "reviewSequence", "Execution sequence")}
                 </p>
                 <div className="mt-2 flex flex-col gap-1.5 max-h-[260px] overflow-y-auto">
                   {models.length === 0 ? (
-                    <p className="text-[11px] text-text-muted">
+                    <p className="text-xs text-text-muted">
                       {getI18nOrFallback(t, "reviewNoSteps", "No steps added yet.")}
                     </p>
                   ) : (
@@ -4797,33 +5253,20 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                         className="rounded-md border border-border bg-surface px-2.5 py-2"
                       >
                         <div className="flex items-start gap-2">
-                          <span className="text-[10px] font-semibold text-text-muted mt-0.5">
+                          <span className="text-3xs font-semibold text-text-muted mt-0.5">
                             {index + 1}
                           </span>
                           <div className="min-w-0 flex-1">
-                            <p className="text-xs text-text-main truncate">
-                              {formatModelDisplay(entry)}
+                            <p className="text-xs text-text-main truncate flex items-center gap-1.5">
+                              <span className="truncate">{formatModelDisplay(entry)}</span>
+                              <HiddenComboStepBadge
+                                entry={entry}
+                                hiddenModels={hiddenModels}
+                                label={getI18nOrFallback(t, "builderHiddenModel", "Hidden")}
+                              />
                             </p>
-                            <p className="text-[10px] text-text-muted mt-0.5">
-                              {entry.kind === "combo-ref"
-                                ? getI18nOrFallback(
-                                    t,
-                                    "builderComboRefStep",
-                                    "Nested combo reference"
-                                  )
-                                : entry.connectionId
-                                  ? getI18nOrFallback(t, "builderPinnedAccount", "Pinned account")
-                                  : entry.providerId
-                                    ? getI18nOrFallback(
-                                        t,
-                                        "builderDynamicAccountShort",
-                                        "Dynamic account"
-                                      )
-                                    : getI18nOrFallback(
-                                        t,
-                                        "builderLegacyEntry",
-                                        "Legacy model entry"
-                                      )}
+                            <p className="text-3xs text-text-muted mt-0.5">
+                              {getComboStepKindLabel(t, entry)}
                               {strategy === "weighted" && entry.weight > 0
                                 ? ` · ${entry.weight}%`
                                 : ""}
@@ -4834,7 +5277,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                     ))
                   )}
                 </div>
-              </div>
+              </Card.Section>
 
               <ComboReadinessPanel checks={readinessChecks} blockers={saveBlockers} />
             </div>
@@ -4879,7 +5322,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
           )}
 
           {(isExpertMode || builderStage !== "review") && !canAdvanceFromCurrentStage && (
-            <div className="rounded-md border border-warning/20 bg-warning/10 px-2 py-1.5 text-[10px] text-warning">
+            <Notice variant="warning">
               {builderStage === "basics"
                 ? getI18nOrFallback(
                     t,
@@ -4891,7 +5334,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
                     "addStepBeforeContinue",
                     "Add at least one step before continuing to the next stage."
                   )}
-            </div>
+            </Notice>
           )}
         </div>
       </Modal>
@@ -4909,6 +5352,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, combo
         selectedModel={null}
         addedModelValues={models.map((m) => m.model)}
         keepOpenOnSelect
+        includeWebTargets={activeEndpoint === "search" || activeEndpoint === "web-fetch"}
       />
     </>
   );

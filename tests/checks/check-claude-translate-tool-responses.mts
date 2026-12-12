@@ -579,33 +579,48 @@ check("args: JSON string of an empty object kept", coerceToolCallArguments("{}")
   );
 
   // 15k turns of [assistant(c1, c2), tool(c1), user, tool(c2)]: 60k messages, a displaced
-  // result in every turn (the step-by-step rule took about 10 s here).
+  // result in every turn (the step-by-step rule took about 10 s here, quadratic in the turns).
+  // The repair's time grows with the history, not faster: four times the turns take about four
+  // times as long, in this thread's CPU time (a slow or busy computer slows both alike).
+  const history = (turns: number) => {
+    const messages: any[] = [];
+    for (let t = 0; t < turns; t++) {
+      messages.push(
+        { role: "assistant", content: null, tool_calls: [tc2(`x${t}`), tc2(`y${t}`)] },
+        { role: "tool", tool_call_id: `x${t}`, content: "" },
+        { role: "user", content: "steer" },
+        { role: "tool", tool_call_id: `y${t}`, content: "" }
+      );
+    }
+    return { messages };
+  };
+  const cpuMs = () => {
+    const used = process.threadCpuUsage();
+    return (used.user + used.system) / 1000;
+  };
+  const repairMs = (body: { messages: any[] }) => {
+    const at = cpuMs();
+    repairDisplacedToolResults(body);
+    return cpuMs() - at;
+  };
   const turns = 15_000;
-  const messages: any[] = [];
-  for (let t = 0; t < turns; t++) {
-    messages.push(
-      { role: "assistant", content: null, tool_calls: [tc2(`x${t}`), tc2(`y${t}`)] },
-      { role: "tool", tool_call_id: `x${t}`, content: "" },
-      { role: "user", content: "steer" },
-      { role: "tool", tool_call_id: `y${t}`, content: "" }
-    );
-  }
-  const body = { messages };
-  const t0 = performance.now();
-  repairDisplacedToolResults(body);
-  const ms = performance.now() - t0;
+  repairMs(history(turns / 4)); // warm up
+  const smallMs = repairMs(history(turns / 4));
+  const body = history(turns);
+  const ms = repairMs(body);
   write(
-    `INFO  ${messages.length} messages, ${turns} displaced results repaired in ${ms.toFixed(1)} ms`
+    `INFO  ${body.messages.length} messages, ${turns} displaced results repaired in ${ms.toFixed(1)} ms of CPU (${smallMs.toFixed(1)} ms for a quarter)`
   );
   const okOrder = body.messages.every((m: any, x: number) =>
     x % 4 === 2
       ? m.role === "tool" && m.tool_call_id.startsWith("y")
       : x % 4 !== 3 || m.role === "user"
   );
+  const ratio = ms / Math.max(smallMs, 0.5);
   check(
-    "15k displaced results: all moved, in a time bound",
-    okOrder && ms < 300,
-    `${ms.toFixed(1)} ms`
+    "15k displaced results: all moved, in time that grows with the turns (4 times the turns, under 8 times the time)",
+    okOrder && ratio < 8,
+    `${smallMs.toFixed(1)} ms for 3,750 turns, ${ms.toFixed(1)} ms for 15,000, ${ratio.toFixed(1)} times`
   );
 }
 

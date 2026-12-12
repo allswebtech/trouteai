@@ -1,10 +1,16 @@
+import { scopeCodexServiceTierDefault } from "../config/codexServiceTierModels.ts";
 import { getCodexRequestDefaults } from "@/lib/providers/requestDefaults";
+import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
+import { copyCodexRequestForMutation } from "./codex/requestCopy.ts";
+import { isResponsesTerminalLine, RESPONSES_TERMINAL_EVENT_TYPES } from "./opencodeMuseSpark.ts";
+import { newestChromeProfile } from "../utils/browserProfiles.ts";
+import { getApiKeyCodexServiceTier } from "../../src/lib/providers/codexApiKeyServiceMode";
+import { buildErrorBody } from "../utils/error.ts";
 import {
   getCodexModelScope,
   getCodexRateLimitKey,
   type CodexQuotaScope,
 } from "../config/codexQuotaScopes.ts";
-import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";
 import {
   BaseExecutor,
   mergeUpstreamExtraHeaders,
@@ -13,31 +19,57 @@ import {
   type ExecuteInput,
   type ProviderCredentials,
 } from "./base.ts";
-import {
-  CODEX_CHAT_DEFAULT_INSTRUCTIONS,
-  CODEX_DEFAULT_INSTRUCTIONS,
-} from "../config/codexInstructions.ts";
+import { CODEX_CHAT_DEFAULT_INSTRUCTIONS } from "../config/codexInstructions.ts";
 import { FETCH_BODY_TIMEOUT_MS, HTTP_STATUS, PROVIDERS } from "../config/constants.ts";
 import { readCodexPeekChunk, buildCodexTimeoutSafePassthroughBody } from "./codex/bodyTimeout.ts";
-import { resolveCodexPromptCacheKey } from "./codex/promptCacheKey.ts";
-import { getCodexClientVersion, getCodexUserAgent } from "../config/codexClient.ts";
+import { stripCodexPassthroughRejectedParams } from "./codex/stripPassthroughRejectedParams.ts";
+import { isSynthesizedSessionPromptCacheKey } from "../handlers/chatCore/sessionPromptCacheKey.ts";
+import {
+  CODEX_TRANSIENT_CACHE_SESSION_KEY,
+  readCodexCacheSessionHeader,
+  resolveCodexPromptCacheKey,
+} from "./codex/promptCacheKey.ts";
+import {
+  CODEX_CLI_RS_ORIGINATOR,
+  getCodexUserAgent,
+  normalizeCodexSessionId,
+  resolveCodexAdvertisedVersion,
+} from "../config/codexClient.ts";
+import type { KeyHealth } from "../services/apiKeyRotator.ts";
 import {
   applyCodexClientIdentityHeaders,
   applyCodexClientMetadata,
-  createCodexClientIdentity,
+  applyCodexOriginalIdentityHeaders,
   type CodexClientIdentity,
+  getCodexClientSessionId,
+  withCodexFingerprintCredentials,
 } from "../config/codexIdentity.ts";
 import { getAccessToken } from "../services/tokenRefresh.ts";
-import { sanitizeResponsesInputItems } from "../services/responsesInputSanitizer.ts";
+import {
+  applyCodexAccountHeaders,
+  CODEX_PAT_REPLACEMENT_MESSAGE,
+  isCodexPatCredentials,
+} from "../services/codexAccountHeaders.ts";
+import { isUnrecoverableRefreshError } from "../services/tokenRefresh/shared.ts";
+import { sanitizeCodexResponsesInput } from "../services/responsesInputSanitizer.ts";
+import { applyReasoningInputPolicy } from "../services/reasoningInputPolicy.ts";
+import { getForcedReasoningEffort } from "../utils/reasoningRuleContext.ts";
 import { normalizeCodexVerbosity } from "../services/codexVerbosity.ts";
 import { getThinkingBudgetConfig, ThinkingMode } from "../services/thinkingBudget.ts";
 import { CORS_HEADERS } from "../utils/cors.ts";
+import { projectCodexPublicError } from "../utils/codexPublicError.ts";
+import { classifyProviderSafetyError } from "../utils/providerSafety.ts";
 import { errorResponse } from "../utils/error.ts";
+import {
+  buildSyntheticResponsesFailureId,
+  buildSyntheticResponsesFailedEvent,
+} from "../utils/responsesSequence.ts";
+import { inspectCodexSsePeek } from "./codex/ssePeekFailure.ts";
 import { normalizeCodexResponsesInput } from "../utils/responsesInputNormalization.ts";
 import * as prl from "../utils/providerRequestLogging.ts";
-import { createRequire } from "module";
-// Quota parsing/scheduling extracted to a pure leaf; re-exported for external
-// importers (handlers/chatCore/codexQuota.ts + tests).
+import { loadCodexWreqModule } from "./codex/wreqLoader.ts";
+// Quota parsing/scheduling extracted to a pure leaf; re-exported for the
+// Codex account module and tests.
 export {
   type CodexQuotaSnapshot,
   parseCodexQuotaHeaders,
@@ -45,6 +77,21 @@ export {
   getCodexDualWindowCooldownMs,
 } from "./codex/quota.ts";
 import { isCodexFreePlan, normalizeCodexTools } from "./codex/tools.ts";
+import {
+  ensureCodexCompactionReplayTools,
+  isCodexCompactionWebReplay,
+} from "./codex/compactionReplay.ts";
+import { CODEX_ULTRA_ALIAS_MODELS, splitCodexReasoningSuffix } from "./codex/reasoningSuffix.ts";
+import {
+  applyCodexReasoningSelection,
+  normalizeCodexSummaryStreamOptions,
+} from "./codex/reasoningPolicy.ts";
+import { repairMissingCodexToolCallOutputs } from "./codex/toolCallRepair.ts";
+import { recoverCodexReasoningReplayRejection } from "./codex/reasoningReplayRejection.ts";
+import { resolveAppServerConfig } from "./codex/appServerConfig.ts";
+import { getResponsesSubpath } from "./codex/responsesSubpath.ts";
+import { inlineCodexRemoteImages } from "./codex/remoteImages.ts";
+import { CodexAppServerExecutor } from "./codex-app-server.ts";
 // Re-exported for external importers (tests + provider services).
 export { isCodexFreePlan, normalizeCodexTools } from "./codex/tools.ts";
 
@@ -53,14 +100,12 @@ export { isCodexFreePlan, normalizeCodexTools } from "./codex/tools.ts";
 // Loading it eagerly crashes the server when the binary is missing (pnpm, Docker
 // Alpine, unsupported architectures). We lazy-load with try/catch to gracefully
 // fall back to HTTP transport when the WebSocket transport is unavailable.
-const _wreqRequire = createRequire(import.meta.url);
-
 type WreqWebSocket = {
   send: (data: string) => void;
   close: (code?: number, reason?: string) => void;
   onmessage: ((event: { data: unknown }) => void) | null;
   onerror: ((event: { message?: string }) => void) | null;
-  onclose: (() => void) | null;
+  onclose: ((event?: { code?: number; reason?: string }) => void) | null;
 };
 type WebsocketFn = (url: string, opts?: Record<string, unknown>) => Promise<WreqWebSocket>;
 type ResponsesMessageInput = { role?: unknown; phase?: unknown; content?: unknown };
@@ -74,7 +119,7 @@ function getCodexWebSocketTransport(): WebsocketFn | null {
   if (_wreqChecked) return _websocketFn;
   _wreqChecked = true;
   try {
-    const mod = _wreqRequire("wreq-js") as { websocket?: WebsocketFn };
+    const mod = loadCodexWreqModule() as { websocket?: WebsocketFn };
     _websocketFn = typeof mod.websocket === "function" ? mod.websocket : null;
   } catch {
     console.warn("[codex] wreq-js import failed, websocket disabled");
@@ -87,6 +132,12 @@ export function __setCodexWebSocketTransportForTesting(
   websocket: WebsocketFn | null | undefined
 ): void {
   _websocketOverride = websocket;
+}
+
+// Exposed for the app-server transport, which needs the same wreq-js websocket
+// factory (with the testing override honored) to open its JSON-RPC socket.
+export function getCodexAppServerWebsocketTransport(): WebsocketFn | null {
+  return getCodexWebSocketTransport();
 }
 
 function codexWebSocketUnavailableResponse(): Response {
@@ -113,12 +164,6 @@ function codexWebSocketUnavailableResponse(): Response {
 // Exhausting one should NOT block requests to the other.
 export { getCodexModelScope, getCodexRateLimitKey, type CodexQuotaScope };
 
-// Ordered list of effort levels from lowest to highest
-const EFFORT_ORDER = ["none", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
-type EffortLevel = (typeof EFFORT_ORDER)[number];
-const STANDARD_EFFORT_SUFFIXES = ["none", "low", "medium", "high", "xhigh"] as const;
-const GPT_5_6_MAX_ALIAS_MODELS = new Set(["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]);
-const GPT_5_6_ULTRA_ALIAS_MODELS = new Set(["gpt-5.6-sol", "gpt-5.6-terra"]);
 const CODEX_FAST_WIRE_VALUE = "priority";
 const CODEX_RESPONSES_WS_URL = "wss://chatgpt.com/backend-api/codex/responses";
 const CODEX_RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite";
@@ -150,13 +195,13 @@ function isCodexResponsesLiteRequest(
   );
 }
 
-// GPT-5.6 ultra-tier (sol/terra at "ultra") and luna at "max" coordinate delegation to
+// Astra/Sol/Terra at "ultra" and Luna at "max" coordinate delegation to
 // sub-agents via parallel tool calls (see the effort-clamp comment near clampEffort()).
 // Responses Lite must not strip parallel_tool_calls for those model/effort combos, or
 // delegation silently breaks while the request still returns HTTP 200.
 function isCodexDelegationDependentModel(model: unknown): boolean {
   const { baseModel, effort } = splitCodexReasoningSuffix(model);
-  if (effort === "ultra" && GPT_5_6_ULTRA_ALIAS_MODELS.has(baseModel)) return true;
+  if (effort === "ultra" && CODEX_ULTRA_ALIAS_MODELS.has(baseModel)) return true;
   if (effort === "max" && baseModel === "gpt-5.6-luna") return true;
   return false;
 }
@@ -181,54 +226,22 @@ function enforceCodexResponsesLiteParallelToolCalls(
   return { ...body, parallel_tool_calls: false };
 }
 
-function splitCodexReasoningSuffix(model: unknown): {
-  baseModel: string;
-  effort: EffortLevel | null;
-} {
-  const modelId = typeof model === "string" ? model : "";
-  const gpt56AliasMatch = /^(gpt-5\.6-(?:sol|terra|luna))-(max|ultra)$/.exec(modelId);
-  if (gpt56AliasMatch) {
-    const [, baseModel, alias] = gpt56AliasMatch;
-    const supportedModels =
-      alias === "ultra" ? GPT_5_6_ULTRA_ALIAS_MODELS : GPT_5_6_MAX_ALIAS_MODELS;
-    if (supportedModels.has(baseModel)) {
-      return { baseModel, effort: alias as EffortLevel };
-    }
-  }
-
-  for (const level of STANDARD_EFFORT_SUFFIXES) {
-    if (modelId.endsWith(`-${level}`)) {
-      return {
-        baseModel: modelId.slice(0, -`-${level}`.length),
-        effort: level,
-      };
-    }
-  }
-  return { baseModel: modelId, effort: null };
-}
-
 export function getCodexUpstreamModel(model: unknown): string {
   return splitCodexReasoningSuffix(model).baseModel;
 }
 
 /**
- * Chat Completions translation lifts the first system/developer message into `instructions`
- * and drops it from `input`. GPT-5 and later Codex models do not cache `instructions`, so that
- * hoist bills the system prompt again on every turn. Put the text back at the front of `input`
- * as a developer message and keep only the short neutral instructions the backend requires.
- * Our own default instructions are never moved.
+ * Chat Completions translation lifts the first system/developer message into
+ * `instructions` and drops it from `input`. GPT-5 and GPT-6.2 do not cache
+ * `instructions`, so that hoist re-bills the system prompt on every turn.
+ * Restore the text to the front of `input` as a developer message and keep
+ * only the short neutral instructions the translated Codex path requires.
  */
 function restoreHoistedInstructionsToInput(body: Record<string, unknown>): void {
   const instructions = body.instructions;
   if (typeof instructions !== "string") return;
   const trimmed = instructions.trim();
-  if (
-    !trimmed ||
-    trimmed === CODEX_CHAT_DEFAULT_INSTRUCTIONS.trim() ||
-    trimmed === CODEX_DEFAULT_INSTRUCTIONS.trim()
-  ) {
-    return;
-  }
+  if (!trimmed || trimmed === CODEX_CHAT_DEFAULT_INSTRUCTIONS.trim()) return;
 
   const item = {
     type: "message",
@@ -244,14 +257,9 @@ function restoreHoistedInstructionsToInput(body: Record<string, unknown>): void 
 /**
  * Convert role=system messages in `input` to role=developer.
  *
- * GPT-5 models support the `developer` role in input, but reject `system`.
- * This keeps the content inside
- * the `input` array where it benefits from OpenAI's automatic prompt caching.
- *
- * OpenAI's prompt caching matches on the serialized prefix of the `input` array
- * (+ tools). The `instructions` field is NOT included in the cache key for
- * GPT-5 models. Moving system prompts from `input` to `instructions` therefore
- * removes them from the cacheable prefix, resulting in 0% cache hit rates.
+ * GPT-5 and GPT-6.2 cache the serialized prefix of `input` (+ tools). The
+ * `instructions` field is not in that key. `system` is rejected upstream, so
+ * the role is rewritten in place and the text stays in `input`.
  *
  * Ref: https://community.openai.com/t/caching-is-borked-for-gpt-5-models/1359574
  * Ref: https://community.openai.com/t/no-caching-with-model-responses/1338627
@@ -274,153 +282,57 @@ function convertSystemToDeveloperRole(body: Record<string, unknown>): void {
   }
 }
 
-/**
- * Strip server-generated item IDs from the input array.
- *
- * The Codex /codex/responses endpoint does not persist response items even when
- * store=true is sent. When proxy clients (e.g. OpenClaw) include response items
- * from previous turns in the input array, those items carry server-assigned IDs
- * (prefixed with "rs_", "fc_", "resp_", "msg_"). The Codex backend tries to
- * validate these IDs against its persistence store and returns 404 when the items
- * are not found (because store was effectively false).
- *
- * This function:
- *   1. Removes bare string references ("rs_abc123") from the input array
- *   2. Removes object items with type "item_reference" (explicit stored-item refs)
- *   3. Strips the "id" field from any object in input whose id matches a
- *      server-generated prefix (rs_, fc_, resp_, msg_) — so the content is
- *      preserved but the backend won't try to look it up
- */
-export function stripStoredItemReferences(body: Record<string, unknown>): void {
-  if (Array.isArray(body.input) && body.input.length === 0) {
-    body.input = [
-      {
-        type: "message",
-        role: "user",
-        content: [{ type: "input_text", text: "continue" }],
-      },
-    ];
-  }
-
+function stripOrphanedCodexFunctionCallOutputs(body: Record<string, unknown>): void {
   if (!Array.isArray(body.input)) return;
+  const input = body.input;
+  // A previous_response_id delegates history resolution to the upstream
+  // Responses service, so a matching function_call may legitimately live in
+  // that remote response rather than in the local input array.
+  if (typeof body.previous_response_id === "string" && body.previous_response_id.trim()) return;
 
-  const SERVER_ID_PATTERN = /^(rs|fc|resp|msg)_/;
-  let strippedCount = 0;
+  const callIds = new Set<string>();
+  let outputCount = 0;
 
-  body.input = body.input.filter((item) => {
-    // Bare string references: "rs_abc123", "resp_abc123"
-    if (typeof item === "string" && SERVER_ID_PATTERN.test(item)) {
-      strippedCount++;
-      return false;
+  for (const item of input) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+
+    if (record.type === "function_call" && typeof record.call_id === "string") {
+      callIds.add(record.call_id);
     }
 
-    // Object references: { type: "item_reference", id: "rs_..." }
-    if (
-      item &&
-      typeof item === "object" &&
-      !Array.isArray(item) &&
-      (item as Record<string, unknown>).type === "item_reference"
-    ) {
-      strippedCount++;
-      return false;
-    }
-
-    // Reasoning blobs (encrypted_content) are unusable with store=false since
-    // previous_response_id is deleted — strip them to avoid wasting context
-    // tokens (O(n^2) growth across agentic turns).
-    if (
-      item &&
-      typeof item === "object" &&
-      !Array.isArray(item) &&
-      (item as Record<string, unknown>).type === "reasoning"
-    ) {
-      strippedCount++;
-      return false;
-    }
-
-    // Object items with server-generated IDs: strip the id field but keep the item.
-    // e.g. { id: "rs_...", type: "reasoning", summary: [...] } → keep content, remove id
-    // e.g. { id: "fc_...", type: "function_call", ... } → keep content, remove id
-    if (item && typeof item === "object" && !Array.isArray(item)) {
-      const record = item as Record<string, unknown>;
-      if (typeof record.id === "string" && SERVER_ID_PATTERN.test(record.id)) {
-        delete record.id;
-        strippedCount++;
+    if (Array.isArray(record.tool_calls)) {
+      for (const toolCall of record.tool_calls) {
+        if (!toolCall || typeof toolCall !== "object" || Array.isArray(toolCall)) continue;
+        const toolCallId = (toolCall as Record<string, unknown>).id;
+        if (typeof toolCallId === "string") {
+          callIds.add(toolCallId);
+        }
       }
     }
 
-    return true;
-  });
-
-  if (strippedCount > 0) {
-    console.debug(
-      `[Codex] stripStoredItemReferences: sanitized ${strippedCount} server-generated ID(s) from input`
-    );
-  }
-}
-
-function repairMissingCodexFunctionCallOutputs(body: Record<string, unknown>): void {
-  if (!Array.isArray(body.input)) return;
-
-  const existingOutputIds = new Set<string>();
-  for (const item of body.input) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const record = item as Record<string, unknown>;
-    if (record.type !== "function_call_output") continue;
-    if (typeof record.call_id === "string" && record.call_id.trim()) {
-      existingOutputIds.add(record.call_id.trim());
+    if (record.type === "function_call_output") {
+      outputCount++;
     }
   }
 
-  const repaired: unknown[] = [];
-  let insertedCount = 0;
-  for (const item of body.input) {
-    repaired.push(item);
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+  if (outputCount === 0) return;
+  const filteredInput = input.filter((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return true;
     const record = item as Record<string, unknown>;
-    if (record.type !== "function_call") continue;
-    const callId = typeof record.call_id === "string" ? record.call_id.trim() : "";
-    if (!callId || existingOutputIds.has(callId)) continue;
+    if (record.type === "function_call_output" && typeof record.call_id === "string") {
+      return callIds.has(record.call_id);
+    }
+    return true;
+  });
 
-    repaired.push({
-      type: "function_call_output",
-      call_id: callId,
-      output: "",
-    });
-    existingOutputIds.add(callId);
-    insertedCount++;
-  }
-
-  if (insertedCount > 0) {
-    body.input = repaired;
+  const removedCount = input.length - filteredInput.length;
+  body.input = filteredInput;
+  if (removedCount > 0) {
     console.debug(
-      `[Codex] repairMissingCodexFunctionCallOutputs: inserted ${insertedCount} empty function_call_output item(s)`
+      `[Codex] stripOrphanedCodexFunctionCallOutputs: removed ${removedCount} orphaned function_call_output item(s)`
     );
   }
-}
-
-function getResponsesSubpath(endpointPath: unknown): string | null {
-  let normalizedEndpoint = String(endpointPath || "");
-  while (normalizedEndpoint.endsWith("/") && normalizedEndpoint.length > 0) {
-    normalizedEndpoint = normalizedEndpoint.slice(0, -1);
-  }
-
-  const lower = normalizedEndpoint.toLowerCase();
-  if (lower === "responses" || lower.endsWith("/responses")) {
-    return "";
-  }
-
-  const responsesSlash = "/responses/";
-  const idx = lower.lastIndexOf(responsesSlash);
-  if (idx !== -1) {
-    return normalizedEndpoint.slice(idx + "/responses".length);
-  }
-
-  if (lower.startsWith("responses/")) {
-    return normalizedEndpoint.slice("responses".length);
-  }
-
-  return null;
 }
 
 export function isCompactResponsesEndpoint(endpointPath: unknown): boolean {
@@ -435,37 +347,6 @@ function normalizeServiceTierValue(value: unknown): string | undefined {
   return normalized;
 }
 
-/**
- * Maximum reasoning effort allowed per Codex model.
- * Models not listed here retain the legacy xhigh cap.
- * Update this table when Codex releases new models with different caps.
- */
-const MAX_EFFORT_BY_MODEL: Record<string, EffortLevel> = {
-  "gpt-5.6-sol": "ultra",
-  "gpt-5.6-terra": "ultra",
-  "gpt-5.6-luna": "max",
-  "gpt-5.3-codex": "xhigh",
-  "gpt-5.1-codex-max": "xhigh",
-  "gpt-5-mini": "high",
-  "gpt-5.1-mini": "high",
-  "gpt-4.1-mini": "high",
-};
-
-/**
- * Clamp reasoning effort to the model's maximum allowed level.
- * Returns the original value if within limits, or the cap if it exceeds it.
- */
-function clampEffort(model: string, requested: string): string {
-  const max: EffortLevel = MAX_EFFORT_BY_MODEL[model] ?? "xhigh";
-  const reqIdx = EFFORT_ORDER.indexOf(requested as EffortLevel);
-  const maxIdx = EFFORT_ORDER.indexOf(max);
-  if (reqIdx > maxIdx) {
-    console.debug(`[Codex] clampEffort: "${requested}" → "${max}" (model: ${model})`);
-    return max;
-  }
-  return requested;
-}
-
 const CODEX_REASONING_ENCRYPTED_CONTENT_INCLUDE = "reasoning.encrypted_content";
 const CODEX_DEFAULT_REASONING_SUMMARY = "auto";
 
@@ -475,7 +356,9 @@ function normalizeEffortValue(value: unknown): string | undefined {
   return normalized || undefined;
 }
 
-function ensureCodexReasoningSummary(body: Record<string, unknown>): void {
+function ensureCodexReasoningSummary(body: Record<string, unknown>, skipDefaults = false): void {
+  // a Chat-translated request for a safety-block model stays effort-only.
+  if (skipDefaults) return;
   const reasoning =
     body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
       ? (body.reasoning as Record<string, unknown>)
@@ -496,20 +379,11 @@ function ensureCodexReasoningSummary(body: Record<string, unknown>): void {
   }
 }
 
-/**
- * Keep only the reasoning fields the Codex Responses API takes: `effort`, `summary` and
- * `context` (the official client sends context "all_turns" for Responses Lite). Fields of other
- * APIs (`enabled`, `max_tokens`, `exclude`) are refused with 400, which failed every combo step
- * on the same client error.
- */
-function whitelistCodexReasoning(body: Record<string, unknown>): void {
-  const reasoning = body.reasoning;
-  if (!reasoning || typeof reasoning !== "object" || Array.isArray(reasoning)) return;
-  const record = reasoning as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    if (key !== "effort" && key !== "summary" && key !== "context") delete record[key];
-  }
-  if (Object.keys(record).length === 0) delete body.reasoning;
+// Set by the Chat -> Responses translator; see REASONING_SUMMARY_OPT_OUT_MARKER.
+function consumeReasoningSummaryOptOutMarker(body: Record<string, unknown>): boolean {
+  const marker = body._trouteaiSkipReasoningSummaryDefault;
+  delete body._trouteaiSkipReasoningSummaryDefault;
+  return marker === true;
 }
 
 function consumeResponsesStoreMarker(body: Record<string, unknown>): unknown {
@@ -529,6 +403,34 @@ function isCodexWsGloballyEnabled(): boolean {
   } catch {
     return true;
   }
+}
+
+/**
+ * Global Codex app-server kill-switch (feature flag TROUTEAI_CODEX_APP_SERVER_ENABLED,
+ * default ON). Fail-open, mirroring isCodexWsGloballyEnabled.
+ */
+function isCodexAppServerGloballyEnabled(): boolean {
+  try {
+    return isFeatureFlagEnabled("TROUTEAI_CODEX_APP_SERVER_ENABLED");
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * True when the connection opted into the app-server transport
+ * (providerSpecificData.codexTransport === "app-server") AND the app-server is
+ * configured (URL + token resolvable) AND the global flag is on. Selected BEFORE
+ * the websocket check so it wins when configured.
+ */
+export function isCodexAppServerRequired(credentials: unknown): boolean {
+  if (!isCodexAppServerGloballyEnabled()) return false;
+  const providerSpecificData =
+    credentials && typeof credentials === "object"
+      ? (credentials as { providerSpecificData?: Record<string, unknown> }).providerSpecificData
+      : null;
+  if (providerSpecificData?.codexTransport !== "app-server") return false;
+  return !!resolveAppServerConfig(providerSpecificData);
 }
 
 export function isCodexResponsesWebSocketRequired(_model: string, credentials: unknown): boolean {
@@ -593,7 +495,6 @@ function toCodexResponseFailedEvent(parsed: Record<string, unknown>): Record<str
     typeof upstreamError.message === "string" && upstreamError.message.trim()
       ? upstreamError.message
       : "Codex upstream error";
-  const error: Record<string, unknown> = { code, message };
   const explicitStatus =
     toStatusCode(parsed.status_code) ??
     toStatusCode(parsed.status) ??
@@ -601,31 +502,36 @@ function toCodexResponseFailedEvent(parsed: Record<string, unknown>): Record<str
     toStatusCode(response?.status) ??
     toStatusCode(upstreamError.status_code) ??
     toStatusCode(upstreamError.status);
+  const safety = classifyProviderSafetyError({ status: explicitStatus, code, type, message });
   const statusCode =
-    explicitStatus ?? (looksLikeQuotaOrRateLimit(code, type, message) ? 429 : null);
+    explicitStatus ??
+    safety?.status ??
+    (looksLikeQuotaOrRateLimit(code, type, message) ? 429 : null);
+  const error: Record<string, unknown> = {
+    ...projectCodexPublicError({ status: statusCode, code, type, message }),
+  };
 
-  if (type) error.type = type;
   if (statusCode !== null) error.status_code = statusCode;
 
-  return {
-    type: "response.failed",
-    response: {
-      id: typeof response?.id === "string" ? response.id : null,
-      status: "failed",
-      error,
-    },
-  };
+  return buildSyntheticResponsesFailedEvent({
+    id: typeof response?.id === "string" ? response.id : buildSyntheticResponsesFailureId(),
+    status: "failed",
+    error,
+  });
 }
 
-// Env-gated kill-switch: drop ALL non-standard `codex.*` SSE events (notably
-// `codex.rate_limits`) from the Responses stream. These events are NOT part of
-// the OpenAI Responses API — strict clients (e.g. the OpenAI SDK's
-// `responses.stream()`) choke on the unknown event type / empty data field and
-// tear the stream down, surfacing as "Invalid state: Controller is already
-// closed". Opt-in so the default still forwards them for clients that want them.
-function codexDropNonstandardEvents(): boolean {
+// Drop non-standard `codex.*` SSE events (notably `codex.rate_limits`) from
+// the Responses stream. These events are NOT part of the OpenAI Responses API
+// — strict clients (e.g. the OpenAI SDK's `responses.stream()`) choke on the
+// unknown event type / empty data field and tear the stream down, surfacing as
+// 502 "Unknown error" / "Invalid state: Controller is already closed".
+// Default ON. Opt out with 0/false/no/off if a client consumes them.
+export function codexDropNonstandardEvents(): boolean {
   const v = process.env.TROUTEAI_CODEX_DROP_NONSTANDARD_EVENTS;
-  return v === "true" || v === "1" || v === "yes";
+  if (v === undefined || v.trim() === "") return true;
+  const n = v.trim().toLowerCase();
+  if (n === "0" || n === "false" || n === "no" || n === "off") return false;
+  return true;
 }
 
 // SSE block filter for the HTTP Responses path (super.execute). The HTTP
@@ -634,26 +540,33 @@ function codexDropNonstandardEvents(): boolean {
 // encodeResponseSseEvent never runs for it. When the kill-switch is on, strip
 // every `codex.*` event block from the byte stream before it reaches the client.
 // Exported for unit testing. Strips `codex.*` SSE event blocks from a
-// streaming Response when the TROUTEAI_CODEX_DROP_NONSTANDARD_EVENTS kill-switch is on.
-export function filterNonstandardCodexSse(response: Response): Response {
+// streaming Response when `codexDropNonstandardEvents()` is on (default).
+// Pre-compiled: the filter's transform() runs on every chunk, so these were
+// re-allocated per block/iteration before hoisting.
+const CODEX_SSE_EVENT_LINE_RE = /^event:\s*(.+)$/m;
+const CODEX_SSE_BLOCK_SEP_RE = /\r?\n\r?\n/;
+export function filterNonstandardCodexSse(response: Response, assumeSse = false): Response {
   const contentType = response.headers.get("content-type") || "";
-  if (!response.body || !contentType.includes("text/event-stream")) {
+  const isSse = contentType.includes("text/event-stream") || (assumeSse && contentType === "");
+  if (!response.body || !isSse) {
     return response;
   }
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffer = "";
   const dropBlock = (block: string): boolean => {
-    const match = /^event:\s*(.+)$/m.exec(block);
+    const match = CODEX_SSE_EVENT_LINE_RE.exec(block);
     return !!match && match[1].trim().startsWith("codex.");
   };
   const transform = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       buffer += decoder.decode(chunk, { stream: true });
-      let sep: number;
-      while ((sep = buffer.indexOf("\n\n")) !== -1) {
-        const block = buffer.slice(0, sep + 2);
-        buffer = buffer.slice(sep + 2);
+      while (true) {
+        const separator = CODEX_SSE_BLOCK_SEP_RE.exec(buffer);
+        if (!separator) break;
+        const blockEnd = separator.index + separator[0].length;
+        const block = buffer.slice(0, blockEnd);
+        buffer = buffer.slice(blockEnd);
         if (!dropBlock(block)) controller.enqueue(encoder.encode(block));
       }
     },
@@ -668,7 +581,80 @@ export function filterNonstandardCodexSse(response: Response): Response {
   });
 }
 
-// ─── Transient errors inside an HTTP 200 stream ─────────────────
+/**
+ * Codex Responses upstream sometimes leaves the HTTP connection open after
+ * emitting a terminal event (such as `response.completed` with tool calls or
+ * `response.incomplete`), sending keep-alive pings or idling until timeout.
+ * That post-completion silence holds downstream chat completions / SSE streams
+ * open, preventing clients (such as OpenCode or agent loops) from receiving
+ * the final [DONE] marker and executing tool calls.
+ *
+ * Wrap the HTTP SSE response body to cleanly close the stream as soon as an
+ * authoritative Responses terminal line has been forwarded to the client.
+ */
+export function terminateCodexHttpStreamOnTerminal(response: Response): Response {
+  const contentType = response.headers.get("content-type") || "";
+  if (!response.body || !contentType.includes("text/event-stream")) {
+    return response;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffer = "";
+  let closed = false;
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      try {
+        while (!closed) {
+          const { done, value } = await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.length > 0 && !closed) {
+              controller.enqueue(encoder.encode(buffer));
+            }
+            if (!closed) {
+              closed = true;
+              controller.close();
+            }
+            return;
+          }
+
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            controller.enqueue(encoder.encode(line + "\n"));
+            if (isResponsesTerminalLine(line)) {
+              closed = true;
+              void reader.cancel().catch(() => undefined);
+              controller.enqueue(encoder.encode("\n"));
+              controller.close();
+              return;
+            }
+          }
+        }
+      } catch (err) {
+        if (!closed) {
+          closed = true;
+          controller.error(err);
+        }
+      }
+    },
+    cancel(reason) {
+      closed = true;
+      reader.cancel(reason).catch(() => undefined);
+    },
+  });
+
+  return new Response(stream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+// ─── Sub-bug #3 of upstream $1 ─────────────────
 // Codex sometimes answers with HTTP 200 and a text/event-stream body whose
 // payload carries a transient "model at capacity" / overloaded error mid-stream,
 // e.g. { "error": { "message": "Selected model is at capacity..." } },
@@ -679,51 +665,25 @@ export function filterNonstandardCodexSse(response: Response): Response {
 // signature is found, convert the response into a real 503 so account rotation
 // kicks in. Otherwise re-assemble the stream from the peeked prefix + the
 // remaining upstream body so the passthrough stays byte-identical.
-const CODEX_SSE_TRANSIENT_ERROR_PATTERNS = [
-  "selected model is at capacity",
-  "server_is_overloaded",
-  "service_unavailable_error",
-] as const;
 // A capacity/overloaded rejection is delivered as the very first SSE event, so a
 // small peek window is enough — this bounds how much of a legitimate response we
 // buffer before giving up and passing the stream through unchanged.
 const CODEX_SSE_PEEK_MAX_BYTES = 8192;
 
-/**
- * Best-effort extraction of the human-readable error message from a peeked SSE
- * chunk, so the resulting 503 body carries something more useful than the raw
- * pattern that matched. Falls back to the matched pattern when no structured
- * `data:` payload could be parsed.
- */
-function extractCodexSseErrorMessage(text: string, fallback: string): string {
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.startsWith("data:")) continue;
-    const data = line.slice("data:".length).trim();
-    if (!data || data === "[DONE]") continue;
-    try {
-      const parsed = JSON.parse(data) as Record<string, unknown>;
-      const directError = parsed.error as Record<string, unknown> | undefined;
-      const nestedError = (parsed.response as Record<string, unknown> | undefined)?.error as
-        Record<string, unknown> | undefined;
-      const message =
-        (typeof directError?.message === "string" && directError.message) ||
-        (typeof nestedError?.message === "string" && nestedError.message) ||
-        (typeof parsed.message === "string" && parsed.message);
-      if (message) return message;
-    } catch {
-      // Non-JSON SSE data line — keep scanning subsequent lines.
-    }
-  }
-  return fallback;
-}
-
 type CodexSseTransientErrorPeek =
-  | { matched: string; message: string; replacementBody: null; timedOut?: false }
+  | {
+      matched: string;
+      message: string;
+      replacementBody: null;
+      timedOut?: false;
+      modelUnavailable?: boolean;
+    }
   | {
       matched: null;
       message: null;
       replacementBody: ReadableStream<Uint8Array> | null;
       timedOut?: boolean;
+      modelUnavailable?: false;
     };
 
 /**
@@ -734,7 +694,8 @@ type CodexSseTransientErrorPeek =
  */
 export async function peekCodexSseTransientError(
   response: Response,
-  timeoutMs: number = FETCH_BODY_TIMEOUT_MS
+  timeoutMs: number = FETCH_BODY_TIMEOUT_MS,
+  assumeSse = false
 ): Promise<CodexSseTransientErrorPeek> {
   const contentType = response.headers.get("content-type") || "";
   // Check content-type BEFORE touching `response.body`. On the wreq-js
@@ -744,8 +705,10 @@ export async function peekCodexSseTransientError(
   // upstream response has an empty content-type, so it must short-circuit here
   // WITHOUT reading `.body` — otherwise chatCore's readNonStreamingResponseBody
   // 502s. Only genuine SSE responses (which this peek intends to buffer) reach
-  // the `.body` access below.
-  if (!response.ok || !contentType.includes("text/event-stream") || !response.body) {
+  // the `.body` access below. When the request was explicitly streaming (assumeSse),
+  // an empty content-type from chatgpt.com is treated as SSE.
+  const isSse = contentType.includes("text/event-stream") || (assumeSse && contentType === "");
+  if (!response.ok || !isSse || !response.body) {
     return { matched: null, message: null, replacementBody: null };
   }
 
@@ -753,32 +716,30 @@ export async function peekCodexSseTransientError(
   const decoder = new TextDecoder();
   const chunks: Uint8Array[] = [];
   let text = "";
-  let matched: string | null = null;
+  let peekedBytes = 0;
+  let decision: ReturnType<typeof inspectCodexSsePeek> = null;
 
   try {
-    while (text.length < CODEX_SSE_PEEK_MAX_BYTES) {
+    while (peekedBytes < CODEX_SSE_PEEK_MAX_BYTES) {
       const { done, value, timedOut } = await readCodexPeekChunk(reader, timeoutMs);
       if (timedOut) {
         return { matched: null, message: null, replacementBody: null, timedOut: true };
       }
-      if (done) break;
+      if (done) {
+        // Preserve the existing EOF-only model-unavailable/fake-output handling,
+        // but never inspect an unfinished JSON prefix as a failure declaration.
+        decision = inspectCodexSsePeek(text + decoder.decode(), true);
+        break;
+      }
       if (!value) continue;
       chunks.push(value);
-      text += decoder.decode(value, { stream: true });
-      const lower = text.toLowerCase();
-      const hit = CODEX_SSE_TRANSIENT_ERROR_PATTERNS.find((pattern) => lower.includes(pattern));
-      if (hit) {
-        matched = hit;
-        break;
-      }
-      // A real content/completion event this early means the response is
-      // healthy — stop peeking so we do not needlessly buffer a long stream.
-      if (
-        lower.includes('"type":"response.output_text.delta"') ||
-        lower.includes('"type":"response.completed"')
-      ) {
-        break;
-      }
+      // A single upstream chunk can exceed the peek budget. Retain its original
+      // bytes for passthrough, but do not inspect or decode beyond that budget.
+      const prefix = value.subarray(0, CODEX_SSE_PEEK_MAX_BYTES - peekedBytes);
+      peekedBytes += prefix.byteLength;
+      text += decoder.decode(prefix, { stream: true });
+      decision = inspectCodexSsePeek(text);
+      if (decision) break;
     }
   } catch (err) {
     console.warn(
@@ -788,13 +749,18 @@ export async function peekCodexSseTransientError(
     );
   }
 
-  if (matched) {
+  if (decision?.kind === "failure") {
     try {
       await reader.cancel();
     } catch {
       // Upstream socket may already be closing; nothing to clean up.
     }
-    return { matched, message: extractCodexSseErrorMessage(text, matched), replacementBody: null };
+    return {
+      matched: decision.matched,
+      message: decision.message,
+      replacementBody: null,
+      modelUnavailable: decision.modelUnavailable === true,
+    };
   }
 
   // Re-assemble the stream: peeked prefix chunks, then continue draining the
@@ -823,7 +789,7 @@ export function encodeResponseSseEvent(raw: string): { sse: string; terminal: bo
         payload = JSON.stringify(failed);
         eventType = "response.failed";
       }
-      terminal = eventType === "response.completed" || eventType === "response.failed";
+      terminal = RESPONSES_TERMINAL_EVENT_TYPES.has(eventType);
     }
   } catch {
     console.warn("[codex] SSE payload parse failed, using raw payload");
@@ -837,8 +803,8 @@ export function encodeResponseSseEvent(raw: string): { sse: string; terminal: bo
   // "Invalid state: Controller is already closed". The earlier empty-payload
   // check below never caught codex.rate_limits — over WS the frame carries a
   // non-empty JSON payload (`{"type":"codex.rate_limits", ...}`), so
-  // `!payload.trim()` is false. Match by event type instead. Opt-in via
-  // TROUTEAI_CODEX_DROP_NONSTANDARD_EVENTS (the HTTP transport is handled
+  // `!payload.trim()` is false. Match by event type instead. Default ON via
+  // TROUTEAI_CODEX_DROP_NONSTANDARD_EVENTS; the HTTP transport is handled
   // separately by filterNonstandardCodexSse, since super.execute forwards the
   // upstream stream verbatim and never runs this function).
   if (eventType.startsWith("codex.") && codexDropNonstandardEvents()) {
@@ -890,34 +856,62 @@ function normalizeCodexWsHeaders(headers: Record<string, string>): Record<string
  * Automatically injects default instructions if missing.
  * IMPORTANT: Includes chatgpt-account-id header for workspace binding.
  */
+/** Where withCodexClientIdentity keeps the conversation's key; never sent upstream. */
+const CODEX_CONVERSATION_KEY = "_trouteaiCodexConversationKey";
+
+function storedConversationKey(credentials: ProviderCredentials | null | undefined): string | null {
+  return normalizeCodexSessionId(credentials?.providerSpecificData?.[CODEX_CONVERSATION_KEY]);
+}
+
+/**
+ * The conversation key as the `session_id` header, as the official client sends its
+ * conversation id there: never TRouteAI's synthesized session key, never the account-wide
+ * workspace id.
+ */
+function conversationSessionId(credentials: ProviderCredentials | null | undefined): string | null {
+  const key = storedConversationKey(credentials);
+  if (!key || isSynthesizedSessionPromptCacheKey(key)) return null;
+  return key === normalizeCodexSessionId(credentials?.providerSpecificData?.workspaceId)
+    ? null
+    : key;
+}
+
 export class CodexExecutor extends BaseExecutor {
+  private appServer: CodexAppServerExecutor | null = null;
+
   constructor() {
     super("codex", PROVIDERS.codex);
   }
 
   /**
-   * Resolve the conversation's session id once, from the body as the client sent it, and attach
-   * it as the Codex client identity. The session headers, the turn metadata and
-   * `prompt_cache_key` (transformRequest) all read it from there.
+   * Resolve the conversation's prompt-cache key once, from the body as the client sent it (and
+   * the client's session header), and attach it to the credentials. `prompt_cache_key`
+   * (transformRequest) and the `session_id` header (buildHeaders) both read it from there, so
+   * they carry one id even when the transform changes what a derived key is built from.
    */
   withCodexClientIdentity<T extends ExecuteInput>(input: T): T {
-    const sessionId = this.getPromptCacheSessionId(
-      input.credentials,
-      input.body as Record<string, unknown> | null,
-      input.clientHeaders
+    const headerCacheSessionId = readCodexCacheSessionHeader(input.clientHeaders);
+    const withHeaderSession = headerCacheSessionId
+      ? {
+          ...input.credentials,
+          providerSpecificData: {
+            ...(input.credentials?.providerSpecificData || {}),
+            [CODEX_TRANSIENT_CACHE_SESSION_KEY]: headerCacheSessionId,
+          },
+        }
+      : input.credentials;
+    const conversationKey = this.getPromptCacheSessionId(
+      withHeaderSession,
+      input.body && typeof input.body === "object" ? (input.body as Record<string, unknown>) : null
     );
-    const identity = createCodexClientIdentity(
-      sessionId,
-      input.credentials?.providerSpecificData ?? null
-    );
-    if (!identity) return input;
+    if (!conversationKey) return { ...input, credentials: withHeaderSession };
     return {
       ...input,
       credentials: {
-        ...input.credentials,
+        ...withHeaderSession,
         providerSpecificData: {
-          ...(input.credentials?.providerSpecificData || {}),
-          codexClientIdentity: identity,
+          ...(withHeaderSession?.providerSpecificData || {}),
+          [CODEX_CONVERSATION_KEY]: conversationKey,
         },
       },
     };
@@ -930,20 +924,106 @@ export class CodexExecutor extends BaseExecutor {
       input.model
     );
     const requestInput = requestBody === input.body ? input : { ...input, body: requestBody };
-    const nextInput = this.withCodexClientIdentity(requestInput);
+    const fingerprintedCredentials = withCodexFingerprintCredentials(
+      requestInput.credentials,
+      requestInput.clientHeaders,
+      requestInput.body
+    );
+    const nextInput = this.withCodexClientIdentity({
+      ...requestInput,
+      credentials: fingerprintedCredentials,
+    });
+    const credentials = nextInput.credentials;
+    const forcedEffort = getForcedReasoningEffort(credentials);
+    if (forcedEffort) {
+      const nextBody =
+        nextInput.body && typeof nextInput.body === "object"
+          ? (nextInput.body as Record<string, unknown>)
+          : {};
+      nextInput.body = {
+        ...nextBody,
+        reasoning: {
+          ...(nextBody.reasoning && typeof nextBody.reasoning === "object"
+            ? nextBody.reasoning
+            : {}),
+          effort: forcedEffort,
+        },
+      };
+    }
+
+    if (isCodexAppServerRequired(nextInput.credentials)) {
+      // The app-server adapter does not forward service tiers. Never silently
+      // ignore an API-key override (especially a cost-controlling Standard mode).
+      if (getApiKeyCodexServiceTier(nextInput.credentials)) {
+        return {
+          response: Response.json(
+            buildErrorBody(
+              400,
+              "Forced API-key Codex service mode requires the HTTP or Responses WebSocket transport; the app-server transport cannot enforce it"
+            ),
+            { status: 400 }
+          ),
+          url: "",
+          headers: {},
+          transformedBody: nextInput.body,
+        };
+      }
+      if (!this.appServer) {
+        this.appServer = new CodexAppServerExecutor({
+          websocketFn: getCodexAppServerWebsocketTransport(),
+        });
+      }
+      return this.appServer.execute(nextInput);
+    }
+
+    try {
+      nextInput.body = await inlineCodexRemoteImages(nextInput.body, nextInput.signal);
+    } catch (error) {
+      if (nextInput.signal?.aborted) throw error;
+      return {
+        response: errorResponse(
+          HTTP_STATUS.BAD_REQUEST,
+          "Could not fetch the public image URL in a Codex input_image."
+        ),
+        url: "",
+        headers: {},
+        transformedBody: null,
+      };
+    }
 
     if (!isCodexResponsesWebSocketRequired(nextInput.model, nextInput.credentials)) {
-      const httpResult = await super.execute(nextInput);
+      const replay = await recoverCodexReasoningReplayRejection(
+        await super.execute(nextInput),
+        nextInput.body,
+        (body) => super.execute({ ...nextInput, body }),
+        input.log
+      );
+      const httpResult = replay.result;
+      if (replay.rejected) return httpResult;
       if (codexDropNonstandardEvents()) {
         const resp = (httpResult as { response?: Response }).response;
         if (resp?.body) {
-          (httpResult as { response: Response }).response = filterNonstandardCodexSse(resp);
+          (httpResult as { response: Response }).response = filterNonstandardCodexSse(
+            resp,
+            input.stream === true
+          );
         }
       }
       const resp = (httpResult as { response?: Response }).response;
       if (resp) {
-        const peek = await peekCodexSseTransientError(resp);
-        if (peek.matched) {
+        const peek = await peekCodexSseTransientError(resp, undefined, input.stream === true);
+        if (peek.modelUnavailable) {
+          // Model + account scoped: a 400 lets isModelScoped400 lock the model on this
+          // connection and advance the combo; a 503 would feed the provider breaker.
+          input.log?.warn?.(
+            "FALLBACK",
+            `CODEX | 200-OK SSE reported model unavailable "${peek.matched}" — converting to 400`
+          );
+          (httpResult as { response: Response }).response = errorResponse(
+            HTTP_STATUS.BAD_REQUEST,
+            peek.message
+          );
+        } else if (peek.matched) {
           input.log?.warn?.(
             "RETRY",
             `CODEX | 200-OK SSE carried transient error "${peek.matched}" — converting to 503 for account fallback`
@@ -971,11 +1051,30 @@ export class CodexExecutor extends BaseExecutor {
           });
         }
       }
+      const finalResp = (httpResult as { response?: Response }).response;
+      if (
+        finalResp?.ok &&
+        finalResp.body &&
+        finalResp.headers.get("content-type")?.includes("text/event-stream")
+      ) {
+        (httpResult as { response: Response }).response =
+          terminateCodexHttpStreamOnTerminal(finalResp);
+      }
       return httpResult;
     }
 
     const url = CODEX_RESPONSES_WS_URL;
-    const headers = normalizeCodexWsHeaders(this.buildHeaders(nextInput.credentials, true));
+    // Same identity inputs as the HTTP path (base.ts): the client's session headers and body.
+    const headers = normalizeCodexWsHeaders(
+      this.buildHeaders(
+        nextInput.credentials,
+        true,
+        nextInput.clientHeaders,
+        nextInput.model,
+        undefined,
+        nextInput.body
+      )
+    );
     mergeUpstreamExtraHeaders(headers, nextInput.upstreamExtraHeaders);
 
     const transformedBody = (await this.transformRequest(
@@ -1017,6 +1116,14 @@ export class CodexExecutor extends BaseExecutor {
       }
     };
 
+    const cleanupWsListeners = () => {
+      if (ws) {
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+      }
+    };
+
     let abortHandler: (() => void) | null = null;
     const removeAbortListener = () => {
       if (!abortHandler) return;
@@ -1038,6 +1145,7 @@ export class CodexExecutor extends BaseExecutor {
       if (closed) return;
       closed = true;
       removeAbortListener();
+      cleanupWsListeners();
       if (closeSocket) closeUpstream(reason);
 
       const controller = streamController;
@@ -1060,18 +1168,21 @@ export class CodexExecutor extends BaseExecutor {
 
     const failController = (code: string, message: string) => {
       if (closed) return;
+      nextInput.log?.warn?.("CODEX", `WebSocket stream failed (${code}): ${message}`);
       const controller = streamController;
-      const payload = JSON.stringify({
-        type: "response.failed",
-        response: {
-          id: null,
+      const payload = JSON.stringify(
+        buildSyntheticResponsesFailedEvent({
+          // the WebSocket failure path has no upstream id to preserve, so it
+          // must synthesize a string id instead of emitting `id: null`.
+          id: buildSyntheticResponsesFailureId(),
           status: "failed",
-          error: { code, message },
-        },
-      });
+          error: projectCodexPublicError({ status: 502, code, type: "provider_error" }),
+        })
+      );
       try {
         controller?.enqueue(encoder.encode(`event: response.failed\ndata: ${payload}\n\n`));
       } catch {
+        console.warn("[codex] failController: failed to enqueue response.failed");
         // Downstream closed before the failure could be delivered.
       }
       finishStream({ reason: "upstream_failed" });
@@ -1087,7 +1198,7 @@ export class CodexExecutor extends BaseExecutor {
 
         try {
           ws = await websocketFn(toWebSocketUrl(url), {
-            browser: "chrome_142",
+            browser: newestChromeProfile(),
             os: "windows",
             headers,
           });
@@ -1128,8 +1239,20 @@ export class CodexExecutor extends BaseExecutor {
               event.message || "Codex upstream WebSocket error"
             );
           };
-          ws.onclose = () => {
-            finishStream({ reason: "upstream_closed", closeSocket: false });
+          ws.onclose = (event) => {
+            // A close after a terminal event already finished the stream — no-op.
+            // A close before any terminal event means the upstream died mid-response:
+            // emit a terminal response.failed instead of ending the client stream as
+            // if it completed normally (silent truncation).
+            if (closed) return;
+            cleanupWsListeners();
+            const closeDetail = event
+              ? ` (code ${event.code ?? "unknown"}${event.reason ? `: ${event.reason}` : ""})`
+              : "";
+            failController(
+              "upstream_websocket_closed",
+              `Codex upstream WebSocket closed before a terminal response event${closeDetail}`
+            );
           };
           if (!closed) {
             await prl.captureCurrentProviderBody(url, headers, bodyString, nextInput.log);
@@ -1189,49 +1312,110 @@ export class CodexExecutor extends BaseExecutor {
    * Always request event-stream from upstream, even when client requested stream=false.
    * Includes chatgpt-account-id header for strict workspace binding.
    */
-  buildHeaders(credentials: ProviderCredentials, stream = true) {
+  buildHeaders(
+    credentials: ProviderCredentials,
+    stream = true,
+    clientHeaders?: Record<string, string> | null,
+    model?: string,
+    health?: Record<string, KeyHealth>,
+    body?: unknown
+  ) {
     const isCompactRequest = isCompactResponsesEndpoint(credentials?.requestEndpointPath);
-    const headers = super.buildHeaders(credentials, isCompactRequest ? false : true);
-    headers.Version = getCodexClientVersion();
-    setUserAgentHeader(headers, getCodexUserAgent());
+    const headers = super.buildHeaders(
+      credentials,
+      isCompactRequest ? false : true,
+      clientHeaders,
+      model,
+      health
+    );
 
-    // Add workspace binding header if workspaceId is persisted
+    // Forward the CALLER's own Codex client version upstream instead of a pinned
+    // default. The ChatGPT backend gates newer models on the reported client
+    // version (e.g. "The 'gpt-6-astra' model requires a newer version of Codex"),
+    // so a hardcoded value silently rots whenever the user upgrades their CLI.
+    // Falls back to the configured/default version when the caller sends none.
+    const clientVersion = resolveCodexAdvertisedVersion(clientHeaders);
+    headers.Version = clientVersion;
+    setUserAgentHeader(headers, getCodexUserAgent(clientVersion));
+
+    // Add workspace binding header if workspaceId is persisted.
+    // A personal access token stores the account id under chatgptAccountId;
+    // the helper fills that gap and adds the FedRAMP header when required.
     const workspaceId = credentials?.providerSpecificData?.workspaceId;
     if (typeof workspaceId === "string" && workspaceId) {
       headers["chatgpt-account-id"] = workspaceId;
     }
+    applyCodexAccountHeaders(headers, credentials?.providerSpecificData);
     const clientIdentity = credentials?.providerSpecificData?.codexClientIdentity as
       CodexClientIdentity | null | undefined;
+    const originalIdentityHeaders = credentials?.providerSpecificData
+      ?.codexOriginalIdentityHeaders as Record<string, string> | null | undefined;
+    const turnStateEcho = credentials?.providerSpecificData?.codexTurnStateEcho;
 
     // Originator header — identifies the client type to the Codex backend.
     // Ref: openai/codex login/src/auth/default_client.rs DEFAULT_ORIGINATOR = "codex_cli_rs"
-    headers["originator"] = "codex_cli_rs";
+    headers["originator"] = CODEX_CLI_RS_ORIGINATOR;
 
-    // session_id header — enables prompt cache affinity on the Codex backend.
-    // The official Codex client sets this to conversation_id (a stable UUID per session).
-    // Ref: openai/codex codex-api/src/requests/headers.rs build_conversation_headers()
-    const cacheSessionId = this.getPromptCacheSessionId(credentials, null);
-    if (cacheSessionId) {
-      headers["session_id"] = cacheSessionId;
+    // session_id header — the CLIENT's own session (the official Codex client sends its
+    // conversation_id). Never the account-wide workspaceId: that presented every
+    // conversation on an account to the backend as one session. Converged identity below
+    // still owns this header when fingerprint convergence is enabled.
+    const requestSessionId =
+      this.getClientRequestSessionId(credentials, clientHeaders, body) ||
+      conversationSessionId(credentials);
+    if (requestSessionId) {
+      headers["session_id"] = requestSessionId;
     }
+    applyCodexOriginalIdentityHeaders(headers, originalIdentityHeaders);
     applyCodexClientIdentityHeaders(headers, clientIdentity);
+
+    // x-codex-turn-state: forward the client's echo when the provenance guard
+    // (in withCodexFingerprintCredentials) cleared it as same-account. The
+    // blob is account-bound; a stripped (absent) value must stay absent.
+    if (typeof turnStateEcho === "string" && turnStateEcho) {
+      headers["x-codex-turn-state"] = turnStateEcho;
+    }
 
     return headers;
   }
 
   /**
-   * Derive a stable per-conversation session ID for prompt cache affinity.
-   * The official Codex client uses conversation_id (a unique UUID per session), NOT
-   * the account-wide workspaceId: with workspaceId all conversations share one cache
-   * partition. Order and fallbacks: resolveCodexPromptCacheKey (codex/promptCacheKey.ts).
+   * The session the client itself presented: a session header/alias first, then the
+   * outbound `prompt_cache_key` unless that is only the account-wide workspace fallback.
+   * Ref: openai/codex codex-api/src/requests/headers.rs build_conversation_headers()
+   */
+  private getClientRequestSessionId(
+    credentials: ProviderCredentials | null | undefined,
+    clientHeaders: Record<string, string> | null | undefined,
+    body: unknown
+  ): string | null {
+    const fromHeaders = getCodexClientSessionId(clientHeaders);
+    if (fromHeaders) return fromHeaders;
+    const record = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+    // TRouteAI's synthesized authenticated-session key is not the client's session:
+    // only a client-presented session may become the upstream session_id.
+    if (isSynthesizedSessionPromptCacheKey(record?.prompt_cache_key)) return null;
+    const cacheKey = normalizeCodexSessionId(record?.prompt_cache_key);
+    const workspace = normalizeCodexSessionId(credentials?.providerSpecificData?.workspaceId);
+    return cacheKey && cacheKey !== workspace ? cacheKey : null;
+  }
+
+  /**
+   * Derive a stable per-conversation key for prompt cache affinity.
+   * Priority: explicit body key/session → inbound client session headers / preserved
+   * Claude metadata → deterministic per-conversation UUID → workspaceId (last resort).
    * Ref: openai/codex core/src/client.rs line 853
    */
   private getPromptCacheSessionId(
     credentials: ProviderCredentials | null | undefined,
-    body: Record<string, unknown> | null,
-    clientHeaders?: Record<string, string> | null
+    body: Record<string, unknown> | null
   ): string | null {
-    return resolveCodexPromptCacheKey(credentials, body, clientHeaders);
+    return resolveCodexPromptCacheKey(credentials, body);
+  }
+
+  needsRefresh(credentials?: ProviderCredentials | null) {
+    if (isCodexPatCredentials(credentials)) return false;
+    return super.needsRefresh(credentials);
   }
 
   /**
@@ -1242,8 +1426,13 @@ export class CodexExecutor extends BaseExecutor {
    * After a server restart/upgrade, previously cached access tokens may
    * have expired or become invalid. chatCore.ts calls this on 401; previously the
    * base class returned null causing the request to fail instead of refreshing.
+   * A stored personal access token never enters this exchange.
    */
   async refreshCredentials(credentials: ProviderCredentials, log?: ExecutorLog | null) {
+    if (isCodexPatCredentials(credentials)) {
+      log?.warn?.("TOKEN_REFRESH", CODEX_PAT_REPLACEMENT_MESSAGE);
+      return null;
+    }
     if (!credentials?.refreshToken) {
       log?.warn?.("TOKEN_REFRESH", "Codex: no refresh token available, re-authentication required");
       return null;
@@ -1258,6 +1447,11 @@ export class CodexExecutor extends BaseExecutor {
         "TOKEN_REFRESH",
         `Codex: token refresh failed (${result.error}) — re-authentication required`
       );
+      // A dead refresh token is terminal for this connection, not a provider
+      // outage: surface it so the retry helper skips retries and leaves the
+      // provider breaker alone. Other connections keep serving (the proactive
+      // path drops this shape before spreading it onto live credentials).
+      if (isUnrecoverableRefreshError(result)) return result;
       // Return null (not the error-only object): base.ts spreads any truthy
       // result onto activeCredentials and persists it via onCredentialsRefreshed.
       // Spreading `{ error }` would keep the stale/expired accessToken in place
@@ -1279,19 +1473,18 @@ export class CodexExecutor extends BaseExecutor {
     credentials: ProviderCredentials
   ) {
     void stream;
-    // Do not mutate the caller's payload in place. Combo quality checks and
-    // other post-execute paths still inspect the original request body.
-    const body: Record<string, unknown> =
-      bodyInput && typeof bodyInput === "object"
-        ? structuredClone(bodyInput as Record<string, unknown>)
-        : {};
+    // Preserve caller-owned inputs while avoiding a deep clone of large histories.
+    // normalizeCodexResponsesInput below makes fresh input items before mutation.
+    const body = copyCodexRequestForMutation(bodyInput);
 
     const nativeCodexPassthrough = body?._nativeCodexPassthrough === true;
     const isCompactRequest = isCompactResponsesEndpoint(credentials?.requestEndpointPath);
+    ensureCodexCompactionReplayTools(body, isCompactRequest);
     const requestDefaults = getCodexRequestDefaults(credentials?.providerSpecificData);
     const thinkingBudgetConfig = getThinkingBudgetConfig();
     const allowConnectionReasoningDefaults = thinkingBudgetConfig.mode === ThinkingMode.PASSTHROUGH;
     consumeResponsesStoreMarker(body);
+    const skipReasoningSummaryDefaults = consumeReasoningSummaryOptOutMarker(body);
 
     // Codex /responses rejects stream=false, but /responses/compact rejects the stream field entirely.
     if (isCompactRequest) {
@@ -1301,18 +1494,21 @@ export class CodexExecutor extends BaseExecutor {
       delete body.include;
     } else {
       body.stream = true;
+      normalizeCodexSummaryStreamOptions(body);
     }
     delete body._nativeCodexPassthrough;
 
-    const requestServiceTier = normalizeServiceTierValue(body.service_tier);
+    const connectionServiceTier = scopeCodexServiceTierDefault(requestDefaults.serviceTier, model);
+    const requestServiceTier =
+      getApiKeyCodexServiceTier(credentials) ?? normalizeServiceTierValue(body.service_tier);
     if (requestServiceTier) {
       body.service_tier = requestServiceTier;
-    } else if (requestDefaults.serviceTier) {
-      body.service_tier = requestDefaults.serviceTier;
+    } else if (connectionServiceTier) {
+      body.service_tier = connectionServiceTier;
     }
 
     // Map messages to input for clients like Cursor 5.5 that use responses/compact but send messages instead of input.
-    // This MUST run before convertSystemToDeveloperRole and stripStoredItemReferences.
+    // This MUST run before convertSystemToDeveloperRole.
     if (!body.input && Array.isArray(body.messages)) {
       body.input = body.messages.map((msg: ResponsesMessageInput) => ({
         type: "message",
@@ -1357,12 +1553,9 @@ export class CodexExecutor extends BaseExecutor {
 
     normalizeCodexResponsesInput(body);
 
-    if (Array.isArray(body.input)) {
-      body.input = sanitizeResponsesInputItems(body.input, false, {
-        dropInternalAssistantMessages: !nativeCodexPassthrough,
-      });
-    }
-    repairMissingCodexFunctionCallOutputs(body);
+    sanitizeCodexResponsesInput(body, nativeCodexPassthrough);
+    stripOrphanedCodexFunctionCallOutputs(body);
+    repairMissingCodexToolCallOutputs(body);
 
     // ── Cache-aware system prompt handling (both paths) ──
     //
@@ -1376,15 +1569,14 @@ export class CodexExecutor extends BaseExecutor {
     // `input` and into `instructions`, destroying cache eligibility.
     convertSystemToDeveloperRole(body);
 
-    // A native Codex client's `instructions` (or their absence) go on as sent: current Codex
-    // clients send none and the backend takes that, so a placeholder only made the request
-    // differ from the same client talking to Codex directly.
-    // Translated clients (OpenCode, SDKs) are not the Codex CLI, so they never get its persona
-    // (whose sandbox and approval rules tell the model to work around constraints). The backend
-    // needs a value for them, so a neutral one is used when none is left.
+    // Passthrough forwards the client's own `instructions` (or their absence): native Codex
+    // 0.166+ sends none and the backend accepts that, so injecting a placeholder made
+    // TRouteAI's wire differ from the same client talking to Codex directly.
+    // Translated clients (OpenCode, SDKs) are not Codex CLI: never give them the Codex CLI
+    // persona (whose approval/sandbox rules tell the model to work around constraints). The
+    // Chat Completions translator still puts the client system prompt in `instructions`.
+    // GPT-6.2 does not cache that field, so the translated path moves it back to `input`.
     if (!nativeCodexPassthrough) {
-      // The Chat Completions translation lifts the client's system prompt into `instructions`;
-      // put it back at the front of `input` so it stays in the cached prefix.
       restoreHoistedInstructionsToInput(body);
       if (
         !body.instructions ||
@@ -1423,61 +1615,26 @@ export class CodexExecutor extends BaseExecutor {
       dropImageGeneration:
         isCodexFreePlan(credentials?.providerSpecificData) || getCodexModelScope(model) === "spark",
       preserveCustomTools: nativeCodexPassthrough,
+      preserveWebSearchPreviewVersion: isCodexCompactionWebReplay(body),
+      defaultFunctionStrict: nativeCodexPassthrough ? undefined : false,
     });
-
-    // Strip stored response item references (rs_, resp_, msg_ IDs) from input.
-    // The /codex/responses endpoint does not persist responses even with store=true,
-    // so any references to previous response items would cause 404 errors.
-    stripStoredItemReferences(body);
 
     // Even for native passthrough, some clients (purist completions) might indiscriminately inject
     // a `messages` or `prompt` array which the strict Codex Responses schema rejects.
     delete body.messages;
     delete body.prompt;
 
-    let modelEffort: string | null = null;
-    let cleanModel = typeof body.model === "string" ? body.model : model;
-    const splitModel = splitCodexReasoningSuffix(cleanModel);
-    if (splitModel.effort) {
-      modelEffort = splitModel.effort;
-      body.model = splitModel.baseModel;
-      cleanModel = splitModel.baseModel;
-    }
-
-    const reasoningRecord =
-      body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
-        ? (body.reasoning as Record<string, unknown>)
-        : null;
-    const explicitReasoning = normalizeEffortValue(reasoningRecord?.effort);
-    const requestReasoningEffort = normalizeEffortValue(body.reasoning_effort);
-    const fallbackReasoningEffort = allowConnectionReasoningDefaults
-      ? requestDefaults.reasoningEffort || "medium"
-      : undefined;
-    // Model suffix aliases (for example gpt-5.5-xhigh) represent an
-    // explicit model selection, so they must override client-injected defaults such
-    // as OpenCode's automatic reasoning.effort=medium for GPT-5-family requests.
-    // `enabled: false` (another API's switch) asks for no reasoning: it wins over the connection
-    // default, but an effort the request chose still wins over it.
-    const disabledEffort = reasoningRecord?.enabled === false ? "none" : undefined;
-    const rawEffort =
-      modelEffort ||
-      explicitReasoning ||
-      requestReasoningEffort ||
-      disabledEffort ||
-      fallbackReasoningEffort;
-
-    if (rawEffort) {
-      const clampedEffort = clampEffort(cleanModel, rawEffort);
-      body.reasoning = {
-        ...(reasoningRecord || {}),
-        // Ultra coordinates delegation in Codex clients; the upstream wire effort is Max.
-        effort: clampedEffort === "ultra" ? "max" : clampedEffort,
-      };
-    }
-    whitelistCodexReasoning(body);
-    // A native client's reasoning object stays as sent: a summary (and its include) it did not ask
-    // for is a rewrite. Translated clients get summaries.
-    if (!nativeCodexPassthrough) ensureCodexReasoningSummary(body);
+    applyCodexReasoningSelection(
+      model,
+      body,
+      credentials.providerSpecificData?._trouteaiCodexThinking,
+      allowConnectionReasoningDefaults ? requestDefaults.reasoningEffort : undefined,
+      allowConnectionReasoningDefaults,
+      getForcedReasoningEffort(credentials)
+    );
+    // Native passthrough keeps the client's reasoning object as sent (a summary it did not
+    // ask for is a rewrite); translated clients get summaries unless opted them out.
+    if (!nativeCodexPassthrough) ensureCodexReasoningSummary(body, skipReasoningSummaryDefaults);
     if (isCompactRequest) {
       delete body.include;
     }
@@ -1495,33 +1652,21 @@ export class CodexExecutor extends BaseExecutor {
     delete body.truncation;
     delete body.background; // Droid CLI sends this but Codex Responses API rejects it
 
-    // Strip client-only fields the Codex Responses API rejects with
-    // 400 "Unsupported parameter" — for BOTH the native passthrough (early return
-    // below) and the translated path. The chat-completions path already removes
-    // these (base.ts prompt_cache_retention; openai-responses translator
-    // safety_identifier), but the responses->responses passthrough skips
-    // translation. `user` is always rejected by Codex /responses, so it is removed
-    // unconditionally here (unlike base.ts, which only drops it when empty).
-    delete body.prompt_cache_retention;
-    delete body.safety_identifier;
-    delete body.user;
+    // applyCodexReasoningSelection already replaced body.model with the suffix-free base id.
+    stripCodexPassthroughRejectedParams(typeof body.model === "string" ? body.model : model, body);
 
     // Inject prompt_cache_key for Codex prompt caching.
     // The official Codex client sets this to conversation_id (a stable UUID per session).
     // Ref: openai/codex core/src/client.rs line 853:
     //   let prompt_cache_key = Some(self.client.state.conversation_id.to_string());
     // IMPORTANT: Capture session/conversation IDs BEFORE deletion below.
-    if (!body.prompt_cache_key) {
-      // execute() already resolved the conversation's key (from the body before this transform)
-      // for the session headers and client metadata. Reuse it: the steps above can change the
-      // fields a derived key is built from, and the official client sends one id for both.
-      const resolvedIdentity = credentials?.providerSpecificData?.codexClientIdentity as
-        CodexClientIdentity | null | undefined;
-      const cacheSessionId =
-        resolvedIdentity?.sessionId || this.getPromptCacheSessionId(credentials, body);
-      if (cacheSessionId) {
-        body.prompt_cache_key = cacheSessionId;
-      }
+    // execute() resolved the conversation's key from the body as the client sent it; reuse it so
+    // the session_id header and prompt_cache_key stay one id (the steps above can change the
+    // fields a derived key is built from).
+    const resolvedPromptCacheKey =
+      storedConversationKey(credentials) || this.getPromptCacheSessionId(credentials, body);
+    if (resolvedPromptCacheKey) {
+      body.prompt_cache_key = resolvedPromptCacheKey;
     }
     if (!isCompactRequest) {
       applyCodexClientMetadata(
@@ -1536,6 +1681,13 @@ export class CodexExecutor extends BaseExecutor {
     // but the upstream Codex API strictly rejects them as unsupported parameters.
     delete body.session_id;
     delete body.conversation_id;
+
+    applyReasoningInputPolicy(body, "responses", {
+      provider: "codex",
+      preserveWebSearchCalls: isCodexCompactionWebReplay(body),
+      preserveEncryptedReasoning:
+        credentials?.providerSpecificData?.preserveEncryptedReasoning === true,
+    });
 
     if (nativeCodexPassthrough) {
       return body;
@@ -1559,6 +1711,7 @@ export class CodexExecutor extends BaseExecutor {
       "tools",
       "tool_choice",
       "stream",
+      "stream_options",
       "store",
       "reasoning",
       "service_tier",
@@ -1568,9 +1721,10 @@ export class CodexExecutor extends BaseExecutor {
       "client_metadata",
       // GPT-5 output verbosity ({ verbosity } — normalized above by normalizeCodexVerbosity).
       "text",
-      // The client's tool-parallelism choice (the official client sends it too), and the false
-      // that Responses Lite requires (enforceCodexResponsesLiteParallelToolCalls): without it
-      // here a Lite request on the translated path is refused upstream.
+      // Responses Lite: enforceCodexResponsesLiteParallelToolCalls()
+      // forces this field on the translated (non-_nativeCodexPassthrough) path too — it
+      // must survive this allowlist filter or upstream rejects with "X-OpenAI-Internal-
+      // Codex-Responses-Lite requires `parallel_tool_calls` to be false."
       "parallel_tool_calls",
       // Internal markers used by TRouteAI pipeline
       "_trouteaiResponsesStore",

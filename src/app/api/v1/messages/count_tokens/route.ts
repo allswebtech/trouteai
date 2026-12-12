@@ -5,8 +5,8 @@ import { countTextTokens, type TokenizerContext } from "@/shared/utils/tiktokenC
 import { withAnthropicErrorShape } from "@/shared/utils/anthropicErrorShape";
 import { NOAUTH_PROVIDERS } from "@/shared/constants/providers";
 import { getExecutor } from "@trouteai/open-sse/executors/index.ts";
-import { runWithProxyContext } from "@trouteai/open-sse/utils/proxyFetch.ts";
 import { buildErrorBody } from "@trouteai/open-sse/utils/error.ts";
+import { runWithProxyContext } from "@trouteai/open-sse/utils/proxyFetch.ts";
 import { isAccountUnavailable } from "@trouteai/open-sse/services/accountFallback.ts";
 import {
   claudeTokensFromCl100k,
@@ -17,11 +17,23 @@ import { getModelIsHidden } from "@/lib/db/models";
 import { getProviderConnections } from "@/lib/db/providers";
 import { getComboModelString } from "@/lib/combos/steps";
 import { getModelInfo } from "@/sse/services/model";
-import { extractApiKey, getProviderCredentials, getProviderSearchPool } from "@/sse/services/auth";
-import { getApiKeyMetadata } from "@/lib/db/apiKeys";
+import { extractApiKey, getProviderCredentials } from "@/sse/services/auth";
+import { getProviderSearchPool } from "@trouteai/open-sse/services/providerConnectionPool.ts";
+import { getApiKeyMetadata, isModelAllowedForKey } from "@/lib/db/apiKeys";
 import { constrainConnectionsToQuota, resolveQuotaKeyScope } from "@/lib/quota/quotaKey";
 import { handleNoCredentials, safeResolveProxy } from "@/sse/handlers/chatHelpers";
+import { isCredentialDiagnosticSentinel } from "@/sse/services/credentialSentinel";
 import * as log from "@/sse/utils/logger";
+import { isInputTokenCountPlausible } from "@trouteai/open-sse/utils/usageTracking.ts";
+import { wouldRefuseAgent } from "@/lib/guardrails/agentGuard/enforcement";
+import {
+  resolveApiKeyUpstreamScope,
+  type ApiKeyUpstreamScope,
+} from "@/shared/utils/apiKeyUpstreamScope";
+import { checkApiKeyAuthorization } from "@/shared/utils/apiKeyPolicy";
+import { checkResolvedModelPermission } from "@/shared/utils/resolvedModelAccess";
+import { isRuntimeProviderRetirementError } from "@/shared/constants/providerRetirement";
+import { isCommonChatGptWebRetirementError } from "@/shared/constants/chatgptWebRetirement";
 
 // What the number in the answer is made of, so a client can tell a provider's own count from an
 // estimate and see the tokens a provider adds around the client's content.
@@ -82,15 +94,18 @@ async function countTokens(request): Promise<Response> {
   }
 
   let target: CountTarget = null;
-  let executor;
+  let executor: Awaited<ReturnType<typeof getExecutor>> | undefined;
   let countUrl: string | null = null;
   try {
     target = await resolveCountTarget(requestedModel);
     if (target?.provider && target?.model) {
-      executor = getExecutor(target.provider);
+      // Executors load on first use, so the lookup is awaited.
+      executor = await getExecutor(target.provider);
       countUrl = executor?.buildCountTokensUrl?.(target.model, null) || null;
     }
   } catch (error) {
+    const retired = retiredProviderResponse(error);
+    if (retired) return retired;
     log.debug(
       "COUNT_TOKENS",
       `No count target for ${requestedModel}: ${error instanceof Error ? error.message : String(error)}`
@@ -98,6 +113,10 @@ async function countTokens(request): Promise<Response> {
   }
   if (!target?.provider || !target?.model) {
     return buildEstimatedCountResponse(body, tokenizerContext, null, "unknown-target");
+  }
+  // A client the agent guard would refuse on this provider: its content never goes there.
+  if (wouldRefuseAgent({ headers: request.headers, provider: target.provider, log })) {
+    return buildEstimatedCountResponse(body, tokenizerContext, target, "not-permitted");
   }
   // Kiro and OpenAI-format providers have no count endpoint: the estimate is all there is, and
   // no account is picked for it.
@@ -107,19 +126,33 @@ async function countTokens(request): Promise<Response> {
 
   const provider = target.provider;
   const model = target.model;
-  // The dashboard's own status probes treat a missing account as normal, so the lookup stays
-  // quiet; the client gets the same error a chat request would.
+  // A missing account is logged at debug level only (the dashboard's own status probes treat
+  // it as normal); the client gets the same error a chat request would.
   // The count asks the service through an account, so it may use only the accounts the
-  // caller's key may use for a chat: the same allowed-account and quota-pool rules.
-  const allowedConnections = await allowedConnectionsForKey(request);
+  // caller's key may use for a chat: the same model rules, allowed accounts and quota pools.
+  // A key that may not reach this model gets the estimate: its content never goes upstream.
+  const scope = await keyScopeForCount(request, requestedModel, { provider, model });
+  if (!scope.permitted) {
+    return buildEstimatedCountResponse(body, tokenizerContext, target, "not-permitted");
+  }
+  const allowedConnections = scope.allowedConnections;
   const credentials =
     Array.isArray(allowedConnections) && allowedConnections.length === 0
       ? null
-      : await getProviderCredentials(provider, null, allowedConnections, model, {
-          quietMissing: true,
-          ...(target.connectionId ? { forcedConnectionId: target.connectionId } : {}),
-        });
-  if (!credentials || credentials.allRateLimited || !credentials.connectionId) {
+      : await getProviderCredentials(
+          provider,
+          null,
+          allowedConnections,
+          model,
+          target.connectionId ? { forcedConnectionId: target.connectionId } : {}
+        );
+  if (
+    !credentials ||
+    isCredentialDiagnosticSentinel(credentials) ||
+    !("connectionId" in credentials) ||
+    typeof credentials.connectionId !== "string" ||
+    !credentials.connectionId
+  ) {
     return countErrorFromResponse(
       handleNoCredentials(credentials, null, provider, model, null, null)
     );
@@ -142,6 +175,20 @@ async function countTokens(request): Promise<Response> {
     if (!counted) {
       return buildEstimatedCountResponse(body, tokenizerContext, target, "no-provider-count");
     }
+    // A number the content cannot have (above its size bound, or 0 for a non-empty request)
+    // is not the provider's count: the client gets the marked estimate instead.
+    if (
+      !isInputTokenCountPlausible(counted.input_tokens, body) ||
+      (counted.input_tokens === 0 && estimateContentTokens(body, tokenizerContext) > 0)
+    ) {
+      log.warn("COUNT_TOKENS", `${provider}/${model} count not plausible: ${counted.input_tokens}`);
+      return buildEstimatedCountResponse(
+        body,
+        tokenizerContext,
+        target,
+        "implausible-provider-count"
+      );
+    }
     return new Response(
       JSON.stringify({
         input_tokens: counted.input_tokens,
@@ -152,6 +199,8 @@ async function countTokens(request): Promise<Response> {
       { headers: { ...BASE_HEADERS, [COUNT_HEADER]: "provider" } }
     );
   } catch (error) {
+    const retired = retiredProviderResponse(error);
+    if (retired) return retired;
     const failure = describeCountFailure(error);
     if (failure.unsupported) {
       return buildEstimatedCountResponse(body, tokenizerContext, target, "no-provider-count");
@@ -253,32 +302,65 @@ function countErrorFromResponse(response: Response): Response {
   return new Response(response.body, { status: response.status, headers });
 }
 
+/**
+ * Which accounts the caller's key may use for this count: the same checks as the scope of the
+ * other side paths (key status, endpoint, model and combo rules, allowed accounts). A quota key
+ * is not refused outright here: the count picks its account from the key's quota pools, the way
+ * a chat does.
+ */
+async function keyScopeForCount(
+  request: Request,
+  requestedModel: string,
+  target: { provider: string; model: string }
+): Promise<ApiKeyUpstreamScope> {
+  const scope = await resolveApiKeyUpstreamScope(request, requestedModel, target);
+  if (scope.permitted) return scope;
+  const key = extractApiKey(request);
+  if (!key) return scope;
+  const info = await getApiKeyMetadata(key).catch(() => null);
+  if (!info || !Array.isArray(info.allowedQuotas) || info.allowedQuotas.length === 0) return scope;
+  if (await checkApiKeyAuthorization(request, key, info, requestedModel)) return scope;
+  const permission = await checkResolvedModelPermission(
+    {
+      hasApiKeyMetadata: true,
+      apiKey: key,
+      requestedModel,
+      resolvedModel: `${target.provider}/${target.model}`,
+    },
+    isModelAllowedForKey
+  );
+  if (permission !== "allowed") return scope;
+  const listed = Array.isArray(info.allowedConnections)
+    ? info.allowedConnections.filter((id): id is string => typeof id === "string" && id !== "")
+    : [];
+  const pool = await resolveQuotaKeyScope(info.allowedQuotas);
+  return {
+    permitted: true,
+    allowedConnections: constrainConnectionsToQuota(listed, pool.connectionIds),
+  };
+}
+
+/** A provider that is retired: the error chat answers with, in the provider_error shape. */
+function retiredProviderResponse(error: unknown): Response | null {
+  if (!isRuntimeProviderRetirementError(error) && !isCommonChatGptWebRetirementError(error)) {
+    return null;
+  }
+  const errorBody = buildErrorBody(error.status, error.message, null, {
+    type: "provider_error",
+    code: error.code,
+  });
+  return new Response(JSON.stringify(errorBody), {
+    status: error.status,
+    headers: { ...BASE_HEADERS, "x-should-retry": "false" },
+  });
+}
+
 const TERMINAL_ACCOUNT_STATES = new Set(["expired", "banned", "credits_exhausted"]);
 
 /**
  * Whether a provider (or one pinned account of it) has an account that can answer now. Only
  * reads the stored state: a count must not move the account rotation of the chat requests.
  */
-/**
- * The accounts the request's API key may use: null when it is not limited, an empty list when
- * no account is left (the count then fails the way a chat would).
- */
-async function allowedConnectionsForKey(request): Promise<string[] | null> {
-  const key = extractApiKey(request);
-  if (!key) return null;
-  const info = await getApiKeyMetadata(key).catch(() => null);
-  if (!info) return null;
-  const listed = Array.isArray(info.allowedConnections)
-    ? info.allowedConnections.filter((id): id is string => typeof id === "string" && id !== "")
-    : [];
-  let allowed: string[] | null = listed.length > 0 ? listed : null;
-  if (Array.isArray(info.allowedQuotas) && info.allowedQuotas.length > 0) {
-    const scope = await resolveQuotaKeyScope(info.allowedQuotas);
-    allowed = constrainConnectionsToQuota(allowed ?? [], scope.connectionIds);
-  }
-  return allowed;
-}
-
 async function hasUsableAccount(provider: string, connectionId?: string | null) {
   if (provider in NOAUTH_PROVIDERS) return true;
   // The same ids and aliases the chat's account lookup searches (nvidia / nvidia_nim, ...).
@@ -399,6 +481,30 @@ function buildEstimatedCountResponse(
   target: CountTarget = null,
   reason = ""
 ) {
+  // The counter is cl100k. Claude's tokenizers make more tokens (about 1.61x on Claude
+  // 5.x, 1.22x on Sonnet 4.5/4.6, measured against Kiro).
+  const model = target?.model || tokenizerContext.model || "";
+  const inputTokens = claudeTokensFromCl100k(model, estimateContentTokens(body, tokenizerContext));
+  const overhead = providerRequestOverheadTokens(target?.provider, model);
+
+  return new Response(
+    JSON.stringify({
+      input_tokens: inputTokens,
+      source: "local",
+    }),
+    {
+      headers: {
+        ...BASE_HEADERS,
+        [COUNT_HEADER]: "estimated",
+        ...(reason ? { [REASON_HEADER]: reason } : {}),
+        ...(overhead > 0 ? { [OVERHEAD_HEADER]: String(overhead) } : {}),
+      },
+    }
+  );
+}
+
+/** The cl100k count of the client's content: messages, system and tool definitions. */
+function estimateContentTokens(body, tokenizerContext: TokenizerContext = {}): number {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   let inputTokens = 0;
 
@@ -439,24 +545,5 @@ function buildEstimatedCountResponse(
     }
   }
 
-  // The counter above is cl100k. Claude's tokenizers make more tokens (about 1.61x on Claude
-  // 5.x, 1.22x on Sonnet 4.5/4.6, measured against Kiro).
-  const model = target?.model || tokenizerContext.model || "";
-  inputTokens = claudeTokensFromCl100k(model, inputTokens);
-  const overhead = providerRequestOverheadTokens(target?.provider, model);
-
-  return new Response(
-    JSON.stringify({
-      input_tokens: inputTokens,
-      source: "local",
-    }),
-    {
-      headers: {
-        ...BASE_HEADERS,
-        [COUNT_HEADER]: "estimated",
-        ...(reason ? { [REASON_HEADER]: reason } : {}),
-        ...(overhead > 0 ? { [OVERHEAD_HEADER]: String(overhead) } : {}),
-      },
-    }
-  );
+  return inputTokens;
 }

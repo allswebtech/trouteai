@@ -12,12 +12,35 @@
  * Auth rejection is NOT handled here and must stay in the caller: it depends on
  * live per-request state (dashboard cookie, API key) and must never be cached.
  */
-import { createHmac, randomBytes } from "node:crypto";
+import { keyedId } from "@trouteai/open-sse/utils/digests.ts";
+import { apiKeyLookupHash } from "@/lib/db/apiKeys/lookupHash";
 
-import { getModelCatalogCacheVersion } from "@/lib/db/readCache";
-import { extractApiKey } from "@/sse/services/auth";
+import { after } from "next/server";
+import { getCopilotRejectionCatalogVersion } from "@trouteai/open-sse/services/copilotModelRejections.ts";
 
-import { isCodexModelCatalogClient } from "./catalogRequest";
+import { getModelCatalogCacheVersion as getDatabaseCatalogVersion } from "@/lib/db/readCache";
+import { buildErrorBody } from "@trouteai/open-sse/utils/error";
+
+import { catalogPageCacheKey, catalogStringResponse, parseCatalogPage } from "./catalogPagination";
+import { extractCatalogApiKey, isCodexModelCatalogClient } from "./catalogRequest";
+
+/**
+ * The API key's part of the cache key: a keyed id, so the Map never holds a raw bearer token
+ * and the id cannot be tested against a guessed key. It is the tail of the key's lookup hash
+ * (a keyed id under the install key), which the request's key check has just made and
+ * remembered, so the model list adds no keyed id of its own; a keyed id under the per-process
+ * key where the install key is not set. Empty for no key.
+ */
+export function fingerprintCatalogAuthKey(apiKey: string): string {
+  if (!apiKey) return "";
+  let lookupHash = "";
+  try {
+    lookupHash = apiKeyLookupHash(apiKey);
+  } catch {
+    return keyedId("catalog-auth-key", apiKey, { length: 32 });
+  }
+  return lookupHash.slice(-32);
+}
 
 export type CachedCatalog = {
   body: string;
@@ -44,6 +67,69 @@ export type CatalogPayload = {
 export const CATALOG_STALE_WHILE_REVALIDATE_MS = 30_000;
 
 /**
+ * Schedules the stale-while-revalidate rebuild. Injected so the App Router route can
+ * hand over Next's `after()` and a test can hand over a deterministic hook.
+ *
+ * The task returns a promise, so a scheduler that awaits it (as `after()` does) keeps
+ * the runtime alive until the rebuild finishes.
+ */
+export type BackgroundRefreshScheduler = (task: () => Promise<unknown>) => void;
+
+/**
+ * Default scheduler: Next's `after()`, which runs the task once the response has been
+ * flushed to the client.
+ *
+ * That flush guarantee is the whole point. The builder is overwhelmingly
+ * synchronous under the single-threaded App Router, so a rebuild that starts before the
+ * flush pins the event loop and the "served immediately" stale body only reaches the
+ * client once the rebuild has finished — the stale path stops being cheap, which is what
+ * it exists for. `setTimeout(…, 0)` defers by a macrotask but does not wait for the
+ * flush, so it never delivered that guarantee.
+ *
+ * `after()` throws outside a Next request scope — the CLI/Electron server, unit tests —
+ * so fall back to the macrotask there. Those callers have no response being flushed, so
+ * the deferral is all they ever needed.
+ */
+export function defaultBackgroundRefreshScheduler(task: () => Promise<unknown>): void {
+  try {
+    after(task);
+  } catch {
+    setTimeout(() => {
+      void task();
+    }, 0);
+  }
+}
+
+/**
+ * Per-call knobs for `resolveCachedCatalogResponse`. The first two are cache-key
+ * dimensions; the last two are injection points with production defaults.
+ */
+export type CatalogCacheOptions = {
+  hideAutoCombos?: boolean;
+  hideNoThinkVariants?: boolean;
+  /** Public listing advertises only combos (`settings.exposeCombosOnly`). */
+  exposeCombosOnly?: boolean;
+  /** Lean catalog (`settings.leanCatalog`): auto/no-think/effort ids and dual prefixes dropped. */
+  leanCatalog?: boolean;
+  /** Management-only build that keeps operator-hidden models (`/api/models/catalog`). */
+  revealHidden?: boolean;
+  /** A client's list: only the names a request can be served for now (catalogRoutable.ts). */
+  routableOnly?: boolean;
+  /**
+   * Overrides `CATALOG_STALE_WHILE_REVALIDATE_MS` for this call only.
+   *
+   * Deliberately NOT the module-level policy accessor removed: there is no
+   * setter, no module state, and no production caller passes it, so the bound stays
+   * fixed at 30 s for every real request and a failing refresh still cannot pin an old
+   * catalog forever. It exists so a test can hold an entry in the stale branch while it
+   * measures when the rebuild starts, instead of racing the real window.
+   */
+  getStaleWhileRevalidateMs?: () => number;
+  /** Overrides `defaultBackgroundRefreshScheduler` for this call. */
+  scheduleBackgroundRefresh?: BackgroundRefreshScheduler;
+};
+
+/**
  * Fallback memoization window; overridden by `settings.cache.modelCatalogCacheTtlMs`.
  *
  * This does NOT govern post-write freshness — `invalidateDbCache()` bumps
@@ -67,13 +153,21 @@ export const CATALOG_STALE_WHILE_REVALIDATE_MS = 30_000;
  */
 export const CATALOG_CACHE_TTL_MS_DEFAULT = 60_000;
 
-// The key holds the prefix, the API key, the filters and the page cursor, so distinct requests make
-// distinct entries. Bound the cache by entry count and by retained string size, oldest first; a
-// body larger than the whole budget still reaches its caller, it is only not kept.
+/** Cold-path wait bound for a coalesced catalog rebuild. Override with CATALOG_BUILD_TIMEOUT_MS. */
+export const CATALOG_BUILD_TIMEOUT_MS_DEFAULT = 8_000;
+
+function catalogBuildTimeoutMs(): number {
+  const raw = process.env.CATALOG_BUILD_TIMEOUT_MS;
+  if (!raw) return CATALOG_BUILD_TIMEOUT_MS_DEFAULT;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : CATALOG_BUILD_TIMEOUT_MS_DEFAULT;
+}
+
+// Bound both maps independently: cursor/auth/filter combinations can create many keys.
+// Oversized responses still reach the caller without being retained.
 const CATALOG_CACHE_MAX_ENTRIES = 64;
 const CATALOG_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 
-/** A Map in least-recently-used order with an entry and a byte budget. */
 class BoundedCatalogCache {
   private items = new Map<string, { entry: CachedCatalog; bytes: number }>();
   private bytes = 0;
@@ -87,19 +181,24 @@ class BoundedCatalogCache {
   }
 
   set(key: string, entry: CachedCatalog): void {
-    // Two bytes per UTF-16 code unit is the most V8 keeps for a string.
-    let chars = key.length + entry.body.length;
-    for (const [name, value] of Object.entries(entry.headers)) chars += name.length + value.length;
-    const bytes = 2 * chars;
+    // Two bytes per UTF-16 code unit bounds V8's one-/two-byte string storage.
+    // Entry-count limits bound object/Map overhead independently of string size.
+    const bytes =
+      2 *
+      (key.length +
+        entry.body.length +
+        Object.entries(entry.headers).reduce(
+          (total, [name, value]) => total + name.length + value.length,
+          0
+        ));
     if (bytes > CATALOG_CACHE_MAX_BYTES) return;
+    // An oversized refresh must preserve an existing bounded last-good entry.
     this.delete(key);
     while (
-      this.items.size > 0 &&
-      (this.items.size >= CATALOG_CACHE_MAX_ENTRIES || this.bytes + bytes > CATALOG_CACHE_MAX_BYTES)
+      this.items.size >= CATALOG_CACHE_MAX_ENTRIES ||
+      this.bytes + bytes > CATALOG_CACHE_MAX_BYTES
     ) {
-      const oldest = this.items.keys().next().value;
-      if (oldest === undefined) break;
-      this.delete(oldest);
+      this.delete(this.items.keys().next().value!);
     }
     this.items.set(key, { entry, bytes });
     this.bytes += bytes;
@@ -117,6 +216,15 @@ class BoundedCatalogCache {
     this.bytes = 0;
   }
 
+  pruneExpired(now: number, staleWindowMs: number): void {
+    for (const [key, { entry }] of this.items) {
+      const retention = entry.status === 200 ? Math.max(0, staleWindowMs) : 0;
+      if (entry.expiresAt <= now && (entry.status !== 200 || now - entry.expiresAt > retention)) {
+        this.delete(key);
+      }
+    }
+  }
+
   *entries(): IterableIterator<[string, CachedCatalog]> {
     for (const [key, { entry }] of this.items) yield [key, entry];
   }
@@ -126,34 +234,81 @@ class BoundedCatalogCache {
   }
 }
 
+// Last-good has no TTL: timeout fallback deliberately survives the fresh/SWR
+// windows, until LRU pressure or a catalog generation change removes the entry.
+const catalogLastGood = new BoundedCatalogCache();
+
+export class CatalogBuildTimeoutError extends Error {
+  constructor() {
+    super("catalog_build_timeout");
+    this.name = "CatalogBuildTimeoutError";
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (label === "catalog_build_timeout") {
+        reject(new CatalogBuildTimeoutError());
+      } else {
+        reject(new Error(label));
+      }
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 const catalogCache = new BoundedCatalogCache();
-const catalogInFlight = new Map<string, Promise<CachedCatalog>>();
+
+/**
+ * An in-flight build is bound to the catalog-state generation it started from
+ * (`getModelCatalogCacheVersion()` at launch). After a write invalidates the
+ * catalog, the generation moves on: a stale in-flight build must neither be
+ * joined by new requests nor repopulate the now-current cache when it finishes.
+ * It still resolves to its own original caller (that request legitimately waits
+ * on it), just without being persisted.
+ */
+type InFlightBuild = {
+  generation: string;
+  promise: Promise<CachedCatalog>;
+  lastKeptAt?: number;
+  timeoutCount?: number;
+  lastTimeoutCountedAt?: number;
+};
+const catalogInFlight = new Map<string, InFlightBuild>();
 
 let _catalogBuilderRuns = 0;
 
-// Keyed with a random value made at start: the entries only live in this process, and a heap
-// dump then holds neither the client's key nor a digest anyone could look up offline.
-const CATALOG_KEY_FINGERPRINT_SECRET = randomBytes(32);
-
-/**
- * The API key's part of the cache key: a keyed digest, so the Map never holds a raw bearer
- * token. This is a lookup fingerprint, not a password hash. Empty for no key.
- */
-export function fingerprintCatalogAuthKey(apiKey: string): string {
-  if (!apiKey) return "";
-  return createHmac("sha256", CATALOG_KEY_FINGERPRINT_SECRET)
-    .update(apiKey)
-    .digest("hex")
-    .slice(0, 32);
-}
-
-function buildCatalogCacheKey(request: Request): string {
+function buildCatalogCacheKey(request: Request, catalogSettings?: CatalogCacheOptions): string {
   const url = new URL(request.url);
   const prefix = url.searchParams.get("prefix") || "";
-  const apiKey = fingerprintCatalogAuthKey(extractApiKey(request) || "");
+  const apiKey = extractCatalogApiKey(request) || "";
   const isCodex = isCodexModelCatalogClient(request) ? "1" : "0";
   const configuredOnly = url.searchParams.get("configuredOnly") === "true" ? "1" : "0";
-  return `${prefix}|${isCodex}|${apiKey}|${configuredOnly}`;
+  const hideAuto = catalogSettings?.hideAutoCombos ? "1" : "0";
+  const hideNoThink = catalogSettings?.hideNoThinkVariants ? "1" : "0";
+  const page = catalogPageCacheKey(parseCatalogPage(request));
+  const options = catalogOptionSuffix(catalogSettings);
+  const auth = fingerprintCatalogAuthKey(apiKey);
+  return `${prefix}|${isCodex}|${auth}|${configuredOnly}|${hideAuto}|${hideNoThink}|${page}${options}`;
+}
+
+/** Append a suffix only for an enabled catalog option. */
+function catalogOptionSuffix(catalogSettings?: CatalogCacheOptions): string {
+  const reveal = catalogSettings?.revealHidden ? "|reveal" : "";
+  const combosOnly = catalogSettings?.exposeCombosOnly ? "|combosOnly" : "";
+  const lean = catalogSettings?.leanCatalog ? "|lean" : "";
+  const routable = catalogSettings?.routableOnly ? "|routable" : "";
+  return `${reveal}${combosOnly}${lean}${routable}`;
 }
 
 // Tracks the model-catalog cache version (src/lib/db/readCache.ts) as of the last
@@ -161,16 +316,22 @@ function buildCatalogCacheKey(request: Request): string {
 // combos/pricing write; when it moves on, every memoized entry here was built from
 // state that no longer holds, so drop them all rather than keying by version (which
 // would leak one Map entry per version forever instead of ever pruning old ones).
+export function getModelCatalogCacheVersion(): string {
+  return `${getDatabaseCatalogVersion()}:${getCopilotRejectionCatalogVersion()}`;
+}
 let lastSeenCatalogCacheVersion = getModelCatalogCacheVersion();
 function dropCatalogCacheIfStateChanged(): void {
   const currentVersion = getModelCatalogCacheVersion();
   if (currentVersion === lastSeenCatalogCacheVersion) return;
   lastSeenCatalogCacheVersion = currentVersion;
   catalogCache.clear();
-  // Deliberately NOT clearing catalogInFlight: an in-flight build already reads live
-  // DB/settings state as of when it started, so letting it finish and populate the
-  // (now-current) cache entry is correct — clearing it would just force a redundant
-  // second builder run for requests that arrive mid-flight.
+  catalogLastGood.clear();
+  // Deliberately NOT clearing catalogInFlight: an in-flight build bound to the
+  // previous generation is left to finish for its original caller, but the
+  // generation check in the join path (below) keeps new requests from joining
+  // it, and the generation check in storePayload keeps it from repopulating
+  // the now-current cache. Clearing it here would just detach the entry while
+  // the build still ran — wasted work with no correctness gain.
 }
 
 // Header sources mix Title-Case keys (diagnostic/cors headers built by app code) with
@@ -193,14 +354,30 @@ export function mergeCatalogHeaders(
   return merged;
 }
 
-function storePayload(cacheKey: string, payload: CatalogPayload): CachedCatalog {
+/**
+ * Persist a freshly built payload — but only when the build still belongs to the
+ * current catalog-state generation. A build that started before a write
+ * invalidation (its `buildGeneration` is older than `getModelCatalogCacheVersion()`)
+ * returns its entry to its original caller but must NOT repopulate the cache: the
+ * payload reflects pre-write state and caching it would serve stale data.
+ */
+function storePayload(
+  cacheKey: string,
+  payload: CatalogPayload,
+  buildGeneration: string
+): CachedCatalog {
   const entry: CachedCatalog = {
     body: payload.body,
     headers: payload.headers,
     status: payload.status,
     expiresAt: Date.now() + payload.cacheTTL,
   };
-  catalogCache.set(cacheKey, entry);
+  if (buildGeneration === getModelCatalogCacheVersion()) {
+    catalogCache.set(cacheKey, entry);
+    if (entry.status === 200) catalogLastGood.set(cacheKey, entry);
+  }
+  // Cross-generation orphan: return entry to its original caller unchanged,
+  // persist neither cache nor lastGood.
   return entry;
 }
 
@@ -210,9 +387,10 @@ function storePayload(cacheKey: string, payload: CatalogPayload): CachedCatalog 
  * no second coalescing mechanism — so a concurrent cold/stale request for the
  * same key joins this refresh instead of starting another.
  *
- * The builder runs one macrotask later so the stale response that triggered this
- * call is handed back before the builder's synchronous prologue runs; the whole
- * point of this path is that the caller does not pay for the rebuild.
+ * The builder runs through `schedule` so the stale response that triggered this call
+ * is handed back — flushed to the client, under the production scheduler — before the
+ * builder's synchronous prologue runs; the whole point of this path is that the caller
+ * does not pay for the rebuild.
  *
  * The tracked promise **rejects** on failure. catalogInFlight is shared with the
  * cold path: a caller whose entry aged past the stale window skips the stale
@@ -221,35 +399,44 @@ function storePayload(cacheKey: string, payload: CatalogPayload): CachedCatalog 
  * build failure as a 200. The rejection is pre-handled so this path can never
  * raise an unhandledRejection; a failed refresh simply never overwrites the entry.
  */
-function scheduleBackgroundRefresh(
+function startBackgroundRefresh(
   cacheKey: string,
   request: Request,
-  buildPayload: (request: Request) => Promise<CatalogPayload>
+  buildPayload: (request: Request) => Promise<CatalogPayload>,
+  schedule: BackgroundRefreshScheduler
 ): void {
   if (catalogInFlight.has(cacheKey)) return; // a refresh for this key is already running
 
+  const generation = getModelCatalogCacheVersion();
   const refreshPromise: Promise<CachedCatalog> = new Promise((resolve, reject) => {
-    setTimeout(() => {
+    schedule(() =>
       runBuilder(buildPayload, request)
-        .then((payload) => resolve(storePayload(cacheKey, payload)))
+        .then((payload) => {
+          resolve(storePayload(cacheKey, payload, generation));
+        })
         .catch((err) => {
           // The cache key holds the client's API key: it never goes into the log.
           console.error("[catalog] Background stale-while-revalidate refresh failed:", err);
           reject(err);
-        });
-    }, 0);
+        })
+    );
   });
-
   // Nobody on the stale path awaits this, so pre-handle the rejection; a cold-path
   // caller that joins it via catalogInFlight attaches its own handler and still
   // observes the failure.
   refreshPromise.catch(() => {});
 
-  catalogInFlight.set(cacheKey, refreshPromise);
+  catalogInFlight.set(cacheKey, {
+    generation,
+    promise: refreshPromise,
+    lastKeptAt: Date.now(),
+    timeoutCount: 0,
+  });
   refreshPromise
     .catch(() => {})
     .finally(() => {
-      if (catalogInFlight.get(cacheKey) === refreshPromise) catalogInFlight.delete(cacheKey);
+      if (catalogInFlight.get(cacheKey)?.promise === refreshPromise)
+        catalogInFlight.delete(cacheKey);
     });
 }
 
@@ -259,6 +446,69 @@ function runBuilder(
 ): Promise<CatalogPayload> {
   _catalogBuilderRuns++;
   return buildPayload(request);
+}
+
+async function awaitCatalogInFlight(
+  cacheKey: string,
+  inflight: InFlightBuild,
+  corsHeaders: Record<string, string>,
+  diagnosticHeaders: Record<string, string>
+): Promise<Response> {
+  let payload: CachedCatalog;
+  try {
+    payload = await withTimeout(inflight.promise, catalogBuildTimeoutMs(), "catalog_build_timeout");
+  } catch (err) {
+    if (!(err instanceof CatalogBuildTimeoutError)) {
+      if (catalogInFlight.get(cacheKey)?.promise === inflight.promise) {
+        catalogInFlight.delete(cacheKey);
+      }
+      throw err;
+    }
+    const lastGood = catalogLastGood.get(cacheKey);
+    if (lastGood) {
+      return catalogStringResponse(
+        lastGood.body,
+        mergeCatalogHeaders(corsHeaders, lastGood.headers, diagnosticHeaders, {
+          "x-trouteai-catalog": "last-good",
+        }),
+        lastGood.status
+      );
+    }
+    const boundMs = catalogBuildTimeoutMs();
+    const shared = catalogInFlight.get(cacheKey);
+    if (shared && shared.promise === inflight.promise) {
+      const now = Date.now();
+      // Concurrent waiters observe one expired build window. Counting each
+      // waiter would replace a live build after just one busy timeout wave.
+      if (
+        shared.lastTimeoutCountedAt === undefined ||
+        now - shared.lastTimeoutCountedAt >= boundMs
+      ) {
+        shared.timeoutCount = (shared.timeoutCount ?? 0) + 1;
+        shared.lastTimeoutCountedAt = now;
+      }
+      shared.lastKeptAt = now;
+    }
+    const retryAfterSec = Math.max(1, Math.ceil((2 * boundMs) / 1000));
+    const body = JSON.stringify(
+      buildErrorBody(503, "catalog_build_timeout", undefined, {
+        type: "service_unavailable",
+      })
+    );
+    return catalogStringResponse(
+      body,
+      mergeCatalogHeaders(corsHeaders, diagnosticHeaders, {
+        "x-trouteai-catalog": "build-timeout",
+        "Retry-After": String(retryAfterSec),
+      }),
+      503
+    );
+  }
+  return catalogStringResponse(
+    payload.body,
+    mergeCatalogHeaders(corsHeaders, payload.headers, diagnosticHeaders),
+    payload.status
+  );
 }
 
 /**
@@ -272,22 +522,25 @@ export async function resolveCachedCatalogResponse(
   request: Request,
   headerSources: { corsHeaders: Record<string, string>; diagnosticHeaders: Record<string, string> },
   buildPayload: (request: Request) => Promise<CatalogPayload>,
-  keyVariant = ""
+  catalogSettings?: CatalogCacheOptions
 ): Promise<Response> {
   const { corsHeaders, diagnosticHeaders } = headerSources;
   dropCatalogCacheIfStateChanged();
 
-  // keyVariant carries what else shapes the body (the routable-only rule, the list shape
-  // and its paging), so a dashboard list and a client list never share an entry.
-  const cacheKey = `${buildCatalogCacheKey(request)}|${keyVariant}`;
+  const cacheKey = buildCatalogCacheKey(request, catalogSettings);
   const now = Date.now();
+  const staleWindowMs =
+    catalogSettings?.getStaleWhileRevalidateMs?.() ?? CATALOG_STALE_WHILE_REVALIDATE_MS;
+  catalogCache.pruneExpired(now, staleWindowMs);
   const cached = catalogCache.get(cacheKey);
 
   if (cached && cached.expiresAt > now) {
-    return new Response(cached.body, {
-      status: cached.status,
-      headers: mergeCatalogHeaders(corsHeaders, cached.headers, diagnosticHeaders),
-    });
+    if (cached.status === 200) catalogLastGood.get(cacheKey);
+    return catalogStringResponse(
+      cached.body,
+      mergeCatalogHeaders(corsHeaders, cached.headers, diagnosticHeaders),
+      cached.status
+    );
   }
 
   // Stale-while-revalidate: an expired entry is still served immediately as long as
@@ -295,32 +548,50 @@ export async function resolveCachedCatalogResponse(
   // intermittent failure behind a fake success forever — and (b) it is within the
   // staleness window, so a refresh that keeps failing eventually falls through to the
   // cold-path wait instead of pinning ancient data.
-  if (
-    cached &&
-    cached.status === 200 &&
-    now - cached.expiresAt <= CATALOG_STALE_WHILE_REVALIDATE_MS
-  ) {
-    scheduleBackgroundRefresh(cacheKey, request, buildPayload);
-    return new Response(cached.body, {
-      status: cached.status,
-      headers: mergeCatalogHeaders(corsHeaders, cached.headers, diagnosticHeaders),
-    });
+  if (cached && cached.status === 200 && now - cached.expiresAt <= staleWindowMs) {
+    catalogLastGood.get(cacheKey);
+    startBackgroundRefresh(
+      cacheKey,
+      request,
+      buildPayload,
+      catalogSettings?.scheduleBackgroundRefresh ?? defaultBackgroundRefreshScheduler
+    );
+    return catalogStringResponse(
+      cached.body,
+      mergeCatalogHeaders(corsHeaders, cached.headers, diagnosticHeaders),
+      cached.status
+    );
   }
 
+  const currentGeneration = getModelCatalogCacheVersion();
   let inflight = catalogInFlight.get(cacheKey);
-  if (!inflight) {
-    inflight = runBuilder(buildPayload, request).then((payload) => storePayload(cacheKey, payload));
+  // Only join an in-flight build from the CURRENT generation. A build bound to an
+  // older (pre-write) generation reflects stale state, so a new request starts a
+  // fresh build instead of joining it.
+  const boundMs = catalogBuildTimeoutMs();
+  const existing = inflight;
+  const joinable =
+    !!existing &&
+    existing.generation === currentGeneration &&
+    Date.now() - (existing.lastKeptAt ?? 0) <= 3 * boundMs &&
+    (existing.timeoutCount ?? 0) < 3;
+  if (!joinable) {
+    const generation = currentGeneration;
+    const promise = runBuilder(buildPayload, request).then((payload) =>
+      storePayload(cacheKey, payload, generation)
+    );
+    inflight = { generation, promise, lastKeptAt: Date.now(), timeoutCount: 0 };
     catalogInFlight.set(cacheKey, inflight);
-    inflight.finally(() => {
-      if (catalogInFlight.get(cacheKey) === inflight) catalogInFlight.delete(cacheKey);
-    });
+    // `.finally` derives a promise that rejects with the build's error, so it needs its own
+    // handler; the caller still observes the rejection through `inflight.promise`.
+    promise
+      .finally(() => {
+        if (catalogInFlight.get(cacheKey)?.promise === promise) catalogInFlight.delete(cacheKey);
+      })
+      .catch(() => {});
   }
 
-  const payload = await inflight;
-  return new Response(payload.body, {
-    status: payload.status,
-    headers: mergeCatalogHeaders(corsHeaders, payload.headers, diagnosticHeaders),
-  });
+  return awaitCatalogInFlight(cacheKey, inflight, corsHeaders, diagnosticHeaders);
 }
 
 // ── Test hooks ───────────────────────────────────────────────────────────────
@@ -331,6 +602,7 @@ export function __resetCatalogBuilderRunsForTest(): void {
   _catalogBuilderRuns = 0;
   catalogCache.clear();
   catalogInFlight.clear();
+  catalogLastGood.clear();
   lastSeenCatalogCacheVersion = getModelCatalogCacheVersion();
 }
 
@@ -346,7 +618,6 @@ export function __getCatalogBuilderRunsForTest(): number {
  */
 export function __expireCatalogCacheForTest(msAgo = 1): void {
   const expiresAt = Date.now() - msAgo;
-  // A snapshot: set() moves each entry to the end, which a live iteration would visit again.
   for (const [key, entry] of [...catalogCache.entries()]) {
     catalogCache.set(key, { ...entry, expiresAt });
   }
@@ -373,7 +644,7 @@ export function __getCatalogCacheKeysForTest(): string[] {
 
 /** Awaits any background refresh in flight, instead of guessing at a real-time sleep. */
 export async function __flushCatalogBackgroundRefreshForTest(): Promise<void> {
-  await Promise.all([...catalogInFlight.values()].map((p) => p.catch(() => {})));
+  await Promise.all([...catalogInFlight.values()].map((entry) => entry.promise.catch(() => {})));
 }
 
 /**
@@ -390,5 +661,12 @@ export async function __flushCatalogBackgroundRefreshForTest(): Promise<void> {
 export function __forceCatalogInFlightRejectionForTest(request: Request, error: unknown): void {
   const rejected: Promise<CachedCatalog> = Promise.reject(error);
   rejected.catch(() => {}); // mark as handled — avoids an unhandledRejection warning
-  catalogInFlight.set(buildCatalogCacheKey(request), rejected);
+  // Bind to the current generation so the cold path still joins it (a stale
+  // generation would be skipped as pre-write state and never awaited).
+  catalogInFlight.set(buildCatalogCacheKey(request), {
+    generation: getModelCatalogCacheVersion(),
+    promise: rejected,
+    lastKeptAt: Date.now(),
+    timeoutCount: 0,
+  });
 }

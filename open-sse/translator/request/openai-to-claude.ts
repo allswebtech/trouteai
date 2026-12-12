@@ -1,37 +1,47 @@
+import { createHash } from "node:crypto";
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 // CLAUDE_SYSTEM_PROMPT import removed — no longer injected unconditionally
-import { supportsClaudeMaxEffort, supportsXHighEffort } from "../../config/providerModels.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { normalizeClaudeToolInputSchema, sanitizeToolId } from "../helpers/schemaCoercion.ts";
 import { safeParseJSON } from "../helpers/jsonUtil.ts";
-import { applyKimiCodingThinking, createClaudeTailCacheControl } from "../helpers/claudeHelper.ts";
 import {
-  getDefaultThinkingBudget,
-  isAdaptiveThinkingOnly,
-} from "../../../src/shared/constants/modelSpecs.ts";
+  applyKimiCodingThinking,
+  createClaudeTailCacheControl,
+  createDefaultClaudeCacheControl,
+} from "../helpers/claudeHelper.ts";
+import { restoreClaudeThinkingBlocks } from "../../services/claudeThinkingStore.ts";
 import { fitThinkingToMaxTokens } from "./openai-to-claude/thinkingBudget.ts";
-import { normalizeToolResultImages } from "./openai-to-claude/imageBlocks.ts";
+import { claudeThinkingFromOpenAIRequest } from "./openai-to-claude/thinkingConfig.ts";
 import { enforceToolResultAdjacency } from "./openai-to-claude/toolResultAdjacency.ts";
-import { resolveToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
 import { unwrapOpenAIToolDefinition } from "./openai-to-claude/unwrapToolDefinition.ts";
+import { resolveToolResultId } from "./openai-to-claude/sanitizeToolResultId.ts";
+import { normalizeToolResultImages } from "./openai-to-claude/imageBlocks.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
 import { parseBase64DataUrl } from "../helpers/dataUrl.ts";
 
 const NULL_CONTENT_ENTRY = "Invalid request: a message's content holds a null entry.";
 
-// Reasoning-effort levels Anthropic accepts on `output_config.effort`. Used to steer
-// adaptive-only Claude models (Opus 4.7+/Fable 5) without ever emitting a manual budget.
-const ADAPTIVE_EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
-
-// Budget for `thinking: { type: "enabled" }` sent without a positive budget_tokens (the
-// DeepSeek/GLM-style shape) when the model has no default of its own. 1024 is Anthropic's
-// minimum, so the request stays valid without taking much of the output allowance.
-const FALLBACK_ENABLED_THINKING_BUDGET = 1024;
-
 // Prefix for Claude OAuth tool names to avoid conflicts
 // Can be disabled per-request via body._disableToolPrefix = true
 export const CLAUDE_OAUTH_TOOL_PREFIX = "proxy_";
+// Claude accepts tool names matching ^[a-zA-Z0-9_-]{1,64}$ (prefix included).
+const CLAUDE_TOOL_NAME_MAX = 64;
+
+/**
+ * The name sent to Claude for a client tool: `proxy_<name>` when that is already a legal
+ * Claude name, else a deterministic `proxy_<safe prefix>_<sha256>` one (the same name always
+ * gives the same wire name, so tool turns in the history keep matching their declaration).
+ * The response side restores the original through the `_toolNameMap` entry made for it.
+ */
+function claudeToolName(name: string, disablePrefix: boolean): string {
+  if (disablePrefix) return name;
+  const prefixed = CLAUDE_OAUTH_TOOL_PREFIX + name;
+  if (prefixed.length <= CLAUDE_TOOL_NAME_MAX && /^[a-zA-Z0-9_-]+$/.test(prefixed)) return prefixed;
+  const hash = createHash("sha256").update(name).digest("hex").slice(0, 12);
+  const room = CLAUDE_TOOL_NAME_MAX - CLAUDE_OAUTH_TOOL_PREFIX.length - hash.length - 1;
+  return `${CLAUDE_OAUTH_TOOL_PREFIX}${name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, room)}_${hash}`;
+}
 const CLAUDE_TOOL_CHOICE_REQUIRED = "an" + "y";
 // The tool names the Messages API accepts.
 const CLAUDE_TOOL_NAME = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -137,6 +147,11 @@ export function stripEmptyTextBlocks(content: unknown[] | undefined): unknown[] 
     });
 }
 
+/** A message `content` that is one bare block object becomes a one-item block array. */
+function wrapBareContentBlock(content: unknown): unknown {
+  return content && typeof content === "object" && !Array.isArray(content) ? [content] : content;
+}
+
 /**
  * Normalize content to string form.
  * Handles both string and array-of-blocks forms (Cursor, Codex 2.x, etc.).
@@ -146,17 +161,24 @@ export function normalizeContentToString(
 ): string {
   if (!content) return "";
   if (typeof content === "string") return content;
-  // A single content block sent as a bare object (not wrapped in an array) keeps its text.
-  const blocks = Array.isArray(content) ? content : [content];
-  if (blocks.some((b) => b == null)) throw invalidRequestError(NULL_CONTENT_ENTRY);
-  return (blocks as Array<Record<string, unknown>>)
-    .filter((b) => b && b.type === "text")
-    .map((b) => String(b.text ?? ""))
-    .join("\n");
+  const blocks = wrapBareContentBlock(content);
+  if (Array.isArray(blocks)) {
+    if (blocks.some((b) => b == null)) throw invalidRequestError(NULL_CONTENT_ENTRY);
+    return (blocks as Array<Record<string, unknown>>)
+      .filter((b) => b.type === "text")
+      .map((b) => String(b.text ?? ""))
+      .join("\n");
+  }
+  return "";
 }
 
 // Convert OpenAI request to Claude format
-export function openaiToClaudeRequest(model, body, stream, credentials = null) {
+export function openaiToClaudeRequest(
+  model,
+  body,
+  stream,
+  credentials: { _provider?: string; [key: string]: unknown } | null = null
+) {
   // Check if tool prefix should be disabled (configured per-provider or global)
   const disableToolPrefix = body?._disableToolPrefix === true;
   const routedProvider = credentials?._provider;
@@ -178,6 +200,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
     _toolNameMap?: Map<string, string>;
   } = {
     model: model,
+    // An explicit OpenAI cap is a hard limit (e.g. 1-token prompt-cache warm requests).
     max_tokens: adjustMaxTokens(body, { honorExplicitCap: true }),
     stream: stream,
     messages: [],
@@ -210,7 +233,8 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   if (body.temperature === undefined && body.top_p !== undefined) {
     result.top_p = body.top_p;
   }
-  // `stop: null` is how many OpenAI clients write "no stop"; `[null]` is a 400 upstream.
+  // `stop: null` is how many OpenAI-compatible clients serialize "no stop"; wrapping it
+  // would send `stop_sequences: [null]`, which Anthropic rejects with a 400.
   const stopSequences = (Array.isArray(body.stop) ? body.stop : [body.stop]).filter(
     (value) => typeof value === "string" && value !== ""
   );
@@ -226,66 +250,11 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   // `result.messages`/`toolNameMap`, so moving it earlier is safe.
   if (isKimiCoding) {
     applyKimiCodingThinking(result, body);
-  } else if (body.thinking) {
-    const thinkingType = body.thinking.type || "enabled";
-    // Anthropic needs a positive budget_tokens for `enabled`; `{ type: "enabled" }` alone (or a
-    // 0 budget) is a 400, so it gets the model's default budget.
-    const budgetTokens =
-      thinkingType === "enabled" && !(Number(body.thinking.budget_tokens) > 0)
-        ? getDefaultThinkingBudget(model) || FALLBACK_ENABLED_THINKING_BUDGET
-        : body.thinking.budget_tokens;
-    result.thinking = {
-      type: thinkingType,
-      ...(budgetTokens && { budget_tokens: budgetTokens }),
-      ...(body.thinking.max_tokens && { max_tokens: body.thinking.max_tokens }),
-    };
-  } else if (body.reasoning_effort) {
-    // Convert OpenAI reasoning_effort to Claude thinking format
-    // Clients like OpenCode send reasoning_effort via @ai-sdk/openai-compatible
-    const requestedEffort = String(body.reasoning_effort).toLowerCase();
-    const normalizedEffort =
-      requestedEffort === "max" && !supportsClaudeMaxEffort(model)
-        ? "high"
-        : requestedEffort === "xhigh" && !supportsXHighEffort("claude", model)
-          ? "high"
-          : requestedEffort;
-    if (isAdaptiveThinkingOnly(model)) {
-      // Opus 4.7+/Fable 5 removed manual extended thinking: a fixed `budget_tokens`
-      // (or `type:"enabled"`) is a hard 400. Steer EVERY level via adaptive +
-      // output_config.effort instead of the budget buckets below. Unrecognized levels
-      // leave thinking unset so the model keeps its adaptive default rather than 400ing
-      // on an invalid effort value.
-      if (ADAPTIVE_EFFORT_LEVELS.has(normalizedEffort)) {
-        result.thinking = {
-          type: "adaptive",
-        };
-        result.output_config = {
-          ...(result.output_config || {}),
-          effort: normalizedEffort,
-        };
-      }
-    } else if (normalizedEffort === "max" || normalizedEffort === "xhigh") {
-      result.thinking = {
-        type: "adaptive",
-      };
-      result.output_config = {
-        ...(result.output_config || {}),
-        effort: normalizedEffort,
-      };
-    } else {
-      const effortBudgetMap: Record<string, number> = {
-        low: 1024,
-        medium: 10240,
-        high: 131072,
-        max: 131072,
-      };
-      const budget = effortBudgetMap[normalizedEffort];
-      if (budget !== undefined && budget > 0) {
-        result.thinking = {
-          type: "enabled",
-          budget_tokens: budget,
-        };
-      }
+  } else {
+    const mapped = claudeThinkingFromOpenAIRequest(body, model);
+    if (mapped.thinking) result.thinking = mapped.thinking;
+    if (mapped.effort) {
+      result.output_config = { ...(result.output_config || {}), effort: mapped.effort };
     }
   }
 
@@ -332,18 +301,21 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   // `body.reasoning_effort` (manual budget or adaptive effort), drop temperature
   // defensively. The model-name strip earlier already covers Claude OAuth's
   // forced-thinking case (claude-opus-4.x / claude-sonnet-4.x).
-  // `thinking: { type: "disabled" }` turns thinking off, so temperature is allowed there.
-  if (result.thinking && result.thinking.type !== "disabled" && result.temperature !== undefined) {
+  if (
+    result.thinking &&
+    (result.thinking as Record<string, unknown>).type !== "disabled" &&
+    result.temperature !== undefined
+  ) {
     delete result.temperature;
   }
 
   // Whether the OUTBOUND request actually has extended thinking enabled. Anthropic's
   // schema only requires a precursor thinking/redacted_thinking block before a tool_use
   // block when thinking mode is active for THIS request — never unconditionally.
-  const thinkingEnabledForRequest = Boolean(result.thinking) && result.thinking.type !== "disabled";
+  const thinkingEnabledForRequest = !!result.thinking && result.thinking.type !== "disabled";
 
   // Messages
-  const systemParts = [];
+  const systemParts: string[] = [];
 
   if (body.messages && Array.isArray(body.messages)) {
     // Extract system messages (handle both string and array content)
@@ -375,9 +347,27 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
       }
     };
 
-    // tool_use ids of the latest assistant turn still waiting for a result; an id-less tool
-    // result takes the oldest of them instead of being dropped.
+    // tool_use ids of the latest assistant turn still waiting for a result; an id-less
+    // tool result is paired with the oldest of them instead of being dropped.
     let pendingToolUseIds: string[] = [];
+
+    // Tool_call ids that appear on more than one assistant turn in the client history
+    // (a retried turn re-sends the same id for a different generation of the answer).
+    // The signed-thinking store is keyed by tool_use id and holds only the newest
+    // generation, so restoring into an older turn replays a block Anthropic never saw
+    // in that position and it answers 400 "…blocks in the latest assistant message
+    // cannot be modified". Skip the restore entirely for such turns: a request without
+    // thinking blocks is valid and is what older clients sent.
+    const toolUseIdCounts = new Map<string, number>();
+    for (const m of nonSystemMessages) {
+      for (const tc of Array.isArray(m?.tool_calls) ? m.tool_calls : []) {
+        const id = typeof tc?.id === "string" ? tc.id : "";
+        if (id) toolUseIdCounts.set(id, (toolUseIdCounts.get(id) ?? 0) + 1);
+      }
+    }
+    const ambiguousToolUseIds = new Set(
+      [...toolUseIdCounts.entries()].filter(([, n]) => n > 1).map(([id]) => id)
+    );
 
     for (const msg of nonSystemMessages) {
       const newRole = msg.role === "user" || msg.role === "tool" ? "user" : "assistant";
@@ -387,7 +377,17 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
         disableToolPrefix,
         thinkingEnabledForRequest,
         isKimiCoding,
-        pendingToolUseIds
+        {
+          provider: routedProvider,
+          model,
+          ambiguousToolUseIds,
+          connectionId:
+            typeof credentials?._connectionId === "string" ? credentials._connectionId : undefined,
+        },
+        pendingToolUseIds,
+        result.thinking && typeof result.thinking.type === "string"
+          ? result.thinking.type
+          : undefined
       );
       if (newRole === "assistant") {
         pendingToolUseIds = blocks.filter((b) => b.type === "tool_use").map((b) => String(b.id));
@@ -458,7 +458,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
 
   // Tools - convert from OpenAI format to Claude format with prefix for OAuth
   if (body.tools && Array.isArray(body.tools)) {
-    result.tools = body.tools
+    const translatedTools: ClaudeTool[] = body.tools
       .map((tool) => {
         if (tool == null) throw invalidRequestError("Invalid request: tools holds a null entry.");
         // Unwrap spec, bare `{ function }` and Chat Completions `{ type: "custom", custom }`
@@ -472,7 +472,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
 
         // Claude OAuth requires prefixed tool names to avoid conflicts
         // When prefix is disabled (non-Claude backends), use original name
-        const toolName = disableToolPrefix ? originalName : CLAUDE_OAUTH_TOOL_PREFIX + originalName;
+        const toolName = claudeToolName(originalName, disableToolPrefix);
 
         // Store mapping for response translation (prefixed → original)
         if (!disableToolPrefix) {
@@ -490,22 +490,23 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
           rawSchema.type === "object" && !rawSchema.properties
             ? { ...rawSchema, properties: {} }
             : rawSchema;
-        // Anthropic refuses anyOf/oneOf/allOf at the root of input_schema before inference.
+        // Flatten a root-level anyOf/oneOf/allOf: Anthropic refuses it outright with
+        // "input_schema does not support oneOf, allOf, or anyOf at the top level".
         const normalizedSchema = normalizeClaudeToolInputSchema(withProperties);
 
         return {
           name: toolName,
           description: typeof toolData.description === "string" ? toolData.description : "",
           input_schema: normalizedSchema,
-          // Claude tools take `strict` (inputs that match the schema); dropping it relaxed the
-          // schema enforcement the client asked for.
+          // Anthropic tools accept `strict` (structured tool inputs); dropping it silently
+          // relaxed schema enforcement the client asked for.
           ...(toolData.strict === true ? { strict: true } : {}),
         };
       })
       .filter((tool): tool is ClaudeTool => Boolean(tool));
 
     // Filter out tools with empty names (would cause Claude 400 error)
-    result.tools = result.tools.filter((tool) => tool.name && tool.name?.trim());
+    result.tools = translatedTools.filter((tool) => tool.name && tool.name?.trim());
 
     // OpenAI `allowed_tools` limits which declared tools may be called. Claude has no such
     // tool_choice, so the declared tools are narrowed instead (when any of them is named).
@@ -522,7 +523,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
     // rejects cache_control on defer_loading tools.
     for (let i = result.tools.length - 1; i >= 0; i--) {
       if (!result.tools[i].defer_loading) {
-        result.tools[i].cache_control = { type: "ephemeral", ttl: "1h" };
+        result.tools[i].cache_control = createDefaultClaudeCacheControl(routedProvider);
         break;
       }
     }
@@ -535,28 +536,31 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
       result.tool_choice = convertAllowedToolsChoice(allowedTools);
     }
   } else if (body.tool_choice) {
-    result.tool_choice = convertOpenAIToolChoice(body.tool_choice, disableToolPrefix);
+    result.tool_choice = convertOpenAIToolChoice(body.tool_choice, disableToolPrefix, toolNameMap);
   }
-  // parallel_tool_calls:false -> disable_parallel_tool_use (not allowed with type "none")
-  if (
-    (body as Record<string, unknown>).parallel_tool_calls === false &&
-    Array.isArray(result.tools) &&
-    result.tools.length > 0
-  ) {
-    const tc = (result.tool_choice as Record<string, unknown>) || { type: "auto" };
-    if (tc.type !== "none") result.tool_choice = { ...tc, disable_parallel_tool_use: true };
+
+  // OpenAI `parallel_tool_calls: false` ↔ Claude `tool_choice.disable_parallel_tool_use`.
+  // Claude carries the flag on tool_choice, so synthesize `auto` when none was sent; it is
+  // only valid alongside tools and not on `none`.
+  if (body.parallel_tool_calls === false && result.tools?.length) {
+    const choice =
+      result.tool_choice && typeof result.tool_choice === "object"
+        ? result.tool_choice
+        : { type: "auto" };
+    if (choice.type !== "none") {
+      result.tool_choice = { ...choice, disable_parallel_tool_use: true };
+    }
   }
 
   // Anthropic answers 400 "must define tools" when the history holds tool_use blocks but the
-  // request declares no tools (an agent that loads its tools late, a summary call). Each called
-  // tool is declared as a stub and calling is switched off. Names Anthropic would reject are
-  // skipped.
+  // request declares no tools (an agent that loaded its tools late). Declare each called tool
+  // as a stub and forbid calling it. Names Anthropic would reject are skipped.
   if (!result.tools?.length) {
     const stubNames = new Set<string>();
     for (const message of result.messages) {
       for (const block of Array.isArray(message.content) ? message.content : []) {
-        if (block.type === "tool_use" && typeof block.name === "string") {
-          if (CLAUDE_TOOL_NAME.test(block.name)) stubNames.add(block.name);
+        if (block.type === "tool_use" && CLAUDE_TOOL_NAME.test(String(block.name))) {
+          stubNames.add(String(block.name));
         }
       }
     }
@@ -578,11 +582,11 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
     if (fmt.type === "json_schema" && fmt.json_schema?.schema) {
       const schemaJson = JSON.stringify(fmt.json_schema.schema, null, 2);
       systemParts.push(
-        `You must respond with valid JSON that strictly follows this JSON schema:\n\`\`\`json\n${schemaJson}\n\`\`\`\nRespond ONLY with the JSON object, no other text.`
+        `You must respond with valid JSON that strictly follows this JSON schema:\n\`\`\`json\n${schemaJson}\n\`\`\`\nRespond ONLY with the JSON object, no other text and no markdown code fences.`
       );
     } else if (fmt.type === "json_object") {
       systemParts.push(
-        "You must respond with valid JSON. Respond ONLY with a JSON object, no other text."
+        "You must respond with valid JSON. Respond ONLY with a JSON object, no other text and no markdown code fences."
       );
     }
   }
@@ -596,7 +600,7 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
     const systemBlock = {
       type: "text",
       text: systemText,
-      cache_control: { type: "ephemeral", ttl: "1h" },
+      cache_control: createDefaultClaudeCacheControl(routedProvider),
     };
     // Merge with existing body.system if present
     if (Array.isArray(body.system)) {
@@ -632,6 +636,20 @@ export function openaiToClaudeRequest(model, body, stream, credentials = null) {
   return result;
 }
 
+/**
+ * DigitalOcean's native Messages endpoint documents `cache_control` on content blocks,
+ * so a breakpoint the client put on a user text part travels with it. Other targets keep the
+ * long-standing behavior (TRouteAI re-derives the markers in prepareClaudeRequest).
+ */
+function userTextCacheMarker(
+  part: { cache_control?: unknown },
+  binding: { provider?: unknown }
+): { cache_control?: unknown } {
+  return binding.provider === "digitalocean" && part.cache_control
+    ? { cache_control: part.cache_control }
+    : {};
+}
+
 // Get content blocks from single message
 function getContentBlocksFromMessage(
   msg,
@@ -639,64 +657,85 @@ function getContentBlocksFromMessage(
   disableToolPrefix = false,
   thinkingEnabledForRequest = false,
   isKimiCoding = false,
-  pendingToolUseIds: string[] = []
+  thinkingBinding: {
+    provider?: unknown;
+    model?: unknown;
+    connectionId?: unknown;
+    ambiguousToolUseIds?: Set<string>;
+  } = {},
+  pendingToolUseIds: string[] = [],
+  thinkingTypeForRequest: string | undefined = undefined
 ) {
-  const blocks = [];
+  const blocks: ClaudeContentBlock[] = [];
 
   if (msg.role === "tool") {
     const sanitizedToolUseId = resolveToolResultId(msg.tool_call_id, pendingToolUseIds);
     if (!sanitizedToolUseId) return blocks;
-    // Strip empty text blocks from nested tool_result content to avoid Anthropic 400, and turn
-    // OpenAI image_url parts into Claude image blocks (as in a user turn).
+    // T02: Strip empty text blocks from nested tool_result content to avoid Anthropic 400
+    // rewrite OpenAI image_url parts to Claude image blocks (same as user turns)
     const toolContent = normalizeToolResultImages(
       Array.isArray(msg.content) ? stripEmptyTextBlocks(msg.content) : msg.content
     );
-    const hoisted = hoistNestedToolResultCacheControl(toolContent);
-    const cacheControl = msg.cache_control !== undefined ? msg.cache_control : hoisted.cacheControl;
+    // A nested `cache_control` is invalid inside `tool_result.content`; hoist it
+    // onto the tool_result block. Also accept a marker already hoisted onto the
+    // tool MESSAGE by filterToOpenAIFormat (openai-compat passthrough path).
+    const { content: hoistedContent, cacheControl } =
+      hoistNestedToolResultCacheControl(toolContent);
+    const toolResultCacheControl =
+      msg.cache_control !== undefined ? msg.cache_control : cacheControl;
     blocks.push({
       type: "tool_result",
       tool_use_id: sanitizedToolUseId,
-      content: hoisted.content,
-      // Some strict Anthropic-format proxies refuse a tool_result without is_error. An OpenAI
-      // tool message has no such flag, so it is false unless the caller set it.
+      content: hoistedContent,
+      // Zed's cloud proxy (cloud.zed.dev/completions) strictly requires
+      // `is_error` on every Anthropic tool_result block. OpenAI tool messages
+      // carry no such flag, so it is false unless the caller set it to true.
       is_error: msg.is_error === true,
-      ...(cacheControl !== undefined && { cache_control: cacheControl }),
+      // The hoisted `cache_control` marker belongs on the tool_result block
+      // itself — Anthropic rejects it inside `tool_result.content`.
+      ...(toolResultCacheControl !== undefined && { cache_control: toolResultCacheControl }),
     });
   } else if (msg.role === "user") {
-    if (typeof msg.content === "string") {
-      if (msg.content) {
-        blocks.push({ type: "text", text: msg.content });
+    const userContent = wrapBareContentBlock(msg.content);
+    if (typeof userContent === "string") {
+      if (userContent) {
+        blocks.push({ type: "text", text: userContent });
       }
-    } else if (msg.content && typeof msg.content === "object") {
-      // Accept a single content block sent as a bare object, not just an array, so its text
-      // (or tool_result/image) is not silently dropped.
-      const parts = Array.isArray(msg.content) ? msg.content : [msg.content];
-      for (const part of parts) {
+    } else if (Array.isArray(userContent)) {
+      for (const part of userContent) {
         if (part == null) throw invalidRequestError(NULL_CONTENT_ENTRY);
         if (part.type === "text" && part.text) {
-          blocks.push({ type: "text", text: part.text });
+          blocks.push({
+            type: "text",
+            text: part.text,
+            ...userTextCacheMarker(part, thinkingBinding),
+          });
         } else if (part.type === "tool_result") {
-          // An id-less tool_result takes the oldest waiting tool_use; it is skipped only when
-          // nothing waits (it would be useless and may cause errors).
+          // Pair an id-less tool_result with the oldest pending tool_use; skip it only
+          // when nothing is pending (it would be useless and may cause errors).
           const toolUseId = resolveToolResultId(part.tool_use_id, pendingToolUseIds);
           if (!toolUseId) continue;
-          // Strip empty text blocks from nested content before passing to Anthropic; OpenAI
-          // image_url parts become Claude image blocks, as in the role:"tool" branch.
+          // T02: strip empty text blocks from nested content before passing to Anthropic
+          // convert OpenAI image_url nested in tool_result the same way
           const resultContent = normalizeToolResultImages(
             Array.isArray(part.content) ? stripEmptyTextBlocks(part.content) : part.content
           );
+          // Same tool_result.content restriction as the role:"tool" branch above.
           const hoisted = hoistNestedToolResultCacheControl(resultContent);
-          const cacheControl =
+          const partCacheControl =
             part.cache_control !== undefined ? part.cache_control : hoisted.cacheControl;
           blocks.push({
             type: "tool_result",
             tool_use_id: toolUseId,
             content: hoisted.content,
+            // Always emit a boolean: Zed's strict Anthropic parser rejects
+            // tool_result blocks with a missing `is_error` field.
             is_error: part.is_error === true,
-            ...(cacheControl !== undefined && { cache_control: cacheControl }),
+            ...(partCacheControl !== undefined && { cache_control: partCacheControl }),
           });
         } else if (part.type === "image_url") {
-          const url = part.image_url?.url;
+          // OpenAI sends {url}; some clients send the URL itself as a string.
+          const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
           if (typeof url !== "string") {
             throw invalidRequestError("Invalid request: an image_url part has no url text.");
           }
@@ -706,11 +745,8 @@ function getContentBlocksFromMessage(
               type: "image",
               source: { type: "base64", media_type: dataUrl.mediaType, data: dataUrl.data },
             });
-          } else if (typeof url === "string" && url.trim()) {
-            blocks.push({
-              type: "image",
-              source: { type: "url", url },
-            });
+          } else if (url.trim()) {
+            blocks.push({ type: "image", source: { type: "url", url } });
           }
         } else if (part.type === "image" && part.source) {
           blocks.push({ type: "image", source: part.source });
@@ -733,6 +769,7 @@ function getContentBlocksFromMessage(
           // attachment reaches the model instead of being silently dropped. Claude has no
           // native video input, so non-pdf/non-image files are skipped here.
           const fileData = part.file.file_data || part.file.data;
+          // Split without a regex over the data (it can be megabytes long).
           const fileUrl = parseBase64DataUrl(fileData);
           if (fileUrl) {
             const mediaType = fileUrl.mediaType;
@@ -771,17 +808,23 @@ function getContentBlocksFromMessage(
           // turn introduced a `signature:""` thinking block, every subsequent Anthropic leg
           // attempt 400'd and the router silently fell back to codex forever.
           //
-          // Fix: strip thinking blocks whose signature is the empty string — that explicit
-          // empty value is the hallmark of a synthesized block from a non-Anthropic provider.
-          // Thinking blocks with `signature: undefined` (field absent) are kept as they are.
-          if (part.type === "thinking" && part.signature === "") {
-            continue; // drop — synthesized by non-Anthropic provider, no valid signature
+          // Fix: strip thinking blocks that carry no signature at all. `signature: ""` is the
+          // shape codex/gpt-5.x emit; a MISSING field is what the response translator produces
+          // from cross-provider `reasoning_content`. Neither can be replayed to
+          // Anthropic, and fabricating DEFAULT_THINKING_CLAUDE_SIGNATURE is worse than dropping:
+          // prepareClaudeRequest treats any non-empty signature on the latest assistant turn as
+          // genuine and forwards the block verbatim, so the fake signature 400s upstream. This
+          // mirrors the stricter "non-empty string" check already used in claudeHelper.ts.
+          // Kimi ignores signatures (prepareClaudeRequest strips the field), so its
+          // unsigned block keeps the reasoning text it must see on replay.
+          if (part.type === "thinking" && !part.signature && !isKimiCoding) {
+            continue; // drop — no replayable signature (empty or absent)
           }
           if (part.type === "redacted_thinking" && part.data === "") {
             continue; // drop — same: empty data from non-Anthropic provider
           }
-          // A block without a signature is kept without one: an Anthropic target drops it
-          // (prepareClaudeRequest), other Claude-format targets use its text.
+          // Never fabricate a signature: the DEFAULT blob is a real encrypted thought from an
+          // unrelated session and Claude decrypts it as its own reasoning.
           blocks.push({ ...part });
         } else if (part.type === "tool_use") {
           // Tool name already has prefix from tool declarations, keep as-is
@@ -820,12 +863,12 @@ function getContentBlocksFromMessage(
           if (!fnName || !fnName.trim()) continue;
 
           // Apply prefix to tool name (skip if disabled)
-          const toolName = disableToolPrefix ? fnName : CLAUDE_OAUTH_TOOL_PREFIX + fnName;
+          const toolName = claudeToolName(fnName, disableToolPrefix);
           blocks.push({
             type: "tool_use",
             id: sanitizeToolId(tc.id),
             name: toolName,
-            input: parseToolInput(tc.function?.arguments),
+            input: parseToolInput(tc.function.arguments),
           });
         }
       }
@@ -851,22 +894,72 @@ function getContentBlocksFromMessage(
     // the "Pi" harness) detect the extra block and refuse the turn as prompt injection.
     // Drop reasoning_content silently when it is not required by the schema, mirroring
     // how other echo-only fields are dropped (see OPENAI_INCOMPATIBLE_ECHO_FIELDS).
-    const hasThinkingBlock = blocks.some(
+    let hasThinkingBlock = blocks.some(
       (b) => b.type === "thinking" || b.type === "redacted_thinking"
     );
     const hasToolUseBlock = blocks.some((b) => b.type === "tool_use");
-    if (isKimiCoding && typeof msg.reasoning_content === "string" && !hasThinkingBlock) {
-      blocks.unshift({ type: "thinking", thinking: msg.reasoning_content });
-    } else if (
-      msg.reasoning_content &&
+    // Signed-thinking continuity: the client (OpenAI Chat / Responses) never held the
+    // signed blocks Claude produced for this tool turn, but claude-to-openai stored them
+    // keyed by the tool_use ids. Put each run back where Claude emitted it: after the
+    // turn's previous tool_use (or at the front), before the tool_use it preceded —
+    // only for MANUAL extended thinking (`type:"enabled"`), for the same provider +
+    // model + connection, only when the client sent no thinking block of its own,
+    // never for a video-derived request. A fragment that does not carry a run's
+    // tool_use skips that run, so a turn the client split into several messages
+    // replays every block once. A miss injects nothing.
+    // recurrence (2026-10-27): adaptive-only models (Opus 4.7+/5.x, Fable 5)
+    // accept a tool_use turn with NO thinking block at all, but replaying stored
+    // signed blocks there breaks Anthropic's warm-cache block-equality whenever the
+    // restore hits/misses differently than the turn that warmed the cache (TTL,
+    // eviction, completed-turn rewrite) → 400 "latest assistant message cannot be
+    // modified".
+    const ownToolUseIds = blocks.filter((b) => b.type === "tool_use").map((b) => String(b.id));
+    // A duplicated tool_call id makes the store's entry ambiguous (it may belong to a
+    // different generation of this turn); restoring it replays a block the upstream
+    // did not see here and it answers 400 "cannot be modified". Skip instead: an
+    // assistant turn without thinking blocks is accepted.
+    const hasAmbiguousToolUseId = ownToolUseIds.some((id) =>
+      thinkingBinding.ambiguousToolUseIds?.has(id)
+    );
+    if (
+      !isKimiCoding &&
       thinkingEnabledForRequest &&
+      thinkingTypeForRequest === "enabled" &&
       hasToolUseBlock &&
-      !hasThinkingBlock
+      !hasThinkingBlock &&
+      !hasAmbiguousToolUseId
     ) {
-      // An unsigned marker: other Claude-format targets fill it with the cached reasoning
-      // text; an Anthropic target drops it and switches manual thinking off for the turn.
-      blocks.unshift({ type: "thinking", thinking: "" });
+      const restored = restoreClaudeThinkingBlocks({
+        toolUseIds: ownToolUseIds,
+        provider: thinkingBinding.provider,
+        model: thinkingBinding.model,
+        connectionId: thinkingBinding.connectionId,
+      });
+      let cursor = 0;
+      for (const { toolUseId, blocks: signed } of restored ?? []) {
+        const owner = blocks.findIndex(
+          (b, i) => i >= cursor && b.type === "tool_use" && b.id === toolUseId
+        );
+        if (owner < 0) continue;
+        blocks.splice(cursor, 0, ...signed);
+        cursor = owner + signed.length + 1;
+        hasThinkingBlock = true;
+      }
     }
+    if (isKimiCoding && typeof msg.reasoning_content === "string") {
+      if (!hasThinkingBlock) {
+        blocks.unshift({ type: "thinking", thinking: msg.reasoning_content });
+      } else if (msg.reasoning_content.trim()) {
+        // Only empty thinking blocks: they must not hide the reasoning the client sent.
+        const thinkingBlocks = blocks.filter((b) => b.type === "thinking");
+        const hasText = thinkingBlocks.some((b) => String(b.thinking ?? "").trim());
+        if (thinkingBlocks.length > 0 && !hasText)
+          thinkingBlocks[0].thinking = msg.reasoning_content;
+      }
+    }
+    // A store miss injects nothing: adaptive thinking has no precursor requirement, and
+    // prepareClaudeRequest disables manual thinking when the final tool turn has no
+    // genuine block.
   }
 
   return blocks;
@@ -875,9 +968,9 @@ function getContentBlocksFromMessage(
 // Convert OpenAI tool choice to Claude format
 type AllowedTools = { required: boolean; names: Set<string>; keptWireNames: string[] };
 
-// OpenAI `allowed_tools` comes as Chat Completions `{type:"allowed_tools", allowed_tools:{mode,
-// tools}}` or Responses-style `{type:"allowed_tools", mode, tools}`; a tool entry names its tool
-// in `function.name` or `name`.
+// OpenAI `allowed_tools` arrives as Chat Completions
+// `{type:"allowed_tools", allowed_tools:{mode, tools}}` or Responses-style
+// `{type:"allowed_tools", mode, tools}`; tool entries carry `function.name` or `name`.
 function extractAllowedTools(choice: unknown): AllowedTools | null {
   if (!choice || typeof choice !== "object" || Array.isArray(choice)) return null;
   const record = choice as Record<string, unknown>;
@@ -903,13 +996,18 @@ function convertAllowedToolsChoice(allowed: AllowedTools) {
   return { type: CLAUDE_TOOL_CHOICE_REQUIRED };
 }
 
-function convertOpenAIToolChoice(choice, disableToolPrefix = false) {
+function convertOpenAIToolChoice(
+  choice,
+  disableToolPrefix = false,
+  wireNames: ReadonlyMap<string, string> = new Map()
+) {
   // A forced tool_choice must name the same tool the `tools` list declares. Declared tools get
-  // the OAuth prefix (unless disabled), so the forced name needs it too, or Anthropic rejects
-  // the request for naming a tool that is not in the list. Skip a name that already carries it.
+  // the OAuth prefix (unless disabled), so the forced name gets the same wire name, or Anthropic
+  // rejects the request for naming a tool that is not in the list. A name that already is a
+  // declared wire name is kept (a client tool named `proxy_x` is declared as `proxy_proxy_x`).
   const forcedName = (name: unknown) =>
-    typeof name === "string" && !disableToolPrefix && !name.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)
-      ? CLAUDE_OAUTH_TOOL_PREFIX + name
+    typeof name === "string" && !disableToolPrefix && !wireNames.has(name)
+      ? claudeToolName(name, false)
       : name;
   if (!choice) return { type: "auto" };
   if (typeof choice === "object" && choice.type) {
@@ -917,9 +1015,10 @@ function convertOpenAIToolChoice(choice, disableToolPrefix = false) {
     if (choice.type === "function" && choice.function?.name) {
       return { type: "tool", name: forcedName(choice.function.name) };
     }
-    // Map OpenAI string types to Claude equivalents
-    if (choice.type === "none") return { type: "none" };
+    // Map OpenAI string types to Claude equivalents. Claude has its own "none"; mapping it
+    // to "auto" let the model call tools the client had switched off.
     if (choice.type === "auto") return { type: "auto" };
+    if (choice.type === "none") return { type: "none" };
     if (choice.type === "required" || choice.type === "any")
       return { type: CLAUDE_TOOL_CHOICE_REQUIRED };
     // If type is "tool" already (Claude-native), keep its other fields but prefix the name
@@ -927,8 +1026,8 @@ function convertOpenAIToolChoice(choice, disableToolPrefix = false) {
     // Fallback: unknown object type — default to auto to avoid 400 errors
     return { type: "auto" };
   }
-  if (choice === "none") return { type: "none" };
   if (choice === "auto") return { type: "auto" };
+  if (choice === "none") return { type: "none" };
   if (choice === "required") return { type: CLAUDE_TOOL_CHOICE_REQUIRED };
   if (typeof choice === "object" && choice.function) {
     return { type: "tool", name: forcedName(choice.function.name) };
@@ -978,21 +1077,32 @@ function stripCacheControl(value: unknown): unknown {
 
 // OpenAI -> Claude format for Antigravity (without system prompt modifications)
 function openaiToClaudeRequestForAntigravity(model, body, stream) {
-  const result = stripCacheControl(openaiToClaudeRequest(model, body, stream)) as ReturnType<
-    typeof openaiToClaudeRequest
-  >;
+  const translated = openaiToClaudeRequest(model, body, stream);
+  // stripCacheControl copies a Map as `{}`, so read the wire -> original names first.
+  const wireNames = translated._toolNameMap;
+  const result = stripCacheControl(translated) as ReturnType<typeof openaiToClaudeRequest>;
+  const unprefixed = (name: string) =>
+    wireNames?.get(name) ??
+    (name.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)
+      ? name.slice(CLAUDE_OAUTH_TOOL_PREFIX.length)
+      : name);
 
   // Strip prefix from tool names for Antigravity (doesn't use Claude OAuth)
   if (result.tools && Array.isArray(result.tools)) {
     result.tools = result.tools.map((tool) => {
       if (tool.name && tool.name.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)) {
-        return {
-          ...tool,
-          name: tool.name.slice(CLAUDE_OAUTH_TOOL_PREFIX.length),
-        };
+        return { ...tool, name: unprefixed(tool.name) };
       }
       return tool;
     });
+  }
+  const forced = result.tool_choice;
+  if (
+    typeof forced === "object" &&
+    forced.type === "tool" &&
+    String(forced.name).startsWith(CLAUDE_OAUTH_TOOL_PREFIX)
+  ) {
+    result.tool_choice = { ...forced, name: unprefixed(String(forced.name)) };
   }
 
   // Strip prefix from tool_use in messages
@@ -1010,10 +1120,7 @@ function openaiToClaudeRequestForAntigravity(model, body, stream) {
           blockName &&
           blockName.startsWith(CLAUDE_OAUTH_TOOL_PREFIX)
         ) {
-          return {
-            ...block,
-            name: blockName.slice(CLAUDE_OAUTH_TOOL_PREFIX.length),
-          };
+          return { ...block, name: unprefixed(blockName) };
         }
         return block;
       });
@@ -1029,4 +1136,4 @@ function openaiToClaudeRequestForAntigravity(model, body, stream) {
 export { openaiToClaudeRequestForAntigravity };
 
 // Register
-register(FORMATS.OPENAI, FORMATS.CLAUDE, openaiToClaudeRequest, null);
+register(FORMATS.OPENAI, FORMATS.CLAUDE, openaiToClaudeRequest);

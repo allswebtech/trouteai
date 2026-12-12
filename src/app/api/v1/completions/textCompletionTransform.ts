@@ -118,7 +118,7 @@ export async function asTextCompletionResponse(
   if (contentType.includes("text/event-stream") && res.body) {
     // Re-serialization changes the byte length, so drop any upstream content-length
     // (a buffered SSE body could otherwise advertise a stale length and truncate/hang
-    // the client), mirroring the JSON branch below. (#3821-review LEDGER-8)
+    // the client), mirroring the JSON branch below. (review LEDGER-8)
     const headers = new Headers(res.headers);
     headers.delete("content-length");
     return new Response(

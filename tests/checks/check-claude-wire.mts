@@ -5,6 +5,13 @@
 import { POST as messagesPost } from "../../src/app/api/v1/messages/route.ts";
 import { createProviderConnection, deleteProviderConnectionsByProvider, getProviderConnections } from "../../src/lib/db/providers.ts";
 import { appendFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
+import { createApiKey } from "../../src/lib/db/apiKeys.ts";
+
+// The /v1 routes check the client's key themselves (an in-process call has no authz proxy
+// in front), so the requests carry a real key of the throwaway database.
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+const CLIENT_KEY = ((await createApiKey("check client", "check-machine")) as { key: string }).key;
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -29,6 +36,8 @@ type Reply = { status: number; headers: Record<string, string>; body: string };
 let nextReplies: Reply[] = [];
 const ev = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 
+// Its usage stays within what a request of this size can have (the gateway estimates a provider
+// input count above twice the body's bytes plus 8192).
 export const RICH_STREAM =
   ev("message_start", {
     message: {
@@ -45,7 +54,7 @@ export const RICH_STREAM =
       usage: {
         input_tokens: 12,
         cache_creation_input_tokens: 300,
-        cache_read_input_tokens: 9000,
+        cache_read_input_tokens: 6000,
         cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 },
         output_tokens: 1,
         service_tier: "standard",
@@ -93,7 +102,7 @@ export const RICH_STREAM =
     usage: {
       input_tokens: 12,
       cache_creation_input_tokens: 300,
-      cache_read_input_tokens: 9000,
+      cache_read_input_tokens: 6000,
       output_tokens: 77,
       server_tool_use: { web_search_requests: 1 },
       iterations: null,
@@ -131,7 +140,7 @@ export const RICH_MESSAGE = {
   usage: {
     input_tokens: 12,
     cache_creation_input_tokens: 300,
-    cache_read_input_tokens: 9000,
+    cache_read_input_tokens: 6000,
     cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 },
     output_tokens: 77,
     service_tier: "standard",
@@ -155,14 +164,19 @@ const UPSTREAM_SUCCESS_HEADERS: Record<string, string> = {
   "anthropic-ratelimit-input-tokens-remaining": "100000",
 };
 
-globalThis.fetch = (async (input: unknown, init: { headers?: any; body?: string } = {}) => {
+globalThis.fetch = (async (input: unknown, init: { headers?: any; body?: string | Uint8Array } = {}) => {
   const url = String(input instanceof Request ? input.url : input);
   if (!url.startsWith("https://api.anthropic.com/") || !/\/v1\/messages/.test(url)) {
     return new Response("{}", { status: 404 });
   }
   const headers: Record<string, string> = {};
   new Headers(init.headers || {}).forEach((v, k) => (headers[k] = v));
-  const raw = String(init.body || "{}");
+  // A large body reaches the service gzipped, as Claude Code sends it; the service reads it
+  // decoded, so the comparison is on the decoded bytes.
+  const raw =
+    headers["content-encoding"] === "gzip"
+      ? gunzipSync(init.body as Uint8Array).toString("utf8")
+      : String(init.body || "{}");
   const body = JSON.parse(raw);
   sent.push({ url, headers, raw, body });
   const r = nextReplies.shift();
@@ -219,7 +233,7 @@ const clientHeaders = (): Record<string, string> => ({
   "anthropic-beta": BETAS,
   "x-claude-code-session-id": SESSION,
   "x-stainless-retry-count": "0",
-  authorization: "Bearer gateway-client-key",
+  authorization: `Bearer ${CLIENT_KEY}`,
 });
 
 async function send(body: object, headers = clientHeaders(), rawText?: string) {
@@ -354,8 +368,8 @@ if (part("A")) for (const account of ACCOUNTS) {
   info(`A ${account.kind}: upstream anthropic-beta = ${r.upstream[0].headers["anthropic-beta"]}`);
   const lost = BETAS.split(",").filter((b) => !(r.upstream[0].headers["anthropic-beta"] || "").split(",").includes(b));
   info(`A ${account.kind}: client betas not sent upstream = ${lost.join(",") || "none"}`);
-  for (const h of Object.keys(r.upstream[0].headers)) if (/authorization|api-key/i.test(h)) info(`A ${account.kind}: auth header ${h} = ${r.upstream[0].headers[h].includes("gateway-client-key") ? "CLIENT KEY" : "account"}`);
-  check(`A ${account.kind}: the client's own gateway key is never sent upstream`, !JSON.stringify(r.upstream[0].headers).includes("gateway-client-key"));
+  for (const h of Object.keys(r.upstream[0].headers)) if (/authorization|api-key/i.test(h)) info(`A ${account.kind}: auth header ${h} = ${r.upstream[0].headers[h].includes(CLIENT_KEY) ? "CLIENT KEY" : "account"}`);
+  check(`A ${account.kind}: the client's own gateway key is never sent upstream`, !JSON.stringify(r.upstream[0].headers).includes(CLIENT_KEY));
   // the messages, system and tools the client sent, in their order (cache prefix)
   for (const k of ["messages"] as const) {
     const a = JSON.stringify((body as any)[k]);

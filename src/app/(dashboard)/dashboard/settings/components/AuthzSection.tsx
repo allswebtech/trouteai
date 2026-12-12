@@ -1,14 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Button, Input, Modal } from "@/shared/components";
-import { Rows, GroupHead, SwitchRow, FieldBlock, StatePill } from "@/shared/components/easy";
-import type { PillKind } from "@/shared/constants/stateWords";
+import { useTranslations } from "next-intl";
+import { Badge, Button, Card, Input, Modal, Toggle } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
 import {
-  isRefusedBypassPrefix,
+  isSpawnCapableBypassPrefix,
   savableBypassPrefixes,
 } from "@/shared/constants/spawnCapablePrefixes";
-import { useTranslations } from "next-intl";
 
 type TierName = "LOCAL_ONLY" | "ALWAYS_PROTECTED" | "MANAGEMENT" | "CLIENT_API" | "PUBLIC";
 
@@ -43,14 +42,6 @@ type ErrorCode =
   | "INSUFFICIENT_SCOPE"
   | "BYPASS_PREFIX_NOT_ALLOWED"
   | "GENERIC";
-
-const PILL_OF: Record<string, PillKind> = {
-  error: "err",
-  warning: "warn",
-  info: "acc",
-  default: "off",
-  success: "ok",
-};
 
 // ─── helpers ──────────────────────────────────────────────────────────────
 
@@ -107,6 +98,25 @@ function parseErrorCode(payload: unknown): ErrorCode {
 
 // ─── component ────────────────────────────────────────────────────────────
 
+type InventoryFetchResult =
+  | { kind: "ok"; data: InventoryPayload }
+  | { kind: "http-error"; code: ErrorCode }
+  | { kind: "failed" };
+
+async function fetchInventory(): Promise<InventoryFetchResult> {
+  try {
+    const res = await fetch("/api/settings/authz-inventory", {
+      credentials: "include",
+    });
+    if (!res.ok) {
+      return { kind: "http-error", code: parseErrorCode(await res.json().catch(() => null)) };
+    }
+    return { kind: "ok", data: (await res.json()) as InventoryPayload };
+  } catch {
+    return { kind: "failed" };
+  }
+}
+
 export default function AuthzSection() {
   const t = useTranslations("settings");
   const [inventory, setInventory] = useState<InventoryPayload | null>(null);
@@ -124,32 +134,38 @@ export default function AuthzSection() {
   const [submitting, setSubmitting] = useState(false);
   const [status, setStatus] = useState<StatusMessage | null>(null);
 
+  const applyInventoryResult = useCallback(
+    (result: InventoryFetchResult) => {
+      if (result.kind === "ok") {
+        setInventory(result.data);
+        setDraftEnabled(result.data.bypassEnabled);
+        setDraftPrefixes([...result.data.bypassPrefixes]);
+      } else if (result.kind === "http-error") {
+        setLoadError(t(`authz.error.${result.code}`));
+      } else {
+        setLoadError(t("authz.loadError"));
+      }
+      setLoading(false);
+    },
+    [t]
+  );
+
   const loadInventory = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
-    try {
-      const res = await fetch("/api/settings/authz-inventory", {
-        credentials: "include",
-      });
-      if (!res.ok) {
-        const code = parseErrorCode(await res.json().catch(() => null));
-        setLoadError(t(`authz.error.${code}`));
-        return;
-      }
-      const data = (await res.json()) as InventoryPayload;
-      setInventory(data);
-      setDraftEnabled(data.bypassEnabled);
-      setDraftPrefixes([...data.bypassPrefixes]);
-    } catch {
-      setLoadError(t("authz.loadError"));
-    } finally {
-      setLoading(false);
-    }
-  }, [t]);
+    applyInventoryResult(await fetchInventory());
+  }, [applyInventoryResult]);
 
   useEffect(() => {
-    void loadInventory();
-  }, [loadInventory]);
+    let cancelled = false;
+    void (async () => {
+      const result = await fetchInventory();
+      if (!cancelled) applyInventoryResult(result);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyInventoryResult]);
 
   const dirty = useMemo(() => {
     if (!inventory) return false;
@@ -167,7 +183,7 @@ export default function AuthzSection() {
     if (!trimmed) return;
     // The same rule as the save (same, under, or parent of a spawn-capable path): a refused
     // prefix never enters the draft, since it could not be saved.
-    if (isRefusedBypassPrefix(trimmed)) {
+    if (isSpawnCapableBypassPrefix(trimmed)) {
       setStatus({ type: "error", message: t("authz.error.BYPASS_PREFIX_NOT_ALLOWED") });
       return;
     }
@@ -230,113 +246,124 @@ export default function AuthzSection() {
 
   // ─── render ─────────────────────────────────────────────────────────────
 
-  if (loading || loadError || !inventory) {
+  if (loading) {
     return (
-      <section>
-        <GroupHead title={t("authz.title")} />
-        <Rows>
-          <p
-            data-easy="row"
-            className={`px-4 py-3 text-[12.5px] ${loadError || !loading ? "text-error" : "text-text-muted"}`}
-          >
-            {loading ? t("authz.loading") : (loadError ?? t("authz.loadError"))}
-          </p>
-        </Rows>
-      </section>
+      <Card title={t("authz.title")} icon="shield_lock">
+        <p className="text-sm text-text-muted" role="status">
+          {t("authz.loading")}
+        </p>
+      </Card>
     );
   }
 
-  const pill = (variant: string, label: string) => (
-    <StatePill kind={PILL_OF[variant] ?? "off"}>{label}</StatePill>
-  );
+  if (loadError || !inventory) {
+    return (
+      <Card title={t("authz.title")} icon="shield_lock">
+        <p className="text-sm text-error" role="alert">
+          {loadError ?? t("authz.loadError")}
+        </p>
+      </Card>
+    );
+  }
 
   return (
     <>
+      {/* persistent wildcard-CORS warning — only visible while
+          CORS_ALLOW_ALL=true is live. See docs/security/CORS.md. */}
       {inventory.cors?.allowAll && (
         <div
           data-testid="cors-wildcard-banner"
           role="alert"
-          className="mt-[22px] flex items-start gap-3 rounded-card bg-warning-soft px-4 py-3 text-warning-text"
+          className="flex items-start gap-3 rounded-lg border border-warning/40 bg-warning-bg px-4 py-3 text-warning"
         >
-          <span className="material-symbols-outlined mt-0.5 text-[20px]" aria-hidden="true">
-            warning
-          </span>
+          <Icon name="warning" size={20} className="mt-0.5" />
           <div className="flex flex-col gap-1">
-            <p className="text-[13.5px] font-semibold">{t("authz.cors.wildcard.title")}</p>
-            <p className="text-[12.5px]">{t("authz.cors.wildcard.desc")}</p>
+            <p className="font-semibold">{t("authz.cors.wildcard.title")}</p>
+            <p className="text-sm">{t("authz.cors.wildcard.desc")}</p>
           </div>
         </div>
       )}
 
-      <section>
-        <GroupHead title={t("authz.bypass.section")} />
-        <Rows>
-          <SwitchRow
-            title={t("authz.bypass.kill_switch.label")}
-            sub={t("authz.bypass.kill_switch.desc")}
+      {/* Bypass policy editor */}
+      <Card title={t("authz.bypass.section")} icon="tune">
+        <div className="flex items-center justify-between gap-4 mb-6">
+          <div>
+            <p className="font-medium">{t("authz.bypass.kill_switch.label")}</p>
+            <p className="text-sm text-text-muted">{t("authz.bypass.kill_switch.desc")}</p>
+          </div>
+          <Toggle
+            ariaLabel={t("authz.bypass.kill_switch.label")}
             checked={draftEnabled}
-            onChange={setDraftEnabled}
+            onChange={() => setDraftEnabled((prev) => !prev)}
             disabled={submitting}
           />
-          <div data-easy="row" className="px-4 py-3">
-            <p className="text-[13.5px] font-[550] text-text-main">
-              {t("authz.bypass.prefix.label")}
-            </p>
-            <p className="mt-0.5 text-[12.5px] leading-snug text-text-muted">
-              {t("authz.bypass.prefix.desc")}
-            </p>
-            {draftPrefixes.length === 0 && (
-              <p className="mt-2 text-[12.5px] italic text-text-muted">
-                {t("authz.bypass.prefix.empty")}
-              </p>
-            )}
+        </div>
+
+        <div className="flex flex-col gap-3">
+          <div>
+            <p className="font-medium">{t("authz.bypass.prefix.label")}</p>
+            <p className="text-sm text-text-muted">{t("authz.bypass.prefix.desc")}</p>
           </div>
-          {draftPrefixes.map((prefix) => {
-            const refused = isRefusedBypassPrefix(prefix);
-            return (
-              <div
-                key={prefix}
-                data-easy="row"
-                className="flex min-h-12 items-center gap-2 py-1.5 ps-4 pe-2"
-              >
-                <span className="min-w-0 flex-1">
-                  <code className="block break-all font-mono text-[13px]">{prefix}</code>
-                  {refused && (
-                    <span className="block text-[12px] text-error">
-                      {t("authz.bypass.refused_saved_note")}
-                    </span>
-                  )}
-                </span>
-                <Button
-                  variant="ghost"
-                  onClick={() => handleRemovePrefix(prefix)}
-                  disabled={submitting}
+
+          {draftPrefixes.length === 0 && (
+            <p className="text-sm text-text-muted italic">{t("authz.bypass.prefix.empty")}</p>
+          )}
+
+          <ul className="flex flex-col gap-2">
+            {draftPrefixes.map((prefix) => {
+              const refused = isSpawnCapableBypassPrefix(prefix.trim());
+              return (
+                <li
+                  key={prefix}
+                  className="flex items-center justify-between gap-3 rounded-md border border-border bg-bg-subtle px-3 py-2"
                 >
-                  {t("remove")}
-                </Button>
-              </div>
-            );
-          })}
-          {spawnCapable
-            .filter((p) => !draftPrefixes.includes(p))
-            .map((prefix) => (
-              <div
-                key={`locked:${prefix}`}
-                data-easy="row"
-                className="flex min-h-12 items-center gap-2 py-1.5 ps-4 pe-4"
-              >
-                <span className="min-w-0 flex-1">
-                  <code className="block break-all font-mono text-[13px]">{prefix}</code>
-                  <span className="block text-[12px] text-error">
-                    {t("authz.bypass.cli_tools_runtime_note")}
-                  </span>
-                </span>
-                {pill("error", t("authz.badge.spawn_capable"))}
-              </div>
-            ))}
-          <FieldBlock title={t("authz.bypass.prefix.add")}>
+                  <div className="flex flex-col">
+                    <code className="text-xs font-mono">{prefix}</code>
+                    {refused && (
+                      <span className="text-xs text-error mt-1">
+                        {t("authz.bypass.refused_saved_note")}
+                      </span>
+                    )}
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => handleRemovePrefix(prefix)}
+                    disabled={submitting}
+                  >
+                    {t("authz.remove")}
+                  </Button>
+                </li>
+              );
+            })}
+            {/* Static read-only rows for spawn-capable prefixes that are NOT
+                in the draft list — surface them so the operator understands
+                they are intentionally not toggleable. */}
+            {spawnCapable
+              .filter((p) => !draftPrefixes.includes(p))
+              .map((prefix) => (
+                <li
+                  key={`locked:${prefix}`}
+                  className="flex items-center justify-between gap-3 rounded-md border border-error/30 bg-error-bg px-3 py-2 opacity-80"
+                >
+                  <div className="flex flex-col">
+                    <code className="text-xs font-mono">{prefix}</code>
+                    <span className="text-xs text-error mt-1">
+                      {t("authz.bypass.cli_tools_runtime_note")}
+                    </span>
+                  </div>
+                  <Badge variant="error" size="sm">
+                    {t("authz.badge.spawn_capable")}
+                  </Badge>
+                </li>
+              ))}
+          </ul>
+
+          <div className="flex flex-col sm:flex-row gap-2 sm:items-end pt-2">
             <Input
+              className="flex-1"
               type="text"
+              label={t("authz.bypass.prefix.add")}
               placeholder={t("authz.bypass.prefix.placeholder")}
               value={newPrefixInput}
               onChange={(e) => setNewPrefixInput(e.target.value)}
@@ -344,76 +371,75 @@ export default function AuthzSection() {
             />
             <Button
               variant="secondary"
-              className="mt-2.5"
               onClick={handleAddPrefix}
               disabled={!newPrefixInput.trim() || submitting}
             >
               {t("authz.bypass.prefix.add")}
             </Button>
-          </FieldBlock>
-          <div
-            data-easy="row"
-            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-          >
-            <div className="min-w-0 text-[12.5px]">
-              {dirty && <span className="text-warning">{t("authz.pending")}</span>}
-              {status && (
-                <span
-                  className={`${dirty ? "ms-3" : ""} ${status.type === "error" ? "text-error" : "text-success"}`}
-                >
-                  {status.message}
-                </span>
-              )}
-            </div>
-            <Button variant="primary" onClick={handleSaveRequest} disabled={!dirty || submitting}>
-              {t("authz.save")}
-            </Button>
           </div>
-        </Rows>
-      </section>
+        </div>
 
-      <section>
-        <GroupHead title={t("authz.title")} />
-        <p className="mx-0.5 mb-2.5 text-[12.5px] leading-snug text-text-muted">
-          {t("authz.description")}
-        </p>
-        <div className="flex flex-col gap-3.5">
+        {/* Save bar */}
+        <div className="flex items-center justify-between gap-4 pt-4 mt-4 border-t border-border">
+          <div className="text-sm">
+            {dirty && <span className="text-warning">{t("authz.pending")}</span>}
+            {status && (
+              <span
+                role={status.type === "error" ? "alert" : "status"}
+                className={`ml-3 ${status.type === "error" ? "text-error" : "text-success"}`}
+              >
+                {status.message}
+              </span>
+            )}
+          </div>
+          <Button variant="primary" onClick={handleSaveRequest} disabled={!dirty || submitting}>
+            {t("authz.save")}
+          </Button>
+        </div>
+      </Card>
+
+      {/* Authorization tier inventory */}
+      <Card title={t("authz.title")} subtitle={t("authz.description")} icon="shield_lock">
+        <div className="flex flex-col gap-4">
           {inventory.tiers.map((tier) => (
-            <Rows key={tier.name}>
-              <div data-easy="row" className="px-4 py-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-[13.5px] font-[650] text-text-main">
-                    {t(`authz.tier.${tier.name}`)}
-                  </h3>
-                  {tier.bypassable && pill("warning", t("authz.badge.bypassable"))}
+            <Card.Section key={tier.name}>
+              <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center gap-3">
+                  <h4>{t(`authz.tier.${tier.name}`)}</h4>
+                  {tier.bypassable && (
+                    <Badge variant="warning" size="sm">
+                      {t("authz.badge.bypassable")}
+                    </Badge>
+                  )}
                 </div>
-                <p className="mt-0.5 text-[12.5px] leading-snug text-text-muted">
-                  {tier.description}
-                </p>
               </div>
-              {tier.prefixes.map((prefix) => {
-                const badge = tierBadgeVariant(
-                  tier.name,
-                  prefix,
-                  inventory.spawnCapablePrefixes,
-                  inventory.bypassPrefixes,
-                  inventory.bypassEnabled
-                );
-                return (
-                  <div
-                    key={`${tier.name}:${prefix}`}
-                    data-easy="row"
-                    className="flex min-h-12 items-center justify-between gap-3 px-4 py-2"
-                  >
-                    <code className="min-w-0 break-all font-mono text-[13px]">{prefix}</code>
-                    {pill(badge.variant, t(`authz.badge.${badge.key}`))}
-                  </div>
-                );
-              })}
-            </Rows>
+              <p className="text-sm text-text-muted mb-3">{tier.description}</p>
+              <ul className="flex flex-col gap-2">
+                {tier.prefixes.map((prefix) => {
+                  const badge = tierBadgeVariant(
+                    tier.name,
+                    prefix,
+                    inventory.spawnCapablePrefixes,
+                    inventory.bypassPrefixes,
+                    inventory.bypassEnabled
+                  );
+                  return (
+                    <li
+                      key={`${tier.name}:${prefix}`}
+                      className="flex items-center justify-between gap-3 rounded-md border border-border bg-surface px-3 py-2"
+                    >
+                      <code className="text-xs font-mono break-all">{prefix}</code>
+                      <Badge variant={badge.variant} size="sm">
+                        {t(`authz.badge.${badge.key}`)}
+                      </Badge>
+                    </li>
+                  );
+                })}
+              </ul>
+            </Card.Section>
           ))}
         </div>
-      </section>
+      </Card>
 
       {/* Password re-auth modal — fires for every security-impacting PATCH */}
       <Modal
@@ -452,12 +478,13 @@ export default function AuthzSection() {
           <p className="text-sm text-text-muted">{t("authz.password.prompt.desc")}</p>
           <Input
             type="password"
+            aria-label={t("authz.password.prompt.label")}
             placeholder={t("authz.password.placeholder")}
             value={currentPassword}
             onChange={(e) => setCurrentPassword(e.target.value)}
             autoFocus
+            error={status?.type === "error" ? status.message : undefined}
           />
-          {status?.type === "error" && <p className="text-sm text-error">{status.message}</p>}
         </div>
       </Modal>
     </>

@@ -1,5 +1,7 @@
 "use client";
 
+import { SortableTableHead } from "@trouteai/ui-kit/data-table-shell";
+
 /**
  * Model Breakdown table for Usage analytics.
  * Extracted from charts.tsx so sort logic can be fixed/tested without
@@ -7,8 +9,9 @@
  */
 
 import { useCallback, useMemo, useState } from "react";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import Card from "../Card";
+import CachedInputTokens from "../CachedInputTokens";
 import { getSeriesColor } from "./chartColors";
 import { fmtCompact as fmt, fmtFull, fmtCost } from "@/shared/utils/formatting";
 import {
@@ -19,10 +22,19 @@ import {
   type ModelBreakdownSortField,
   type ModelBreakdownSortOrder,
 } from "./modelBreakdownSort";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
 
 interface ModelTableProps {
   byModel?: ModelBreakdownRow[] | null;
   summary?: { totalTokens?: number | null } | null;
+  displayMode?: "compact" | "exact";
 }
 
 type Column = {
@@ -40,23 +52,20 @@ const COLUMNS: Column[] = [
   { field: "cost", labelKey: "chartCost", align: "right" },
 ];
 
-function SortIndicator({ active, sortOrder }: { active: boolean; sortOrder: string }) {
-  if (!active) {
-    return (
-      <span className="material-symbols-outlined text-[12px] opacity-0 group-hover:opacity-30">
-        unfold_more
-      </span>
-    );
-  }
-  return (
-    <span className="material-symbols-outlined text-[12px] text-primary-text">
-      {sortOrder === "asc" ? "expand_less" : "expand_more"}
-    </span>
-  );
+// Rows are per (provider, model): the same model name can appear once per
+// provider, so the provider takes part in the React key and is shown next to the name.
+function modelRowKey(m: ModelBreakdownRow, index: number): string {
+  const model = String(m.model ?? index);
+  return m.provider ? `${m.provider}:${model}` : model;
 }
 
-export function ModelTable({ byModel, summary }: ModelTableProps) {
+function ProviderLabel({ provider }: { provider?: string | null }) {
+  return provider ? <span className="text-xs text-text-muted">{provider}</span> : null;
+}
+
+export function ModelTable({ byModel, summary, displayMode = "compact" }: ModelTableProps) {
   const t = useTranslations("analytics");
+  const locale = useLocale();
   const [sort, setSort] = useState<{
     by: ModelBreakdownSortField;
     order: ModelBreakdownSortOrder;
@@ -82,80 +91,107 @@ export function ModelTable({ byModel, summary }: ModelTableProps) {
   return (
     <Card className="overflow-hidden">
       <div className="p-4 border-b border-border">
-        <h3 className="text-sm font-semibold text-text-main">{t("chartModelBreakdown")}</h3>
+        <h3 className="text-sm text-text-muted uppercase">{t("chartModelBreakdown")}</h3>
       </div>
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead className="text-xs font-medium text-text-muted bg-surface-2/60">
-            <tr>
-              {COLUMNS.map((col) => (
-                <th
-                  key={col.field}
-                  className={`px-4 py-2.5 ${col.align === "right" ? "text-right" : "text-left"}`}
-                >
-                  <button
-                    type="button"
-                    className={`inline-flex items-center gap-1 cursor-pointer group hover:text-text-main ${
-                      col.align === "right" ? "justify-end w-full" : "justify-start"
-                    }`}
-                    onClick={() => toggleSort(col.field)}
-                  >
-                    <span>{t(col.labelKey)}</span>
-                    <SortIndicator active={sort.by === col.field} sortOrder={sort.order} />
-                  </button>
-                </th>
-              ))}
-              <th className="px-4 py-2.5 text-right w-36">{t("chartShare")}</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border">
-            {sorted.map((m, i) => (
-              <tr key={String(m.model ?? i)} className="hover:bg-surface-2/60 transition-colors">
-                <td className="px-4 py-2.5">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: getSeriesColor(i) }}
-                    />
-                    <span className="font-medium">{m.model}</span>
-                  </div>
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-muted">
-                  {fmtFull(m.requests)}
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-main">
-                  {fmt(m.promptTokens)}
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-main">
-                  {fmt(m.completionTokens)}
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-text-main">
-                  {fmt(m.totalTokens)}
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-main">
-                  {fmtCost(m.cost)}
-                </td>
-                <td className="px-4 py-2.5 text-right">
-                  <div className="flex items-center gap-2 justify-end">
-                    <div className="w-16 h-1.5 rounded-full bg-surface-2 overflow-hidden">
-                      <div
-                        className="h-full rounded-full transition-all"
-                        style={{
-                          width: `${m.pct ?? 0}%`,
-                          backgroundColor: getSeriesColor(i),
-                        }}
-                      />
-                    </div>
-                    <span className="text-xs font-mono text-text-muted w-10 text-right">
-                      {m.pct ?? 0}%
-                    </span>
-                  </div>
-                </td>
-              </tr>
+      <Table
+        containerClassName="rounded-none border-0"
+        className="text-sm"
+        scrollbarLabel={t("chartModelBreakdown")}
+        scrollLabel={t("chartModelBreakdown")}
+      >
+        <TableHeader>
+          <TableRow>
+            {COLUMNS.map((col) => (
+              <SortableTableHead
+                key={col.field}
+                align={col.align === "right" ? "right" : "left"}
+                className="px-4 py-2.5"
+                direction={sort.by === col.field ? sort.order : undefined}
+                // nextModelBreakdownSort owns the click rule; the kit only renders it.
+                onDirectionChange={() => toggleSort(col.field)}
+              >
+                {t(col.labelKey)}
+              </SortableTableHead>
             ))}
-          </tbody>
-        </table>
-      </div>
+            <TableHead className="px-4 py-2.5 text-right w-36">{t("chartShare")}</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {sorted.map((m, i) => (
+            <TableRow key={modelRowKey(m, i)}>
+              <TableCell className="px-4 py-2.5">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: getSeriesColor(i) }}
+                  />
+                  <span className="font-medium">{m.model}</span>
+                  <ProviderLabel provider={m.provider} />
+                </div>
+              </TableCell>
+              <TableCell className="px-4 py-2.5 text-right font-mono text-text-muted">
+                {fmtFull(m.requests)}
+              </TableCell>
+              <TableCell
+                className="px-4 py-2.5 text-right font-mono text-primary"
+                title={
+                  displayMode === "exact" ? `~${fmt(m.promptTokens)}` : fmtFull(m.promptTokens)
+                }
+              >
+                {displayMode === "exact" ? fmtFull(m.promptTokens) : fmt(m.promptTokens)}
+                {m.cachedInputTokens !== undefined && (
+                  <CachedInputTokens
+                    value={m.cachedInputTokens as number | null}
+                    complete={m.cachedInputTokensComplete as boolean}
+                  />
+                )}
+              </TableCell>
+              <TableCell
+                className="px-4 py-2.5 text-right font-mono text-success"
+                title={
+                  displayMode === "exact"
+                    ? `~${fmt(m.completionTokens)}`
+                    : fmtFull(m.completionTokens)
+                }
+              >
+                {displayMode === "exact" ? fmtFull(m.completionTokens) : fmt(m.completionTokens)}
+              </TableCell>
+              <TableCell
+                className="px-4 py-2.5 text-right font-mono"
+                title={displayMode === "exact" ? `~${fmt(m.totalTokens)}` : fmtFull(m.totalTokens)}
+              >
+                {displayMode === "exact" ? fmtFull(m.totalTokens) : fmt(m.totalTokens)}
+              </TableCell>
+              <TableCell className="px-4 py-2.5 text-right font-mono text-warning">
+                {fmtCost(m.cost, locale)}
+              </TableCell>
+              <TableCell className="px-4 py-2.5 text-right">
+                <div className="flex items-center gap-2 justify-end">
+                  <div
+                    role="progressbar"
+                    aria-label={String(m.model ?? "")}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Number(m.pct ?? 0)}
+                    className="w-16 h-1.5 rounded-full bg-surface-2 overflow-hidden"
+                  >
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        width: `${m.pct ?? 0}%`,
+                        backgroundColor: getSeriesColor(i),
+                      }}
+                    />
+                  </div>
+                  <span className="text-xs font-mono text-text-muted w-10 text-right">
+                    {m.pct ?? 0}%
+                  </span>
+                </div>
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
     </Card>
   );
 }

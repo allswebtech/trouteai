@@ -9,10 +9,30 @@
  * are unchanged.
  */
 import { mergeAbortSignals } from "@trouteai/open-sse/executors/base.ts";
+import type { ComboFirstOutputHook } from "@trouteai/open-sse/services/combo/nonStreamFirstOutput.ts";
 import { cloneBoundedForLog } from "@trouteai/open-sse/utils/requestLogger.ts";
+import {
+  INTERNAL_TEST_HEADER,
+  SELF_HOP_HEADER,
+  trustedInternalTestMark,
+} from "@trouteai/open-sse/utils/selfHop.ts";
 
-export function buildClientRawRequest(request: Request, body: unknown) {
+export function buildClientRawRequest(
+  request: Request,
+  body: unknown,
+  signalOverride?: AbortSignal | null
+) {
   const url = new URL(request.url);
+  const headers = Object.fromEntries(request.headers.entries());
+  delete headers["x-trouteai-lease-owner"];
+  delete headers["x-trouteai-lease-generation"];
+  // Internal slow-keepalive deadline routing token (never client-sent, never
+  // upstream-bound): set by withDeadlineSignal, consumed by getDeadlineController.
+  delete headers["x-deadline-token"];
+  // Executors read this record, so a forged mark must not outlive the trust check, and the
+  // token that proves a real one must not reach anything that logs or forwards headers.
+  if (trustedInternalTestMark(request.headers) === null) delete headers[INTERNAL_TEST_HEADER];
+  delete headers[SELF_HOP_HEADER];
   return {
     endpoint: url.pathname,
     // Bounded, not a full deep clone. Every consumer of clientRawRequest.body is
@@ -24,8 +44,8 @@ export function buildClientRawRequest(request: Request, body: unknown) {
     // Still a clone, not an alias — `body` is rewritten downstream (plugin onRequest hook,
     // compression), and this has to stay a snapshot of what the client actually sent.
     body: cloneBoundedForLog(body),
-    headers: Object.fromEntries(request.headers.entries()),
-    signal: request.signal ?? null,
+    headers,
+    signal: signalOverride === undefined ? (request.signal ?? null) : signalOverride,
   };
 }
 
@@ -42,16 +62,25 @@ export function buildClientRawRequest(request: Request, body: unknown) {
  * abandoned dispatch can actually observe its own abort and reach its
  * cleanup path — returns clientRawRequest unchanged when there's no
  * modelAbortSignal to merge in (the non-combo / non-timed-out common case).
+ *
+ * The same timer's first-output hook rides along as `comboFirstOutput`, so a non-streamed
+ * target can tell the timer when its answer has started (nonStreamFirstOutput.ts).
  */
 export function resolveDispatchClientRawRequest(
   clientRawRequest: { signal?: AbortSignal | null } | null | undefined,
-  modelAbortSignal: AbortSignal | null | undefined
+  modelAbortSignal: AbortSignal | null | undefined,
+  comboFirstOutput: ComboFirstOutputHook | null | undefined = null
 ): typeof clientRawRequest {
-  if (!modelAbortSignal) return clientRawRequest;
+  if (!modelAbortSignal && !comboFirstOutput) return clientRawRequest;
   return {
     ...clientRawRequest,
-    signal: clientRawRequest?.signal
-      ? mergeAbortSignals(clientRawRequest.signal, modelAbortSignal)
-      : modelAbortSignal,
+    ...(modelAbortSignal
+      ? {
+          signal: clientRawRequest?.signal
+            ? mergeAbortSignals(clientRawRequest.signal, modelAbortSignal)
+            : modelAbortSignal,
+        }
+      : {}),
+    ...(comboFirstOutput ? { comboFirstOutput } : {}),
   };
 }

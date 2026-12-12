@@ -15,23 +15,29 @@
  */
 
 import { getClaudeCodeUserAgent } from "./claudeCodeClient";
+import { getCodexCliRsHeaders } from "./codexClient";
+import { getGeminiCliUserAgent } from "./geminiCliClient";
 
 export interface ClientIdentityProfile {
   readonly id: string;
   readonly label: string;
-  readonly headers: Readonly<Record<string, string>>;
+  /**
+   * Built when a profile is picked, not at import: the CLI version getters start a background
+   * registry lookup when their cache is cold, and importing this module must not reach the network.
+   */
+  readonly headers: () => Readonly<Record<string, string>>;
 }
 
 const DEFAULT_PROFILE: ClientIdentityProfile = Object.freeze({
   id: "default",
   label: "Default",
-  headers: Object.freeze({}),
+  headers: () => ({}),
 });
 
 const CLAUDE_CLI_PROFILE: ClientIdentityProfile = Object.freeze({
   id: "claude-cli",
   label: "Claude CLI",
-  headers: Object.freeze({
+  headers: () => ({
     "User-Agent": getClaudeCodeUserAgent("cli"),
     "X-App": "cli",
   }),
@@ -40,17 +46,21 @@ const CLAUDE_CLI_PROFILE: ClientIdentityProfile = Object.freeze({
 const CODEX_CLI_PROFILE: ClientIdentityProfile = Object.freeze({
   id: "codex-cli",
   label: "Codex CLI",
-  headers: Object.freeze({
-    "User-Agent": "codex_cli_rs/0.144.1",
-    originator: "codex_cli_rs",
-  }),
+  headers: () => getCodexCliRsHeaders(),
 });
 
 const GEMINI_CLI_PROFILE: ClientIdentityProfile = Object.freeze({
   id: "gemini-cli",
   label: "Gemini CLI",
-  headers: Object.freeze({
-    "User-Agent": "GeminiCLI/0.1.0 (linux; x64)",
+  headers: () => ({
+    "User-Agent": getGeminiCliUserAgent(),
+  }),
+});
+const MUSE_CLI_PROFILE: ClientIdentityProfile = Object.freeze({
+  id: "muse-cli",
+  label: "Muse Code CLI",
+  headers: () => ({
+    "User-Agent": "MuseCodeCLI/0.1.0 (linux; x64)",
   }),
 });
 
@@ -61,6 +71,7 @@ export const CLIENT_IDENTITY_PROFILES: Readonly<Record<string, ClientIdentityPro
     "claude-cli": CLAUDE_CLI_PROFILE,
     "codex-cli": CODEX_CLI_PROFILE,
     "gemini-cli": GEMINI_CLI_PROFILE,
+    "muse-cli": MUSE_CLI_PROFILE,
   });
 
 export const CLIENT_IDENTITY_PROFILE_IDS: readonly string[] = Object.keys(CLIENT_IDENTITY_PROFILES);
@@ -88,5 +99,5 @@ export function getClientIdentityProfileHeaders(
   profileId: string | undefined | null
 ): Record<string, string> {
   if (!isClientIdentityProfileId(profileId)) return {};
-  return { ...CLIENT_IDENTITY_PROFILES[profileId].headers };
+  return { ...CLIENT_IDENTITY_PROFILES[profileId].headers() };
 }

@@ -105,7 +105,10 @@ function findAll(node: Any, pred: (el: Any) => boolean, out: Any[] = []): Any[] 
   }
   if (typeof node === "object" && "props" in node) {
     if (pred(node)) out.push(node);
-    findAll(node.props?.children, pred, out);
+    // children, and elements passed in other props (a card's action, a dialog's footer)
+    for (const value of Object.values(node.props ?? {})) {
+      if (value && typeof value === "object") findAll(value, pred, out);
+    }
   }
   return out;
 }
@@ -177,7 +180,10 @@ const releaseAll = async () => {
 
 const removeLabel = messages.noAuthProvider.removeAccount;
 const removeButtons = (tree: unknown) =>
-  findAll(tree, (el) => el.type === "button" && el.props?.["aria-label"] === removeLabel);
+  findAll(
+    tree,
+    (el) => el.props?.["aria-label"] === removeLabel && typeof el.props?.onClick === "function"
+  );
 const addButton = (tree: unknown) =>
   findAll(tree, (el) => el.props?.icon === "add" && typeof el.props?.onClick === "function")[0];
 const shown = (tree: unknown) =>

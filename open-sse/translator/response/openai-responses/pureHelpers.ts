@@ -1,7 +1,20 @@
 // Pure, stateless helpers for the OpenAI Responses <-> Chat response translator.
 // Extracted verbatim from response/openai-responses.ts (no host imports, no stream state).
 
-export function normalizeToolName(value) {
+// Minimal structural view of the tool JSON-Schema subset this module inspects. Values
+// arrive straight from request payloads, so fields stay `unknown` and every access site
+// narrows them with runtime guards — the guards below remain the source of truth.
+interface ToolArgSchema {
+  description?: unknown;
+  type?: unknown;
+  enum?: unknown;
+  properties?: Record<string, ToolArgSchema>;
+  required?: unknown;
+  default?: unknown;
+  [key: string]: unknown;
+}
+
+export function normalizeToolName(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
@@ -14,7 +27,7 @@ const STRIPPABLE_EMPTY_ARG_TOOLS = new Set(["Read", "Subagent"]);
 
 // Deep-equal for JSON-shaped values (schema `default` comparison). Cheap and safe:
 // tool args are always JSON-serializable, so a stringify comparison is exact.
-function jsonValuesEqual(a, b) {
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (a == null || b == null) return false;
   try {
@@ -24,56 +37,89 @@ function jsonValuesEqual(a, b) {
   }
 }
 
-function hasUsableSchema(schema) {
+function hasUsableSchema(schema: unknown): schema is ToolArgSchema {
   return !!(schema && typeof schema === "object" && !Array.isArray(schema));
 }
 
-function schemaProperties(schema) {
-  return hasUsableSchema(schema) && schema.properties && typeof schema.properties === "object"
-    ? schema.properties
-    : null;
+function schemaProperties(schema: unknown): Record<string, ToolArgSchema> | null {
+  if (!hasUsableSchema(schema)) return null;
+  return schema.properties && typeof schema.properties === "object" ? schema.properties : null;
 }
 
-function schemaRequiredSet(schema) {
-  return new Set(hasUsableSchema(schema) && Array.isArray(schema.required) ? schema.required : []);
+function schemaRequiredSet(schema: unknown): Set<unknown> {
+  const required = hasUsableSchema(schema) ? schema.required : null;
+  return new Set(Array.isArray(required) ? required : []);
 }
 
-function isEmptyToolArgValue(entry) {
+function isEmptyToolArgValue(entry: unknown): boolean {
   return entry === "" || (Array.isArray(entry) && entry.length === 0);
 }
 
 // True when `entry` strictly equals the property's declared JSON Schema `default` — an
 // emitted value indistinguishable from omission, safe to drop for any tool.
-function matchesSchemaDefault(propSchema, entry) {
+function matchesSchemaDefault(
+  propSchema: ToolArgSchema | null | undefined,
+  entry: unknown
+): boolean {
   if (!propSchema || !Object.prototype.hasOwnProperty.call(propSchema, "default")) return false;
   return jsonValuesEqual(entry, propSchema.default);
 }
 
 // True when `entry` is empty and either the tool is on the legacy allowlist, or the
 // schema declares this property but does not mark it `required` (generalized rule).
-function isDroppableEmptyEntry(entry, propSchema, required, key, allowlisted) {
+function isDroppableEmptyEntry(
+  entry: unknown,
+  propSchema: ToolArgSchema | null | undefined,
+  required: Set<unknown>,
+  key: string,
+  allowlisted: boolean
+): boolean {
   if (!isEmptyToolArgValue(entry)) return false;
   return allowlisted || (propSchema != null && !required.has(key));
 }
 
-// The request-side counterpart (injectOptionalEnumOmissionSentinel) widens
-// no-default optional enum properties to accept `null`, meaning "omitted" (OpenAI's own
-// nullable-union idiom for Responses-API strict mode). Drop the key when the model
-// follows that idiom for a non-required, schema-declared property.
-// Claude Code's `Agent` tool takes no null anywhere, so its nulls are dropped even when the
-// schema snapshot is not available.
-function isDroppableNullEntry(entry, propSchema, required, key, toolName) {
+function schemaTypeIncludes(type: unknown, wanted: string): boolean {
+  return type === wanted || (Array.isArray(type) && type.includes(wanted));
+}
+
+function hasOmissionSentinel(propSchema: ToolArgSchema | null | undefined): boolean {
+  if (!propSchema || typeof propSchema !== "object") return false;
+  if (
+    typeof propSchema.description !== "string" ||
+    !propSchema.description.includes("null = omit this parameter")
+  ) {
+    return false;
+  }
+  return (
+    schemaTypeIncludes(propSchema.type, "null") ||
+    (Array.isArray(propSchema.enum) && propSchema.enum.includes(null))
+  );
+}
+
+// the request-side counterpart widens no-default optional properties to accept
+// `null`, meaning "omitted" (OpenAI's own nullable-union idiom for Responses-API strict
+// mode). Enums use injectOptionalEnumOmissionSentinel; plain strings use
+// injectOptionalStringOmissionSentinel. Drop the key when the model follows that idiom
+// for a non-required, schema-declared property, or when TRouteAI's marker is present
+// even after an upstream strictifies the field into `required`.
+function isDroppableNullEntry(
+  entry: unknown,
+  propSchema: ToolArgSchema | null | undefined,
+  required: Set<unknown>,
+  key: string,
+  toolName: string
+): boolean {
   if (entry !== null) return false;
   if (toolName === "Agent") return true;
   if (propSchema == null) return false;
-  const omissionSentinel =
-    typeof propSchema === "object" &&
-    typeof propSchema.description === "string" &&
-    propSchema.description.includes("null = omit this parameter");
-  return !required.has(key) || omissionSentinel;
+  return !required.has(key) || hasOmissionSentinel(propSchema);
 }
 
-function stripEmptyOptionalToolArgsObject(value, toolName, schema) {
+function stripEmptyOptionalToolArgsObject(
+  value: Record<string, unknown>,
+  toolName: string,
+  schema: unknown
+): Record<string, unknown> {
   const properties = schemaProperties(schema);
   const required = schemaRequiredSet(schema);
   const allowlisted = STRIPPABLE_EMPTY_ARG_TOOLS.has(toolName);
@@ -102,12 +148,18 @@ function stripEmptyOptionalToolArgsObject(value, toolName, schema) {
 //     Read/Subagent allowlist above.
 // Without a schema, behavior is unchanged (allowlist + empty-only), preserving existing
 // callers that only pass (value, toolName).
-export function stripEmptyOptionalToolArgs(value, toolName, schema) {
+export function stripEmptyOptionalToolArgs(
+  value: unknown,
+  toolName: string,
+  schema: unknown
+): unknown {
   if (value == null) return value;
 
   if (typeof value === "string") {
     // JSON-string cleanup runs for allowlisted tools, or for any tool once a schema is
     // supplied (schema-aware normalization is not restricted to the allowlist).
+    // "Agent" also passes without a schema: isDroppableNullEntry drops its null
+    // omission sentinels even when the strict schema snapshot is unavailable.
     if (
       !hasUsableSchema(schema) &&
       !STRIPPABLE_EMPTY_ARG_TOOLS.has(toolName) &&
@@ -127,29 +179,185 @@ export function stripEmptyOptionalToolArgs(value, toolName, schema) {
 
   if (Array.isArray(value) || typeof value !== "object") return value;
 
-  return stripEmptyOptionalToolArgsObject(value, toolName, schema);
+  return stripEmptyOptionalToolArgsObject(value as Record<string, unknown>, toolName, schema);
 }
 
-export function normalizeOutputIndex(outputIndex) {
+export function normalizeOutputIndex(outputIndex: unknown): number {
   const normalized = Number(outputIndex);
   return Number.isInteger(normalized) && normalized >= 0 ? normalized : 0;
 }
 
-export function normalizeUpstreamFailure(data, fallbackType = "server_error") {
-  const response = data?.response && typeof data.response === "object" ? data.response : null;
+/** A `{ url, title? }` search hit; the shared emitter normalizes these into blocks. */
+export interface ResponsesWebSearchHit {
+  url: string;
+  title?: string;
+}
+
+/** One `web_search_call` output item: its query and the hits it reported. */
+export interface ResponsesWebSearchCall {
+  id: string;
+  query: string;
+  items: ResponsesWebSearchHit[];
+}
+
+/**
+ * The web-search evidence a SINGLE Responses SSE chunk carries, normalized for the
+ * shared emitter (`helpers/claudeServerWebSearch.ts`). Pure and per-chunk: the caller
+ * accumulates these across the stream, so this leaf keeps the stateless contract
+ * enforced by its split-guard test.
+ *
+ * Two upstream shapes are read:
+ *  - `web_search_call` output items → `call` (`action.query`, `action.sources[]`),
+ *  - `url_citation` annotations on the answer message → `citations[]`.
+ * `response.completed`'s output[] snapshot is a fallback for upstreams that never
+ * stream the incremental events.
+ */
+export interface ResponsesWebSearchChunkEvidence {
+  call?: ResponsesWebSearchCall;
+  citations: ResponsesWebSearchHit[];
+  /** Id of a placeholder resolved by `output_item.done` as unfinished or a non-search action. */
+  revokeCallId?: string;
+  /** Ids of placeholders resolved by the terminal snapshot as non-search actions. */
+  revokeCallIds?: string[];
+}
+
+function toRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** A `{ url, title? }` hit from an upstream shape, or null when the url is unusable. */
+function toHit(value: unknown): ResponsesWebSearchHit | null {
+  const record = toRecord(value);
+  const url = typeof record.url === "string" ? record.url.trim() : "";
+  if (!url) return null;
+  const title = typeof record.title === "string" ? record.title.trim() : "";
+  return title ? { url, title } : { url };
+}
+
+/** Normalize a search action with a usable id. */
+function toCall(id: string, action: Record<string, unknown>): ResponsesWebSearchCall | null {
+  // Only a search is a search call: open_page / find_in_page read a page and carry no query. An
+  // action with no type is the older search shape.
+  if (action.type !== undefined && action.type !== "search") return null;
+  const items: ResponsesWebSearchHit[] = [];
+  if (Array.isArray(action.sources)) {
+    for (const source of action.sources) {
+      const hit = toHit(source);
+      if (hit) items.push(hit);
+    }
+  }
+  // A batched search sends `queries[]`; `query` (the first or only one) wins when both exist.
+  const queries = Array.isArray(action.queries)
+    ? action.queries.filter((value): value is string => typeof value === "string")
+    : [];
+  const query = typeof action.query === "string" ? action.query : queries.join("; ");
+  return { id, query, items };
+}
+
+/** Normalize one `url_citation` annotation (or null for any other annotation type). */
+function toCitation(annotation: unknown): ResponsesWebSearchHit | null {
+  const record = toRecord(annotation);
+  if (record.type !== "url_citation") return null;
+  return toHit(record);
+}
+
+/** True for a web_search_call whose status says it finished (a missing status counts as finished). */
+function isCompletedStatus(status: unknown): boolean {
+  return status === undefined || status === "completed";
+}
+
+/** `output_item.added` / `output_item.done` for a `web_search_call` item. */
+function extractWebSearchCallItemEvidence(
+  eventType: unknown,
+  item: Record<string, unknown>
+): ResponsesWebSearchChunkEvidence {
+  const id = item.id;
+  if (typeof id !== "string" || !id) return { citations: [] };
+  const done = eventType === "response.output_item.done";
+  const call = !done || isCompletedStatus(item.status) ? toCall(id, toRecord(item.action)) : null;
+  if (call) return { call, citations: [] };
+  return done ? { citations: [], revokeCallId: id } : { citations: [] };
+}
+
+/** Every `url_citation` among the annotations of one message content part. */
+function collectPartCitations(part: unknown): ResponsesWebSearchHit[] {
+  const annotations = toRecord(part).annotations;
+  if (!Array.isArray(annotations)) return [];
+  const citations: ResponsesWebSearchHit[] = [];
+  for (const annotation of annotations) {
+    const citation = toCitation(annotation);
+    if (citation) citations.push(citation);
+  }
+  return citations;
+}
+
+/** `response.completed` / `response.incomplete`: the final output array, read in one pass. */
+function extractFinalResponseEvidence(
+  payload: Record<string, unknown>
+): ResponsesWebSearchChunkEvidence {
+  const response = toRecord(payload.response);
+  const output = Array.isArray(response.output) ? response.output : [];
+  const evidence: ResponsesWebSearchChunkEvidence = { citations: [] };
+  for (const value of output) {
+    const outputItem = toRecord(value);
+    if (outputItem.type === "message" && Array.isArray(outputItem.content)) {
+      for (const part of outputItem.content) evidence.citations.push(...collectPartCitations(part));
+    }
+    const { id, type } = outputItem;
+    if (type !== "web_search_call" || typeof id !== "string" || !id) continue;
+    const call = toCall(id, toRecord(outputItem.action));
+    if (!call) (evidence.revokeCallIds ??= []).push(id);
+    else if (isCompletedStatus(outputItem.status)) evidence.call = call;
+  }
+  return evidence;
+}
+
+/**
+ * Read the web-search evidence out of one raw Responses SSE chunk. Returns an empty
+ * result for every other event, so a caller can invoke it unconditionally.
+ */
+export function extractResponsesWebSearchEvidence(chunk: unknown): ResponsesWebSearchChunkEvidence {
+  const root = toRecord(chunk);
+  const eventType = root.type || root.event;
+  const payload = toRecord(root.data || root);
+  const item = toRecord(payload.item);
+
+  const isItemEvent =
+    eventType === "response.output_item.added" || eventType === "response.output_item.done";
+  if (isItemEvent && item.type === "web_search_call") {
+    return extractWebSearchCallItemEvidence(eventType, item);
+  }
+  if (eventType === "response.output_text.annotation.added") {
+    const citation = toCitation(payload.annotation);
+    return { citations: citation ? [citation] : [] };
+  }
+  if (eventType === "response.completed" || eventType === "response.incomplete") {
+    return extractFinalResponseEvidence(payload);
+  }
+  return { citations: [] };
+}
+
+export function normalizeUpstreamFailure(data: unknown, fallbackType = "server_error") {
+  const root = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const response =
+    root.response && typeof root.response === "object"
+      ? (root.response as Record<string, unknown>)
+      : null;
   const error =
     response?.error && typeof response.error === "object"
-      ? response.error
-      : data?.error && typeof data.error === "object"
-        ? data.error
+      ? (response.error as Record<string, unknown>)
+      : root.error && typeof root.error === "object"
+        ? (root.error as Record<string, unknown>)
         : null;
 
   const code = typeof error?.code === "string" ? error.code : "";
   const message =
     typeof error?.message === "string"
       ? error.message
-      : typeof data?.message === "string"
-        ? data.message
+      : typeof root.message === "string"
+        ? root.message
         : "Upstream failure";
 
   // Preserve upstream error semantics:
@@ -179,38 +387,36 @@ export function normalizeUpstreamFailure(data, fallbackType = "server_error") {
   };
 }
 
-export function extractResponsesReasoningSummaryText(item) {
-  if (!item || !Array.isArray(item.summary)) return "";
-  return item.summary
-    .map((part) =>
-      part && typeof part === "object" && typeof part.text === "string" ? part.text : ""
-    )
-    .join("");
+export function extractResponsesReasoningSummaryText(item: unknown): string {
+  const summary = item && typeof item === "object" ? (item as { summary?: unknown }).summary : null;
+  if (!Array.isArray(summary)) return "";
+  // reasoning summary parts are discrete segments; join with "\n\n"
+  // (matches extractThinkingFromContent convention). Filter empties so an
+  // empty summary_text element does not produce a dangling separator.
+  return summary
+    .map((part) => {
+      const p = part as { text?: unknown } | null;
+      return p && typeof p === "object" && typeof p.text === "string" ? p.text : "";
+    })
+    .filter((text) => text.length > 0)
+    .join("\n\n");
 }
 
-// When Codex exposes a reasoning item only as encrypted private
-// reasoning (no plaintext summary), chat clients would otherwise see nothing in
-// their thinking panel. Reconciles two goals that used to be in tension:
-//   - one wants a visible placeholder in the chat client.
-//   - the other wants the upstream response item left untouched, so `encrypted_content`
-//     (needed by Codex for subsequent requests) is never overwritten by a
-//     fabricated `summary`.
-// This function computes the placeholder text WITHOUT mutating `item` — callers
-// use the returned text for synthetic client-facing events only.
-const ENCRYPTED_REASONING_PLACEHOLDER =
-  "Codex is reasoning, but the upstream Responses API exposed this reasoning block only as encrypted private reasoning. TRouteAI cannot recover the plaintext.";
-
-export function getVisibleResponsesReasoningSummaryText(item) {
-  const existingSummary = extractResponsesReasoningSummaryText(item);
-  if (existingSummary) return existingSummary;
-
-  const hasEncryptedReasoning =
-    item &&
-    item.type === "reasoning" &&
-    typeof item.encrypted_content === "string" &&
-    item.encrypted_content.length > 0;
-
-  return hasEncryptedReasoning ? ENCRYPTED_REASONING_PLACEHOLDER : "";
+// when Codex exposes a reasoning item only as encrypted
+// private reasoning (no plaintext summary), callers may synthesize client-facing
+// reasoning summary events from this helper. Reconciles three goals:
+//   : never mutate the upstream item — `encrypted_content` (needed by
+//     Codex for subsequent requests) must not be overwritten with a fabricated
+//     `summary`.
+//   : real plaintext summaries from upstream are forwarded to chat
+//     clients that render a thinking panel.
+//   : when upstream provides no plaintext summary, do NOT fabricate an
+//     alarming error-like paragraph into `reasoning_summary_text.delta` — clients
+//     would display it as if it were real reasoning. Return empty so synthetic
+//     summary events are suppressed; the reasoning item (with `encrypted_content`)
+//     still arrives on `response.output_item.done`.
+export function getVisibleResponsesReasoningSummaryText(item: unknown): string {
+  return extractResponsesReasoningSummaryText(item);
 }
 
 // `response.done` is a terminal alias some Responses upstreams send instead of (or after)

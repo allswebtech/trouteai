@@ -14,10 +14,10 @@ type TierCardProps = {
 
 function TierCard({ number, colorClass, label, description, examples }: TierCardProps) {
   return (
-    <div className={`rounded-card border bg-surface p-4 ${colorClass}`}>
+    <div className={`p-4 rounded-xl border-2 ${colorClass}`}>
       <div className="flex items-baseline gap-2 mb-2">
-        <span className="text-xl font-semibold tabular-nums">{number}</span>
-        <span className="text-sm font-semibold">{label}</span>
+        <span className="text-2xl font-semibold">{number}</span>
+        <span className="font-semibold text-sm">{label}</span>
       </div>
       <p className="min-h-16 text-xs text-text-muted mb-3">{description}</p>
       <ul className="text-xs space-y-0.5 text-text-muted">
@@ -39,29 +39,29 @@ export function TierTour() {
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <TierCard
           number={1}
-          colorClass="border-warning/40 [&>div>span:first-child]:text-warning"
+          colorClass="border-warning/60 bg-warning/[0.06]"
           label={t("tier1.label")}
           description={t("tier1.description")}
           examples={["Claude Code", "Codex", "Copilot", "Cursor"]}
         />
         <TierCard
           number={2}
-          colorClass="border-success/40 [&>div>span:first-child]:text-success"
+          colorClass="border-success/60 bg-success/[0.06]"
           label={t("tier2.label")}
           description={t("tier2.description")}
           examples={["DeepSeek", "GLM", "MiniMax", "Qwen"]}
         />
         <TierCard
           number={3}
-          colorClass="border-primary/40 [&>div>span:first-child]:text-primary-text"
+          colorClass="border-chart-3/60 bg-chart-3/[0.06]"
           label={t("tier3.label")}
           description={t("tier3.description")}
           examples={["Kiro", "OpenCode", "Antigravity CLI", "Vertex"]}
         />
       </div>
 
-      <p className="text-xs text-text-muted text-center">
-        <Link href="/dashboard/providers/new" className="underline hover:text-text-main">
+      <p className="text-xs text-text-muted/60 text-center">
+        <Link href="/dashboard/providers/new" className="underline hover:text-text-muted">
           {t("configure")}
         </Link>{" "}
         {t("afterSetup")}

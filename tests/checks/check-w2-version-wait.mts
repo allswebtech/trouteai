@@ -46,9 +46,10 @@ answer = JSON.stringify([{ version: "9.3.0" }, { version: "9.2.9" }]);
 const ide = await within(9000, v.resolveAntigravityIdeVersion(local));
 check("a feed that answers gives its newest version", ide === "9.3.0", String(ide));
 
-answer = JSON.stringify({ tag_name: "v9.1.0" });
+// The CLI has its own updater feed, in the same shape as the hub's.
+answer = JSON.stringify([{ version: "9.1.0" }, { version: "9.0.4" }]);
 const cli = await within(9000, v.resolveAntigravityCliVersion(local));
-check("the CLI release answer gives its version", cli === "9.1.0", String(cli));
+check("the CLI release feed gives its newest version", cli === "9.1.0", String(cli));
 
 server.closeAllConnections();
 server.close();

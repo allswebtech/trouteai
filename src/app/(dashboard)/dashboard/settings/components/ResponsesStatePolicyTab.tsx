@@ -3,11 +3,14 @@
 import { useEffect, useState, useRef } from "react";
 import { useTranslations } from "next-intl";
 import { Card, Select } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
 import {
   DEFAULT_RESPONSES_PREVIOUS_RESPONSE_ID_MODE,
   RESPONSES_PREVIOUS_RESPONSE_ID_MODES,
   type ResponsesPreviousResponseIdMode,
 } from "@/shared/constants/responsesPreviousResponseId";
+import IconChip from "@/shared/components/IconChip";
+import { useResetTimeout } from "@/shared/hooks/useResetTimeout";
 
 const MODE_SET = new Set<string>(RESPONSES_PREVIOUS_RESPONSE_ID_MODES);
 
@@ -24,6 +27,7 @@ export default function ResponsesStatePolicyTab() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<"" | "saved" | "error">("");
+  const { schedule } = useResetTimeout();
   const t = useTranslations("settings");
 
   useEffect(() => {
@@ -62,7 +66,7 @@ export default function ResponsesStatePolicyTab() {
         return;
       }
       setStatus("saved");
-      setTimeout(() => setStatus(""), 2000);
+      schedule(() => setStatus(""), 2000);
     } catch {
       setMode(previousMode);
       setStatus("error");
@@ -74,26 +78,24 @@ export default function ResponsesStatePolicyTab() {
   return (
     <Card>
       <div className="flex items-center gap-3 mb-3">
-        <div className="p-2 rounded-control border border-border bg-surface-2 text-text-muted">
-          <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
-            account_tree
-          </span>
-        </div>
+        <IconChip>
+          <Icon name="account_tree" size={20} />
+        </IconChip>
         <div className="flex-1">
-          <h3 className="text-sm font-semibold text-text-main">{t("responsesStateTitle")}</h3>
+          <h3 className="ci-heading" data-size="lg">
+            {t("responsesStateTitle")}
+          </h3>
           <p className="text-sm text-text-muted">{t("responsesStateDesc")}</p>
         </div>
         <div className="min-w-[7rem] flex justify-end">
           {status === "saved" && (
             <span className="text-xs font-medium text-success flex items-center gap-1">
-              <span className="material-symbols-outlined text-[14px]">check_circle</span>{" "}
-              {t("saved")}
+              <Icon name="check_circle" size={14} /> {t("saved")}
             </span>
           )}
           {status === "error" && (
             <span className="text-xs font-medium text-error flex items-center gap-1">
-              <span className="material-symbols-outlined text-[14px]">error</span>{" "}
-              {t("responsesStateSaveError")}
+              <Icon name="error" size={14} /> {t("responsesStateSaveError")}
             </span>
           )}
         </div>
@@ -112,7 +114,7 @@ export default function ResponsesStatePolicyTab() {
       />
 
       <p className="mt-4 text-xs text-text-muted flex items-start gap-1.5 leading-relaxed">
-        <span className="material-symbols-outlined text-[14px] mt-0.5">info</span>
+        <Icon name="info" size={14} className="mt-0.5" />
         <span>{t("responsesStateHint")}</span>
       </p>
     </Card>

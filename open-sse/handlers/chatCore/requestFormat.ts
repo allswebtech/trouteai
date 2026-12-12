@@ -11,7 +11,10 @@
  */
 
 import { detectFormatFromEndpoint } from "../../services/provider.ts";
-import { shouldUseNativeCodexPassthrough } from "./passthroughHelpers.ts";
+import {
+  shouldUseNativeCodexPassthrough,
+  shouldUseNativeXaiResponsesPassthrough,
+} from "./passthroughHelpers.ts";
 import { FORMATS } from "../../translator/formats.ts";
 
 /** True when the request originates from a Copilot client (matched by user-agent or any header). */
@@ -91,9 +94,17 @@ export function resolveChatCoreRequestFormat(opts: {
     provider,
     sourceFormat,
     endpointPath,
+    body,
+    headers: clientRawRequest?.headers,
   });
+  const nativeXaiResponsesPassthrough = shouldUseNativeXaiResponsesPassthrough({
+    provider,
+    sourceFormat,
+    endpointPath,
+  });
+  // `\bdroid\b`: a bare substring test also matched "Android" (Dalvik, mobile browsers).
   const isDroidCLI =
-    userAgent?.toLowerCase().includes("droid") || userAgent?.toLowerCase().includes("codex-cli");
+    /\bdroid\b/i.test(userAgent ?? "") || userAgent?.toLowerCase().includes("codex-cli");
   const copilotCompatibleReasoning = isCopilotClient(clientRawRequest?.headers, userAgent);
   const isOpencodeClientRequest = isOpencodeClient(clientRawRequest?.headers, userAgent);
   const clientResponseFormat =
@@ -105,6 +116,7 @@ export function resolveChatCoreRequestFormat(opts: {
     sourceFormat,
     isResponsesEndpoint,
     nativeCodexPassthrough,
+    nativeXaiResponsesPassthrough,
     isDroidCLI,
     copilotCompatibleReasoning,
     isOpencodeClient: isOpencodeClientRequest,

@@ -339,7 +339,7 @@ export async function handleEdgeTtsSpeech(
       },
       WebSocketCtor
     );
-    return new Response(audio, {
+    return new Response(new Uint8Array(audio), {
       status: 200,
       headers: { "Content-Type": contentType },
     });

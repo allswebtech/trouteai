@@ -3,6 +3,7 @@ import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import type { AutoVariant } from "@trouteai/open-sse/services/autoCombo/autoPrefix.ts";
 import {
   AUTO_TEMPLATE_VARIANTS,
+  FLAT_TIER_OVERLAY_IDS,
   VALID_AUTO_VARIANTS,
 } from "@trouteai/open-sse/services/autoCombo/builtinCatalog.ts";
 import {
@@ -14,13 +15,21 @@ import {
   isValidModelFamily,
   type ModelFamily,
 } from "@trouteai/open-sse/services/autoCombo/modelFamily.ts";
-import { getCachedSettings } from "@/lib/localDb";
+import { isReservedComboName } from "@/lib/combos/autoNames";
+import { getCachedSettings } from "@/lib/db/readCache";
+import { isAutoRequestResolvedCapabilitiesEnabled } from "@/shared/utils/featureFlags";
+import {
+  createInvocationId,
+  startAutoEvaluationTrace,
+  startComboTrace,
+} from "@trouteai/open-sse/services/combo/decisionTrace.ts";
 import * as log from "../utils/logger";
 
 export type AutoRoutingState = {
   model: string;
   variant?: AutoVariant;
   spec?: { category?: AutoCategory; tier?: AutoTier; family?: ModelFamily };
+  /** The request uses the auto namespace, which can include a saved legacy route. */
   isAutoRouting: boolean;
   recognizedBuiltInAuto: boolean;
   response: Response | null;
@@ -32,7 +41,9 @@ function classifyAutoModel(
   const recognizedBuiltInAuto =
     model === "auto" || Object.prototype.hasOwnProperty.call(AUTO_TEMPLATE_VARIANTS, model);
   if (Object.prototype.hasOwnProperty.call(AUTO_TEMPLATE_VARIANTS, model)) {
-    return { variant: AUTO_TEMPLATE_VARIANTS[model], recognizedBuiltInAuto: true };
+    const tier = FLAT_TIER_OVERLAY_IDS[model];
+    const spec = tier ? { tier } : undefined;
+    return { variant: AUTO_TEMPLATE_VARIANTS[model], spec, recognizedBuiltInAuto: true };
   }
   if (!model.startsWith("auto/")) return { recognizedBuiltInAuto };
 
@@ -64,14 +75,13 @@ async function applyAutoPrefix(
   try {
     const { parseAutoPrefix } = await import("@trouteai/open-sse/services/autoCombo/autoPrefix.ts");
     const parsed = parseAutoPrefix(model);
-    if (!parsed.valid) {
+    const recognizedBuiltIn = Object.prototype.hasOwnProperty.call(AUTO_TEMPLATE_VARIANTS, model);
+    if (!parsed.valid && !recognizedBuiltIn) {
       if (!state.spec) log.warn("AUTO", `Invalid auto prefix format: ${model}`);
       return state;
     }
 
-    const variant = Object.prototype.hasOwnProperty.call(AUTO_TEMPLATE_VARIANTS, model)
-      ? state.variant
-      : parsed.variant;
+    const variant = recognizedBuiltIn ? state.variant : parsed.variant;
     const defaultVariant =
       model === "auto" && variant === undefined
         ? (settings.autoRoutingDefaultVariant as AutoVariant | undefined)
@@ -89,14 +99,17 @@ async function applyAutoPrefix(
 }
 
 export async function resolveAutoRoutingState(model: string): Promise<AutoRoutingState> {
-  const isAutoRouting = model === "auto" || model.startsWith("auto/");
+  const isAutoRouting = isReservedComboName(model);
+  if (isAutoRouting) model = model.toLowerCase();
   const classified = classifyAutoModel(model);
 
   if (!isAutoRouting) {
     return { model, ...classified, isAutoRouting, response: null };
   }
 
-  const settings = await getCachedSettings().catch(() => ({}) as Record<string, unknown>);
+  const settings: Record<string, unknown> = classified.recognizedBuiltInAuto
+    ? await getCachedSettings().catch(() => ({}))
+    : {};
   if (settings?.autoRoutingEnabled === false) {
     return {
       model,
@@ -113,18 +126,20 @@ export async function resolveAutoRoutingState(model: string): Promise<AutoRoutin
   return { model, ...classified, ...resolved, isAutoRouting, response: null };
 }
 
+export function unknownAutoComboResponse(model: string): Response {
+  return errorResponse(
+    HTTP_STATUS.BAD_REQUEST,
+    `Model '${model}' is not a valid combo or provider. Unknown built-in auto combo.`
+  );
+}
+
 export async function createVirtualAutoCombo(
   state: AutoRoutingState,
   combo: any,
   apiKeyId?: string
 ): Promise<any | Response> {
-  if (!state.isAutoRouting || combo !== null) return combo;
-  if (!state.recognizedBuiltInAuto) {
-    return errorResponse(
-      HTTP_STATUS.BAD_REQUEST,
-      `Model '${state.model}' is not a valid combo or provider. Unknown built-in auto combo.`
-    );
-  }
+  if (!state.isAutoRouting) return combo;
+  if (!state.recognizedBuiltInAuto) return combo ?? unknownAutoComboResponse(state.model);
 
   try {
     const { createVirtualAutoCombo: createVirtual } =
@@ -132,9 +147,21 @@ export async function createVirtualAutoCombo(
     // Scope candidate exclusions to this API key + the
     // requested auto channel (e.g. "auto/best-coding"). Omitted for any
     // caller that doesn't pass apiKeyId — routing stays unfiltered.
-    const virtualCombo = await createVirtual(state.variant, state.spec, apiKeyId, state.model);
+    const invocationId = createInvocationId();
+    startComboTrace(invocationId, { strategy: "auto", comboName: state.model });
+    startAutoEvaluationTrace(invocationId);
+    const virtualCombo = await createVirtual(
+      state.variant,
+      state.spec,
+      apiKeyId,
+      state.model,
+      invocationId,
+      // opt-in: resolved capabilities also feed the snapshot weights.
+      isAutoRequestResolvedCapabilitiesEnabled()
+    );
     virtualCombo.name = state.model;
     virtualCombo.id = state.model;
+    virtualCombo.traceInvocationId = invocationId;
     log.info(
       "AUTO",
       `Virtual auto-combo created: ${virtualCombo.name} (${virtualCombo.candidatePool?.length || 0} candidates)`

@@ -1,94 +1,26 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { isModelSyncInternalRequest } from "../../../shared/services/modelSyncScheduler";
 import { isAuthRequired, isDashboardSessionAuthenticated } from "../../../shared/utils/apiAuth";
-import { carriesForwardingHeader, matchesCliTokenSecret } from "../../../lib/cliToken";
-import { isLocalHostHeader } from "../../../../scripts/dev/request-locality.mjs";
 import type { AuthOutcome, PolicyContext, RoutePolicy } from "../context";
 import { allow, reject } from "../context";
 import { extractApiKey, isValidApiKey } from "../../../sse/services/auth";
 import { getApiKeyMetadata } from "../../../lib/db/apiKeys";
 import { hasManageScope } from "../../../lib/api/requireManagementAuth";
-import { CLI_TOKEN_HEADER, PEER_IP_HEADER, VIA_PROXY_HEADER } from "../headers";
-import { resolveStampedPeer, resolveStampedViaProxy } from "../peerStamp";
+import { isInternalServiceRequest } from "../../../lib/api/internalServiceAuth";
+import { evaluateAccessTokenAuth } from "../accessTokenAuth";
+import {
+  hasValidLoopbackCliToken,
+  isLoopbackRequest,
+  isPrivateLanRequest,
+  LOCAL_CLI_SUBJECT,
+} from "../peerContext";
 import {
   isAlwaysProtectedPath,
   isLocalOnlyBypassableByManageScope,
   isLocalOnlyPath,
-  isLoopbackHost,
-  isPrivateLanHost,
 } from "../routeGuard";
 
 const MODEL_SYNC_MANAGEMENT_PATH = /^\/api\/providers\/[^/]+\/(sync-models|models)$/;
-
-function requestPeerAddress(ctx: PolicyContext): string | null {
-  // The Next middleware runtime exposes no socket/.ip, so the only trustworthy
-  // locality signal is the token-stamped PEER_IP_HEADER our custom server writes
-  // from the real TCP peer (scripts/dev/peer-stamp.mjs). We NEVER read the Host
-  // header here — it is client-controlled and spoofable. Absent/forged stamp →
-  // null → isLoopbackRequest/isPrivateLanRequest return false → fail closed.
-  const stamped = resolveStampedPeer(
-    ctx.request.headers?.get?.(PEER_IP_HEADER) ?? null,
-    process.env.TROUTEAI_PEER_STAMP_TOKEN
-  );
-  if (stamped) return stamped;
-  // Non-middleware callers (tests / direct Node) may carry a real socket peer.
-  return ctx.request.ip ?? ctx.request.socket?.remoteAddress ?? null;
-}
-
-/**
- * True when the inbound TCP request carried forwarding headers
- * (`x-forwarded-for` / `x-real-ip`), as stamped by the custom Node server. When
- * set, the socket peer is the reverse-proxy hop, not the end-user — so a
- * loopback / private-LAN socket must NOT be trusted as local.
- * Token-validated; an attacker who
- * knows the header name but not the per-process token cannot influence it.
- */
-function isViaProxyRequest(ctx: PolicyContext): boolean {
-  return resolveStampedViaProxy(
-    ctx.request.headers?.get?.(VIA_PROXY_HEADER) ?? null,
-    process.env.TROUTEAI_PEER_STAMP_TOKEN
-  );
-}
-
-function hasValidStamp(ctx: PolicyContext): boolean {
-  return (
-    resolveStampedPeer(
-      ctx.request.headers?.get?.(PEER_IP_HEADER) ?? null,
-      process.env.TROUTEAI_PEER_STAMP_TOKEN
-    ) !== null
-  );
-}
-
-function isLoopbackRequest(ctx: PolicyContext): boolean {
-  if (isViaProxyRequest(ctx)) return false;
-  // With the server's stamp the marker above already holds the Host verdict (request-locality.mjs).
-  // Without a valid stamp (a direct caller) the Host must be this computer's loopback here.
-  if (!hasValidStamp(ctx) && !isLocalHostHeader(ctx.request.headers?.get?.("host") ?? null)) {
-    return false;
-  }
-  const peerAddress = requestPeerAddress(ctx);
-  return peerAddress ? isLoopbackHost(peerAddress) : false;
-}
-
-// Owner-authorized (2026-05-30): allow LOCAL_ONLY *paths* from a trusted private
-// LAN, based on the real socket peer IP (not spoofable). Does NOT relax the
-// CLI-token gate, which stays strictly loopback. Also falls back to "not LAN"
-// when a reverse-proxy hop is detected (the apparent LAN IP would be the proxy,
-// not the end-user — see isViaProxyRequest above).
-function isPrivateLanRequest(ctx: PolicyContext): boolean {
-  if (isViaProxyRequest(ctx)) return false;
-  const peerAddress = requestPeerAddress(ctx);
-  return peerAddress ? isPrivateLanHost(peerAddress) : false;
-}
-
-// The command token (DATA_DIR/cli-token, src/lib/cliToken.ts): only from this computer, not
-// through a proxy or tunnel, and compared in constant time with the secret in the data folder.
-function hasValidCliToken(ctx: PolicyContext): boolean {
-  if (!isLoopbackRequest(ctx)) return false;
-  const headers = ctx.request.headers;
-  if (carriesForwardingHeader(headers)) return false;
-  return matchesCliTokenSecret(headers.get(CLI_TOKEN_HEADER));
-}
 
 function hasBearerToken(headers: Headers): boolean {
   const authHeader = headers.get("authorization") ?? headers.get("Authorization");
@@ -205,17 +137,61 @@ export const managementPolicy: RoutePolicy = {
       return allow({ kind: "management_key", id: "model-sync", label: "internal-model-sync" });
     }
 
-    if (hasValidCliToken(ctx)) {
-      return allow({ kind: "management_key", id: "cli", label: "local-cli-token" });
+    if (isLoopbackRequest(ctx) && isInternalServiceRequest(ctx.request as unknown as Request)) {
+      return allow({
+        kind: "management_key",
+        id: "internal-service",
+        label: "internal-service-token",
+      });
+    }
+
+    if (hasValidLoopbackCliToken(ctx)) {
+      return allow({ ...LOCAL_CLI_SUBJECT });
     }
 
     // Tier 2: always-protected routes skip the requireLogin=false bypass.
-    if (!isAlwaysProtectedPath(path) && !(await isAuthRequired(ctx.request))) {
+    //
+    // The fresh-install bootstrap branch inside isAuthRequired() is loopback-only.
+    // Hand it the SAME trusted verdict the LOCAL_ONLY gate above used (token-stamped
+    // real TCP peer via peerContext) instead of letting it sniff ctx.request — the
+    // ORIGINAL request still carries every client-supplied header at this point,
+    // and the Host header was how a remote caller reached the anonymous
+    // POST /api/settings/require-login write.
+    if (
+      !isAlwaysProtectedPath(path) &&
+      !(await isAuthRequired(ctx.request, { loopback: isLoopbackRequest(ctx) }))
+    ) {
       return allow({ kind: "anonymous", id: "anonymous", label: "auth-disabled" });
     }
 
     if (await isDashboardSessionAuthenticated(ctx.request)) {
       return allow({ kind: "dashboard_session", id: "dashboard" });
+    }
+
+    // Scoped CLI access token (remote mode). Evaluated BEFORE the API-key branch
+    // because `oma_` tokens are management credentials, not inference API keys.
+    // Shared with `requireManagementAuth` (no drift). Scope enforced per the
+    // method+admin-allowlist policy (inferRequiredScope).
+    const accessVerdict = evaluateAccessTokenAuth(ctx.request as unknown as Request);
+    switch (accessVerdict.kind) {
+      case "ok":
+        return allow({
+          kind: "management_key",
+          id: accessVerdict.id,
+          label: `access-token:${accessVerdict.scope}`,
+        });
+      case "error":
+        return reject(503, "AUTH_BACKEND_UNAVAILABLE", "Service temporarily unavailable");
+      case "invalid":
+        return reject(401, "AUTH_001", "Invalid or expired access token");
+      case "insufficient":
+        return reject(
+          403,
+          "AUTH_SCOPE",
+          `Access token scope '${accessVerdict.have}' is insufficient; '${accessVerdict.need}' required.`
+        );
+      case "absent":
+        break; // no oma_ token → fall through to API-key auth
     }
 
     // Allow API keys with the `manage` scope — enables headless / programmatic

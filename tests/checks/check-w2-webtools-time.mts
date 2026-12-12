@@ -117,18 +117,14 @@ const SAME: Array<{ name: string; text: string; tools?: unknown; want: unknown }
     },
   },
   {
-    name: "bare JSON with tools given",
+    // Only <tool> and <tool_call> blocks are calls now: JSON in prose stays text, so a quoted
+    // example or a page the model read is never run as a tool call.
+    name: "bare JSON with tools given stays text",
     text: 'Calling {"name": "read_file", "arguments": {"path": "c"}} now',
     tools: TOOLS,
     want: {
-      content: "Calling  now",
-      toolCalls: [
-        {
-          id: "call_0",
-          type: "function",
-          function: { name: "read_file", arguments: '{"path":"c"}' },
-        },
-      ],
+      content: 'Calling {"name": "read_file", "arguments": {"path": "c"}} now',
+      toolCalls: null,
     },
   },
 ];

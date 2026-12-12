@@ -18,7 +18,11 @@ const css = fs.readFileSync("src/app/globals.css", "utf8");
 
 // ── the one touch block ──
 const coarse = css.match(/@media \(pointer: coarse\)/g) ?? [];
-check("globals.css has exactly one pointer: coarse block", coarse.length === 1, String(coarse.length));
+check(
+  "globals.css has exactly one pointer: coarse block",
+  coarse.length === 1,
+  String(coarse.length)
+);
 
 // ── the tokens ──
 const rootBlock = css.slice(css.indexOf(":root {"), css.indexOf(".dark {"));
@@ -121,10 +125,14 @@ const ALLOW: Record<string, string> = {
   "src/shared/components/ConsoleLogViewer.tsx": "always-dark console",
   "src/shared/components/ProxyLogger.tsx": "log level chips",
   "src/shared/components/Toggle.tsx": "switch knob",
-  "src/app/(dashboard)/dashboard/playground/components/MarkdownMessage.tsx": "always-dark code block",
+  "src/app/(dashboard)/dashboard/playground/components/MarkdownMessage.tsx":
+    "always-dark code block",
   "src/app/(dashboard)/dashboard/providers/page.tsx": "provider kind dots",
   "src/app/(dashboard)/dashboard/providers/components/ProviderCard.tsx": "provider kind dots",
-  "src/app/(dashboard)/dashboard/providers/components/ProviderSummaryCard.tsx": "provider kind dots",
+  "src/app/(dashboard)/dashboard/providers/components/ProviderSummaryCard.tsx":
+    "provider kind dots",
+  "src/app/(dashboard)/dashboard/settings/components/MfaSection.tsx":
+    "QR code: a scanner needs dark modules on white in both themes",
 };
 const RAW = /(?<![\w-])(?:bg|text|border|from|to)-(?:blue|indigo|sky|zinc|gray|slate|neutral)-\d+/;
 const WHITE_CARD = /(?<![\w:-])bg-white(?![\w/-])/;
@@ -148,6 +156,10 @@ for (const file of files) {
     if (RAW.test(line) || (WHITE_CARD.test(line) && !knob)) offenders.push(`${file}:${index + 1}`);
   });
 }
-check("no raw palette colour or white card outside the allow list", offenders.length === 0, offenders.slice(0, 6).join(" "));
+check(
+  "no raw palette colour or white card outside the allow list",
+  offenders.length === 0,
+  offenders.slice(0, 6).join(" ")
+);
 
 process.exit(failed ? 1 : 0);

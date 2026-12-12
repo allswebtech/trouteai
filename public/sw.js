@@ -48,29 +48,12 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
       )
-      .then(() => caches.open(CACHE_NAME))
-      .then((cache) =>
-        cache.keys().then((entries) => {
-          const currentBuildId = extractBuildId(self.location.href);
-          const deletions = entries
-            .map((req) => {
-              const entryBuildId = extractBuildId(req.url);
-              return entryBuildId && currentBuildId && entryBuildId !== currentBuildId
-                ? cache.delete(req)
-                : null;
-            })
-            .filter(Boolean);
-          return Promise.all(deletions);
-        })
-      )
+      // Deleting every other cache name drops older generations: a release that must drop what
+      // this one cached raises the version in CACHE_NAME. Files under /_next/static/ carry their
+      // build in the path, so a new build never reads an old one's file from here.
       .then(() => self.clients.claim())
   );
 });
-
-function extractBuildId(url) {
-  const match = String(url).match(/\/_next\/static\/([^/]+)\//);
-  return match ? match[1] : null;
-}
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") {
@@ -87,7 +70,10 @@ self.addEventListener("fetch", (event) => {
   const isNavigateRequest = event.request.mode === "navigate";
 
   // Never cache API/dashboard traffic with potentially auth-sensitive content.
-  if (!isSameOrigin || isExcludedPath) {
+  // Only pages and static assets are handled here: anything else (RSC and prefetch fetches such
+  // as /dashboard?_rsc=...) goes to the browser untouched, so an aborted or failed request never
+  // becomes a rejected respondWith.
+  if (!isSameOrigin || isExcludedPath || (!isNavigateRequest && !isStaticAsset)) {
     return;
   }
 
@@ -98,7 +84,10 @@ self.addEventListener("fetch", (event) => {
           const networkResponse = await fetch(event.request);
           if (networkResponse && networkResponse.status === 200) {
             const responseClone = networkResponse.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
+            void caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(event.request, responseClone))
+              .catch(() => {});
           }
           return networkResponse;
         } catch {
@@ -106,16 +95,15 @@ self.addEventListener("fetch", (event) => {
         }
       }
 
-      if (!isStaticAsset) {
-        return fetch(event.request);
-      }
-
       if (isNextAsset) {
         try {
           const networkResponse = await fetch(event.request);
           if (networkResponse && networkResponse.status === 200) {
             const responseClone = networkResponse.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
+            void caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(event.request, responseClone))
+              .catch(() => {});
           }
           return networkResponse;
         } catch {
@@ -128,13 +116,20 @@ self.addEventListener("fetch", (event) => {
         return cachedResponse;
       }
 
-      const networkResponse = await fetch(event.request);
-      if (networkResponse && networkResponse.status === 200) {
-        const responseClone = networkResponse.clone();
-        void caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
+      try {
+        const networkResponse = await fetch(event.request);
+        if (networkResponse && networkResponse.status === 200) {
+          const responseClone = networkResponse.clone();
+          void caches
+            .open(CACHE_NAME)
+            .then((cache) => cache.put(event.request, responseClone))
+            .catch(() => {});
+        }
+        return networkResponse;
+      } catch {
+        return (await caches.match(event.request)) || Response.error();
       }
-      return networkResponse;
-    })()
+    })().catch(() => Response.error())
   );
 });
 

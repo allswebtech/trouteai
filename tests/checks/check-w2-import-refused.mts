@@ -2,9 +2,11 @@
 // not get through, the modal says the import failed instead of going quiet, and the press does
 // not end in an unhandled error. A batch that is taken shows its result line as before.
 // In-process, no server: the modal is driven by tests/checks/w2-hook-runner.mts and fetch is a stand-in.
+// The runner does not draw nested components, so the check reads the result the modal hands to its
+// result panel (the panel shows the counts and every error line of that result).
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-import-refused.mts
-import { elements, hookRunner, settle, textOf } from "./w2-hook-runner.mts";
+import { elements, hookRunner, settle } from "./w2-hook-runner.mts";
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -38,8 +40,16 @@ async function importWith(fetchStub: unknown) {
     threw = String((e as Error)?.message || e);
   });
   await settle();
-  return { text: textOf(modal.render()), threw, imported };
+  const panel = tree().find((e) => e.props.result && typeof e.props.result === "object");
+  const result = panel?.props.result as
+    | { success: number; failed: number; errors: { message: string }[] }
+    | undefined;
+  const errorText = (result?.errors ?? []).map((e) => e.message).join(" | ");
+  return { result, errorText, threw, imported };
 }
+
+const failedResult = (r: Awaited<ReturnType<typeof importWith>>) =>
+  !!r.result && r.result.success === 0 && r.result.failed > 0 && r.result.errors.length > 0;
 
 const answer = (status: number, body: unknown) => async () => ({
   ok: status >= 200 && status < 300,
@@ -50,21 +60,21 @@ const answer = (status: number, body: unknown) => async () => ({
 const refused = await importWith(
   answer(400, { error: { message: "Invalid request", details: [{ field: "entries.0.priority" }] } })
 );
-check("a refused batch says the import failed", refused.text.includes("importFailed"), refused.text.slice(0, 160));
-check("the refusal names what the server said", refused.text.includes("Invalid request"), refused.text.slice(0, 160));
+check("a refused batch says the import failed", failedResult(refused), JSON.stringify(refused.result));
+check("the refusal names what the server said", refused.errorText.includes("Invalid request"), refused.errorText);
 check("a refused batch does not count as imported", refused.imported === 0);
 
 const offline = await importWith(async () => {
   throw new TypeError("fetch failed");
 });
 check("a request that does not get through ends without an unhandled error", offline.threw === "", offline.threw);
-check("it says the import failed", offline.text.includes("importFailed"), offline.text.slice(0, 160));
+check("it says the import failed", failedResult(offline), JSON.stringify(offline.result));
 
 const taken = await importWith(answer(200, { success: 2, failed: 0, total: 2 }));
 check(
   "a batch that is taken shows its result and no failure",
-  taken.text.includes("importFromFileResult") && !taken.text.includes("importFailed") && taken.imported === 1,
-  taken.text.slice(0, 160)
+  taken.result?.success === 2 && taken.result.failed === 0 && taken.result.errors.length === 0 && taken.imported === 1,
+  JSON.stringify(taken.result)
 );
 
 write(failed ? `${failed} failed` : "all passed");

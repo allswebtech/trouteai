@@ -10,7 +10,11 @@ import {
   insertCompressionAnalyticsRow,
   insertCompressionEngineBreakdown,
 } from "../../src/lib/db/compressionAnalytics.ts";
-import { cleanupCompressionAnalytics, resetUsageHistory } from "../../src/lib/db/cleanup.ts";
+import {
+  cleanupCompressionAnalytics,
+  cleanupCompressionEngineBreakdown,
+  resetUsageHistory,
+} from "../../src/lib/db/cleanup.ts";
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -50,8 +54,14 @@ const breakdownIds = () =>
 // 1. Retention (30 days by default): a 60-day-old run and its engine rows go, today's stay.
 stackedRun("req-old", 60);
 stackedRun("req-new", 0);
+// The scheduled pass (runAutoCleanup) runs both with the same retention window.
 const retention = await cleanupCompressionAnalytics();
-check("the retention clean-up reports no error", retention.errors === 0, `errors ${retention.errors}`);
+const breakdownRetention = await cleanupCompressionEngineBreakdown();
+check(
+  "the retention clean-up reports no error",
+  retention.errors === 0 && breakdownRetention.errors === 0,
+  `errors ${retention.errors}/${breakdownRetention.errors}`
+);
 check(
   "the retention clean-up removes the engine rows of a 60-day-old run",
   !breakdownIds().includes("req-old"),

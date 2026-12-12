@@ -1,66 +1,113 @@
 import { z } from "zod";
+import { BYTEPLUS_ENDPOINT_MODES } from "@trouteai/open-sse/config/byteplus.ts";
+import { jamaiBaseProjectIdSchema } from "@trouteai/open-sse/config/providers/registry/jamaibase/index.ts";
 import {
-  ACCOUNT_FALLBACK_STRATEGY_VALUES,
-  ROUTING_STRATEGY_VALUES,
-} from "@/shared/constants/routingStrategies";
-import { SUPPORTED_BATCH_ENDPOINTS } from "@/shared/constants/batchEndpoints";
-import { MAX_REQUEST_BODY_LIMIT_MB, MIN_REQUEST_BODY_LIMIT_MB } from "@/shared/constants/bodySize";
-import { COMBO_CONFIG_MODES } from "@/shared/constants/comboConfigMode";
-import { providerAllowsOptionalApiKey } from "@/shared/constants/providers";
-import { HIDEABLE_SIDEBAR_ITEM_IDS } from "@/shared/constants/sidebarVisibility";
+  MODEL_SUPPORTED_ENDPOINT_VALUES,
+  normalizeModelSupportedEndpoints,
+} from "@/shared/constants/modelSupportedEndpoints";
+import { providerAllowsOptionalApiKey, resolveProviderId } from "@/shared/constants/providers";
 import {
-  isForbiddenUpstreamHeaderName,
-  isForbiddenCustomHeaderName,
-} from "@/shared/constants/upstreamHeaders";
-import { MAX_TIMER_TIMEOUT_MS } from "@/shared/utils/runtimeTimeouts";
-import { validateProviderSpecificData } from "@/shared/validation/providerSpecificData";
-
+  compatibleQuotaPathSchema,
+  connectionMediaKindSchema,
+  validateProviderSpecificData,
+} from "@/shared/validation/providerSpecificData";
+import {
+  isReservedProviderPrefix,
+  reservedProviderPrefixMessage,
+} from "@/shared/constants/reservedProviderPrefixes";
+import {
+  isValidIanaTimeZone,
+  isValidResetHour,
+} from "@trouteai/open-sse/services/dailyQuotaReset.ts";
 import {
   upstreamHeadersRecordSchema,
   modelCompatPerProtocolSchema,
   customHeadersSchema,
 } from "./misc.ts";
+import { isValidProviderIconUrl } from "@/shared/validation/iconUrl";
+import { customJsonConfigSchema } from "@trouteai/open-sse/utils/customJson.ts";
+import { THINKING_REPLAY_MODES } from "@/shared/constants/modelCompat";
+import { modelRequestDefaultsSchema } from "@trouteai/open-sse/config/modelRequestDefaults";
+import {
+  MODEL_CONCURRENCY_MAX_CAP,
+  MODEL_CONCURRENCY_MAX_KEY_LENGTH,
+} from "@/shared/constants/modelConcurrency";
 
 export { validateProviderSpecificData };
 
+// Nullable as well as optional, to match dailyQuotaResetHourSchema below. The
+// dashboard sends both fields as null when they are left blank, and the two
+// schemas disagreeing about that meant an edit touching neither of them still
+// failed validation on this one. The storage layer already coerces to
+// null (`data.dailyQuotaResetTimezone || null` in db/providers/nodes.ts), so
+// accepting null here changes nothing downstream.
+const dailyQuotaResetTimezoneSchema = z
+  .string()
+  .trim()
+  .optional()
+  .nullable()
+  .or(z.literal(""))
+  .refine((value) => !value || isValidIanaTimeZone(value), {
+    message: "Unknown IANA timezone",
+  });
+
+const dailyQuotaResetHourSchema = z
+  .number()
+  .int()
+  .optional()
+  .nullable()
+  .refine((value) => value == null || isValidResetHour(value), {
+    message: "Hour must be 0-23",
+  });
+
 // ──── Provider Schemas ────
 
-// Shared optional remote icon URL for compatible provider nodes. Empty string
-// is accepted as "no custom icon" (clears any previously stored value). Restricted to
-// http(s) — `.url()` alone also accepts syntactically-valid-but-unsafe schemes like
-// `javascript:`/`data:`, which we never want persisted as an <img src>.
+// + data-URL support: shared optional remote icon URL for compatible provider
+// nodes. Empty string is accepted as "no custom icon". Accepts http(s) URLs AND
+// valid `data:image/*;base64,...` data URLs; rejects malformed/unsafe schemes. The
+// validator lives in src/shared/validation/iconUrl.ts so UI and API never diverge.
 const providerNodeIconUrlSchema = z
   .string()
   .trim()
-  .max(2000)
-  .refine((value) => value === "" || z.url().safeParse(value).success, {
-    message: "Icon URL must be a valid URL",
-  })
-  .refine((value) => value === "" || /^https?:\/\//i.test(value), {
-    message: "Icon URL must be a valid http:// or https:// URL",
+  .refine((value) => isValidProviderIconUrl(value), {
+    message: "Icon URL must be a valid http(s) or data:image/*;base64 URL",
   })
   .optional();
 
-// The `apiKey` field is reused as the raw `Cookie:` header value for
-// cookie-based web providers (Gemini Business, Copilot M365, ChatGPT Web,
+// the `apiKey` field is reused as the raw `Cookie:` header value for
+// cookie-based web providers (Gemini Business, Copilot M365, ChatGPT Web (Codex),
 // Claude Web, …). Real multi-cookie session headers (many `__Secure-*` entries,
 // large session tokens) legitimately exceed the old 10,000-char cap, so saving
 // a cookie that the provider's own `validate` check (validateProviderApiKeySchema,
 // uncapped) had already accepted failed with HTTP 400 "Too big …<=10000". Raised
 // to a still-bounded ceiling — well under the 10 MB default request-body limit and
 // the unconstrained SQLite TEXT column — so garbage input is still rejected.
-// Same fix shape as the priority cap (raised to 100_000).
+// Same fix shape as (priority cap raised to 100_000).
 export const MAX_PROVIDER_CREDENTIAL_LENGTH = 100_000;
+
+// credentials arriving with this prefix are encrypted envelopes produced by a
+// credential store. `encrypt()` deliberately skips re-encrypting values that already
+// carry it, so an envelope would be stored verbatim, fail to decrypt at runtime, and
+// surface only as a misleading "Missing API key" on the connection test. Plaintext
+// keys from every provider (sk-…, tvly-…, JWTs, cookie headers, JSON storage state)
+// start with something else, so rejecting at validation time is near-zero-false-positive.
+// Checked inline rather than via lib/db/encryption's looksEncrypted() because this
+// schema is imported by client-side dashboard code and must stay free of node:crypto.
+const ENCRYPTED_ENVELOPE_PREFIX = "enc:v1:";
 
 export const createProviderSchema = z
   .object({
     provider: z.string().min(1).max(100),
+    proxyEnabled: z.boolean().optional(),
     apiKey: z.string().max(MAX_PROVIDER_CREDENTIAL_LENGTH).optional(),
     name: z.string().min(1).max(200),
     priority: z.number().int().min(1).max(100).optional(),
     globalPriority: z.number().int().min(1).max(100).nullable().optional(),
     defaultModel: z.string().max(200).nullable().optional(),
     testStatus: z.string().max(50).optional(),
+    allowNoCredential: z.literal(true).optional(),
+    // Opt-in: only an explicit `false` turns a name or key match into a 409 instead of an upsert.
+    allowOverwrite: z.boolean().optional(),
     providerSpecificData: z
       .record(z.string(), z.unknown())
       .optional()
@@ -70,11 +117,26 @@ export const createProviderSchema = z
   })
   .superRefine((data, ctx) => {
     const apiKey = typeof data.apiKey === "string" ? data.apiKey.trim() : "";
-    const apiKeyOptional = providerAllowsOptionalApiKey(data.provider);
-    if (!apiKeyOptional && apiKey.length === 0) {
+    const catalogAllowsOptionalKey = providerAllowsOptionalApiKey(resolveProviderId(data.provider));
+    if (data.allowNoCredential === true && !catalogAllowsOptionalKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "This provider does not allow a connection without a credential",
+        path: ["allowNoCredential"],
+      });
+    }
+    if (!catalogAllowsOptionalKey && apiKey.length === 0) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "API key is required",
+        path: ["apiKey"],
+      });
+    }
+    if (apiKey.startsWith(ENCRYPTED_ENVELOPE_PREFIX)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          "apiKey looks like an encrypted envelope from a credential store, not a plaintext key — store the plaintext API key",
         path: ["apiKey"],
       });
     }
@@ -178,7 +240,7 @@ export const bulkCreateProviderSchema = z
 
 // ──── Heterogeneous Provider Import Schema ────
 
-// Unlike `bulkCreateProviderSchema` (many keys, ONE provider type per request),
+// unlike `bulkCreateProviderSchema` (many keys, ONE provider type per request),
 // this schema backs a file (CSV/JSON) import of a heterogeneous LIST of providers —
 // each entry carries its OWN `provider` id, validated individually here so the route
 // can return per-row partial-failure results (same contract as /api/providers/bulk).
@@ -236,50 +298,69 @@ export const providerModelMutationSchema = z.object({
       "audio-transcriptions",
       "audio-speech",
       "images-generations",
+      "video",
     ])
     .default("chat-completions"),
   supportedEndpoints: z
-    .array(
-      z.enum([
-        "chat",
-        "embeddings",
-        "rerank",
-        "images",
-        "audio",
-        "audio-transcriptions",
-        "audio-speech",
-        "images-generations",
-      ])
-    )
+    .array(z.enum(MODEL_SUPPORTED_ENDPOINT_VALUES))
+    .transform(normalizeModelSupportedEndpoints)
     .default(["chat"]),
-  // Optional per-model wire format override for custom models (e.g. a
+  endpointCapabilitySource: z.enum(["declared", "inferred", "defaulted", "operator"]).optional(),
+  // optional per-model wire format override for custom models (e.g. a
   // custom opencode-go model that must use the Anthropic Messages shape).
   targetFormat: z
     .enum(["openai", "openai-responses", "claude", "gemini", "antigravity"])
     .optional(),
-  // Optional token limits set in the "add custom model" form. The wire
+  // optional token limits set in the "add custom model" form. The wire
   // shape uses max_input_tokens / max_output_tokens (mirrors the /v1/models
   // catalog); they persist as inputTokenLimit / outputTokenLimit.
   max_input_tokens: z.number().int().positive().optional(),
   max_output_tokens: z.number().int().positive().optional(),
-  // Manual context-window override for a specific provider/model. Persisted
+  // manual context-window override for a specific provider/model. Persisted
   // via the Feature-5004 `model_context_overrides` table (source="manual") so it wins
   // over the auto-discovery/static-catalog context window in `getModelContextLimit()`
   // — fixes the "provider misreports context length" combo-drop case. `null` clears
   // a previously set override.
+  maxOutputTokenOverride: z.number().int().positive().nullable().optional(),
   contextWindowOverride: z.number().int().positive().nullable().optional(),
-  // Manual vision-capability override for custom OpenAI-compatible models whose
+  // manual vision-capability override for custom OpenAI-compatible models whose
   // upstream discovery metadata does not self-report an image input modality (many
   // self-hosted/local backends). Mirrors the auto-discovery `supportsVision` field so
   // the same flag flows through `getCustomVisionCapabilityFields()` in the /v1/models
   // catalog. `null` clears a manual override back to the id-based heuristic.
   supportsVision: z.boolean().nullable().optional(),
+  // per-node thinking-replay contract persisted on the modelCompatOverrides
+  // entry (see open-sse/translator/helpers/thinkingReplayMode.ts). `null` unsets it
+  // back to the default provider-derived handling.
+  thinkingReplay: z.enum(THINKING_REPLAY_MODES).nullable().optional(),
+  requestDefaults: modelRequestDefaultsSchema.nullable().optional(),
+  dimensions: z.number().int().positive().nullable().optional(),
+  supportedInputTypes: z.array(z.string()).optional(),
+  modelType: z.enum(["chat", "embedding", "image", "rerank"]).optional(),
+  isFree: z.boolean().nullable().optional(),
   normalizeToolCallId: z.boolean().optional(),
   preserveOpenAIDeveloperRole: z.boolean().nullable().optional(),
   upstreamHeaders: upstreamHeadersRecordSchema.nullable().optional(),
   /** Zod 4: `z.record(z.enum([...]), …)` requires every enum key; use `partialRecord` for sparse patches. */
   compatByProtocol: z
     .partialRecord(z.enum(["openai", "openai-responses", "claude"]), modelCompatPerProtocolSchema)
+    .optional(),
+  // optional async video-generation job preset for a custom
+  // OpenAI-compatible provider whose /videos surface is a submit→poll API
+  // (agnes-video-job, agnes-video-2.5-job, muapi-video-job, sora-job). Persisted on the custom model
+  // row; the /v1/videos/generations handler branches on it between the
+  // synchronous OpenAI-compatible path and the job/poll path. `"openai-video"`
+  // is a legacy no-op value that keeps the sync handler selected.
+  generationConfig: z
+    .object({
+      preset: z.enum([
+        "agnes-video-job",
+        "agnes-video-2.5-job",
+        "muapi-video-job",
+        "sora-job",
+        "openai-video",
+      ]),
+    })
     .optional(),
 });
 
@@ -296,6 +377,44 @@ export const removeModelAliasSchema = z.object({
   from: z.string().trim().min(1),
 });
 
+// Optional custom suffix for a compatible node's generated id
+// (`openai-compatible-<apiType>-<suffix>` / `anthropic-compatible[-cc]-<suffix>`); blank
+// keeps the random UUID. Restricted charset (no path/URL metacharacters) because the id
+// flows into URLs, logs, usage rows and combo targets.
+const providerIdSuffixSchema = z
+  .string()
+  .trim()
+  .max(64, "Provider ID suffix must be at most 64 characters")
+  .regex(
+    /^(?:[A-Za-z0-9][A-Za-z0-9_.-]*)?$/,
+    "Provider ID suffix can only contain letters, numbers, -, _ and . and must start with a letter or number"
+  )
+  .optional()
+  .nullable();
+
+/** A custom JSON API node is an openai-compatible node with its own config; never a preset. */
+function addCustomJsonNodeIssues(
+  value: { apiType?: string; preset?: string; type?: string },
+  ctx: z.RefinementCtx
+): void {
+  if (value.apiType !== "custom-json") return;
+  if (value.preset) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Presets cannot create custom JSON API nodes",
+      path: ["apiType"],
+    });
+    return;
+  }
+  if ((value.type || "openai-compatible") !== "openai-compatible") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Custom JSON API nodes must use the openai-compatible type",
+      path: ["apiType"],
+    });
+  }
+}
+
 export const createProviderNodeSchema = z
   .object({
     // name/prefix are required in general, but a `preset` (e.g.
@@ -311,26 +430,57 @@ export const createProviderNodeSchema = z
         "audio-transcriptions",
         "audio-speech",
         "images-generations",
+        "custom-json",
       ])
       .optional(),
     baseUrl: z.string().trim().min(1).optional(),
     type: z.enum(["openai-compatible", "anthropic-compatible"]).optional(),
     compatMode: z.enum(["cc"]).optional(),
-    // Named presets fill in name/prefix/apiType for well-known
+    // named presets fill in name/prefix/apiType for well-known
     // OpenAI-compatible local gateways so the operator only has to paste
     // a baseUrl. Currently just VibeProxy (github.com/automazeio/vibeproxy).
     preset: z.enum(["vibeproxy-openai"]).optional(),
     chatPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
     modelsPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
-    // Optional operator-supplied remote icon URL for the provider node. Empty
+    // optional operator-supplied remote icon URL for the provider node. Empty
     // string is accepted so callers can explicitly submit "no custom icon" (falls back
-    // to the built-in @lobehub/static resolution). Restricted to http(s) — `.url()` alone
-    // also accepts syntactically-valid-but-unsafe schemes like `javascript:`/`data:`.
+    // to the built-in @lobehub/static resolution). Length/scheme limits live in
+    // isValidProviderIconUrl (2000 chars for http(s), 256 KiB for data:image).
     iconUrl: providerNodeIconUrlSchema,
     customHeaders: customHeadersSchema,
+    // Custom JSON API node config (apiType "custom-json"): request template + response path.
+    customJson: customJsonConfigSchema.optional(),
+    dailyQuotaResetTimezone: dailyQuotaResetTimezoneSchema,
+    dailyQuotaResetHour: dailyQuotaResetHourSchema,
+    providerIdSuffix: providerIdSuffixSchema,
   })
   .superRefine((value, ctx) => {
     const nodeType = value.type || "openai-compatible";
+    if (
+      nodeType === "anthropic-compatible" &&
+      value.compatMode !== "cc" &&
+      /^cc-/i.test(value.providerIdSuffix || "")
+    ) {
+      // `anthropic-compatible-cc-` is the Claude Code compatible marker: a plain
+      // anthropic node with this suffix would be detected as CC-compatible at runtime.
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provider ID suffix cannot start with "cc-" for Anthropic compatible nodes',
+        path: ["providerIdSuffix"],
+      });
+    }
+    const normalizedPrefix = value.prefix?.trim();
+    if (normalizedPrefix && isReservedProviderPrefix(normalizedPrefix)) {
+      // Validate caller-supplied prefixes before preset handling. Presets may
+      // provide a default, but the route preserves an explicit prefix; an early
+      // return here used to let retired identities create unreachable nodes.
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: reservedProviderPrefixMessage(normalizedPrefix),
+        path: ["prefix"],
+      });
+    }
+    addCustomJsonNodeIssues(value, ctx);
     if (value.preset === "vibeproxy-openai") {
       // Preset supplies name/prefix/apiType — but baseUrl is still mandatory
       // (a local proxy's host/port is operator-specific, unlike the generic
@@ -357,6 +507,17 @@ export const createProviderNodeSchema = z
         message: "Prefix is required",
         path: ["prefix"],
       });
+    } else if (isReservedProviderPrefix(value.prefix.trim())) {
+      // Reserved-prefix guard (tokenrouter bug): the runtime model resolver skips
+      // compatible-node lookup for built-in registry ids/aliases, so a node
+      // created with such a prefix could never be reached by it and silently
+      // routed requests to the built-in provider instead. Reject at the write
+      // path. Case-sensitive to match the runtime guard exactly.
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: reservedProviderPrefixMessage(value.prefix.trim()),
+        path: ["prefix"],
+      });
     }
     if (nodeType === "openai-compatible" && !value.apiType) {
       ctx.addIssue({
@@ -367,40 +528,124 @@ export const createProviderNodeSchema = z
     }
   });
 
-export const updateProviderNodeSchema = z.object({
-  name: z.string().trim().min(1, "Name is required"),
-  prefix: z.string().trim().min(1, "Prefix is required"),
-  apiType: z
-    .enum([
-      "chat",
-      "responses",
-      "embeddings",
-      "audio-transcriptions",
-      "audio-speech",
-      "images-generations",
-    ])
-    .optional(),
-  baseUrl: z.string().trim().min(1, "Base URL is required"),
-  chatPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
-  modelsPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
-  // Same optional remote icon URL as createProviderNodeSchema — empty string
-  // clears a previously stored custom icon.
-  iconUrl: providerNodeIconUrlSchema,
-  customHeaders: customHeadersSchema,
-});
+export const updateProviderNodeSchema = z
+  .object({
+    name: z.string().trim().min(1, "Name is required"),
+    prefix: z.string().trim().min(1, "Prefix is required"),
+    apiType: z
+      .enum([
+        "chat",
+        "responses",
+        "embeddings",
+        "audio-transcriptions",
+        "audio-speech",
+        "images-generations",
+        "custom-json",
+      ])
+      .optional(),
+    baseUrl: z.string().trim().min(1, "Base URL is required"),
+    chatPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
+    modelsPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
+    // same optional remote icon URL as createProviderNodeSchema — empty string
+    // clears a previously stored custom icon.
+    iconUrl: providerNodeIconUrlSchema,
+    customHeaders: customHeadersSchema,
+    customJson: customJsonConfigSchema.optional(),
+    dailyQuotaResetTimezone: dailyQuotaResetTimezoneSchema,
+    dailyQuotaResetHour: dailyQuotaResetHourSchema,
+    // "Quota check" toggle for compatible nodes: written to the node's connections as a
+    // standard-credits `quotaEndpoint` (src/shared/utils/compatibleQuotaCheck.ts).
+    quotaCheck: z
+      .object({ enabled: z.boolean(), path: compatibleQuotaPathSchema.optional() })
+      .optional(),
+  })
+  .superRefine((value, ctx) => {
+    // Reserved-prefix guard (tokenrouter bug) — same rationale as the guard in
+    // createProviderNodeSchema: renaming a node's prefix onto a built-in
+    // registry id/alias would make it unreachable via that prefix.
+    if (isReservedProviderPrefix(value.prefix)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: reservedProviderPrefixMessage(value.prefix),
+        path: ["prefix"],
+      });
+    }
+  });
 
 export const providerNodeValidateSchema = z.object({
   baseUrl: z.string().trim().min(1, "Base URL and API key required"),
   apiKey: z.string().trim().optional(),
   type: z.enum(["openai-compatible", "anthropic-compatible"]).optional(),
   compatMode: z.enum(["cc"]).optional(),
+  apiType: z
+    .enum([
+      "chat",
+      "responses",
+      "embeddings",
+      "rerank",
+      "audio-transcriptions",
+      "audio-speech",
+      "images-generations",
+      "custom-json",
+    ])
+    .optional(),
   chatPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
   modelsPath: z.string().trim().startsWith("/").max(500).optional().or(z.literal("")),
   modelId: z.string().trim().max(200).optional().or(z.literal("")),
+  customJson: customJsonConfigSchema.optional(),
+  customHeaders: customHeadersSchema,
 });
+
+// rate-limit override numeric fields must reject operator intent loss.
+// `z.coerce.number()` silently turns "" into 0 and "60abc" into NaN, which
+// would drop or distort the value instead of rejecting it. Preprocess first so
+// an empty/non-numeric string fails validation (surfaced as a 400), while still
+// coercing legit numeric strings like "60".
+function rateLimitOverrideNumber(max: number) {
+  return z.preprocess((raw) => {
+    if (typeof raw === "string") {
+      if (raw.trim() === "") return NaN;
+      const parsed = Number(raw);
+      return Number.isNaN(parsed) ? raw : parsed;
+    }
+    return raw;
+  }, z.coerce.number().int().min(0).max(max));
+}
+
+// Per-model concurrency ceilings inside `rateLimitOverrides.modelConcurrency`.
+// Unlike the scalar fields above, a cap of 0 is meaningless (it would bypass
+// the gate), so values are positive integers (1..MODEL_CONCURRENCY_MAX_CAP).
+// Keys are exact upstream model ids, bounded to MODEL_CONCURRENCY_MAX_KEY_LENGTH
+// chars. `null` normalizes to absent so a dashboard save can clear just the
+// map; `{}` is accepted and normalized away at the DB sanitizer.
+function modelConcurrencyMap() {
+  return z.preprocess(
+    (raw) => (raw === null ? undefined : raw),
+    z
+      .record(
+        z.string().min(1).max(MODEL_CONCURRENCY_MAX_KEY_LENGTH),
+        rateLimitOverridePositiveInt(MODEL_CONCURRENCY_MAX_CAP)
+      )
+      .optional()
+  );
+}
+
+function rateLimitOverridePositiveInt(max: number) {
+  return z.preprocess((raw) => {
+    if (typeof raw === "string") {
+      if (raw.trim() === "") return NaN;
+      const parsed = Number(raw);
+      return Number.isNaN(parsed) ? raw : parsed;
+    }
+    return raw;
+  }, z.coerce.number().int().min(1).max(max));
+}
 
 export const updateProviderConnectionSchema = z
   .object({
+    mediaService: z
+      .strictObject({ kind: connectionMediaKindSchema, enabled: z.boolean() })
+      .optional(),
     name: z.string().max(200).optional(),
     // `priority` is auto-incremented on connection creation
     // (src/lib/db/providers.ts::createProviderConnection — `MAX(priority)+1` per
@@ -424,9 +669,9 @@ export const updateProviderConnectionSchema = z
     errorCode: z.union([z.string(), z.null()]).optional(),
     rateLimitedUntil: z.union([z.string(), z.null()]).optional(),
     lastTested: z.union([z.string(), z.null()]).optional(),
-    healthCheckInterval: z.coerce.number().int().min(0).optional(),
+    healthCheckInterval: z.union([z.null(), z.coerce.number().int().min(0).max(1440)]).optional(),
     group: z.union([z.string().max(100), z.null()]).optional(),
-    maxConcurrent: z.union([z.null(), z.coerce.number().int().min(0)]).optional(),
+    maxConcurrent: z.union([z.null(), z.coerce.number().int().min(-1)]).optional(),
     // Per-window quota cutoffs. Map keys are window names (e.g. "window5h",
     // "window7d"); values are 0-100 integers, or null to clear that window's
     // override (the API route merges this into the existing map and prunes
@@ -447,17 +692,29 @@ export const updateProviderConnectionSchema = z
     projectId: z.union([z.string(), z.null()]).optional(),
     // Per-connection rate limit overrides — overrides the global RequestQueueSettings
     // for this connection. Set to null to clear all overrides.
+    // Per-connection rate limit overrides — overrides the global
+    // RequestQueueSettings for this connection. Set to null to clear all
+    // overrides. `.strict()` rejects unknown keys (e.g. a typo'd `tmp`) with a
+    // 400 instead of silently stripping them: the operator's intent is
+    // never dropped without an error. `.nullable()` (rather than a
+    // `z.union([z.null(), …])`) keeps the `unrecognized_keys` issue at the top
+    // level so the rejected key name survives into the 400 response.
     rateLimitOverrides: z
-      .union([
-        z.null(),
-        z.object({
-          rpm: z.coerce.number().int().min(0).max(1_000_000).optional(),
-          tpm: z.coerce.number().int().min(0).max(100_000_000).optional(),
-          tpd: z.coerce.number().int().min(0).max(10_000_000_000).optional(),
-          minTime: z.coerce.number().int().min(0).max(60_000).optional(),
-          maxConcurrent: z.coerce.number().int().min(0).max(10_000).optional(),
-        }),
-      ])
+      .object({
+        rpm: rateLimitOverrideNumber(1_000_000).optional(),
+        rpd: rateLimitOverrideNumber(10_000_000).optional(),
+        tpm: rateLimitOverrideNumber(100_000_000).optional(),
+        tpd: rateLimitOverrideNumber(10_000_000_000).optional(),
+        minTime: rateLimitOverrideNumber(60_000).optional(),
+        maxConcurrent: rateLimitOverrideNumber(10_000).optional(),
+        newSessionMaxConcurrent: rateLimitOverrideNumber(10_000).optional(),
+        maxWaitMs: rateLimitOverrideNumber(120_000).optional(),
+        executionMaxWaitMs: rateLimitOverrideNumber(600_000).optional(),
+        modelConcurrency: modelConcurrencyMap(),
+      })
+      .partial()
+      .strict()
+      .nullable()
       .optional(),
     proxyEnabled: z.boolean().optional(),
     perKeyProxyEnabled: z.boolean().optional(),
@@ -476,6 +733,15 @@ export const updateProviderConnectionSchema = z
         code: z.ZodIssueCode.custom,
         message: "No valid fields to update",
         path: [],
+      });
+    }
+    const apiKey = typeof value.apiKey === "string" ? value.apiKey.trim() : "";
+    if (apiKey.startsWith(ENCRYPTED_ENVELOPE_PREFIX)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          "apiKey looks like an encrypted envelope from a credential store, not a plaintext key — store the plaintext API key",
+        path: ["apiKey"],
       });
     }
   });
@@ -553,14 +819,14 @@ const modelInterceptionRuleSchema = z.object({
   interceptSearch: z.boolean().optional(),
   interceptFetch: z.boolean().optional(),
   fetchBackend: fetchInterceptionBackendSchema.optional(),
-  fetchProxyUrl: z.string().trim().pipe(z.url().max(2000)).optional(),
+  fetchProxyUrl: z.string().trim().url().max(2000).optional(),
 });
 
 export const updateInterceptionRulesSchema = z.object({
   interceptSearch: z.boolean().optional(),
   interceptFetch: z.boolean().optional(),
   fetchBackend: fetchInterceptionBackendSchema.optional(),
-  fetchProxyUrl: z.string().trim().pipe(z.url().max(2000)).optional(),
+  fetchProxyUrl: z.string().trim().url().max(2000).optional(),
   models: z.record(z.string().trim().min(1).max(200), modelInterceptionRuleSchema).optional(),
 });
 
@@ -580,17 +846,44 @@ export const updateCcAliasSettingSchema = z.discriminatedUnion("scope", [
   }),
 ]);
 
+const googleCloudProjectIdSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9-]{0,62}$/i, "Invalid Google Cloud project ID");
+
 export const validateProviderApiKeySchema = z
   .object({
     provider: z.string().trim().min(1, "Provider and API key required"),
     apiKey: z.string().trim().optional(),
     validationModelId: z.string().trim().optional(),
+    endpointMode: z.enum(BYTEPLUS_ENDPOINT_MODES).optional(),
     customUserAgent: z.string().trim().max(500).optional(),
-    baseUrl: z.string().trim().pipe(z.url()).optional(),
+    baseUrl: z.string().trim().url().optional(),
     region: z.string().trim().max(64).optional(),
+    projectId: z.string().trim().optional(),
+    accessKeyId: z.string().trim().max(500).optional(),
+    sessionToken: z.string().trim().max(5000).optional(),
     cx: z.string().trim().max(500).optional(),
+    runtimeKey: z.string().trim().max(65_536).optional(),
+    tunnelId: z.string().trim().max(128).optional(),
+    connectorName: z.string().trim().max(200).optional(),
+    // Command Code per-connection Zero Data Retention: probe with `x-cmd-zdr: 1`.
+    zdrEnabled: z.boolean().optional(),
+    accountId: z.string().trim().max(200).optional(),
   })
   .superRefine((data, ctx) => {
+    if (data.projectId !== undefined) {
+      const schema =
+        data.provider === "jamaibase" ? jamaiBaseProjectIdSchema : googleCloudProjectIdSchema;
+      const projectId = schema.safeParse(data.projectId);
+      if (!projectId.success) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: projectId.error.issues[0].message,
+          path: ["projectId"],
+        });
+      }
+    }
+
     if (data.provider === "google-pse-search" && !data.cx) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

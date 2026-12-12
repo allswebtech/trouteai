@@ -137,10 +137,35 @@ const ask = (apiKeyId: string | null, key = "idem-1") =>
   layer.saveIdempotency("cap-new", {}, 200);
   check("a key saved again counts as new", layer.checkIdempotency("cap-1") !== null);
   check("the next oldest went instead", layer.checkIdempotency("cap-2") === null);
-  const t0 = performance.now();
-  for (let i = 0; i < 10_000; i++) layer.saveIdempotency(`bench-${i}`, {}, 200);
-  const us = ((performance.now() - t0) / 10_000) * 1000;
-  check("a save at the cap stays cheap (under 10 us)", us < 10, `${us.toFixed(2)} us`);
+  // A save at the cap drops the oldest key and costs what a save into a nearly empty store costs:
+  // nothing in it grows with the number of keys. Both are timed in this thread's CPU time, in
+  // turns, so a slow or busy computer slows both alike; the median of seven turns each.
+  const cpuMs = () => {
+    const used = process.threadCpuUsage();
+    return (used.user + used.system) / 1000;
+  };
+  const usPerSave = (prefix: string, n: number) => {
+    const at = cpuMs();
+    for (let i = 0; i < n; i++) layer.saveIdempotency(`${prefix}-${i}`, {}, 200);
+    return ((cpuMs() - at) / n) * 1000;
+  };
+  const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1];
+  const atCap: number[] = [];
+  const nearlyEmpty: number[] = [];
+  for (let turn = 0; turn < 7; turn++) {
+    layer.clearIdempotency();
+    for (let i = 0; i < 10_000; i++) layer.saveIdempotency(`fill-${turn}-${i}`, {}, 200);
+    atCap.push(usPerSave(`cap-${turn}`, 5000));
+    layer.clearIdempotency();
+    for (let i = 0; i < 100; i++) layer.saveIdempotency(`few-${turn}-${i}`, {}, 200);
+    nearlyEmpty.push(usPerSave(`more-${turn}`, 5000));
+  }
+  const ratio = median(atCap) / median(nearlyEmpty);
+  check(
+    "a save at the cap costs about what a save into a nearly empty store costs (under 4 times)",
+    (await layer.getIdempotencyStats()).activeKeys === 5100 && ratio < 4,
+    `${median(atCap).toFixed(2)} us at the cap, ${median(nearlyEmpty).toFixed(2)} us nearly empty, ${ratio.toFixed(2)} times`
+  );
   layer.clearIdempotency();
 }
 

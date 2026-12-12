@@ -8,7 +8,13 @@ import { parseModerationModel } from "@trouteai/open-sse/config/moderationRegist
 import { errorResponse } from "@trouteai/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
-import { keyAllowedConnections } from "@/app/api/v1/_helpers/apiKeyScope";
+import {
+  isKeyScopeBlockedCredentials,
+  keyScopeBlockedResponse,
+  resolveKeyConnectionScope,
+} from "@/sse/services/keyConnectionScope";
+import { recordUnpricedSpecialtyRequest } from "@/lib/usage/specialtyRequestAccounting";
+import { toCallLogApiKeyContext } from "@/lib/usage/callLogApiKeyContext";
 import { v1ModerationSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import {
@@ -33,6 +39,7 @@ export async function OPTIONS() {
  * OpenAI Moderations API compatible.
  */
 async function postHandler(request, context) {
+  const startTime = Date.now();
   let rawBody;
   try {
     rawBody = await request.json();
@@ -51,15 +58,19 @@ async function postHandler(request, context) {
   // Enforce API key policies (model restrictions + budget limits)
   const policy = await enforceApiKeyPolicy(request, model);
   if (policy.rejection) return policy.rejection;
+  // GHSA-3w2r: credential selection stays inside the key's connection scope,
+  // the same scope chat applies.
+  const scope = await resolveKeyConnectionScope(policy.apiKeyInfo);
+  if (scope.rejection) return scope.rejection;
 
-  const { provider } = parseModerationModel(model);
+  const { provider, model: providerModel } = parseModerationModel(model);
 
   // Default to openai if no provider prefix
   const resolvedProvider = provider || "openai";
   const credentials = await getProviderCredentialsWithQuotaPreflight(
     resolvedProvider,
     null,
-    keyAllowedConnections(policy.apiKeyInfo)
+    scope.allowedConnections
   );
   if (!credentials) {
     return errorResponse(
@@ -67,13 +78,23 @@ async function postHandler(request, context) {
       `No credentials for provider: ${resolvedProvider}`
     );
   }
+  if (isKeyScopeBlockedCredentials(credentials)) {
+    return keyScopeBlockedResponse(resolvedProvider, credentials);
+  }
   if (isAllRateLimitedCredentials(credentials)) {
     return rateLimitedProviderResponse(resolvedProvider, credentials);
   }
 
   const response = await handleModeration({ body: { ...body, model }, credentials });
   if (response?.ok) {
-    await clearRecoveredProviderState(credentials);
+    await clearRecoveredProviderState(credentials as Record<string, unknown>);
+    await recordUnpricedSpecialtyRequest({
+      endpoint: "/v1/moderations",
+      provider: resolvedProvider,
+      model: providerModel ?? model,
+      startTime,
+      ...toCallLogApiKeyContext(policy.apiKeyInfo, credentials),
+    });
   }
   return response;
 }

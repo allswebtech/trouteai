@@ -1,17 +1,22 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
 
+import { buttonVariants } from "@trouteai/ui-kit/button";
+import { PageHeader } from "@trouteai/ui-kit/page-header";
+import { InlineCode } from "@trouteai/ui-kit/inline-code";
+import Badge from "@/shared/components/Badge";
+import Button from "@/shared/components/Button";
 import Card from "@/shared/components/Card";
-import { Fold, GroupHead, RefreshBar, Row, Rows, Stat, StatGrid } from "@/shared/components/easy";
-import { usePageHead } from "@/shared/components/layouts/PageHeadContext";
+import SegmentedControl from "@/shared/components/SegmentedControl";
 import { CardSkeleton } from "@/shared/components/Loading";
 import {
   extractComboRuntimeConfig,
   getComboControlCenterTargets,
   getResolvedComboControlCenterTargets,
+  getVirtualComboResolvedTargets,
   summarizeComboControlCenter,
   type ComboControlCenterCombo,
   type ComboControlCenterHealth,
@@ -20,8 +25,8 @@ import {
   type ComboControlCenterTarget,
   type ComboControlCenterTargetHealth,
 } from "@/lib/combos/controlCenter";
+import { runtimeConfigLabel } from "@/lib/combos/runtimeConfigLabels";
 import { getProviderDisplayName } from "@/lib/display/names";
-import { ROUTING_STRATEGIES } from "@/shared/constants/routingStrategies";
 
 type TimeRange = "1h" | "24h" | "7d" | "30d";
 
@@ -50,11 +55,14 @@ type CallLogEntry = {
 
 const TIME_RANGES: TimeRange[] = ["1h", "24h", "7d", "30d"];
 
-const STATE_STYLES: Record<ComboControlCenterSummary["healthState"], string> = {
-  healthy: "border-success/20 bg-success/10 text-success",
-  warning: "border-warning/20 bg-warning/10 text-warning",
-  critical: "border-error/20 bg-error/10 text-error",
-  idle: "border-primary/20 bg-primary/10 text-primary-text",
+const STATE_VARIANT: Record<
+  ComboControlCenterSummary["healthState"],
+  "success" | "warning" | "error" | "info"
+> = {
+  healthy: "success",
+  warning: "warning",
+  critical: "error",
+  idle: "info",
 };
 
 function toArray<T>(value: unknown): T[] {
@@ -98,6 +106,16 @@ function shortId(value: string | null | undefined, fallback: string, max = 10): 
   return value.length > max ? `${value.slice(0, max)}…` : value;
 }
 
+function metricValue(label: string, value: string, hint?: string) {
+  return (
+    <div className="rounded-xl border border-border bg-bg-subtle p-3">
+      <p className="ci-eyebrow">{label}</p>
+      <p className="mt-1 text-xl font-semibold text-text-main">{value}</p>
+      {hint && <p className="mt-1 text-xs text-text-muted">{hint}</p>}
+    </div>
+  );
+}
+
 function stateLabel(
   state: ComboControlCenterSummary["healthState"],
   t: ReturnType<typeof useTranslations>
@@ -122,89 +140,72 @@ function healthReasonLabel(reason: string, t: ReturnType<typeof useTranslations>
   return key ? t(`healthReason.${key}`) : reason;
 }
 
-function targetHealthText(target: ComboControlCenterTarget | ComboControlCenterTargetHealth) {
+function targetHealthTone(target: ComboControlCenterTarget | ComboControlCenterTargetHealth) {
   const health = "health" in target ? target.health : target;
-  if (!health) return "text-text-muted";
-  if (health.lastStatus === "error" || health.quotaIsExhausted) return "text-error";
-  if ((health.quotaRemainingPct ?? 100) < 25 || (health.successRate ?? 100) < 95) {
-    return "text-warning";
+  if (!health) return "border-border bg-surface text-text-muted";
+  // Virtual-combo resolved rows carry no measured health — stay neutral
+  // instead of implying a green signal the data doesn't back.
+  const hasMetrics =
+    health.requests != null ||
+    health.successRate != null ||
+    health.avgLatencyMs != null ||
+    health.quotaRemainingPct != null ||
+    health.lastStatus != null;
+  if (!hasMetrics) return "border-border bg-surface text-text-muted";
+  if (health.lastStatus === "error" || health.quotaIsExhausted) {
+    return "border-error/20 bg-error/10 text-error";
   }
-  return "text-success";
+  if ((health.quotaRemainingPct ?? 100) < 25 || (health.successRate ?? 100) < 95) {
+    return "border-warning/20 bg-warning/10 text-warning";
+  }
+  return "border-success/20 bg-success/10 text-success";
 }
 
-function ValueRow({ label, value, mono }: { label: ReactNode; value: ReactNode; mono?: boolean }) {
-  return (
-    <div data-easy="row" className="flex min-h-12 items-baseline justify-between gap-4 px-4 py-2.5">
-      <span className="shrink-0 text-[13.5px] text-text-muted">{label}</span>
-      <span
-        className={`min-w-0 break-words text-end text-[13.5px] font-[550] text-text-main ${mono ? "font-mono text-xs" : ""}`}
-      >
-        {value}
-      </span>
-    </div>
-  );
-}
-
-function MetricsLine({
-  requests,
-  success,
-  latency,
-  quota,
-  tone,
-}: {
-  requests: ReactNode;
-  success: ReactNode;
-  latency: ReactNode;
-  quota: ReactNode;
-  tone: string;
-}) {
+// Exported for the dashboard regression test: the configured-target
+// row is the only place that renders the configured model and the pinned
+// account, so it is the unit under test.
+export function TargetConfiguredRow({ target }: { target: ComboControlCenterTarget }) {
   const t = useTranslations("comboControl");
   return (
-    <dl className={`mt-2 grid grid-cols-2 gap-x-4 gap-y-0.5 text-xs ${tone}`}>
-      {[
-        [t("requests"), requests],
-        [t("success"), success],
-        [t("latency"), latency],
-        [t("quota"), quota],
-      ].map(([label, value]) => (
-        <div key={String(label)} className="flex justify-between gap-2">
-          <dt>{label}</dt>
-          <dd className="font-semibold tabular-nums">{value}</dd>
+    <div className="rounded-xl border border-border bg-surface p-3">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex size-6 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary">
+              {target.index + 1}
+            </span>
+            <Badge size="sm" className="uppercase tracking-wide">
+              {target.kind === "combo-ref" ? t("nestedCombo") : t("modelTarget")}
+            </Badge>
+            {target.weight > 0 && (
+              <Badge size="sm" variant="warning">
+                {t("weight", { value: target.weight })}
+              </Badge>
+            )}
+          </div>
+          <p className="mt-2 truncate font-mono text-sm text-text-main">{target.model}</p>
+          <p className="mt-1 text-xs text-text-muted">
+            {target.provider ? getProviderDisplayName(target.provider) : t("comboReference")} ·{" "}
+            {t("accountShort", { id: target.accountLabel || t("dynamic") })}
+          </p>
         </div>
-      ))}
-    </dl>
-  );
-}
-
-function TargetConfiguredRow({ target }: { target: ComboControlCenterTarget }) {
-  const t = useTranslations("comboControl");
-  return (
-    <div data-easy="row" className="px-4 py-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex size-6 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary-text">
-          {target.index + 1}
-        </span>
-        <span className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-text-muted">
-          {target.kind === "combo-ref" ? t("nestedCombo") : t("modelTarget")}
-        </span>
-        {target.weight > 0 && (
-          <span className="rounded-full bg-warning/10 px-2 py-0.5 text-[11px] text-warning">
-            {t("weight", { value: target.weight })}
-          </span>
-        )}
+        <div className={`rounded-lg border px-3 py-2 text-xs ${targetHealthTone(target)}`}>
+          <div className="grid grid-cols-2 gap-x-4 gap-y-1">
+            <span>{t("requests")}</span>
+            <span className="text-right font-semibold">{target.health?.requests ?? 0}</span>
+            <span>{t("success")}</span>
+            <span className="text-right font-semibold">
+              {fmtPercent(target.health?.successRate)}
+            </span>
+            <span>{t("latency")}</span>
+            <span className="text-right font-semibold">{fmtMs(target.health?.avgLatencyMs)}</span>
+            <span>{t("quota")}</span>
+            <span className="text-right font-semibold">
+              {fmtPercent(target.health?.quotaRemainingPct)}
+            </span>
+          </div>
+        </div>
       </div>
-      <p className="mt-2 break-all font-mono text-[13px] text-text-main">{target.label}</p>
-      <p className="mt-0.5 text-xs text-text-muted">
-        {target.provider ? getProviderDisplayName(target.provider) : t("comboReference")} ·{" "}
-        {t("accountShort", { id: shortId(target.connectionId, t("dynamic")) })}
-      </p>
-      <MetricsLine
-        requests={target.health?.requests ?? 0}
-        success={fmtPercent(target.health?.successRate)}
-        latency={fmtMs(target.health?.avgLatencyMs)}
-        quota={fmtPercent(target.health?.quotaRemainingPct)}
-        tone={targetHealthText(target)}
-      />
     </div>
   );
 }
@@ -212,20 +213,27 @@ function TargetConfiguredRow({ target }: { target: ComboControlCenterTarget }) {
 function ResolvedTargetRow({ target }: { target: ComboControlCenterTargetHealth }) {
   const t = useTranslations("comboControl");
   return (
-    <div data-easy="row" className="px-4 py-3">
-      <p className="break-all font-mono text-[13px] text-text-main">{target.model || t("unknown")}</p>
-      <p className="mt-0.5 text-xs text-text-muted">
-        {target.provider ? getProviderDisplayName(target.provider) : t("unknownProvider")} ·{" "}
-        {t("accountShort", { id: shortId(target.connectionId, t("dynamic")) })} ·{" "}
-        {t("keyShort", { id: shortId(target.executionKey, t("dynamic")) })}
-      </p>
-      <MetricsLine
-        requests={target.requests ?? 0}
-        success={fmtPercent(target.successRate)}
-        latency={fmtMs(target.avgLatencyMs)}
-        quota={fmtPercent(target.quotaRemainingPct)}
-        tone={targetHealthText(target)}
-      />
+    <div className="rounded-xl border border-border bg-surface p-3">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="min-w-0">
+          <p className="truncate font-mono text-sm text-text-main">
+            {target.model || t("unknown")}
+          </p>
+          <p className="mt-1 text-xs text-text-muted">
+            {target.provider ? getProviderDisplayName(target.provider) : t("unknownProvider")} ·{" "}
+            {t("accountShort", { id: shortId(target.connectionId, t("dynamic")) })} ·{" "}
+            {t("keyShort", { id: shortId(target.executionKey, t("dynamic")) })}
+          </p>
+        </div>
+        <div className={`rounded-lg border px-3 py-2 text-xs ${targetHealthTone(target)}`}>
+          {t("resolvedTargetMetrics", {
+            requests: target.requests ?? 0,
+            success: fmtPercent(target.successRate),
+            latency: fmtMs(target.avgLatencyMs),
+            quota: fmtPercent(target.quotaRemainingPct),
+          })}
+        </div>
+      </div>
     </div>
   );
 }
@@ -234,32 +242,65 @@ function RecentLogRow({ log }: { log: CallLogEntry }) {
   const t = useTranslations("comboControl");
   const ok = typeof log.status === "number" && log.status >= 200 && log.status < 400;
   return (
-    <div data-easy="row" className="px-4 py-3">
-      <div className="flex items-baseline justify-between gap-3">
-        <p className="min-w-0 break-all text-[13.5px] text-text-main">
-          <span className={ok ? "text-success" : "text-error"}>{log.status || "—"}</span>{" "}
-          {log.model || t("unknownModel")}
-        </p>
-        <span className="shrink-0 text-xs text-text-muted">{fmtMs(log.duration)}</span>
+    <div className="rounded-lg border border-border bg-surface px-3 py-2">
+      <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+        <div className="min-w-0">
+          <p className="truncate text-sm text-text-main">
+            <span className={ok ? "text-success" : "text-error"}>{log.status || "—"}</span>{" "}
+            {log.model || t("unknownModel")}
+          </p>
+          <p className="text-xs text-text-muted">
+            {fmtDate(log.timestamp)} · {log.provider || t("unknownProvider")} ·{" "}
+            {t("stepShort", {
+              id: shortId(log.comboStepId || log.comboExecutionKey, t("dynamic")),
+            })}
+          </p>
+        </div>
+        <div className="text-xs text-text-muted">{fmtMs(log.duration)}</div>
       </div>
-      <p className="text-xs text-text-muted">
-        {fmtDate(log.timestamp)} · {log.provider || t("unknownProvider")} ·{" "}
-        {t("stepShort", { id: shortId(log.comboStepId || log.comboExecutionKey, t("dynamic")) })}
-      </p>
-      {log.error && <p className="mt-1 break-words text-xs text-error">{log.error}</p>}
+      {log.error && <p className="mt-1 text-xs text-error">{log.error}</p>}
     </div>
   );
 }
 
+function RuntimeConfigValue({ value }: { value: unknown }) {
+  // Records and arrays render as wrapped chips — a single truncated
+  // JSON.stringify turns settings like the auto-combo weights/candidatePool
+  // into an unreadable blob.
+  if (Array.isArray(value)) {
+    if (value.length === 0) return <code className="text-xs text-text-muted">—</code>;
+    const visible = value.slice(0, 12);
+    return (
+      <div className="flex max-w-md flex-wrap justify-end gap-1">
+        {visible.map((item, i) => (
+          <InlineCode key={i}>
+            {item !== null && typeof item === "object" ? JSON.stringify(item) : String(item)}
+          </InlineCode>
+        ))}
+        {value.length > visible.length && (
+          <InlineCode className="text-text-muted">+{value.length - visible.length}</InlineCode>
+        )}
+      </div>
+    );
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    return (
+      <div className="flex max-w-md flex-wrap justify-end gap-1">
+        {entries.map(([k, v]) => (
+          <InlineCode key={k}>
+            {k}={v !== null && typeof v === "object" ? JSON.stringify(v) : String(v)}
+          </InlineCode>
+        ))}
+      </div>
+    );
+  }
+  return <code className="max-w-45 truncate text-xs text-text-main">{String(value)}</code>;
+}
+
 export default function ComboControlCenterClient({ comboId }: { comboId: string }) {
   const t = useTranslations("comboControl");
-  const tCombos = useTranslations("combos");
-  const strategyLabel = (value: string): string => {
-    const known = ROUTING_STRATEGIES.find((s) => s.value === value);
-    return known && tCombos.has(known.labelKey) ? tCombos(known.labelKey) : value;
-  };
   const [combo, setCombo] = useState<ComboControlCenterCombo | null>(null);
-  usePageHead({ title: combo?.name });
   const [metrics, setMetrics] = useState<ComboControlCenterMetrics | null>(null);
   const [health, setHealth] = useState<ComboControlCenterHealth | null>(null);
   const [logs, setLogs] = useState<CallLogEntry[]>([]);
@@ -267,17 +308,31 @@ export default function ComboControlCenterClient({ comboId }: { comboId: string 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  // Built-in auto combos (auto, auto/*) are virtual — no persisted row/UUID.
+  // They materialize through /api/combos/auto?id= which returns the same
+  // combo shape; the UUID-keyed combo-health endpoint can't serve them, so
+  // the health lookup is skipped (it would only 400 anyway).
+  const isVirtualAutoCombo = comboId === "auto" || comboId.startsWith("auto/");
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const comboData = await fetchJson<ComboControlCenterCombo>(`/api/combos/${comboId}`);
+      const comboData = await fetchJson<ComboControlCenterCombo>(
+        isVirtualAutoCombo
+          ? `/api/combos/auto?id=${encodeURIComponent(comboId)}`
+          : `/api/combos/${encodeURIComponent(comboId)}`
+      );
       const [metricsData, healthData, logsData] = await Promise.all([
         fetchJson<ComboMetricsResponse>(
           `/api/combos/metrics?combo=${encodeURIComponent(comboData.name || "")}`
         ).catch(() => ({ metrics: null })),
-        fetchJson<ComboHealthResponse>(`/api/usage/combo-health?range=${range}&comboId=${comboId}`)
-          .then((data) => data.combos?.[0] || null)
-          .catch(() => null),
+        isVirtualAutoCombo
+          ? Promise.resolve(null)
+          : fetchJson<ComboHealthResponse>(
+              `/api/usage/combo-health?range=${range}&comboId=${comboId}`
+            )
+              .then((data) => data.combos?.[0] || null)
+              .catch(() => null),
         fetchJson<CallLogEntry[]>(
           `/api/usage/call-logs?combo=1&search=${encodeURIComponent(comboData.name || "")}&limit=8`
         ).catch(() => []),
@@ -293,10 +348,13 @@ export default function ComboControlCenterClient({ comboId }: { comboId: string 
     } finally {
       setLoading(false);
     }
-  }, [comboId, range, t]);
+  }, [comboId, isVirtualAutoCombo, range, t]);
 
   useEffect(() => {
-    void load();
+    // Async continuation — see react-hooks/set-state-in-effect.
+    void (async () => {
+      await load();
+    })();
   }, [load]);
 
   const summary = useMemo(
@@ -304,10 +362,19 @@ export default function ComboControlCenterClient({ comboId }: { comboId: string 
     [combo, metrics, health]
   );
   const configuredTargets = useMemo(
-    () => (combo ? getComboControlCenterTargets(combo, health) : []),
+    () => (combo ? getComboControlCenterTargets(combo, health, combo.connectionLabels) : []),
     [combo, health]
   );
-  const resolvedTargets = useMemo(() => getResolvedComboControlCenterTargets(health), [health]);
+  const resolvedTargets = useMemo(
+    () =>
+      isVirtualAutoCombo && combo
+        ? // Virtual combos resolve candidates at materialization time — the
+          // models list IS the resolved set; combo-health is UUID-keyed and
+          // can't serve them.
+          getVirtualComboResolvedTargets(combo)
+        : getResolvedComboControlCenterTargets(health),
+    [isVirtualAutoCombo, combo, health]
+  );
   const runtimeConfig = useMemo(() => (combo ? extractComboRuntimeConfig(combo) : {}), [combo]);
 
   if (loading && !combo) {
@@ -323,11 +390,13 @@ export default function ComboControlCenterClient({ comboId }: { comboId: string 
   if (error && !combo) {
     return (
       <div className="space-y-4">
-        <Link href="/dashboard/combos" className="text-sm text-primary-text hover:underline">
+        <Link href="/dashboard/combos" className="text-sm text-primary hover:underline">
           ← {t("backToCombos")}
         </Link>
         <Card className="border border-error/20 bg-error/10 p-6">
-          <h1 className="text-lg font-semibold text-error">{t("unavailable")}</h1>
+          <h1 className="ci-heading text-error" data-size="lg">
+            {t("unavailable")}
+          </h1>
           <p className="mt-2 text-sm text-error">{error}</p>
         </Card>
       </div>
@@ -336,186 +405,233 @@ export default function ComboControlCenterClient({ comboId }: { comboId: string 
 
   if (!combo || !summary) return null;
 
-  // A combo that answers nearly every request is not shown as Critical: the badge says Warning
-  // and the reasons below (quota) still say why.
-  const displayState: ComboControlCenterSummary["healthState"] =
-    summary.healthState === "critical" && summary.successRate >= 95
-      ? "warning"
-      : summary.healthState;
-
   return (
-    <div>
-      <div className="flex flex-wrap items-center gap-2">
-        <span
-          className={`rounded-full border px-3 py-1 text-xs font-medium ${STATE_STYLES[displayState]}`}
-        >
-          {stateLabel(displayState, t)}
-        </span>
-        <span className="rounded-full border border-border bg-bg-subtle px-3 py-1 text-xs text-text-muted">
-          {summary.isActive ? t("active") : t("disabled")}
-        </span>
-      </div>
-      <p className="mt-2 text-sm text-text-muted">{t("description")}</p>
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <Link
-          href="/dashboard/combos"
-          className="inline-flex min-h-11 items-center rounded-control border border-primary/30 bg-primary/10 px-3.5 text-xs font-semibold text-primary-text transition-colors hover:bg-primary/20"
-        >
-          {t("editInCombos")}
-        </Link>
-        <RefreshBar onRefresh={() => void load()} busy={loading} label={t("refresh")} />
-      </div>
-
-      <StatGrid className="mt-4">
-        <Stat label={t("requests")} value={String(summary.totalRequests)} sub={t("rangeWindow", { range })} />
-        <Stat label={t("success")} value={fmtPercent(summary.successRate)} sub={t("runtimeHealthBlend")} />
-        <Stat label={t("latency")} value={fmtMs(summary.avgLatencyMs)} sub={t("averageResponseTime")} />
-        <Stat
-          label={t("worstQuota")}
-          value={fmtPercent(summary.worstQuotaRemainingPct)}
-          sub={t("providerAccountTelemetry")}
-        />
-      </StatGrid>
-
-      <GroupHead title={t("overview")} />
-      <div
-        role="group"
-        aria-label={t("overview")}
-        className="mb-2.5 flex flex-wrap gap-1 rounded-card bg-surface p-1 shadow-[var(--shadow-1)]"
-      >
-        {TIME_RANGES.map((item) => (
-          <button
-            key={item}
-            type="button"
-            onClick={() => setRange(item)}
-            aria-pressed={range === item}
-            className={`inline-flex min-h-11 flex-1 items-center justify-center rounded-control px-3 text-xs font-medium transition-colors ${
-              range === item
-                ? "bg-primary/10 text-primary-text"
-                : "text-text-muted hover:bg-surface-2 hover:text-text-main"
-            }`}
+    <div className="space-y-6">
+      <PageHeader
+        compact
+        breadcrumbs={
+          <Link
+            href="/dashboard/combos"
+            className="text-sm text-text-muted hover:text-text-main hover:underline"
           >
-            {item}
-          </button>
-        ))}
+            ← {t("backToCombos")}
+          </Link>
+        }
+        // Status badges sit above the h1 (eyebrow), so the heading's name is just the title.
+        eyebrow={
+          <span className="inline-flex flex-wrap items-center gap-2 normal-case tracking-normal">
+            <Badge variant={STATE_VARIANT[summary.healthState]} className="font-medium">
+              {stateLabel(summary.healthState, t)}
+            </Badge>
+            <Badge>{summary.isActive ? t("active") : t("disabled")}</Badge>
+          </span>
+        }
+        title={t("title")}
+        description={t.rich("description", {
+          combo: () => <code className="font-mono text-text-main">{combo.name}</code>,
+        })}
+        actions={
+          <>
+            <Button variant="outline" icon="refresh" onClick={() => void load()}>
+              {t("refresh")}
+            </Button>
+            <Link href="/dashboard/combos" className={buttonVariants()}>
+              {t("editInCombos")}
+            </Link>
+          </>
+        }
+      />
+
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+        {metricValue(t("requests"), String(summary.totalRequests), t("rangeWindow", { range }))}
+        {metricValue(t("success"), fmtPercent(summary.successRate), t("runtimeHealthBlend"))}
+        {metricValue(t("latency"), fmtMs(summary.avgLatencyMs), t("averageResponseTime"))}
+        {metricValue(
+          t("worstQuota"),
+          fmtPercent(summary.worstQuotaRemainingPct),
+          t("providerAccountTelemetry")
+        )}
       </div>
-      <Rows>
-        <ValueRow label={t("strategy")} value={strategyLabel(summary.strategy)} />
-        <ValueRow
-          label={t("targets")}
-          value={t("targetCounts", {
-            configured: summary.targetCount,
-            resolved: resolvedTargets.length,
-          })}
-        />
-        <ValueRow label={t("providers")} value={summary.providerCount} />
-        <div data-easy="row" className="px-4 py-3">
-          <p className="text-[13.5px] text-text-muted">{t("healthReasons")}</p>
+
+      <Card className="p-5">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+          <div>
+            <h2 className="ci-heading" data-size="lg">
+              {t("overview")}
+            </h2>
+            <p className="mt-1 text-sm text-text-muted">{t("overviewDescription")}</p>
+          </div>
+          <SegmentedControl
+            semantics="radio"
+            size="sm"
+            aria-label={t("timeRange")}
+            value={range}
+            onChange={(item) => setRange(item as TimeRange)}
+            options={TIME_RANGES.map((item) => ({ value: item, label: item }))}
+          />
+        </div>
+
+        <div className="mt-4 grid gap-3 md:grid-cols-3">
+          <div className="rounded-xl border border-border bg-bg-subtle p-3">
+            <p className="ci-eyebrow">{t("strategy")}</p>
+            <p className="mt-1 font-semibold text-text-main">{summary.strategy}</p>
+          </div>
+          <div className="rounded-xl border border-border bg-bg-subtle p-3">
+            <p className="ci-eyebrow">{t("targets")}</p>
+            <p className="mt-1 font-semibold text-text-main">
+              {t("targetCounts", {
+                configured: summary.targetCount,
+                resolved: resolvedTargets.length,
+              })}
+            </p>
+          </div>
+          <div className="rounded-xl border border-border bg-bg-subtle p-3">
+            <p className="ci-eyebrow">{t("providers")}</p>
+            <p className="mt-1 font-semibold text-text-main">{summary.providerCount}</p>
+          </div>
+        </div>
+
+        <div className="mt-4 rounded-xl border border-border bg-surface p-3">
+          <p className="text-sm font-medium text-text-main">{t("healthReasons")}</p>
           <div className="mt-2 flex flex-wrap gap-2">
             {summary.healthReasons.map((reason) => (
-              <span
-                key={reason}
-                className="rounded-full bg-surface-2 px-2.5 py-1 text-xs text-text-muted"
-              >
-                {healthReasonLabel(reason, t)}
-              </span>
+              <Badge key={reason}>{healthReasonLabel(reason, t)}</Badge>
             ))}
           </div>
         </div>
-      </Rows>
+      </Card>
 
-      <GroupHead title={t("configuredTargets")} count={configuredTargets.length || undefined} />
-      <p className="-mt-1 mb-2.5 text-xs text-text-muted">{t("configuredTargetsDescription")}</p>
-      <Rows>
-        {configuredTargets.length === 0 ? (
-          <p className="px-4 py-3 text-sm text-text-muted">{t("noConfiguredTargets")}</p>
-        ) : (
-          configuredTargets.map((target) => <TargetConfiguredRow key={target.id} target={target} />)
-        )}
-      </Rows>
+      <div className="grid gap-6 xl:grid-cols-[1.35fr_0.65fr]">
+        <Card className="p-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="ci-heading" data-size="lg">
+                {t("configuredTargets")}
+              </h2>
+              <p className="mt-1 text-sm text-text-muted">{t("configuredTargetsDescription")}</p>
+            </div>
+          </div>
+          <div className="mt-4 space-y-3">
+            {configuredTargets.length === 0 ? (
+              <p className="text-sm text-text-muted">{t("noConfiguredTargets")}</p>
+            ) : (
+              configuredTargets.map((target) => (
+                <TargetConfiguredRow key={target.id} target={target} />
+              ))
+            )}
+          </div>
+        </Card>
 
-      <GroupHead title={t("quotaDistribution")} />
-      <Rows>
-        {(health?.quotaHealth?.providers || []).length === 0 ? (
-          <p className="px-4 py-3 text-sm text-text-muted">{t("noQuotaSnapshots")}</p>
-        ) : (
-          health?.quotaHealth?.providers?.map((provider) => (
-            <ValueRow
-              key={provider.provider}
-              label={getProviderDisplayName(provider.provider)}
-              value={
-                <span className={provider.isExhausted ? "text-error" : undefined}>
-                  {fmtPercent(provider.remainingPct)} · {provider.trend}
-                </span>
-              }
-            />
-          ))
-        )}
-        <ValueRow label={t("usageSkew")} value={summary.usageSkew.toFixed(2)} />
-      </Rows>
+        <Card className="p-5">
+          <h2 className="ci-heading" data-size="lg">
+            {t("runtimeConfig")}
+          </h2>
+          <p className="mt-1 text-sm text-text-muted">{t("runtimeConfigDescription")}</p>
+          <div className="mt-4 space-y-2">
+            {Object.keys(runtimeConfig).length === 0 ? (
+              <p className="text-sm text-text-muted">{t("noRuntimeConfig")}</p>
+            ) : (
+              Object.entries(runtimeConfig).map(([key, value]) => (
+                <div
+                  key={key}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2"
+                >
+                  <span className="text-sm text-text-muted">{runtimeConfigLabel(key, t)}</span>
+                  <RuntimeConfigValue value={value} />
+                </div>
+              ))
+            )}
+          </div>
+        </Card>
+      </div>
 
-      <GroupHead title={t("recentDecisions")} />
-      <p className="-mt-1 mb-2.5 text-xs text-text-muted">{t("recentDecisionsDescription")}</p>
-      <Rows>
-        {logs.length === 0 ? (
-          <p className="px-4 py-3 text-sm text-text-muted">{t("noRecentLogs")}</p>
-        ) : (
-          logs.map((log) => (
-            <RecentLogRow key={log.id || `${log.timestamp}-${log.model}`} log={log} />
-          ))
-        )}
-      </Rows>
-
-      <Fold title={t("detailsFold")} flush>
-        <div className="px-4 pt-3">
-          <h3 className="text-[13.5px] font-[650] text-text-main">{t("runtimeConfig")}</h3>
-          <p className="text-xs text-text-muted">{t("runtimeConfigDescription")}</p>
-        </div>
-        {Object.keys(runtimeConfig).length === 0 ? (
-          <p className="px-4 py-3 text-sm text-text-muted">{t("noRuntimeConfig")}</p>
-        ) : (
-          <Rows flat>
-            {Object.entries(runtimeConfig).map(([key, value]) => (
-              <ValueRow
-                key={key}
-                label={key}
-                mono
-                value={typeof value === "object" ? JSON.stringify(value) : String(value)}
-              />
-            ))}
-          </Rows>
-        )}
-        <div className="border-t border-border px-4 pt-3">
-          <h3 className="text-[13.5px] font-[650] text-text-main">{t("resolvedTargets")}</h3>
-          <p className="text-xs text-text-muted">{t("resolvedTargetsDescription")}</p>
-        </div>
-        {resolvedTargets.length === 0 ? (
-          <p className="px-4 py-3 text-sm text-text-muted">{t("noResolvedTargetHealth")}</p>
-        ) : (
-          <Rows flat>
-            {resolvedTargets.map((target) => (
+      <Card className="p-5">
+        <h2 className="ci-heading" data-size="lg">
+          {t("resolvedTargets")}
+        </h2>
+        <p className="mt-1 text-sm text-text-muted">{t("resolvedTargetsDescription")}</p>
+        <div className="mt-4 space-y-3">
+          {resolvedTargets.length === 0 ? (
+            <p className="text-sm text-text-muted">{t("noResolvedTargetHealth")}</p>
+          ) : (
+            resolvedTargets.map((target) => (
               <ResolvedTargetRow
                 key={target.executionKey || `${target.model}-${target.connectionId}`}
                 target={target}
               />
-            ))}
-          </Rows>
-        )}
-      </Fold>
+            ))
+          )}
+        </div>
+      </Card>
 
-      <GroupHead title={t("quickLinks")} />
-      <Rows>
-        {[
-          [t("comboHealth"), "/dashboard/analytics/combo-health"],
-          [t("callLogs"), "/dashboard/logs"],
-          [t("costs"), "/dashboard/costs"],
-          [t("quota"), "/dashboard/quota"],
-          [t("playground"), "/dashboard/playground"],
-          [t("providers"), "/dashboard/providers"],
-        ].map(([label, href]) => (
-          <Row key={href} title={label} href={href} />
-        ))}
-      </Rows>
+      <div className="grid gap-6 xl:grid-cols-2">
+        <Card className="p-5">
+          <h2 className="ci-heading" data-size="lg">
+            {t("quotaDistribution")}
+          </h2>
+          <div className="mt-4 space-y-3">
+            {(health?.quotaHealth?.providers || []).length === 0 ? (
+              <p className="text-sm text-text-muted">{t("noQuotaSnapshots")}</p>
+            ) : (
+              health?.quotaHealth?.providers?.map((provider) => (
+                <div
+                  key={provider.provider}
+                  className="rounded-lg border border-border bg-surface px-3 py-2"
+                >
+                  <div className="flex items-center justify-between gap-3 text-sm">
+                    <span className="text-text-main">
+                      {getProviderDisplayName(provider.provider)}
+                    </span>
+                    <span className={provider.isExhausted ? "text-error" : "text-text-muted"}>
+                      {fmtPercent(provider.remainingPct)} · {provider.trend}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+            <div className="rounded-lg border border-border bg-bg-subtle px-3 py-2 text-sm text-text-muted">
+              {t("usageSkew")}:{" "}
+              <span className="text-text-main">{summary.usageSkew.toFixed(2)}</span>
+            </div>
+          </div>
+        </Card>
+
+        <Card className="p-5">
+          <h2 className="ci-heading" data-size="lg">
+            {t("recentDecisions")}
+          </h2>
+          <p className="mt-1 text-sm text-text-muted">{t("recentDecisionsDescription")}</p>
+          <div className="mt-4 space-y-2">
+            {logs.length === 0 ? (
+              <p className="text-sm text-text-muted">{t("noRecentLogs")}</p>
+            ) : (
+              logs.map((log) => (
+                <RecentLogRow key={log.id || `${log.timestamp}-${log.model}`} log={log} />
+              ))
+            )}
+          </div>
+        </Card>
+      </div>
+
+      <Card className="p-5">
+        <h2 className="ci-heading" data-size="lg">
+          {t("quickLinks")}
+        </h2>
+        <div className="mt-4 flex flex-wrap gap-2">
+          {[
+            [t("comboHealth"), "/dashboard/analytics/combo-health"],
+            [t("callLogs"), "/dashboard/logs"],
+            [t("costs"), "/dashboard/costs"],
+            [t("quota"), "/dashboard/quota"],
+            [t("playground"), "/dashboard/playground"],
+            [t("providers"), "/dashboard/providers"],
+          ].map(([label, href]) => (
+            <Link key={href} href={href} className={buttonVariants({ variant: "outline" })}>
+              {label}
+            </Link>
+          ))}
+        </div>
+      </Card>
     </div>
   );
 }

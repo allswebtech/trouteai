@@ -25,27 +25,27 @@ const { updateSettings, getSettings } = await import("../../src/lib/db/settings.
 const settingsRoute = await import("../../src/app/api/settings/route.ts");
 await updateSettings({ requireLogin: false });
 
-// The tab's updateSetting and the onChange handlers of its two file inputs.
+// The tab's updateSetting and readImageSetting, which the kit's file trigger of each button calls
+// with the picked file once it passed the trigger's type and size filter.
 const TAB = "src/app/(dashboard)/dashboard/settings/components/AppearanceTab.tsx";
 const source = fs.readFileSync(TAB, "utf8");
 const updateAt = source.indexOf("const updateSetting = async");
-const updateEnd = source.indexOf("const presetThemes", updateAt);
-const handlerOf = (accept: string) => {
-  const acceptAt = source.indexOf(`accept="${accept}"`);
-  const start = source.indexOf("onChange={", acceptAt) + "onChange={".length;
-  const end = source.lastIndexOf("}", source.indexOf('className="hidden"', acceptAt));
-  return acceptAt > 0 && end > start ? source.slice(start, end) : "";
-};
-const logoHandler = handlerOf("image/png,image/jpeg,image/svg+xml,image/gif,image/webp");
-const faviconHandler = handlerOf("image/png,image/x-icon,image/svg+xml,image/gif,image/webp");
+const readAt = source.indexOf("const readImageSetting = (", updateAt);
+const readEnd = source.indexOf("const comboConfigModeOptions", readAt);
+const LOGO_CALL = 'readImageSetting("logo", "customLogoBase64", file)';
+const FAVICON_CALL = 'readImageSetting("favicon", "customFaviconBase64", file)';
 check(
   "the tab's updateSetting and both upload handlers are found",
-  updateAt > 0 && updateEnd > updateAt && logoHandler !== "" && faviconHandler !== ""
+  updateAt > 0 &&
+    readAt > updateAt &&
+    readEnd > readAt &&
+    source.includes(LOGO_CALL) &&
+    source.includes(FAVICON_CALL)
 );
 const moduleText = `export function make(env) {
   const { setSettings, setUploadError, t, FileReader } = env;
-  ${source.slice(updateAt, updateEnd)}
-  return { logo: ${logoHandler}, favicon: ${faviconHandler} };
+  ${source.slice(updateAt, readEnd)}
+  return { logo: (file) => ${LOGO_CALL}, favicon: (file) => ${FAVICON_CALL} };
 }`;
 const { code } = transformSync(moduleText, { loader: "ts", format: "esm" });
 const moduleFile = path.join(process.env.DATA_DIR || os.tmpdir(), "appearance-upload.mjs");
@@ -84,7 +84,7 @@ const upload = async (which: "logo" | "favicon", kb: number, type: string) => {
   statuses.length = 0;
   uploadErrors.length = 0;
   pending.length = 0;
-  handlers[which]({ target: { files: [{ size: kb * 1024, type }] } });
+  handlers[which]({ size: kb * 1024, type });
   await Promise.all(pending);
   await wait(300);
   return { statuses: [...statuses], shown: uploadErrors.at(-1) ?? null };

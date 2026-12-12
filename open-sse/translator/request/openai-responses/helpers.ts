@@ -1,13 +1,20 @@
 // Pure shared primitives for the OpenAI Responses <-> Chat Completions request
 // translators. Extracted verbatim from openai-responses.ts (no host imports).
-import { supportsClaudeMaxEffort } from "../../../config/providerModels.ts";
+import { createHash } from "node:crypto";
+import { getProviderModels, supportsClaudeMaxEffort } from "../../../config/providerModels.ts";
 
 export type JsonRecord = Record<string, unknown>;
 export const RESPONSES_STORE_MARKER = "_trouteaiResponsesStore";
 export const COPILOT_REASONING_SUMMARY_MARKER = "_trouteaiCopilotReasoningSummary";
+// Set by the Chat -> Responses translator when it skipped the defaulted reasoning
+// summary for a safety-block model. Only the Codex executor consumes it
+// (so a Chat-translated request stays effort-only on the wire); translateRequest()
+// drops it for every other provider.
+export const REASONING_SUMMARY_OPT_OUT_MARKER = "_trouteaiSkipReasoningSummaryDefault";
 
 // Forward-compatible regex: matches web_search, web_search_20250305, and future versioned names.
 export const WEB_SEARCH_TOOL_TYPES = /^web_search/;
+export const X_SEARCH_TOOL_TYPES = /^x_search/;
 // tool_search is a Responses API built-in sent by newer Codex clients; it has no Chat Completions
 // equivalent and must be silently dropped (not rejected with 400).
 export const TOOL_SEARCH_TOOL_TYPES = /^tool_search/;
@@ -32,8 +39,12 @@ export function toRecord(value: unknown): JsonRecord {
 // Clamp deterministically so a function_call and its matching function_call_output keep
 // the same id and stay paired through the orphaned-output filter below.
 export const MAX_CALL_ID_LEN = 64;
+// A cut alone would merge ids that differ only at the end (`name:0`, `name:1`), so an over-long
+// id keeps 55 characters plus `_` plus 8 hex of its hash. Same id in, same id out.
 export function clampCallId(id: string): string {
-  return id.length > MAX_CALL_ID_LEN ? id.slice(0, MAX_CALL_ID_LEN) : id;
+  if (id.length <= MAX_CALL_ID_LEN) return id;
+  const hash = createHash("sha256").update(id).digest("hex").slice(0, 8);
+  return `${id.slice(0, MAX_CALL_ID_LEN - 9)}_${hash}`;
 }
 
 export function toArray(value: unknown): unknown[] {
@@ -44,29 +55,65 @@ export function toString(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
 }
 
+export function normalizeResponsesToolChoice(choice: unknown): unknown {
+  const record = toRecord(choice);
+  const { type, name, function: nested } = record;
+  if (name === undefined && nested === undefined) {
+    if (type === "auto" || type === "required" || type === "none") return type;
+  }
+  if (type !== "function" || typeof name === "string") return choice;
+
+  const functionName = toString(toRecord(nested).name).trim();
+  if (!functionName) return choice;
+  const { function: _nested, ...flatChoice } = record;
+  return { ...flatChoice, name: functionName };
+}
+
 export function imageUrlToText(value: unknown): string {
   if (typeof value === "string") return value;
   const record = toRecord(value);
   return toString(record.url);
 }
 
-const CODEX_GPT_5_6_MODEL_PATTERN =
-  /^gpt-5\.6-(?:sol|terra|luna)(?:-(?:none|low|medium|high|xhigh|max|ultra))?$/;
+const CODEX_MAX_EFFORT_MODEL_PATTERN =
+  /^(?:gpt-5\.6-(?:sol|terra|luna)|gpt-6(?:\.1)?-(?:astra|sol|terra|luna))(?:-(?:none|low|medium|high|xhigh|max|ultra))?$/;
+const KIRO_GPT_5_6_MODEL_PATTERN =
+  /^(?:kiro|kr)\/gpt-5\.6-(?:sol|terra|luna)(?:-(?:none|low|medium|high|xhigh|max))?$/;
+const KIRO_CLAUDE_5_5_MAX_EFFORT_MODEL_PATTERN =
+  /^(?:kiro|kr)\/claude-(?:opus|sonnet)-5(?:\.|-)5(?:-thinking)?$/;
 
-function supportsNativeMaxReasoningEffort(model: unknown): boolean {
+function supportsNativeMaxReasoningEffort(model: unknown, targetFormat?: unknown): boolean {
+  const originalModel = toString(model).trim().toLowerCase();
+  const kiroModel =
+    targetFormat === "kiro" && !originalModel.includes("/")
+      ? `kiro/${originalModel}`
+      : originalModel;
   const normalizedModel = toString(model)
     .trim()
     .toLowerCase()
     .replace(/^(?:codex|cx)\//, "");
-  return CODEX_GPT_5_6_MODEL_PATTERN.test(normalizedModel);
+  return (
+    CODEX_MAX_EFFORT_MODEL_PATTERN.test(normalizedModel) ||
+    KIRO_GPT_5_6_MODEL_PATTERN.test(kiroModel) ||
+    KIRO_CLAUDE_5_5_MAX_EFFORT_MODEL_PATTERN.test(kiroModel)
+  );
 }
 
-/**
- * A Responses `reasoning.effort` for the Chat step. "max" stays "max" for a GPT-5.6 Codex model,
- * for a Claude-format target whose model takes `max` (supportsClaudeMaxEffort), and for Kiro
- * (its own effort table, copied from Kiro's live schema, decides per model); elsewhere it is
- * "xhigh", the highest level other upstreams know.
- */
+// Claude targets accept a literal `max` effort on the models that support it
+// (Anthropic effort docs). The Anthropic registry entry is authoritative when it
+// declares the model's effort tiers (e.g. Sonnet 5.5 stops at xhigh); otherwise
+// fall back to the same family check the openai -> claude translator applies.
+function supportsClaudeTargetMaxEffort(model: unknown): boolean {
+  const modelId = toString(model).trim().toLowerCase();
+  const bareModelId = modelId.slice(modelId.lastIndexOf("/") + 1);
+  if (!bareModelId) return false;
+  const declaredEfforts = getProviderModels("claude").find(
+    (entry) => entry.id === bareModelId || entry.aliases?.includes(bareModelId)
+  )?.supportedThinkingEfforts;
+  if (Array.isArray(declaredEfforts)) return declaredEfforts.includes("max");
+  return supportsClaudeMaxEffort(bareModelId);
+}
+
 export function normalizeResponsesReasoningEffort(
   value: unknown,
   model?: unknown,
@@ -74,12 +121,23 @@ export function normalizeResponsesReasoningEffort(
 ): string {
   const effort = toString(value).toLowerCase();
   if (effort !== "max") return effort;
+  // Kiro's own effort table (copied from Kiro's live schema) decides per model.
   if (targetFormat === "kiro") return "max";
-  if (targetFormat === "claude") {
-    const modelId = toString(model).trim().toLowerCase();
-    if (supportsClaudeMaxEffort(modelId.slice(modelId.lastIndexOf("/") + 1))) return "max";
-  }
-  return supportsNativeMaxReasoningEffort(model) ? "max" : "xhigh";
+  if (targetFormat === "claude" && supportsClaudeTargetMaxEffort(model)) return "max";
+  return supportsNativeMaxReasoningEffort(model, targetFormat) ? "max" : "xhigh";
+}
+
+/** Fill in a missing Responses effort while preserving caller-supplied reasoning options. */
+export function mergeResponsesReasoningEffort(
+  reasoning: unknown,
+  flatEffort: unknown,
+  model: unknown
+): unknown {
+  if (flatEffort === undefined) return reasoning;
+  const options = toRecord(reasoning);
+  if (options.effort !== undefined) return reasoning;
+  const effort = normalizeResponsesReasoningEffort(flatEffort, model);
+  return effort ? { ...options, effort } : reasoning;
 }
 
 export function shouldRequestClaudeSummarizedThinking(value: unknown): boolean {

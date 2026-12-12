@@ -19,9 +19,15 @@
  * Registration: call registerBailianCodingPlanQuotaFetcher() once at server startup.
  */
 
-import { registerQuotaFetcher, registerQuotaWindows, type QuotaInfo } from "./quotaPreflight.ts";
+import {
+  registerQuotaCacheInvalidator,
+  registerQuotaFetcher,
+  registerQuotaWindows,
+  type QuotaInfo,
+} from "./quotaPreflight.ts";
 import { registerMonitorFetcher } from "./quotaMonitor.ts";
 import { throttleQuotaFetch } from "./quotaFetchThrottle.ts";
+import { fetchWithConnectionProxy } from "./connectionProxyFetch.ts";
 import { setIdleAwareInterval } from "@/lib/idleState";
 
 // Bailian quota hosts (international / china fallback)
@@ -260,15 +266,16 @@ export async function fetchBailianQuota(
 
   try {
     const url = getQuotaUrl();
-    // Space concurrent upstream quota fetches (mirrors codexQuotaFetcher.ts).
+    // space concurrent upstream quota fetches (mirrors codexQuotaFetcher.ts).
     await throttleQuotaFetch();
-    const response = await fetch(url, {
+    const response = await fetchWithConnectionProxy(connectionId, url, {
       method: "POST",
       headers,
       body: JSON.stringify({}),
       signal: AbortSignal.timeout(8_000),
     });
 
+    if (!response) return null;
     const rawData = await response.json();
     const obj = toRecord(rawData);
 
@@ -279,14 +286,15 @@ export async function fetchBailianQuota(
           ? url
           : `${BAILIAN_QUOTA_HOSTS.china}${BAILIAN_QUOTA_PATH}`;
 
-        // Space this fallback fetch too — it is still a genuine upstream call.
+        // space this fallback fetch too — it is still a genuine upstream call.
         await throttleQuotaFetch();
-        const retryResponse = await fetch(chinaUrl, {
+        const retryResponse = await fetchWithConnectionProxy(connectionId, chinaUrl, {
           method: "POST",
           headers,
           body: JSON.stringify({}),
           signal: AbortSignal.timeout(8_000),
         });
+        if (!retryResponse) return null;
 
         const retryData = await retryResponse.json();
         const quota = parseBailianQuotaResponse(retryData);
@@ -332,6 +340,7 @@ export function invalidateBailianQuotaCache(connectionId: string): void {
  */
 export function registerBailianCodingPlanQuotaFetcher(): void {
   registerQuotaFetcher("bailian-coding-plan", fetchBailianQuota);
+  registerQuotaCacheInvalidator("bailian-coding-plan", invalidateBailianQuotaCache);
   registerMonitorFetcher("bailian-coding-plan", fetchBailianQuota);
   registerQuotaWindows("bailian-coding-plan", [
     BAILIAN_WINDOW_5H,

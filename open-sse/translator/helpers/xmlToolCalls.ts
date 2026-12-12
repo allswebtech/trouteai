@@ -74,6 +74,41 @@ function findEarliestCandidate(text: string, jsonShapes: boolean): Candidate | n
   return earliest;
 }
 
+// The start of an opener the text may still complete, if the text ends inside one: a prefix of
+// `<invoke name="…">` (and, with the JSON shapes, of `<tool_call>` or `TOOL_CALL name:`).
+// Bounded: a tail longer than any opener with a 128-character tool name is text.
+const MAX_PARTIAL_OPENER = 160;
+const PARTIAL_TEXT_CALL_RE =
+  /(?:TOOL_CALL\s{1,8}[A-Za-z0-9_.-]{0,128}|TOOL_CALL|TOOL_CAL|TOOL_CA|TOOL_C|TOOL_|TOOL|TOO|TO|T)$/;
+
+function isPartialInvokeOpener(tail: string): boolean {
+  const head = "<invoke";
+  if (tail.length <= head.length) return head.startsWith(tail);
+  const spaced = /^<invoke\s+/.exec(tail);
+  if (!spaced) return false;
+  const rest = tail.slice(spaced[0].length);
+  if ('name="'.startsWith(rest)) return true;
+  if (!rest.startsWith('name="')) return false;
+  const quote = rest.indexOf('"', 6);
+  // Still inside the name, or only spaces after its closing quote (the `>` has not come yet).
+  return quote === -1 || /^\s*$/.test(rest.slice(quote + 1));
+}
+
+function partialOpenerStart(text: string, jsonShapes: boolean): number {
+  const from = Math.max(0, text.length - MAX_PARTIAL_OPENER);
+  const lt = text.lastIndexOf("<");
+  let start = -1;
+  if (lt >= from) {
+    const tail = text.slice(lt);
+    if (isPartialInvokeOpener(tail) || (jsonShapes && TOOL_CALL_TAG.startsWith(tail))) start = lt;
+  }
+  if (jsonShapes) {
+    const match = PARTIAL_TEXT_CALL_RE.exec(text.slice(from));
+    if (match && (start === -1 || from + match.index < start)) start = from + match.index;
+  }
+  return start;
+}
+
 function newCallId(): string {
   return `toolu_xml_${randomUUID().replace(/-/g, "")}`;
 }
@@ -276,7 +311,11 @@ export function extractXmlInvokeBlocks(
   while (remaining.length > 0) {
     const first = findEarliestCandidate(remaining, !!isDeclared);
     if (!first) {
-      cleaned += remaining;
+      // An opener cut by the chunk boundary (`ready<inv` + `oke name="Grep">…`) waits for the
+      // next chunk; without the hold neither half matches and the call reached the client as text.
+      const opener = partialOpenerStart(remaining, !!isDeclared);
+      cleaned += opener === -1 ? remaining : remaining.slice(0, opener);
+      if (opener !== -1) state._xmlInvokeBuffer = remaining.slice(opener);
       break;
     }
     cleaned += remaining.slice(0, first.index);

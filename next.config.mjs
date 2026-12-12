@@ -3,6 +3,10 @@ import { fileURLToPath } from "node:url";
 import { PHASE_PRODUCTION_SERVER } from "next/constants.js";
 import { normalizeBasePath } from "./scripts/build/normalizeBasePath.mjs";
 import { CSP_HEADER, buildContentSecurityPolicy } from "./src/server/security/csp.mjs";
+import {
+  applyQuotaWidgetEmbedHeaders,
+  configuredQuotaWidgetEmbedOrigins,
+} from "./scripts/build/quotaWidgetEmbed.mjs";
 
 const distDir = process.env.NEXT_DIST_DIR || ".build/next";
 const projectRoot = dirname(fileURLToPath(import.meta.url));
@@ -30,6 +34,15 @@ const securityHeaders = [
   // Private dashboard + API: keep every page and response out of search and AI indexes.
   { key: "X-Robots-Tag", value: "noindex, nofollow, noarchive" },
 ];
+// The quota tracker embed (/embed/quota) is the only page another site may frame, and only the
+// https origins (or loopback http) listed in QUOTA_WIDGET_EMBED_ORIGINS. Empty, a wildcard or a
+// malformed entry: nothing can frame it. Read when this config loads, so a change needs a
+// rebuild; the route checks the list again on every request and refuses when it is narrower.
+const quotaWidgetEmbedOrigins = configuredQuotaWidgetEmbedOrigins(process.env);
+// The helper finds the CSP under its canonical spelling; ours uses the lowercase key (see above).
+const quotaWidgetSecurityHeaders = securityHeaders.map((header) =>
+  header.key === CSP_HEADER ? { ...header, key: "Content-Security-Policy" } : header
+);
 
 function isNextIntlExtractorDynamicImportWarning(warning) {
   const message = typeof warning === "string" ? warning : warning?.message || "";
@@ -63,6 +76,11 @@ const nextConfig = {
     ...(!process.env.NEXT_PUBLIC_BASE_URL?.trim() && process.env.NEXT_PUBLIC_SITE_URL?.trim()
       ? { NEXT_PUBLIC_BASE_URL: process.env.NEXT_PUBLIC_SITE_URL.trim() }
       : {}),
+    // The build's identity in the service worker address (PwaRegister registers
+    // /sw.js?v=<id>): a browser holding the worker of an older build sees a new address and
+    // takes the update. Without TROUTEAI_SW_BUILD_ID or SOURCE_VERSION, a value unique per build run.
+    NEXT_PUBLIC_SW_BUILD_ID:
+      process.env.TROUTEAI_SW_BUILD_ID || process.env.SOURCE_VERSION || `${Date.now()}`,
   },
   distDir,
   turbopack: {
@@ -80,6 +98,15 @@ const nextConfig = {
   poweredByHeader: false,
   productionBrowserSourceMaps: false,
   experimental: {
+    // The production server loads a route the first time it is asked for. Next's default loads
+    // the code of every route and page at start (about 700 here), which keeps some 70 MB of
+    // heap busy in a server nobody uses yet; the first request of a route loads its code instead.
+    preloadEntriesOnStart: false,
+    // A dynamic import's server chunks leave out the modules every importer already has. Without
+    // it, each of the many import() calls in shared modules lists its target's whole chunk set,
+    // and that list is repeated in every route that bundles the importer (about 100 MB of the
+    // build output was such repeats). Builds only: the dev server keeps its own default.
+    turbopackServerSideNestedAsyncChunking: !isDev,
     // Build memory (set by scripts/build/build.mjs). Every build worker is a separate Node
     // process, so fewer workers = a lower peak on small servers (hosting panels kill a
     // build that goes past the free memory). The Turbopack build cache only speeds up the
@@ -97,9 +124,12 @@ const nextConfig = {
     proxyClientMaxBodySize: process.env.NEXT_PROXY_BODY_LIMIT || "512mb",
     // Non-streaming chat requests can legitimately stay open for minutes.
     proxyTimeout: readTimeoutMs(process.env.REQUEST_TIMEOUT_MS, process.env.FETCH_TIMEOUT_MS),
-    // Only EXTERNAL barrel libraries here (never the internal @trouteai/open-sse workspace).
+    // Only EXTERNAL barrel libraries here (never the internal @trouteai/open-sse workspace). The one exception is
+    // @trouteai/ui-kit: a flat barrel of small components without a deep re-export graph.
     optimizePackageImports: [
       "@lobehub/icons",
+      "lucide-react",
+      "@trouteai/ui-kit",
       "date-fns",
       "lodash",
       "lodash-es",
@@ -119,9 +149,6 @@ const nextConfig = {
     "keytar",
     "wreq-js",
     "zod",
-    "tls-client-node",
-    "koffi",
-    "tough-cookie",
     "@huggingface/transformers",
     // `ws` must stay external so its optional native addons resolve at runtime.
     "ws",
@@ -141,7 +168,7 @@ const nextConfig = {
     "util",
     "process",
   ],
-  transpilePackages: ["@trouteai/open-sse", "@lobehub/icons"],
+  transpilePackages: ["@trouteai/open-sse", "@lobehub/icons", "@trouteai/ui-kit"],
   allowedDevOrigins: ["localhost", "127.0.0.1"],
   typescript: {
     // Type errors are checked separately (`npm run typecheck`); don't block builds on them.
@@ -197,7 +224,12 @@ const nextConfig = {
 
   async headers() {
     return [
-      { source: "/:path*", headers: securityHeaders },
+      // With origins listed, the catch-all skips /embed/quota and that page gets the same headers
+      // with frame-ancestors set to the list and no X-Frame-Options.
+      ...applyQuotaWidgetEmbedHeaders([{ source: "/:path*", headers: securityHeaders }], {
+        allowedOrigins: quotaWidgetEmbedOrigins,
+        securityHeaders: quotaWidgetSecurityHeaders,
+      }),
       // A one-time sign-in link and the answer that makes it: the address carries a secret, so
       // no page that links onward may be told where it came from. Same key, so this replaces
       // the value above.

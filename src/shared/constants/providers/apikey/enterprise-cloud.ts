@@ -5,6 +5,7 @@
 export const APIKEY_PROVIDERS_ENTERPRISE = {
   "azure-openai": {
     id: "azure-openai",
+    serviceKinds: ["llm"],
     alias: "azure",
     name: "Azure OpenAI",
     icon: "cloud",
@@ -17,6 +18,7 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
   },
   "azure-ai": {
     id: "azure-ai",
+    serviceKinds: ["llm"],
     alias: "azure-ai",
     name: "Azure AI Foundry",
     icon: "cloud",
@@ -31,12 +33,16 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
   },
   bedrock: {
     id: "bedrock",
+    serviceKinds: ["llm"],
     alias: "bedrock",
     name: "Amazon Bedrock",
     icon: "cloud",
     color: "#FF9900",
     textIcon: "BR",
     website: "https://aws.amazon.com/bedrock",
+    hasFree: true,
+    freeNote:
+      "New AWS Free Tier accounts get $100 in credits at signup and can earn up to $100 more over 6 months; eligible Bedrock usage draws from those credits, which expire (https://aws.amazon.com/free, checked 2026-12-07).",
     authHint:
       "Use your Amazon Bedrock API key and configure the AWS region where your models are enabled (for example eu-west-2). TRouteAI calls Bedrock's native Converse API directly.",
     apiHint:
@@ -45,12 +51,15 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
   },
   watsonx: {
     id: "watsonx",
+    serviceKinds: ["llm"],
     alias: "watsonx",
     name: "IBM watsonx.ai Gateway",
     icon: "hub",
     color: "#0F62FE",
     textIcon: "WX",
     website: "https://www.ibm.com/products/watsonx-ai",
+    freeNote:
+      "IBM's watsonx.ai free plan advertises up to 300,000 foundation-model tokens per month. That allowance has not been confirmed for the Model Gateway at /ml/gateway/v1.",
     authHint:
       "Use your watsonx bearer token. Base URL can be https://<region>.ml.cloud.ibm.com/ml/gateway/v1/ or a self-managed /ml/gateway/v1 endpoint.",
     apiHint:
@@ -59,6 +68,7 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
   },
   oci: {
     id: "oci",
+    serviceKinds: ["llm"],
     alias: "oci",
     name: "OCI Generative AI",
     icon: "cloud",
@@ -73,6 +83,7 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
   },
   sap: {
     id: "sap",
+    serviceKinds: ["llm"],
     alias: "sap",
     name: "SAP Generative AI Hub",
     icon: "business",
@@ -88,43 +99,56 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
   },
   modal: {
     id: "modal",
+    serviceKinds: ["llm"],
     alias: "mdl",
     name: "Modal",
     icon: "cloud_queue",
     color: "#7C3AED",
     textIcon: "MDL",
     website: "https://modal.com/docs",
+    subscriptionRisk: true,
+    riskNoticeVariant: "unofficial-service",
     authHint:
       "Use the bearer token that protects your Modal deployment, if enabled. Base URL should point to your OpenAI-compatible Modal app, for example https://<workspace>--<app>.modal.run/v1.",
     apiHint:
       "Modal commonly serves user-hosted OpenAI-compatible apps on /v1. TRouteAI will probe /v1/models and route chat traffic to /v1/chat/completions.",
     hasFree: true,
-    freeNote: "$30/month free credits for new accounts",
+    freeNote:
+      "Starter includes $30/month of compute; a valid payment method is required (https://modal.com/pricing, checked 2026-12-07).",
     passthroughModels: true,
   },
   vertex: {
     id: "vertex",
+    serviceKinds: ["llm"],
     alias: "vertex",
     name: "Vertex AI",
     icon: "cloud",
     color: "#4285F4",
     textIcon: "VA",
     website: "https://cloud.google.com/vertex-ai",
+    authHint:
+      "Provide Service Account JSON, an OAuth access token, a Vertex Express API key, or a service-account-bound authorization key. Express mode supports Gemini only; partner models require project-scoped credentials.",
     hasFree: true,
-    authHint: "Provide Service Account JSON or OAuth access_token",
+    freeNote:
+      "Eligible new Google Cloud users can try supported Gemini models in Express mode for up to 90 days with no billing information.",
+    apiHint:
+      "Use a Vertex Express API key for eligible Gemini models. Use project credentials for the full platform.",
   },
   "vertex-partner": {
     id: "vertex-partner",
+    serviceKinds: ["llm"],
     alias: "vp",
     name: "Vertex AI Partners",
     icon: "cloud",
     color: "#34A853",
     textIcon: "VP",
     website: "https://cloud.google.com/vertex-ai",
-    authHint: "Provide the same Service Account JSON used for Vertex AI partner models.",
+    authHint:
+      "Provide Service Account JSON or OAuth credentials. A service-account-bound authorization key also supports discovery, but partner inference additionally requires its Google Cloud project ID. Standard Express keys support Gemini only.",
   },
   "cloudflare-ai": {
     id: "cloudflare-ai",
+    serviceKinds: ["llm"],
     alias: "cf",
     name: "Cloudflare Workers AI",
     icon: "cloud",
@@ -133,11 +157,12 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
     website: "https://developers.cloudflare.com/workers-ai",
     hasFree: true,
     freeNote:
-      "Free 10K Neurons/day: ~150 LLM responses or 500s Whisper audio — edge inference globally",
+      "Free 10K Neurons/day: ~150 LLM responses, 500s Whisper audio, or ~500 FLUX.1 Schnell images at 1024x1024 (4.80 Neurons per 512x512 tile) — edge inference globally",
     authHint: "Requires API Token AND Account ID (found at dash.cloudflare.com)",
   },
   scaleway: {
     id: "scaleway",
+    serviceKinds: ["llm"],
     alias: "scw",
     name: "Scaleway AI",
     icon: "cloud",
@@ -145,19 +170,26 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
     textIcon: "SCW",
     website: "https://www.scaleway.com/en/docs/ai-data/generative-apis/",
     hasFree: true,
-    freeNote: "1M free tokens for new accounts — EU/GDPR compliant (Paris), Qwen3 235B & Llama 70B",
+    freeNote:
+      "New Serverless customers receive 1 million tokens per organization. A payment method is required, and usage beyond the allowance is billed.",
+    apiHint: "Add a payment method before using the shared 1 million token Serverless allowance.",
   },
   ovhcloud: {
     id: "ovhcloud",
+    serviceKinds: ["llm"],
     alias: "ovh",
     name: "OVHcloud AI",
     icon: "cloud",
     color: "#2563EB",
     textIcon: "OVH",
     website: "https://www.ovhcloud.com",
+    hasFree: true,
+    freeNote:
+      "AI Endpoints answer anonymous requests on eligible models at 2 requests per minute per IP and per model; an API access key raises it to 400 per minute per project (OVHcloud docs, checked 2026-12-07).",
   },
   heroku: {
     id: "heroku",
+    serviceKinds: ["llm"],
     alias: "heroku",
     name: "Heroku AI",
     icon: "cloud_upload",
@@ -167,21 +199,26 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
   },
   databricks: {
     id: "databricks",
+    serviceKinds: ["llm"],
     alias: "databricks",
     name: "Databricks",
     icon: "table_chart",
     color: "#F97316",
     textIcon: "DB",
     website: "https://www.databricks.com",
+    freeNote:
+      "The 14-day Databricks trial includes up to $400 in credits with no credit card required. Free Edition is for non-commercial use.",
   },
   datarobot: {
     id: "datarobot",
+    serviceKinds: ["llm"],
     alias: "datarobot",
     name: "DataRobot",
     icon: "precision_manufacturing",
     color: "#6D28D9",
     textIcon: "DR",
     website: "https://docs.datarobot.com",
+    freeNote: "DataRobot's one-time 30-day trial includes up to 1,000 LLM API calls.",
     authHint:
       "Use your DataRobot API token. Optional Base URL can be the account root (for LLM Gateway) or a deployment URL under /api/v2/deployments/<id>.",
     apiHint:
@@ -190,6 +227,7 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
   },
   clarifai: {
     id: "clarifai",
+    serviceKinds: ["llm"],
     alias: "clarifai",
     name: "Clarifai",
     icon: "hub",
@@ -201,9 +239,12 @@ export const APIKEY_PROVIDERS_ENTERPRISE = {
     apiHint:
       "Clarifai exposes OpenAI-compatible chat, responses and /models on /v2/ext/openai/v1. Public/community models typically require a PAT; app-scoped keys only work for resources inside that app.",
     passthroughModels: true,
+    deprecated: true,
+    deprecationReason: "API host no longer resolves (checked 2026-11-23)",
   },
   snowflake: {
     id: "snowflake",
+    serviceKinds: ["llm"],
     alias: "snowflake",
     name: "Snowflake Cortex",
     icon: "ac_unit",

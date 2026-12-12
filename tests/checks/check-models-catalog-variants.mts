@@ -164,7 +164,7 @@ initTranslators();
       !claudeEffortLevelsFor("cc", "claude-opus-5").includes("max")
   );
 
-  const catalog = applyCatalogPostFilters(
+  const catalog = await applyCatalogPostFilters(
     new Request("http://127.0.0.1/v1/models"),
     [
       { id: "kr/claude-opus-5", owned_by: "kiro", root: "claude-opus-5", name: "Opus 5" },
@@ -272,11 +272,18 @@ initTranslators();
     "kiro claude-sonnet-4.5 (budget only): no Max",
     !tiers("kiro", "claude-sonnet-4.5").includes("max")
   );
-  check(
-    "Max listed once, after the canonical five",
-    JSON.stringify(tiers("kiro", "claude-opus-5.5")) ===
-      JSON.stringify([...CANONICAL_EFFORT_VALUES, "max"])
-  );
+  {
+    // The canonical list may already end in Max: Kiro's Max is then not added a second time.
+    const opus = tiers("kiro", "claude-opus-5.5");
+    const levels = CANONICAL_EFFORT_VALUES.filter((v) => v !== "max");
+    check(
+      "Max listed once, last, after the canonical levels",
+      opus.filter((v) => v === "max").length === 1 &&
+        opus[opus.length - 1] === "max" &&
+        JSON.stringify(opus.slice(0, -1)) === JSON.stringify(levels),
+      JSON.stringify(opus)
+    );
+  }
   check(
     "another provider's Claude model: unchanged",
     JSON.stringify(tiers("anthropic", "claude-opus-5")) === JSON.stringify(CANONICAL_EFFORT_VALUES)

@@ -1,7 +1,18 @@
 import type { RegistryEntry, RegistryModel } from "./providers/shared.ts";
+import { USAGE_FETCHER_PROVIDERS } from "../services/usage/fetcherProviders.ts";
+import { USAGE_SUPPORTED_PROVIDERS } from "../services/usage/supportedProviders.ts";
+import { hasFreeTierProvider } from "./freeTierProviders.ts";
 
 export type ProviderPluginCapability =
-  "apikey" | "custom-executor" | "oauth" | "passthrough-models" | "responses" | "sidecar-candidate";
+  | "apikey"
+  | "custom-executor"
+  | "free-tier"
+  | "oauth"
+  | "passthrough-models"
+  | "responses"
+  | "sidecar-candidate"
+  | "usage-fetch"
+  | "usage-supported";
 
 export interface ProviderPluginModel {
   id: string;
@@ -11,6 +22,7 @@ export interface ProviderPluginModel {
   toolCalling?: boolean;
   supportsReasoning?: boolean;
   supportsVision?: boolean;
+  supportsVideo?: boolean;
   unsupportedParams?: readonly string[];
   targetFormat?: string;
 }
@@ -51,6 +63,25 @@ export interface ProviderPluginManifest {
 
 const SIDECAR_COMPATIBLE_EXECUTORS = new Set(["default"]);
 
+/** A `{placeholder}` the user fills in per account, so there is no static endpoint to call. */
+const TEMPLATED_URL = /\{[^}]+\}/;
+
+/**
+ * Providers with a wired `getUsageForProvider` implementation. The list mixes
+ * canonical ids ("hyperagent") with aliases ("ha") because it is keyed by the strings the
+ * usage dispatcher accepts, so `capabilitiesFor` resolves an entry on both.
+ */
+const USAGE_FETCHER_PROVIDER_SET = new Set<string>(USAGE_FETCHER_PROVIDERS);
+
+/**
+ * Providers whose usage API is accepted by dashboard/server routes.
+ * Unlike USAGE_FETCHER_PROVIDERS this gate is checked with a plain
+ * `USAGE_SUPPORTED_PROVIDERS.includes(providerId)` — no alias resolution —
+ * so the manifest must emit on the identifier alone to stay faithful to the
+ * runtime guard.
+ */
+const USAGE_SUPPORTED_PROVIDER_SET = new Set<string>(USAGE_SUPPORTED_PROVIDERS);
+
 function compactObject<T extends Record<string, unknown>>(value: T): Partial<T> {
   return Object.fromEntries(
     Object.entries(value).filter(([, entryValue]) => entryValue !== undefined)
@@ -66,6 +97,7 @@ function mapModel(model: RegistryModel): ProviderPluginModel {
     toolCalling: model.toolCalling,
     supportsReasoning: model.supportsReasoning,
     supportsVision: model.supportsVision,
+    supportsVideo: model.supportsVideo,
     unsupportedParams: model.unsupportedParams,
     targetFormat: model.targetFormat,
   }) as ProviderPluginModel;
@@ -85,6 +117,10 @@ function sidecarEligibility(entry: RegistryEntry): { eligible: boolean; reasons:
   }
   if (typeof entry.urlBuilder === "function") {
     reasons.push("dynamic URL builder");
+  }
+  const urls = [entry.baseUrl, ...(entry.baseUrls ?? []), entry.responsesBaseUrl];
+  if (urls.some((url) => url && TEMPLATED_URL.test(url))) {
+    reasons.push("templated base URL");
   }
   if (entry.oauth) {
     reasons.push("oauth metadata");
@@ -119,6 +155,18 @@ function capabilitiesFor(entry: RegistryEntry, eligible: boolean): ProviderPlugi
   }
   if (eligible) {
     capabilities.add("sidecar-candidate");
+  }
+  if (
+    USAGE_FETCHER_PROVIDER_SET.has(entry.id) ||
+    (entry.alias !== undefined && USAGE_FETCHER_PROVIDER_SET.has(entry.alias))
+  ) {
+    capabilities.add("usage-fetch");
+  }
+  if (USAGE_SUPPORTED_PROVIDER_SET.has(entry.id)) {
+    capabilities.add("usage-supported");
+  }
+  if ([entry.id, entry.alias].some(hasFreeTierProvider)) {
+    capabilities.add("free-tier");
   }
 
   return [...capabilities].sort();
@@ -170,8 +218,8 @@ export function generateProviderPluginManifestFromRegistry(
 }
 
 /**
- * Builds a `ProviderPluginManifestEntry` for an embedded-service backend
- * (cliproxyapi) from its `SERVICE_BACKEND_MANIFEST_TEMPLATE` entry.
+ * Builds a `ProviderPluginManifestEntry` for an embedded-service backend (upstream,
+ * cliproxyapi) from its `SERVICE_BACKEND_MANIFEST_TEMPLATE` entry (Phase 1).
  *
  * Additive only — NOT called by `generateProviderPluginManifestFromRegistry()`, so the
  * static-registry manifest path (260+ providers) is byte-identical before/after this
