@@ -7,6 +7,9 @@
  */
 
 import { markServerReady, markServerStarting } from "@/lib/serverLifecycle";
+import { isBackgroundServicesDisabled } from "@/lib/env/backgroundServices";
+import { normalizeBootError } from "@/lib/instrumentationBootError";
+import { isHeadless, skipInHeadless } from "@/lib/system/headless";
 
 function getRandomBytes(byteLength: number): Uint8Array {
   const bytes = new Uint8Array(byteLength);
@@ -37,23 +40,7 @@ export function renameProcessTitle(currentTitle: string): string {
   return `trouteai${currentTitle.slice("next-server".length)}`;
 }
 
-/**
- * Normalize any thrown/rejected value into a real `Error` instance.
- *
- * Next.js's own `registerInstrumentation()` wrapper (see
- * `node_modules/next/dist/server/lib/router-utils/instrumentation-globals.external.js`)
- * unconditionally does `err.message = \`...${err.message}\`` on whatever our
- * `register()` export rejects with, assuming it is always an `Error`. If a raw
- * non-Error primitive bubbles up instead (e.g. sql.js's WASM adapter throws the
- * bare string `"Database closed"` — see `./lib/db/adapters/sqljsAdapter.ts`),
- * that assignment throws `TypeError: Cannot create property 'message' on
- * string '...'` in strict mode, masking the original error and crashing the
- * whole server on every boot. Normalizing before it leaves our code
- * guarantees Next always receives something `.message`-assignable.
- */
-export function normalizeBootError(err: unknown): Error {
-  return err instanceof Error ? err : new Error(String(err));
-}
+export { normalizeBootError };
 
 // Matches sql.js's raw `throw "Database closed"` (and similarly-worded
 // variants) thrown when a query runs against an already-closed WASM handle —
@@ -111,11 +98,7 @@ export async function ensureDbReadyForBoot(
   }
 }
 
-function isBackgroundServicesDisabled(): boolean {
-  const raw = process.env.TROUTEAI_DISABLE_BACKGROUND_SERVICES;
-  if (!raw) return false;
-  return new Set(["1", "true", "yes", "on"]).has(raw.trim().toLowerCase());
-}
+export { isBackgroundServicesDisabled };
 
 async function ensureSecrets(): Promise<void> {
   let getPersistedSecret = (_key: string): string | null => null;
@@ -286,6 +269,303 @@ export async function scanComboModelNameCollisionsAtBoot(): Promise<void> {
   }
 }
 
+/**
+ * Register bespoke + generic quota fetchers once at Node.js boot. The legacy
+ * `src/sse/handlers/chat.ts` path registered these at module load, but the
+ * Next.js App Router production entry (`registerNodejs`) never did, leaving
+ * `quotaFetcherRegistry` empty for generic providers (antigravity, claude,
+ * etc.) and causing reset-aware scoring to fall back to the 0.5 dead score.
+ *
+ * Each registration call is idempotent; bespoke fetchers are registered first
+ * so the generic registrar skips providers that already have a dedicated
+ * fetcher.
+ */
+export async function registerQuotaFetchers(): Promise<void> {
+  // Explicit call after the import resolves. A module-load side effect invokes
+  // registerQuotaFetcher while webpack is still binding that async export and
+  // throws "(0 , e.Zd) is not a function", caching an empty HTTP 500 on chat.
+  const { registerQuotaTrackersBatch } =
+    await import("@trouteai/open-sse/services/quotaTrackersBatch.ts");
+  registerQuotaTrackersBatch();
+
+  const [
+    { registerCodexQuotaFetcher },
+    { registerBailianCodingPlanQuotaFetcher },
+    { registerQwenTokenPlanQuotaFetcher },
+    { registerCrofUsageFetcher },
+    { registerDeepseekQuotaFetcher },
+    { registerMoonshotQuotaFetcher, registerMoonshotFetchersForNodes },
+    { registerSensenovaQuotaFetcher, registerSensenovaFetchersForNodes },
+    { registerOpenrouterQuotaFetcher },
+    { registerOpencodeQuotaFetcher },
+    { registerGrokWebQuotaFetcher },
+    { registerGenericQuotaFetchers },
+  ] = await Promise.all([
+    import("@trouteai/open-sse/services/codexQuotaFetcher"),
+    import("@trouteai/open-sse/services/bailianQuotaFetcher"),
+    import("@trouteai/open-sse/services/qwenTokenPlanQuotaFetcher"),
+    import("@trouteai/open-sse/services/crofUsageFetcher"),
+    import("@trouteai/open-sse/services/deepseekQuotaFetcher"),
+    import("@trouteai/open-sse/services/moonshotQuotaFetcher"),
+    import("@trouteai/open-sse/services/sensenovaQuotaFetcher"),
+    import("@trouteai/open-sse/services/openrouterQuotaFetcher"),
+    import("@trouteai/open-sse/services/opencodeQuotaFetcher"),
+    import("@trouteai/open-sse/services/grokQuotaFetcher"),
+    import("@trouteai/open-sse/services/genericQuotaFetcher"),
+  ]);
+
+  registerCodexQuotaFetcher();
+  registerBailianCodingPlanQuotaFetcher();
+  registerQwenTokenPlanQuotaFetcher();
+  registerCrofUsageFetcher();
+  registerDeepseekQuotaFetcher();
+  registerMoonshotQuotaFetcher();
+  registerSensenovaQuotaFetcher();
+  try {
+    const { getProviderNodes } = await import("@/lib/db/providers");
+    const nodes = await getProviderNodes();
+    const nodeList = (Array.isArray(nodes) ? nodes : []).map((node) => ({
+      id: typeof node.id === "string" ? node.id : null,
+      prefix: typeof node.prefix === "string" ? node.prefix : null,
+      baseUrl: typeof node.baseUrl === "string" ? node.baseUrl : null,
+    }));
+    registerMoonshotFetchersForNodes(nodeList);
+    registerSensenovaFetchersForNodes(nodeList);
+  } catch (error) {
+    console.warn("[STARTUP] Custom-node quota fetcher scan skipped:", error);
+  }
+  registerOpenrouterQuotaFetcher();
+  registerOpencodeQuotaFetcher();
+  registerGrokWebQuotaFetcher();
+  registerGenericQuotaFetchers();
+
+  console.log("[STARTUP] Quota fetchers registered");
+}
+
+/**
+ * U7: fold a dashboard DB toggle for the adaptive virtual-lanes flag into
+ * the process-global admission runtime's env at boot. Env-wins: no-op when the
+ * operator's TROUTEAI_CHAT_VIRTUAL_LANES env var is set (the lazy runtime
+ * already reads process.env correctly). The runtime reads env only at
+ * construction, so this must run before the first request touches it — hence
+ * awaited here, after ensureDbReadyForBoot(). Non-fatal.
+ *
+ * Exported (rather than inline in registerNodejs()) so it can be unit tested
+ * directly without exercising the rest of the startup sequence.
+ */
+export async function warmAdaptiveVirtualLanesIntoRuntime(): Promise<void> {
+  try {
+    const { warmAdaptiveVirtualLanesIntoRuntime: warm } =
+      await import("@/lib/admissionVirtualLanes");
+    const materialized = await warm();
+    if (materialized) {
+      console.log("[STARTUP] Adaptive virtual lanes flag materialized from dashboard override");
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Could not warm adaptive virtual lanes flag (non-fatal):", msg);
+  }
+}
+
+/**
+ * One optional boot subsystem: a feature that is NOT part of the proxy engine
+ * (`/v1/*` routing, auth, quota-aware selection, token refresh) and can be
+ * skipped without breaking inference. Each `start` handles its own failure
+ * (non-fatal, logged) exactly like the inline inits it replaced.
+ */
+export interface OptionalBootSubsystem {
+  name: string;
+  start: () => Promise<unknown>;
+}
+
+/**
+ * Optional subsystems started (in parallel) at the end of `registerNodejs()`,
+ * inside the background-services block. Headless mode (`TROUTEAI_HEADLESS=1`,
+ * see src/lib/system/headless.ts) skips the whole table. Proxy-engine
+ * background work — token auto-refresh, connection-cooldown recovery,
+ * context-window reconcile, the memory subsystems (cross-cutting: `/v1`
+ * injects and queries memory) and the backup schedule — stays inline in
+ * `registerNodejs()` and runs in both modes.
+ */
+export const OPTIONAL_BOOT_SUBSYSTEMS: ReadonlyArray<OptionalBootSubsystem> = [
+  // Pricing sync: opt-in external pricing data (self-gated by PRICING_SYNC_ENABLED inside
+  // initPricingSync). Non-blocking, never fatal.
+  {
+    name: "pricing-sync",
+    start: () =>
+      import("@/lib/pricingSync")
+        .then((m) => m.initPricingSync())
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] Pricing sync failed to start (non-fatal):", msg);
+        }),
+  },
+  // OpenRouter provider stats sync: provider directory + popularity enrichment
+  // for the dashboard Providers page. Opt-in: it starts (an outbound fetch and a
+  // daily timer) only with OPENROUTER_PROVIDER_STATS_ENABLED=true; otherwise the
+  // Providers page fetches the stats on demand. Non-blocking, never fatal.
+  {
+    name: "openrouter-provider-stats",
+    start: async () => {
+      if (process.env.OPENROUTER_PROVIDER_STATS_ENABLED !== "true") return;
+      await import("@/lib/catalog/openrouterProviderStats")
+        .then((m) => {
+          const started = m.initOpenRouterProviderStatsSync();
+          if (started) console.log("[STARTUP] OpenRouter provider stats sync initialized");
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            "[STARTUP] OpenRouter provider stats sync failed to start (non-fatal):",
+            msg
+          );
+        });
+    },
+  },
+  // models.dev capability sync: opt-in via Settings > AI (self-gated by
+  // settings.modelsDevSyncEnabled inside initModelsDevSync). Non-blocking, never fatal.
+  {
+    name: "models-dev-sync",
+    start: () =>
+      import("@/lib/modelsDevSync")
+        .then((m) => m.initModelsDevSync())
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] models.dev sync failed to start (non-fatal):", msg);
+        }),
+  },
+  // Arena ELO sync: model intelligence from the Arena AI leaderboard, powering the
+  // Free Provider Rankings page. Opt-in (ARENA_ELO_SYNC_ENABLED, off by default): the
+  // flag-off boot starts no timer and makes no request. Non-blocking, never fatal.
+  {
+    name: "arena-elo-sync",
+    start: () =>
+      import("@/lib/arenaEloSync")
+        .then(async (m) => {
+          const started = await m.initArenaEloSync();
+          if (started) console.log("[STARTUP] Arena ELO sync initialized");
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] Arena ELO sync failed to start (non-fatal):", msg);
+        }),
+  },
+  // OpenCode free-tier Bun relay: self-gated on OPENCODE_FREE_TIER_RELAY_URL. Non-blocking,
+  // never fatal.
+  {
+    name: "opencode-free-relay",
+    start: () =>
+      import("@/lib/opencodeFreeRelay")
+        .then(async (m) => {
+          const result = await m.startOpencodeFreeRelay();
+          if (result.status !== "disabled")
+            console.log(`[STARTUP] OpenCode free relay: ${result.status} ${result.detail ?? ""}`);
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] OpenCode free relay failed to start (non-fatal):", msg);
+        }),
+  },
+  // Real-time dashboard WebSocket (served on the main port at /live-ws): powers Combo Studio Live,
+  // the Home live-pulse, and Live Compression. Side-effect import triggers the
+  // flag-gated auto-start (TROUTEAI_ENABLE_LIVE_WS, default ON).
+  {
+    name: "live-dashboard-ws",
+    start: () =>
+      import("@/server/ws/liveServer")
+        .then(() => {
+          console.log("[STARTUP] Live dashboard WebSocket daemon bootstrap invoked");
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            "[STARTUP] Live dashboard WebSocket daemon failed to start (non-fatal):",
+            msg
+          );
+        }),
+  },
+  // Host wake recovery: opt-in (TROUTEAI_WAKE_RECOVERY=1). Flushes pooled upstream sockets once
+  // after the host resumes from sleep. Self-gated: the flag-off boot stays timer-free.
+  {
+    name: "wake-recovery",
+    start: () =>
+      import("@/lib/wakeRecovery")
+        .then((m) => {
+          if (m.startWakeRecovery()) console.log("[STARTUP] Wake recovery heartbeat started");
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] Wake recovery failed to start (non-fatal):", msg);
+        }),
+  },
+];
+
+/**
+ * Start the optional boot subsystems in parallel unless headless mode is on.
+ * Resolves with the names whose `start()` resolved. `subsystems`, `env` and
+ * `log` are injectable for tests (no module mocking needed).
+ */
+export async function startOptionalBootSubsystems(
+  subsystems: ReadonlyArray<OptionalBootSubsystem> = OPTIONAL_BOOT_SUBSYSTEMS,
+  {
+    env = process.env,
+    log = console.log,
+  }: { env?: Readonly<Record<string, string | undefined>>; log?: (line: string) => void } = {}
+): Promise<string[]> {
+  if (isHeadless(env)) {
+    log(
+      `[STARTUP] Headless mode: skipping optional subsystems: ${subsystems
+        .map((subsystem) => subsystem.name)
+        .join(", ")}`
+    );
+    return [];
+  }
+  const results = await Promise.allSettled(subsystems.map((subsystem) => subsystem.start()));
+  return subsystems
+    .filter((_, index) => results[index].status === "fulfilled")
+    .map((subsystem) => subsystem.name);
+}
+
+/**
+ * Background jobs a user turns on. Each keeps an interval timer while it runs, so it starts at
+ * boot only when the feature is already on (an idle default install keeps no timer for them).
+ */
+async function startOptInSchedulers(
+  getSettings: () => Promise<Record<string, unknown>>
+): Promise<void> {
+  try {
+    const settings = await getSettings();
+    const [{ mergeBankedResetAutoApplySettings }, { listCodexWakeupTasks }, tickets] =
+      await Promise.all([
+        import("@/lib/usage/bankedResetPolicy"),
+        import("@/lib/db/codexWakeups"),
+        import("@/lib/db/quotaRecoveryTickets"),
+      ]);
+    if (mergeBankedResetAutoApplySettings(settings.bankedResetAutoApply).enabled) {
+      (await import("@/lib/services/bankedResetAutoApply")).startBankedResetAutoApply();
+      console.log("[STARTUP] Banked-reset auto-apply scheduler started");
+    }
+    const credits = settings.codexSpendExpiringResetCredits as { enabled?: unknown } | undefined;
+    if (credits?.enabled === true) {
+      (await import("@/lib/services/codexResetCreditAutospend")).startCodexResetCreditAutospend();
+      console.log("[STARTUP] Codex reset-credit auto-spend scheduler started");
+    }
+    if (listCodexWakeupTasks().some((task) => task.enabled)) {
+      (await import("@/lib/services/codexWakeups")).startCodexWakeups();
+      console.log("[STARTUP] Codex wakeup scheduler started");
+    }
+    // Recovery tickets left from before the restart (interrupted or still due).
+    tickets.reconcileInterruptedQuotaRecoveries();
+    if (tickets.listDueQuotaRecoveryTickets(new Date(8.64e15), 1).length > 0) {
+      (await import("@/lib/quota/quotaSessionRecovery")).startQuotaSessionRecovery();
+      console.log("[STARTUP] Quota session recovery scheduler started");
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Could not start opt-in schedulers (non-fatal):", msg);
+  }
+}
+
 export async function registerNodejs(): Promise<void> {
   markServerStarting();
 
@@ -307,9 +587,48 @@ export async function registerNodejs(): Promise<void> {
   // of the generic "next-server" standalone server name.
   process.title = renameProcessTitle(process.title);
 
-  // Initialize proxy fetch patch FIRST (before any HTTP requests)
-  await import("@trouteai/open-sse/index.ts");
+  // Event-loop stall recorder: a 1 s timer, so it runs only when the operator sets
+  // TROUTEAI_EVENT_LOOP_STALL_THRESHOLD_MS above 0 (an idle server keeps no timer).
+  if (Number(process.env.TROUTEAI_EVENT_LOOP_STALL_THRESHOLD_MS) > 0) {
+    try {
+      const { startEventLoopStallRecorder } = await import("@/lib/healthzLag");
+      const { getInflightCount } = await import("@trouteai/open-sse/services/requestDedup.ts");
+      startEventLoopStallRecorder({ sampler: () => getInflightCount() });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn("[STARTUP] Event loop stall recorder failed to start (non-fatal):", msg);
+    }
+  }
+
+  // The inference API and `/v1/models` follow different auth settings, so warn here when the
+  // server that answers `/v1/chat/completions` listens beyond this computer without a key rule.
+  (await import("@/lib/startup/nonLoopbackApiKeyGuard")).warnIfInferenceServerExposed();
+
+  // Initialize proxy fetch patch FIRST (before any HTTP requests). The patch module alone: the
+  // open-sse index would also load every handler, translator and executor into the boot code's
+  // own copy of the modules, which no request uses (routes load their own copy).
+  await import("@trouteai/open-sse/utils/proxyFetch.ts");
   console.log("[STARTUP] Global fetch proxy patch initialized");
+
+  // OTLP usage metrics: starts only when an exporter is configured.
+  void import("@/lib/observability/usageMetrics")
+    .then(({ startUsageMetrics }) => startUsageMetrics())
+    .catch(() => console.warn("[STARTUP] Usage metrics failed to start"));
+
+  // Subscribe the proxy set-aside bridge (side-effect import only) and steer the local core
+  // selector off every set-aside member (idempotent registration).
+  await import("@/lib/proxyEvents/proxyTransitionBridge");
+  const { registerSelectorTransitionSubscriber } =
+    await import("@/lib/proxySubscription/proxyTransitionSubscriber");
+  registerSelectorTransitionSubscriber();
+
+  // Register quota fetchers early so combo routing can use real quota-aware scoring.
+  await registerQuotaFetchers();
+
+  // Register local CLI and browser runtime readiness before serving auto/* requests.
+  const { registerNoAuthAutoRoutingReadiness } =
+    await import("@/lib/providers/noAuthAutoRoutingReadiness");
+  await registerNoAuthAutoRoutingReadiness();
 
   // Guarantee the SQLite singleton — including a sql.js WASM pre-init when
   // both synchronous drivers (better-sqlite3, node:sqlite) are unavailable —
@@ -341,6 +660,16 @@ export async function registerNodejs(): Promise<void> {
   }
   await Promise.all([
     import("@/lib/env/runtimeEnv").then(({ enforceWebRuntimeEnv }) => enforceWebRuntimeEnv()),
+    // Warn loudly at boot if STORAGE_ENCRYPTION_KEY is missing in production.
+    // Do not exit: an empty key is the documented encryption-disabled contract.
+    import("@/lib/db/encryption").then(
+      async ({ assertEncryptionKeyConfiguredForProduction, probeStoredSecrets }) => {
+        assertEncryptionKeyConfiguredForProduction();
+        // One decrypt of a stored secret: a wrong key logs once here, not once per provider.
+        const { getDbInstance } = await import("@/lib/db/core");
+        probeStoredSecrets(getDbInstance());
+      }
+    ),
     import("@/lib/usage/migrations"),
     import("@/lib/consoleInterceptor").then(({ initConsoleInterceptor }) =>
       initConsoleInterceptor()
@@ -366,6 +695,14 @@ export async function registerNodejs(): Promise<void> {
   }
 
   await scanComboModelNameCollisionsAtBoot();
+  try {
+    const { warnProviderPrefixCollisionsAtBoot } =
+      await import("@/lib/providers/providerPrefixCollision");
+    await warnProviderPrefixCollisionsAtBoot();
+  } catch {
+    console.warn("[STARTUP] Could not scan provider-prefix collisions (non-fatal).");
+  }
+  await warmAdaptiveVirtualLanesIntoRuntime();
 
   const [
     { initGracefulShutdown },
@@ -394,8 +731,11 @@ export async function registerNodejs(): Promise<void> {
   // Proxy health scheduler (auto-removes dead proxies on interval)
   await import("@/lib/proxyHealth/scheduler");
 
-  // Free-proxy auto-sync scheduler (re-fetches free-proxy sources on interval)
-  await import("@/lib/freeProxyProviders/scheduler");
+  // Free-proxy auto-sync scheduler (re-fetches free-proxy sources on interval).
+  // Optional: skipped in headless mode (src/lib/system/headless.ts).
+  if (!skipInHeadless("free-proxy-sync")) {
+    await import("@/lib/freeProxyProviders/scheduler");
+  }
 
   initGracefulShutdown();
   initApiBridgeServer();
@@ -403,6 +743,10 @@ export async function registerNodejs(): Promise<void> {
   registerDefaultGuardrails();
   console.log("[STARTUP] Spend batch writer started");
   console.log("[STARTUP] Guardrail registry initialized");
+  // Request-path gate (not a background service): with "auto-apply banked resets" off it
+  // defers to the per-account autoLimitReset toggle, so behavior is unchanged.
+  const { registerClaudeSessionResetPolicy } = await import("@/lib/usage/claudeSessionResetPolicy");
+  registerClaudeSessionResetPolicy();
   if (!isBackgroundServicesDisabled()) {
     startBackgroundRefresh();
     console.log("[STARTUP] Quota cache background refresh started");
@@ -411,6 +755,7 @@ export async function registerNodejs(): Promise<void> {
     const { startQuotaAutoPing } = await import("@/lib/services/quotaAutoPing");
     startQuotaAutoPing();
     console.log("[STARTUP] Quota auto-ping scheduler started (opt-in, no-op until enabled)");
+    await startOptInSchedulers(getSettings);
     const { initBatchProcessor } = await import("@trouteai/open-sse/services/batchProcessor");
     initBatchProcessor();
     console.log("[STARTUP] Batch processor started");
@@ -465,6 +810,14 @@ export async function registerNodejs(): Promise<void> {
     // and is NOT covered by applyRuntimeSettings, so without this the feature silently
     // reverts to disabled + the default model map on every restart. Same shape as the
     // Thinking-Budget restore above; must live here, not in the unused server-init.ts.
+    // Restore the operator's CLI client-version overrides: an in-memory map on the request
+    // path that no settings write reaches at cold boot.
+    const { hydrateCliVersionOverrides } =
+      await import("@trouteai/open-sse/config/cliVersions.ts");
+    if (hydrateCliVersionOverrides(settings)) {
+      console.log("[STARTUP] CLI client-version overrides restored from settings");
+    }
+
     const { hydrateTaskRoutingConfig } =
       await import("@trouteai/open-sse/services/taskAwareRouter.ts");
     if (hydrateTaskRoutingConfig(settings)) {
@@ -490,6 +843,13 @@ export async function registerNodejs(): Promise<void> {
     console.warn("[STARTUP] Could not restore runtime settings:", msg);
   }
 
+  // open-sse handlers renew OAuth tokens through a registered refresher, make SSRF-guarded
+  // calls through the registered safe outbound fetch and resolve DotHoosh model formats through
+  // a registered lookup: all three must be in place before the first request.
+  await import("@/sse/services/tokenRefresh");
+  await import("@/shared/network/safeOutboundFetch");
+  await import("@/lib/providerModels/dothoosh");
+
   // Proactively start the credential-health sweep at boot so stale web-session
   // connections (cookies that expired overnight) get re-probed and recovered on
   // startup — instead of staying red until the first real request lazily imports
@@ -499,8 +859,12 @@ export async function registerNodejs(): Promise<void> {
   // instrumentation startup), NOT in the unused src/server-init.ts.
   try {
     const { initCredentialHealthCheck } = await import("@/lib/credentialHealth/scheduler");
-    initCredentialHealthCheck();
-    console.log("[STARTUP] Credential health scheduler started");
+    const started = initCredentialHealthCheck();
+    console.log(
+      started
+        ? "[STARTUP] Credential health scheduler started"
+        : "[STARTUP] Credential health scheduler disabled"
+    );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn("[STARTUP] Could not start credential health scheduler:", msg);
@@ -586,25 +950,7 @@ export async function registerNodejs(): Promise<void> {
           console.warn("[STARTUP] Connection recovery scheduler failed to start (non-fatal):", msg);
         }),
 
-      // Pricing sync: opt-in external pricing data (self-gated by PRICING_SYNC_ENABLED inside
-      // initPricingSync). Non-blocking, never fatal.
-      import("@/lib/pricingSync")
-        .then((m) => m.initPricingSync())
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.warn("[STARTUP] Pricing sync failed to start (non-fatal):", msg);
-        }),
-
-      // models.dev capability sync: opt-in via Settings > AI (self-gated by
-      // settings.modelsDevSyncEnabled inside initModelsDevSync). Non-blocking, never fatal.
-      import("@/lib/modelsDevSync")
-        .then((m) => m.initModelsDevSync())
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.warn("[STARTUP] models.dev sync failed to start (non-fatal):", msg);
-        }),
-
-      // Context-window self-correction (5004): periodically reconcile provider-declared
+      // Context-window self-correction: periodically reconcile provider-declared
       // windows (from /models discovery) into auto:discovery overrides. Never fatal.
       import("@/lib/contextWindowResolver")
         .then((m) => m.startContextWindowReconcile())
@@ -613,22 +959,19 @@ export async function registerNodejs(): Promise<void> {
           console.warn("[STARTUP] context-window reconcile failed to start (non-fatal):", msg);
         }),
 
-      // Real-time dashboard WebSocket (served on the main port at /live-ws): powers Combo Studio Live,
-      // the Home live-pulse, and Live Compression. Side-effect import triggers the
-      // flag-gated auto-start (TROUTEAI_ENABLE_LIVE_WS, default ON).
-      import("@/server/ws/liveServer")
-        .then(() => {
-          console.log("[STARTUP] Live dashboard WebSocket daemon bootstrap invoked");
-        })
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.warn(
-            "[STARTUP] Live dashboard WebSocket daemon failed to start (non-fatal):",
-            msg
-          );
-        }),
+      // Optional subsystems (dashboard socket, catalog enrichment, ...): skipped entirely in
+      // headless mode, see OPTIONAL_BOOT_SUBSYSTEMS.
+      startOptionalBootSubsystems(),
     ]);
   }
+
+  // Loading the dispatcher registers the open-sse refresh-failure alert.
+  await import("@/lib/webhookDispatcher").catch(() =>
+    console.warn("[STARTUP] Webhook dispatcher failed to load")
+  );
+  await import("@/lib/webhooks/webhookQueue")
+    .then(({ startWebhookDeliveryWorker }) => startWebhookDeliveryWorker())
+    .catch(() => console.warn("[STARTUP] Webhook delivery worker failed to start"));
 
   markServerReady();
 }

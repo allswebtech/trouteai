@@ -1,7 +1,12 @@
 // A sheet opened from another sheet (the model picker over the combo form) closes alone on
 // Escape: the sheet under it, with its unsaved edits, stays open. A single sheet still closes on
 // Escape, and once the top sheet is gone Escape closes the one under it.
-// In-process, no server and no page: the sheets run on a small stand-in for React's hooks and
+// Since the dashboard moved to the kit Dialog (Radix), the layer stack does this: Radix gives
+// Escape to the top layer only and closes it through onOpenChange(false). This check holds the
+// sheet to that path: it renders through the kit Dialog, closes only when the dialog asks to
+// close, keeps no Escape listener of its own (one on the document would close every open sheet
+// at once) and does not take Escape away from the layer stack.
+// In-process, no server and no page: the sheet runs on a small stand-in for React's hooks and
 // a small stand-in for the page's document.
 // Run from the repository root:
 //   sh tests/checks/run.sh check-w2-sheet-escape.mts
@@ -30,13 +35,12 @@ const listeners: Array<{ type: string; fn: (e: Any) => void }> = [];
     if (at !== -1) listeners.splice(at, 1);
   },
 };
-const pressEscape = () => {
-  const event = { key: "Escape", preventDefault() {}, stopImmediatePropagation() {} };
-  for (const l of [...listeners]) if (l.type === "keydown") l.fn(event);
-};
+// Modal reads the focused element while it renders the open transition.
+(globalThis as Any).HTMLElement ??= class HTMLElement {};
 
 const { IntlProvider } = await import("next-intl");
 const { default: Modal } = await import("../../src/shared/components/Modal.tsx");
+const { Dialog, DialogContent } = await import("@trouteai/ui-kit/dialog");
 const messages = JSON.parse(fs.readFileSync("src/i18n/messages/en.json", "utf8"));
 
 const React: Any = (ReactModule as Any).default ?? ReactModule;
@@ -130,27 +134,77 @@ function mount(render: () => unknown) {
   if (el.type?._context) contextValues.set(el.type._context, el.props.value);
 }
 
+function findAll(node: Any, pred: (el: Any) => boolean, out: Any[] = []): Any[] {
+  if (node == null || typeof node === "boolean") return out;
+  if (Array.isArray(node)) {
+    for (const child of node) findAll(child, pred, out);
+    return out;
+  }
+  if (typeof node === "object" && "props" in node) {
+    if (pred(node)) out.push(node);
+    findAll(node.props?.children, pred, out);
+  }
+  return out;
+}
+
 const closed: string[] = [];
-const sheet = (name: string) => {
+const sheet = (name: string, isOpen = true) => {
   const m = mount(() =>
-    Modal({ isOpen: true, onClose: () => closed.push(name), title: name, children: null } as Any)
+    Modal({ isOpen, onClose: () => closed.push(name), title: name, children: null } as Any)
   );
-  m.render();
-  return m;
+  const tree: Any = m.render();
+  return { m, tree };
 };
 
 {
   closed.length = 0;
-  const only = sheet("settings");
-  pressEscape();
-  check("Escape closes a single sheet", closed.join(",") === "settings", closed.join(","));
-  only.unmount();
+  const { m, tree } = sheet("settings");
+  check(
+    "the sheet renders through the kit Dialog",
+    tree?.type === Dialog,
+    String(tree?.type?.name)
+  );
+  check("an open sheet tells the Dialog it is open", tree?.props?.open === true);
+  tree?.props?.onOpenChange?.(false);
+  check(
+    "the Dialog asking to close (Escape) closes the sheet once",
+    closed.join(",") === "settings",
+    closed.join(",")
+  );
+  closed.length = 0;
+  tree?.props?.onOpenChange?.(true);
+  check("the Dialog opening does not close the sheet", closed.length === 0, closed.join(","));
+  const content = findAll(tree, (el) => el.type === DialogContent)[0];
+  check("the sheet content is the kit DialogContent", !!content);
+  let escapeKept = true;
+  content?.props?.onEscapeKeyDown?.({
+    key: "Escape",
+    preventDefault() {
+      escapeKept = false;
+    },
+    stopPropagation() {
+      escapeKept = false;
+    },
+  });
+  check("the sheet does not take Escape away from the layer stack", escapeKept);
+  check(
+    "the sheet adds no Escape listener of its own",
+    listeners.filter((l) => l.type === "keydown").length === 0,
+    `${listeners.length}`
+  );
+  m.unmount();
 }
 {
   closed.length = 0;
   const form = sheet("combo form");
   const picker = sheet("model picker");
-  pressEscape();
+  check(
+    "two open sheets add no document Escape listener",
+    listeners.filter((l) => l.type === "keydown").length === 0,
+    `${listeners.length}`
+  );
+  // The layer stack closes the top sheet: its Dialog asks to close, the one under it does not.
+  picker.tree?.props?.onOpenChange?.(false);
   check(
     "Escape in the picker closes the picker",
     closed.includes("model picker"),
@@ -161,15 +215,19 @@ const sheet = (name: string) => {
     !closed.includes("combo form"),
     closed.join(",")
   );
-  picker.unmount();
+  picker.m.unmount();
   closed.length = 0;
-  pressEscape();
+  form.tree?.props?.onOpenChange?.(false);
   check(
     "with the picker gone, Escape closes the combo form",
     closed.join(",") === "combo form",
     closed.join(",")
   );
-  form.unmount();
+  form.m.unmount();
+}
+{
+  const { tree } = sheet("closed sheet", false);
+  check("a closed sheet tells the Dialog it is closed", tree?.props?.open === false);
 }
 check(
   "no listener is left after the sheets are gone",

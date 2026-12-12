@@ -18,9 +18,11 @@ export default function DayHeader({ label, dayKey }: DayHeaderProps) {
       className="sticky top-0 z-10 flex items-center gap-3 py-2 px-4 bg-surface-2 border-b border-border"
       aria-label={displayLabel}
     >
-      <span className="text-xs font-semibold text-text-main">{displayLabel}</span>
+      <span className="ci-eyebrow" data-weight="medium">
+        {displayLabel}
+      </span>
       {label !== "today" && label !== "yesterday" && (
-        <span className="text-xs text-text-muted tabular-nums">{dayKey}</span>
+        <span className="text-xs text-text-muted opacity-60">{dayKey}</span>
       )}
       <div className="flex-1 h-px bg-border" />
     </div>

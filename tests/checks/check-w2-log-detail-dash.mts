@@ -1,6 +1,7 @@
 // The request log detail shows a dash where a value is missing. JSX does not read a backslash-u
 // escape in plain text, so a dash written that way shows as six characters. This renders the
-// detail of a request that went through no combo and reads the Combo cell. In-process, no server.
+// detail panel (the content of the side sheet) of a request that went through no combo and reads
+// the Combo cell. In-process, no server.
 // Run from the repository root:
 //   sh tests/checks/run.sh check-w2-log-detail-dash.mts
 import { createElement } from "react";
@@ -17,7 +18,8 @@ const check = (name: string, ok: boolean, detail = "") => {
   write(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 };
 
-const { default: RequestLoggerDetail } =
+// The panel the sheet shows: the sheet itself renders into a portal, which has no markup here.
+const { RequestLoggerDetailPanel } =
   await import("../../src/shared/components/RequestLoggerDetail.tsx");
 
 const log = {
@@ -37,7 +39,7 @@ const render = (entry: Record<string, unknown>) =>
     createElement(
       NextIntlClientProvider,
       { locale: "en", messages, timeZone: "UTC" },
-      createElement(RequestLoggerDetail, {
+      createElement(RequestLoggerDetailPanel, {
         log: entry,
         detail: null,
         loading: false,
@@ -49,7 +51,7 @@ const render = (entry: Record<string, unknown>) =>
   );
 
 const comboCell = (html: string) => {
-  const label = `>${messages.requestLoggerDetail.combo}</div>`;
+  const label = `>${messages.requestLogger.detail.combo}</div>`;
   const at = html.indexOf(label);
   // The cell ends where the next metadata cell would start, or at the end of the grid.
   return at < 0

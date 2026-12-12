@@ -123,11 +123,23 @@ export function getProvider(name) {
 }
 
 /**
+ * Explicit allowlist of providers whose authorize redirect never echoes `state` back
+ * (regression of the callback-state fix). Every other provider
+ * keeps the strict state binding enforced by `isCallbackStateAcceptable`.
+ * - cline: authorize URL only carries client_type/callback_url/redirect_uri; redirect has `?code=` only.
+ *   With no state to bind, OAuthModal never completes it from a relayed callback: the operator
+ *   pastes the callback URL by hand (`MANUAL_CALLBACK_ONLY_PROVIDERS`).
+ * - zed-hosted: native-app redirect is `?user_id=&access_token=`; the attempt is bound by its
+ *   one-time RSA key pair (server decrypts with the attempt's private key verifier).
+ */
+const STATELESS_CALLBACK_PROVIDERS: ReadonlySet<string> = new Set(["cline", "zed-hosted"]);
+
+/**
  * Generate auth data for a provider.
  *
  * Returns `{ supported: false, error }` (no `authUrl`) for providers whose
- * browser-OAuth flow is currently disabled — e.g. windsurf / devin-cli post
- * 2026-05 rebrand, where the legacy PKCE endpoint at app.devin.ai returns 404.
+ * browser-OAuth flow is currently disabled — e.g. Devin CLI. Import-token providers
+ * that also set `supportsBrowserPkce` (Devin Desktop) get a real PKCE authUrl.
  * Callers (UI / API route) should surface the `error` string and route the
  * user to the import-token flow instead.
  */
@@ -135,13 +147,16 @@ export function generateAuthData(providerName, redirectUri) {
   const provider = getProvider(providerName);
   const pkce = generatePKCE(provider.pkceVerifierBytes || 32);
   let codeVerifier = pkce.codeVerifier;
-  const { codeChallenge, state } = pkce;
+  const { codeChallenge } = pkce;
+  // Providers whose authorize URL cannot carry/echo `state` get none: a
+  // state that never round-trips would make OAuthModal reject every genuine relayed callback.
+  const state = STATELESS_CALLBACK_PROVIDERS.has(providerName) ? undefined : pkce.state;
 
-  if (provider.flowType === "import_token") {
+  if (provider.flowType === "import_token" && !provider.supportsBrowserPkce) {
     let error: string;
-    if (providerName === "windsurf" || providerName === "devin-cli") {
+    if (providerName === "devin-desktop" || providerName === "devin-cli") {
       error =
-        "Browser login disabled — paste token from https://windsurf.com/show-auth-token instead. Phase 2 will restore Firebase OAuth via app.devin.ai successor.";
+        "Browser login disabled — use the import-token flow. Paste an existing Devin API key from an authenticated Devin session; key export availability and steps vary by Devin version and account.";
     } else if (providerName === "zed") {
       error =
         "Zed does not use a browser OAuth flow. Use the Zed provider page to import credentials " +

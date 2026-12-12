@@ -1,0 +1,7 @@
+{
+  "repository": "miuuyy/codex-chatgpt-web",
+  "tag": "v4.0.7",
+  "commit": "b59d7dc51b84fb1f465ff1d00f5207f3b2b4a494",
+  "license": "MIT",
+  "notes": "Individual file headers may cite an earlier commit on the same day as this tag (e.g. 09877fa2) when that specific file's content was already final before the v4.0.7 release commit landed — that is expected per-file provenance, not drift."
+}

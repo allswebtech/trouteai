@@ -7,7 +7,7 @@
  * instead of moving; and when every account is cooling, the request waits for the first one
  * that comes back instead of handing the client an error it would retry anyway.
  */
-import { getModelLockoutInfo } from "../accountFallback.ts";
+import { getAllModelLockouts, getModelLockoutInfo } from "../accountFallback.ts";
 import { getRemainingCooldownMs } from "../providerCooldownTracker.ts";
 import * as semaphore from "../rateLimitSemaphore.ts";
 
@@ -166,4 +166,43 @@ export function paceWaitMs(key: string): number {
 export function resetPacing(): void {
   startsByKey.clear();
   learnedByKey.clear();
+}
+
+// The wait budget of a combo request when its combo sets none: every wait inside the gateway (a
+// slot, its own account, every account cooling) ends inside it, so a refusal of the gateway's own
+// is still a real 429 before a streamed client's keep-alive stream opens (60 s).
+export const RR_WAIT_BUDGET_MS = 45_000;
+
+/**
+ * When the short lock of one account on one model ends (ms since the epoch), under whatever
+ * provider id the gateway keeps it. A step of a compatible provider names the node by its prefix
+ * while the lock is kept under the node id, so a look-up by the step's provider finds nothing.
+ * Null when no short lock holds the account; a used-up quota is no short lock.
+ */
+export function accountLockEndsAt(
+  connectionId: string | null | undefined,
+  rawModel: string | null | undefined
+): number | null {
+  if (!connectionId || !rawModel) return null;
+  let end: number | null = null;
+  for (const lock of getAllModelLockouts()) {
+    if (lock.connectionId !== connectionId || lock.model !== rawModel) continue;
+    if (!(lock.remainingMs > 0) || lock.reason === "quota_exhausted") continue;
+    end = Math.max(end ?? 0, lock.until);
+  }
+  return end;
+}
+
+/**
+ * A 429 that names a retry time later than the same-target retry delay (a used-up usage
+ * window, an account paused until a reset) cannot succeed on that retry: move on to the
+ * next target at once instead of waiting and asking the same account again.
+ */
+export function retryAfterOutlastsRetry(result: Response, retryDelayMs: number): boolean {
+  if (result?.status !== 429) return false;
+  const raw = result.headers?.get?.("retry-after");
+  if (!raw) return false;
+  const seconds = Number(raw);
+  const waitMs = Number.isFinite(seconds) ? seconds * 1000 : new Date(raw).getTime() - Date.now();
+  return Number.isFinite(waitMs) && waitMs > retryDelayMs;
 }

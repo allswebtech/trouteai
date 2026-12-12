@@ -78,8 +78,20 @@ const form = (prefix: string, name: string) => ({
   apiType: "chat",
 });
 
+// The edit dialog runs the hook's save; a save that throws is shown in the dialog with its message
+// (EditCompatibleNodeModal: `await onSave(payload)` in a try, `setSaveError(error.message)`).
+const thrown: string[] = [];
+const saveAsTheDialog = async (data: ReturnType<typeof form>) => {
+  try {
+    await handleUpdateNode(data);
+  } catch (error) {
+    thrown.push(error instanceof Error ? error.message : String(error));
+  }
+};
+const shownToTheOwner = () => [...errorsShown(), ...thrown];
+
 // beta takes the prefix of alpha: refused.
-await handleUpdateNode(form("alpha", "beta"));
+await saveAsTheDialog(form("alpha", "beta"));
 check(
   "the route refuses the prefix alpha for beta",
   statuses.join(",") === "409",
@@ -87,8 +99,8 @@ check(
 );
 check(
   "the page says the prefix is already used, and the dialog stays open",
-  errorsShown().some((m) => /prefix/i.test(m)) && dialogOpen,
-  `errors ${JSON.stringify(errorsShown())}; dialog ${dialogOpen ? "open" : "closed"}`
+  shownToTheOwner().some((m) => /prefix/i.test(m)) && dialogOpen,
+  `errors ${JSON.stringify(shownToTheOwner())}; dialog ${dialogOpen ? "open" : "closed"}`
 );
 check(
   "beta keeps its prefix",
@@ -98,15 +110,31 @@ check(
 // beta gets a new name with its own prefix: saved.
 statuses.length = 0;
 useNotificationStore.getState().clearAll();
-await handleUpdateNode(form("beta", "beta shop"));
+thrown.length = 0;
+await saveAsTheDialog(form("beta", "beta shop"));
 check(
   "a save the route takes closes the dialog, with no error",
   statuses.join(",") === "200" &&
     !dialogOpen &&
     shownNode?.name === "beta shop" &&
-    errorsShown().length === 0,
-  `${statuses.join(",")}; dialog ${dialogOpen ? "open" : "closed"}; errors ${errorsShown().length}`
+    shownToTheOwner().length === 0,
+  `${statuses.join(",")}; dialog ${dialogOpen ? "open" : "closed"}; errors ${shownToTheOwner().length}`
 );
+
+// The dialog shows the thrown message: its save catches it into saveError, rendered in a Notice.
+{
+  const fs = await import("node:fs");
+  const modal = fs.readFileSync(
+    "src/app/(dashboard)/dashboard/providers/[id]/components/modals/EditCompatibleNodeModal.tsx",
+    "utf8"
+  );
+  check(
+    "the edit dialog shows the message of a refused save",
+    /await onSave\(payload\);\s*\} catch \(error\) \{\s*setSaveError\(\s*error instanceof Error && error\.message\.trim\(\)\s*\? error\.message/.test(
+      modal
+    ) && /\{saveError && \(\s*<Notice[^>]*>\s*\{saveError\}/.test(modal)
+  );
+}
 
 write(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

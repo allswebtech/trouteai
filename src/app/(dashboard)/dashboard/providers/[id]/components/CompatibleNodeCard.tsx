@@ -1,12 +1,12 @@
 "use client";
 
-import { confirmDialog } from "@/shared/components/ConfirmDialog";
+// Phase 1t.2 extraction
 import { useRouter } from "next/navigation";
-import { Button } from "@/shared/components";
-import { Rows } from "@/shared/components/easy";
+import { Card, Button, Notice } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { getApiLabel, getApiPath } from "../providerPageHelpers";
 import type { ProviderMessageTranslator } from "../providerPageHelpers";
+import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
 
 interface ProviderNode {
   baseUrl?: string;
@@ -28,7 +28,16 @@ interface CompatibleNodeCardProps {
   openApiKeyAddFlow: () => void;
   onOpenEditNodeModal: () => void;
   t: ProviderMessageTranslator;
-  notify: { error: (msg: string) => void };
+}
+
+function getProtocolLabels(t: ProviderMessageTranslator, isCc: boolean, isAnthropic: boolean) {
+  if (isCc) {
+    return { name: t("ccCompatibleLabel"), title: t("ccCompatibleDetailsTitle"), icon: "CC" };
+  }
+  if (isAnthropic) {
+    return { name: t("anthropic"), title: t("anthropicCompatibleDetails"), icon: "AC" };
+  }
+  return { name: t("openai"), title: t("openaiCompatibleDetails"), icon: "OC" };
 }
 
 export default function CompatibleNodeCard({
@@ -41,43 +50,39 @@ export default function CompatibleNodeCard({
   openApiKeyAddFlow,
   onOpenEditNodeModal,
   t,
-  notify,
 }: CompatibleNodeCardProps) {
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const router = useRouter();
+  const protocol = getProtocolLabels(t, isCcCompatible, isAnthropicCompatible);
 
   return (
-    <Rows>
-      <div data-easy="row" className="flex items-center gap-3 px-4 py-3">
-        {providerNode.iconUrl && (
-          <ProviderIcon
-            providerId={providerId}
-            src={providerNode.iconUrl}
-            size={32}
-            className="shrink-0 rounded-lg"
-            fallbackText={isCcCompatible ? "CC" : isAnthropicCompatible ? "AC" : "OC"}
-          />
-        )}
-        <div className="min-w-0 flex-1">
-          <p className="text-[13.5px] font-[550] text-text-main">
-            {isCcCompatible
-              ? t("ccCompatibleDetailsTitle")
-              : isAnthropicCompatible
-                ? t("anthropicCompatibleDetails")
-                : t("openaiCompatibleDetails")}
-          </p>
-          <p className="text-[12.5px] leading-snug text-text-muted [overflow-wrap:anywhere]">
-            {getApiLabel(t, isAnthropicProtocolCompatible, providerNode?.apiType)} ·{" "}
-            {(providerNode.baseUrl || "").replace(/\/$/, "")}/
-            {getApiPath(
-              isCcCompatible,
-              isAnthropicCompatible,
-              providerNode?.apiType,
-              providerNode?.chatPath
-            )}
-          </p>
+    <Card>
+      <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-center gap-3">
+          {providerNode.iconUrl && (
+            <ProviderIcon
+              providerId={providerId}
+              src={providerNode.iconUrl}
+              size={32}
+              className="shrink-0 rounded-lg"
+              fallbackText={protocol.icon}
+            />
+          )}
+          <div>
+            <h2 className="text-lg">{protocol.title}</h2>
+            <p className="text-sm text-text-muted">
+              {getApiLabel(t, isAnthropicProtocolCompatible, providerNode?.apiType)} ·{" "}
+              {(providerNode.baseUrl || "").replace(/\/$/, "")}/
+              {getApiPath(
+                isCcCompatible,
+                isAnthropicCompatible,
+                providerNode?.apiType,
+                providerNode?.chatPath
+              )}
+            </p>
+          </div>
         </div>
-      </div>
-      <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" icon="add" onClick={() => gateConnectionFlow(openApiKeyAddFlow)}>
             {t("add")}
           </Button>
@@ -90,15 +95,11 @@ export default function CompatibleNodeCard({
             icon="delete"
             onClick={async () => {
               if (
-                !(await confirmDialog({
-                  message: t("deleteCompatibleNodeConfirm", {
-                    type: isCcCompatible
-                      ? t("ccCompatibleLabel")
-                      : isAnthropicCompatible
-                        ? t("anthropic")
-                        : t("openai"),
-                  }),
-                }))
+                !(await requestConfirm(
+                  t("deleteCompatibleNodeConfirm", {
+                    type: protocol.name,
+                  })
+                ))
               )
                 return;
               try {
@@ -107,32 +108,23 @@ export default function CompatibleNodeCard({
                 });
                 if (res.ok) {
                   router.push("/dashboard/providers");
-                  return;
+                  router.refresh();
                 }
-                const data = await res.json().catch(() => ({}));
-                const err = data?.error;
-                notify.error(
-                  (typeof err === "string" ? err : err?.message) || t("deleteCompatibleNodeFailed")
-                );
               } catch (error) {
                 console.error("Error deleting provider node:", error);
-                notify.error(t("deleteCompatibleNodeFailed"));
               }
             }}
           >
             {t("delete")}
           </Button>
+        </div>
       </div>
       {isCcCompatible && (
-        <div className="m-3 rounded-lg border border-warning/25 bg-warning/10 px-3 py-2 text-sm text-text-muted">
-          <div className="flex items-start gap-2">
-            <span className="material-symbols-outlined mt-0.5 text-[18px] text-warning">
-              warning
-            </span>
-            <p>{t("ccCompatibleValidationHint")}</p>
-          </div>
-        </div>
+        <Notice variant="warning" icon="warning" className="mb-4">
+          {t("ccCompatibleValidationHint")}
+        </Notice>
       )}
-    </Rows>
+      {confirmDialog}
+    </Card>
   );
 }

@@ -8,16 +8,19 @@
  */
 
 import { isDashboardSessionTokenValid } from "@/server/auth/dashboardSession";
-import { cookies } from "next/headers";
-import { getSettings } from "@/lib/localDb";
-import { isPublicApiRoute } from "@/shared/constants/publicApiRoutes";
-import { extractApiKey } from "@/sse/services/auth";
+import { getCachedSettings } from "@/lib/db/readCache";
 import {
   AUTHZ_HEADER_PEER_LOCALITY,
   PEER_IP_HEADER,
   VIA_PROXY_HEADER,
 } from "@/server/authz/headers";
 import { classifyStampedPeerLocality } from "@/server/authz/peerStamp";
+import { classifyHostLocality } from "@/server/authz/routeGuard";
+import { isPublicApiRoute } from "@/shared/constants/publicApiRoutes";
+import { DASHBOARD_SESSION_COOKIE } from "@/shared/utils/dashboardSessionToken";
+import { extractApiKey } from "@/sse/services/auth";
+import { isLocalRequest } from "../../../scripts/dev/request-locality.mjs";
+import { hasConfiguredOidc, hasConfiguredPassword } from "./credentialSurface";
 
 type RequestLike = {
   cookies?: {
@@ -27,22 +30,30 @@ type RequestLike = {
   method?: string;
   nextUrl?: { hostname?: string | null; pathname?: string | null } | null;
   url?: string;
+  /** Real socket peer, present only for direct Node / test callers (never in the proxy runtime). */
+  ip?: string;
+  socket?: { remoteAddress?: string };
 };
 
-function hasConfiguredPassword(settings: Record<string, unknown>): boolean {
-  return typeof settings.password === "string" && settings.password.length > 0;
+export interface AuthRequiredOptions {
+  /**
+   * Pre-resolved trusted peer verdict. The authz policy layer already resolves
+   * locality from the token-stamped real TCP peer (`peerContext.isLoopbackRequest`)
+   * and hands it down, so the first-run gate never re-derives it from headers on
+   * the ORIGINAL (pre-strip) request — where a client-supplied copy of the
+   * pipeline's own locality header could still be present.
+   */
+  loopback?: boolean;
+  /**
+   * Judge a public-classified path as if it were a management path. A public route
+   * that does its own management check (`requireManagementAuth`) must not inherit the
+   * "public, no auth needed" shortcut of the fresh-install window, or a remote caller
+   * passes the check before a password exists.
+   */
+  ignorePublicRoute?: boolean;
 }
-function hasConfiguredOidc(settings: Record<string, unknown>): boolean {
-  return (
-    settings.oidcEnabled === true &&
-    typeof settings.oidcIssuer === "string" &&
-    settings.oidcIssuer.trim().length > 0 &&
-    typeof settings.oidcClientId === "string" &&
-    settings.oidcClientId.trim().length > 0 &&
-    typeof settings.oidcClientSecret === "string" &&
-    settings.oidcClientSecret.trim().length > 0
-  );
-}
+
+export { hasConfiguredOidc, hasConfiguredPassword };
 
 function getRequestPathname(request: RequestLike | Request | null | undefined): string | null {
   const nextPathname =
@@ -90,33 +101,87 @@ function getRequestMethod(request: RequestLike | Request | null | undefined): st
   return "GET";
 }
 
+function getHeaderValue(
+  request: RequestLike | Request | null | undefined,
+  name: string
+): string | null {
+  const requestHeaders =
+    request && typeof request === "object" && "headers" in request ? request.headers : undefined;
+  return requestHeaders?.get?.(name) ?? null;
+}
+
+function getSocketPeerAddress(request: RequestLike | Request | null | undefined): string | null {
+  if (!request || typeof request !== "object") return null;
+  const candidate = request as RequestLike;
+  if (typeof candidate.ip === "string" && candidate.ip) return candidate.ip;
+  const remoteAddress = candidate.socket?.remoteAddress;
+  return typeof remoteAddress === "string" && remoteAddress ? remoteAddress : null;
+}
+
 /**
- * True only when the request provably comes from the machine itself: the real TCP peer
- * (stamped by scripts/dev/run-next.mjs with a per-process secret) is loopback and the
- * request did not arrive through a reverse proxy. Never derived from the Host header,
- * which any client can spoof.
+ * True only when the request provably comes from the machine itself (the one rule of
+ * scripts/dev/request-locality.mjs: a loopback socket AND a loopback Host AND no forwarding
+ * header). Never derived from the Host header alone, which any client can spoof.
  */
 export function isTrustedLoopbackRequest(
   request: RequestLike | Request | null | undefined
 ): boolean {
-  const headers =
-    request && typeof request === "object" && "headers" in request
-      ? (request.headers as Headers | undefined)
-      : undefined;
-  if (!headers || typeof headers.get !== "function") return false;
-  const stamp = headers.get(PEER_IP_HEADER);
-  if (stamp) {
-    return (
-      classifyStampedPeerLocality(
-        stamp,
-        headers.get(VIA_PROXY_HEADER),
-        process.env.TROUTEAI_PEER_STAMP_TOKEN
-      ) === "loopback"
+  return getRequestPeerLocality(request) === "loopback";
+}
+
+/** The same verdict as isTrustedLoopbackRequest (the name route handlers use). */
+export function isLoopbackRequest(request: RequestLike | Request | null | undefined): boolean {
+  return isTrustedLoopbackRequest(request);
+}
+
+/**
+ * Trusted three-way locality of the caller, so route handlers can apply the LOCAL_ONLY
+ * semantics (loopback OR private LAN, never via a reverse proxy) to a single capability
+ * inside a route that stays reachable remotely. Signals, in this order:
+ *
+ *   1. The token-stamped real TCP peer (`PEER_IP_HEADER` + `VIA_PROXY_HEADER`, written by
+ *      the custom Node server after deleting any client-supplied value; the via-proxy
+ *      marker also carries the Host and forwarding verdict). This is what the policy layer
+ *      sees on the ORIGINAL request. A stamp that fails validation → remote.
+ *   2. The pipeline's own locality verdict (`AUTHZ_HEADER_PEER_LOCALITY`), which route
+ *      handlers see after `runAuthzPipeline` stripped every client-supplied copy and
+ *      re-stamped it from (1). Trusted only while the per-process stamp token exists.
+ *   3. A real socket peer for direct Node callers that never went through the pipeline:
+ *      loopback only with a loopback Host and no forwarding header.
+ *
+ * Anything else → remote (fail closed).
+ */
+export function getRequestPeerLocality(
+  request: RequestLike | Request | null | undefined
+): "loopback" | "lan" | "remote" {
+  if (!request || typeof request !== "object") return "remote";
+
+  const stampToken = process.env.TROUTEAI_PEER_STAMP_TOKEN;
+
+  const stampedPeer = getHeaderValue(request, PEER_IP_HEADER);
+  if (stampedPeer !== null) {
+    return classifyStampedPeerLocality(
+      stampedPeer,
+      getHeaderValue(request, VIA_PROXY_HEADER),
+      stampToken
     );
   }
-  // Route handlers: the authz middleware replaced the stamp with its own verdict and
-  // strips any client-supplied copy of this header before the request reaches them.
-  return headers.get(AUTHZ_HEADER_PEER_LOCALITY) === "loopback";
+
+  const pipelineVerdict = getHeaderValue(request, AUTHZ_HEADER_PEER_LOCALITY);
+  if (pipelineVerdict !== null && stampToken) {
+    return pipelineVerdict === "loopback" || pipelineVerdict === "lan" ? pipelineVerdict : "remote";
+  }
+
+  const socketPeer = getSocketPeerAddress(request);
+  if (!socketPeer) return "remote";
+  const locality = classifyHostLocality(socketPeer);
+  if (locality !== "loopback") return locality;
+  return isLocalRequest({
+    socketAddress: socketPeer,
+    get: (name: string) => getHeaderValue(request, name),
+  })
+    ? "loopback"
+    : "remote";
 }
 
 function getCookieValueFromHeader(headers: Headers | undefined, name: string): string | null {
@@ -192,6 +257,30 @@ async function validateBearerApiKeyForManagement(apiKey: string | null): Promise
   }
 }
 
+/**
+ * Whether the bearer key on this request holds `scope`, or a full management
+ * scope. Used by the cache routes so a machine client with `read:cache` or
+ * `write:cache` can reach them without a dashboard session. A key
+ * with only one of those scopes does not pass `isAuthenticated`, which is
+ * what keeps it out of every other management route.
+ */
+export async function isCacheScopedKey(request: Request, scope: string): Promise<boolean> {
+  const apiKey = extractApiKey(request, { allowUrl: false });
+  if (!apiKey) return false;
+  try {
+    const [{ validateApiKey, getApiKeyMetadata }, { hasCacheScope }] = await Promise.all([
+      import("@/lib/db/apiKeys"),
+      import("@/shared/constants/managementScopes"),
+    ]);
+    if (!(await validateApiKey(apiKey))) return false;
+    const metadata = await getApiKeyMetadata(apiKey);
+    if (!metadata) return false;
+    return hasCacheScope(metadata.scopes, scope);
+  } catch {
+    return false;
+  }
+}
+
 export function isManagementApiRequest(request: RequestLike | Request): boolean {
   const pathname = getRequestPathname(request);
   if (!pathname?.startsWith("/api/")) return false;
@@ -208,21 +297,25 @@ export async function isDashboardSessionAuthenticated(
     request &&
     typeof request === "object" &&
     "cookies" in request &&
-    request.cookies?.get?.("auth_token")?.value
-      ? request.cookies.get("auth_token")?.value || null
+    request.cookies?.get?.(DASHBOARD_SESSION_COOKIE)?.value
+      ? request.cookies.get(DASHBOARD_SESSION_COOKIE)?.value || null
       : null;
 
   const requestHeaders =
     request && typeof request === "object" && "headers" in request ? request.headers : undefined;
 
   if (!token) {
-    token = getCookieValueFromHeader(requestHeaders, "auth_token");
+    token = getCookieValueFromHeader(requestHeaders, DASHBOARD_SESSION_COOKIE);
   }
 
   if (!token) {
     try {
+      // Lazy: `next/headers` only resolves inside the Next.js runtime. The MCP server
+      // bundle now reaches this module through keyConnectionScope → comboTargetKeyPolicy
+      // → apiKeyPolicy and must stay importable on plain Node.
+      const { cookies } = await import("next/headers");
       const cookieStore = await cookies();
-      token = cookieStore.get("auth_token")?.value || null;
+      token = cookieStore.get(DASHBOARD_SESSION_COOKIE)?.value || null;
     } catch {
       token = null;
     }
@@ -301,12 +394,20 @@ export function isPublicRoute(pathname: string, method = "GET"): boolean {
  * If requireLogin is explicitly false, auth is skipped. Fresh installs without
  * a password keep their unauthenticated bootstrap path only on loopback
  * requests; exposed network requests must configure INITIAL_PASSWORD or log in.
+ *
+ * "Loopback" is the trusted peer verdict (`isLoopbackRequest` above, or the
+ * policy-supplied `options.loopback`), never the Host header.
  */
 export async function isAuthRequired(
-  request?: RequestLike | Request | null | undefined
+  request?: RequestLike | Request | null | undefined,
+  options?: AuthRequiredOptions
 ): Promise<boolean> {
   try {
-    const settings = await getSettings();
+    // Cached read (5s TTL): updateSettings() busts it synchronously, so
+    // requireLogin flips take effect on the very next request. Writers that
+    // bypass updateSettings() (the CLI settings-store.mjs in another process)
+    // can lag by up to the 5s TTL.
+    const settings = await getCachedSettings();
     if (settings.requireLogin === false) return false;
 
     if (
@@ -321,11 +422,11 @@ export async function isAuthRequired(
 
       const pathname = getRequestPathname(request);
       const method = getRequestMethod(request);
-      if (pathname && isPublicApiRoute(pathname, method)) {
+      if (!options?.ignorePublicRoute && pathname && isPublicApiRoute(pathname, method)) {
         return false;
       }
 
-      if (!isTrustedLoopbackRequest(request)) return true;
+      if (!(options?.loopback ?? isTrustedLoopbackRequest(request))) return true;
 
       if (
         isOnboardingBootstrapPath(pathname) ||

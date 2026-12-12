@@ -66,7 +66,10 @@ check(
 );
 check(
   "a legacy function_call message is part of the key",
-  sig([user, { role: "assistant", content: null, function_call: { name: "a", arguments: "1" } }]) !==
+  sig([
+    user,
+    { role: "assistant", content: null, function_call: { name: "a", arguments: "1" } },
+  ]) !==
     sig([user, { role: "assistant", content: null, function_call: { name: "a", arguments: "2" } }])
 );
 
@@ -104,7 +107,8 @@ const plain = [
 check("plain Chat messages keep the key they had", sig(plain) === legacy(plain));
 check(
   "a Responses message item keeps the key of the same plain message",
-  sig([{ type: "message", role: "user", content: "Hi" }]) === legacy([{ role: "user", content: "Hi" }])
+  sig([{ type: "message", role: "user", content: "Hi" }]) ===
+    legacy([{ role: "user", content: "Hi" }])
 );
 check("a string input keeps its key", sig("Hi") === legacy([{ role: "user", content: "Hi" }]));
 check("an empty or odd conversation does not throw", sig([]) === sig(null) && !!sig([null, 3]));
@@ -146,13 +150,28 @@ check(
     semanticCacheParams({ ...base, top_logprobs: 0 }) !== null &&
     semanticCacheParams({ ...base, stop: "" }) !== null
 );
-check("service_tier does not change the key", keyOf({ ...base, service_tier: "flex" }) === keyOf(base));
+check(
+  "service_tier does not change the key",
+  keyOf({ ...base, service_tier: "flex" }) === keyOf(base)
+);
 
-// Cost of the extra fields on the read path: one pass over a short constant list.
-const t0 = performance.now();
-for (let i = 0; i < 20000; i++) semanticCacheParams(base);
-const perCallUs = ((performance.now() - t0) / 20000) * 1000;
-check("params read stays cheap (under 5 us per request)", perCallUs < 5, `${perCallUs.toFixed(2)} us`);
+// Cost of the extra fields on the read path: one pass over a short constant list. Timed in this
+// thread's CPU time (a slow or busy computer does not count), the fastest of five rounds.
+const cpuMs = () => {
+  const used = process.threadCpuUsage();
+  return (used.user + used.system) / 1000;
+};
+let perCallUs = Infinity;
+for (let round = 0; round < 5; round++) {
+  const at = cpuMs();
+  for (let i = 0; i < 20000; i++) semanticCacheParams(base);
+  perCallUs = Math.min(perCallUs, ((cpuMs() - at) / 20000) * 1000);
+}
+check(
+  "params read stays cheap (under 5 us of CPU per request)",
+  perCallUs < 5,
+  `${perCallUs.toFixed(2)} us`
+);
 
 console.log(failed ? `\n${failed} check(s) FAILED` : "\nAll checks passed");
 process.exit(failed ? 1 : 0);

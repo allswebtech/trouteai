@@ -2,7 +2,7 @@
 import { useMemo } from "react";
 import { useSearchParams, useRouter, usePathname } from "next/navigation";
 import { useTranslations } from "next-intl";
-import { ScrollX } from "@/shared/components/easy";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@trouteai/ui-kit/tabs";
 import GlobalConfigTab from "./proxy/GlobalConfigTab";
 import ProxyPoolTab from "./proxy/ProxyPoolTab";
 import FreePoolTab from "./proxy/FreePoolTab";
@@ -39,38 +39,38 @@ export default function ProxyTab() {
   };
 
   return (
-    <div className="flex flex-col gap-4">
-      <ScrollX className="border-b border-border">
-      <div
-        className="flex gap-4"
-        role="tablist"
+    <Tabs
+      variant="underline"
+      value={activeTab}
+      onValueChange={(next) => handleTabChange(next as TabId)}
+      className="flex flex-col gap-4"
+    >
+      <TabsList
         aria-label={translateOrFallback("proxySubTabsAria", "Proxy sections")}
+        className="max-w-full overflow-x-auto"
       >
         {TABS.map((tab) => (
-          <button
-            key={tab.id}
-            role="tab"
-            aria-selected={activeTab === tab.id}
-            onClick={() => handleTabChange(tab.id)}
-            className={`-mb-px min-h-11 shrink-0 px-1 py-2 text-sm font-medium border-b-2 whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 ${
-              activeTab === tab.id
-                ? "border-primary text-text-main"
-                : "border-transparent text-text-muted hover:text-text-main"
-            }`}
-          >
+          <TabsTrigger key={tab.id} value={tab.id} className="whitespace-nowrap">
             {translateOrFallback(tab.labelKey, tab.fallback)}
-          </button>
+          </TabsTrigger>
         ))}
-      </div>
-      </ScrollX>
+      </TabsList>
 
-      <div role="tabpanel">
-        {activeTab === "global-config" && <GlobalConfigTab />}
-        {activeTab === "proxy-pool" && <ProxyPoolTab />}
-        {activeTab === "free-pool" && <FreePoolTab />}
-        {activeTab === "documentation" && <DocumentationTab />}
-        {activeTab === "subscriptions" && <SubscriptionTab />}
-      </div>
-    </div>
+      <TabsContent value="global-config">
+        <GlobalConfigTab />
+      </TabsContent>
+      <TabsContent value="proxy-pool">
+        <ProxyPoolTab />
+      </TabsContent>
+      <TabsContent value="free-pool">
+        <FreePoolTab />
+      </TabsContent>
+      <TabsContent value="documentation">
+        <DocumentationTab />
+      </TabsContent>
+      <TabsContent value="subscriptions">
+        <SubscriptionTab />
+      </TabsContent>
+    </Tabs>
   );
 }

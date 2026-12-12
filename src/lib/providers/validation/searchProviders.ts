@@ -5,12 +5,53 @@ import { SAFE_OUTBOUND_FETCH_PRESETS, safeOutboundFetch } from "@/shared/network
 import { getProviderOutboundGuard } from "@/shared/network/outboundUrlGuardPolicy";
 import { withCustomUserAgent } from "./headers";
 import { toValidationErrorResult, validationWrite } from "./transport";
+import {
+  NIMBLE_CLIENT_SOURCE,
+  NIMBLE_CLIENT_SOURCE_HEADER,
+} from "@trouteai/open-sse/config/nimble.ts";
+import {
+  KEENABLE_API_BASE,
+  KEENABLE_APP_TITLE,
+  KEENABLE_TITLE_HEADER,
+} from "@trouteai/open-sse/config/keenable.ts";
+
+// Providers whose HTTP 400 means "bad credentials", not a request-shape quirk. Google Custom
+// Search answers 400 for an invalid API key (API_KEY_INVALID) and for an unknown Search Engine ID
+// ("Request contains an invalid argument"), so the lenient < 500 policy below would report a wrong
+// key/cx as valid. 429 stays valid on purpose: an exhausted quota still proves the key + cx work.
+// Fixed messages only — the upstream body is never echoed (error sanitization rule).
+const STRICT_BAD_REQUEST_ERRORS: Record<string, string> = {
+  "google-pse-search": "Google PSE validation failed. Check the API key and Search Engine ID (cx).",
+};
+
+// Providers probed at a base URL the operator can save on the connection. A 404 there means the
+// address is wrong, so the lenient < 500 policy below must not report it as a working key. (A
+// redirect already fails: the probe never follows one.) Fixed messages only.
+const STRICT_ENDPOINT_ERRORS: Record<string, string> = {
+  "google-pse-search": "Google PSE validation failed. Check the base URL.",
+};
+
+// Fixed message for a status the provider's strict policy rejects (400 bad request, 404 wrong
+// endpoint), or undefined when the lenient policy below applies.
+function strictStatusError(status: number, providerId?: string): string | undefined {
+  if (!providerId) return undefined;
+  if (status === 400) return STRICT_BAD_REQUEST_ERRORS[providerId];
+  if (status === 404) return STRICT_ENDPOINT_ERRORS[providerId];
+  return undefined;
+}
+
+// Base URL saved on the connection (trimmed, no trailing slashes), or the default.
+function savedBaseUrlOr(providerSpecificData: any, fallback: string): string {
+  const saved = providerSpecificData?.baseUrl;
+  return typeof saved === "string" && saved.trim() ? saved.trim().replace(/\/+$/, "") : fallback;
+}
 
 export async function validateSearchProvider(
   url: string,
   init: RequestInit,
   providerSpecificData: any = {},
-  isLocal: boolean = false
+  isLocal: boolean = false,
+  providerId?: string
 ): Promise<{ valid: boolean; error: string | null; unsupported: false }> {
   try {
     const response = await safeOutboundFetch(url, {
@@ -22,10 +63,12 @@ export async function validateSearchProvider(
     if (response.status === 401 || response.status === 403) {
       return { valid: false, error: "Invalid API key", unsupported: false };
     }
+    const strictError = strictStatusError(response.status, providerId);
+    if (strictError) return { valid: false, error: strictError, unsupported: false };
     // For provider setup we only need to confirm authentication passed.
     // Search providers may return non-auth statuses for exhausted credits,
     // rate limiting, or request-shape quirks while still accepting the key.
-    if (response.status < 500) {
+    if (response.status < 500 && providerId !== "aimlapi") {
       return { valid: true, error: null, unsupported: false };
     }
     return { valid: false, error: `Validation failed: ${response.status}`, unsupported: false };
@@ -38,6 +81,14 @@ export const SEARCH_VALIDATOR_CONFIGS: Record<
   string,
   (apiKey: string, providerSpecificData?: any) => { url: string; init: RequestInit }
 > = {
+  // This endpoint checks the connection's key without running a billable tool.
+  aimlapi: (apiKey) => ({
+    url: "https://api.aimlapi.com/v1/key",
+    init: {
+      method: "GET",
+      headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
+    },
+  }),
   "serper-search": (apiKey) => ({
     url: "https://google.serper.dev/search",
     init: {
@@ -69,6 +120,14 @@ export const SEARCH_VALIDATOR_CONFIGS: Record<
       body: JSON.stringify({ query: "test", numResults: 1 }),
     },
   }),
+  "anysearch-search": (apiKey) => ({
+    url: "https://api.anysearch.com/v1/search",
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ query: "test", max_results: 1 }),
+    },
+  }),
   "tavily-search": (apiKey) => ({
     url: "https://api.tavily.com/search",
     init: {
@@ -77,21 +136,73 @@ export const SEARCH_VALIDATOR_CONFIGS: Record<
       body: JSON.stringify({ query: "test", max_results: 1 }),
     },
   }),
+  context7: (apiKey) => ({
+    url: "https://context7.com/api/v1/search?query=test",
+    init: {
+      method: "GET",
+      headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
+    },
+  }),
   "google-pse-search": (apiKey, providerSpecificData = {}) => {
     const cx = providerSpecificData?.cx;
     if (!cx || typeof cx !== "string") {
       throw new Error("Programmable Search Engine ID (cx) is required");
     }
+    // Probe the address the search handler calls: a base URL saved on the connection
+    // (providerSpecificData.baseUrl) replaces the default, as resolveSearchBaseUrl does at runtime.
+    const baseUrl = savedBaseUrlOr(
+      providerSpecificData,
+      "https://www.googleapis.com/customsearch/v1"
+    );
     return {
-      url: `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(apiKey)}&cx=${encodeURIComponent(
-        cx
-      )}&q=test&num=1`,
+      url: `${baseUrl}?key=${encodeURIComponent(apiKey)}&cx=${encodeURIComponent(cx)}&q=test&num=1`,
       init: {
         method: "GET",
         headers: { Accept: "application/json" },
       },
     };
   },
+  "nimble-search": (apiKey) => ({
+    url: "https://sdk.nimbleway.com/v1/search",
+    init: {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+        [NIMBLE_CLIENT_SOURCE_HEADER]: NIMBLE_CLIENT_SOURCE,
+      },
+      body: JSON.stringify({
+        query: "test",
+        max_results: 1,
+        search_depth: "lite",
+      }),
+    },
+  }),
+  // Deliberately incomplete body (no search_queries/objective) so the probe never runs a
+  // real search: an accepted key answers with a request-validation 4xx (< 500 → valid),
+  // a rejected key with 401/403. validateSearchProvider never follows redirects.
+  "parallel-search": (apiKey) => ({
+    url: "https://api.parallel.ai/v1/search",
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-api-key": apiKey },
+      body: JSON.stringify({ mode: "fast" }),
+    },
+  }),
+  // Keyed endpoint only: an invalid key answers 401, a valid one runs a 1-result search.
+  // The key goes to the fixed Keenable host; validateSearchProvider never follows redirects.
+  "keenable-search": (apiKey) => ({
+    url: `${KEENABLE_API_BASE}/v1/search`,
+    init: {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-API-Key": apiKey,
+        [KEENABLE_TITLE_HEADER]: KEENABLE_APP_TITLE,
+      },
+      body: JSON.stringify({ query: "test", max_results: 1 }),
+    },
+  }),
   "linkup-search": (apiKey) => ({
     url: "https://api.linkup.so/v1/search",
     init: {
@@ -147,6 +258,26 @@ export const SEARCH_VALIDATOR_CONFIGS: Record<
       body: JSON.stringify({ query: "test", max_results: 1 }),
     },
   }),
+  "x-search": (apiKey) => ({
+    url: "https://api.x.ai/v1/responses",
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({
+        model: "grok-4.6",
+        stream: false,
+        input: "test",
+        tools: [{ type: "x_search" }],
+      }),
+    },
+  }),
+  "xquik-search": (apiKey) => ({
+    url: "https://xquik.com/api/v1/x/tweets/search?q=test&limit=1",
+    init: {
+      method: "GET",
+      headers: { Accept: "application/json", "x-api-key": apiKey },
+    },
+  }),
   "zai-search": (apiKey, providerSpecificData = {}) => {
     const baseUrl =
       typeof providerSpecificData?.baseUrl === "string" && providerSpecificData.baseUrl.trim()
@@ -173,14 +304,27 @@ export const SEARCH_VALIDATOR_CONFIGS: Record<
   // Probe each provider's real fetch endpoint with the same Bearer auth the executor
   // uses; validateSearchProvider maps 200/<500 → valid, 401/403 → invalid key,
   // >=500 → failure (a credit-exhausted / rate-limited key still validates).
-  firecrawl: (apiKey) => ({
-    url: "https://api.firecrawl.dev/v1/scrape",
-    init: {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({ url: "https://example.com", formats: ["markdown"] }),
-    },
-  }),
+  firecrawl: (apiKey, providerSpecificData = {}) => {
+    const envBase = process.env.FIRECRAWL_BASE_URL?.trim();
+    const baseUrl = envBase
+      ? envBase.replace(/\/+$/, "")
+      : typeof providerSpecificData?.baseUrl === "string" && providerSpecificData.baseUrl.trim()
+        ? providerSpecificData.baseUrl.trim().replace(/\/+$/, "")
+        : "https://api.firecrawl.dev";
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (apiKey) {
+      headers["Authorization"] = `Bearer ${apiKey}`;
+    }
+    const isDefaultBaseUrl = baseUrl === "https://api.firecrawl.dev";
+    return {
+      url: `${baseUrl}${isDefaultBaseUrl ? "/v2/scrape" : "/v1/scrape"}`,
+      init: {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ url: "https://example.com", formats: ["markdown"] }),
+      },
+    };
+  },
   "jina-reader": (apiKey) => ({
     url: "https://r.jina.ai/https://example.com",
     init: {

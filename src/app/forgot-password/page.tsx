@@ -1,10 +1,19 @@
 "use client";
 
-import Link from "next/link";
-import { useTranslations } from "next-intl";
-import { Card } from "@/shared/components";
-import AuthLayout from "@/shared/components/layouts/AuthLayout";
+import Icon from "@/shared/components/Icon";
 
+import { useTranslations } from "next-intl";
+import Link from "next/link";
+// Direct module imports, not the "@/shared/components" barrel (it ships the dashboard shell).
+import Card from "@/shared/components/Card";
+import { TRouteAILockup } from "@/shared/components/TRouteAILogo";
+
+/**
+ * Forgot Password Page — the admin password can only be reset on the machine that runs
+ * TRouteAI: `trouteai reset-password` (an npm install) or, on SixPanel, the website's
+ * Terminal with `DATA_DIR=.trouteai-data npm exec --no -- trouteai reset-password` (a website
+ * there has no global command).
+ */
 function ResetMethod({
   icon,
   title,
@@ -19,20 +28,15 @@ function ResetMethod({
   hint: string;
 }) {
   return (
-    <Card>
-      <div className="flex items-start gap-3">
-        <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-surface-2 text-primary-text">
-          <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-            {icon}
-          </span>
+    <Card className="mb-4">
+      <div className="flex items-start gap-4 p-2">
+        <div className="flex items-center justify-center size-10 rounded-lg bg-bg-subtle text-text-muted shrink-0 mt-0.5">
+          <Icon name={icon} size={20} />
         </div>
-        <div className="min-w-0 flex-1">
-          <h2 className="mb-1 text-sm font-semibold text-text-main">{title}</h2>
-          <p className="mb-3 text-sm text-text-muted">{description}</p>
-          <div className="mb-3 flex items-center gap-2 overflow-x-auto always-dark rounded-control bg-console-bg px-3 py-2.5 font-mono text-sm text-[var(--color-console-text)]">
-            <span className="select-none opacity-60" aria-hidden="true">
-              $
-            </span>
+        <div className="flex-1">
+          <h2 className="text-lg mb-1">{title}</h2>
+          <p className="text-sm text-text-muted mb-3">{description}</p>
+          <div className="bg-bg-subtle rounded-lg p-3 mb-3 font-mono text-sm text-text-main border border-border overflow-x-auto">
             <code>{command}</code>
           </div>
           <p className="text-xs text-text-muted">{hint}</p>
@@ -42,54 +46,45 @@ function ResetMethod({
   );
 }
 
-/**
- * Forgot Password Page — the admin password can only be reset on the machine that runs
- * TRouteAI: `trouteai reset-password` (an npm install) or, on SixPanel, the website's
- * Terminal with `DATA_DIR=.trouteai-data npm exec --no -- trouteai reset-password` (a website there has no global command).
- */
 export default function ForgotPasswordPage() {
   const t = useTranslations("auth");
 
   return (
-    <AuthLayout>
-      <div className="w-full">
-        <div className="mb-5">
-          <h1 className="text-xl font-bold tracking-tight text-text-main">{t("resetPassword")}</h1>
-          <p className="mt-1 text-sm text-text-muted">{t("resetDescription")}</p>
+    <div className="min-h-screen flex items-center justify-center p-4">
+      <div className="w-full max-w-lg">
+        <div className="text-center mb-8">
+          <div className="mb-6 flex justify-center">
+            <TRouteAILockup />
+          </div>
+          <h1 className="ci-heading text-3xl mb-2">{t("resetPassword")}</h1>
+          <p className="text-text-muted">{t("resetDescription")}</p>
         </div>
 
-        <div className="mb-6 flex flex-col gap-3">
-          <ResetMethod
-            icon="terminal"
-            title={t("methodCliTitle")}
-            description={t("methodCliDescription")}
-            command="trouteai reset-password"
-            hint={t("methodCliHint")}
-          />
-          <ResetMethod
-            icon="dns"
-            title={t("methodPanelTitle")}
-            description={t("methodPanelDescription")}
-            command="DATA_DIR=.trouteai-data npm exec --no -- trouteai reset-password"
-            hint={t("methodPanelHint")}
-          />
-        </div>
+        <ResetMethod
+          icon="terminal"
+          title={t("methodCliTitle")}
+          description={t("methodCliDescription")}
+          command="trouteai reset-password"
+          hint={t("methodCliHint")}
+        />
+        <ResetMethod
+          icon="dns"
+          title={t("methodPanelTitle")}
+          description={t("methodPanelDescription")}
+          command="DATA_DIR=.trouteai-data npm exec --no -- trouteai reset-password"
+          hint={t("methodPanelHint")}
+        />
 
-        <div className="text-center">
+        <div className="text-center mt-6">
           <Link
             href="/login"
-            className="inline-flex items-center gap-1 min-h-11 rounded-sm px-2 text-sm text-text-muted transition-colors hover:text-text-main focus-visible:outline-none"
+            className="text-sm text-primary hover:underline inline-flex items-center gap-1"
           >
-            <span
-              className="material-symbols-outlined text-[16px] rtl:rotate-180"
-              aria-hidden="true"
-            >
-              arrow_back
-            </span>
+            <Icon name="arrow_back" size={16} />
             {t("backToLogin")}
           </Link>
         </div>
       </div>
-    </AuthLayout>
+    </div>
   );
 }

@@ -2,7 +2,7 @@
 
 import { useTranslations } from "next-intl";
 import { useShallow } from "zustand/react/shallow";
-import { SwitchRow } from "@/shared/components/easy";
+import { Toggle } from "@/shared/components";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 
 export default function AccountEmailVisibilitySetting() {
@@ -18,14 +18,25 @@ export default function AccountEmailVisibilitySetting() {
     typeof t.has === "function" && t.has(key) ? t(key) : fallback;
 
   return (
-    <SwitchRow
-      title={label("accountEmailVisibility", "Account email visibility")}
-      sub={label(
-        "accountEmailVisibilityDesc",
-        "Show full account emails across providers, combos, logs, quota, and playground screens. Turn this off to mask them by default."
-      )}
-      checked={emailsVisible}
-      onChange={setEmailsVisible}
-    />
+    <div className="pt-4 border-t border-border">
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <p className="font-medium">
+            {label("accountEmailVisibility", "Account email visibility")}
+          </p>
+          <p className="text-sm text-text-muted">
+            {label(
+              "accountEmailVisibilityDesc",
+              "Show full account emails across providers, combos, logs, quota, and playground screens. Turn this off to mask them by default."
+            )}
+          </p>
+        </div>
+        <Toggle
+          checked={emailsVisible}
+          onChange={setEmailsVisible}
+          ariaLabel={label("accountEmailVisibility", "Account email visibility")}
+        />
+      </div>
+    </div>
   );
 }

@@ -1,13 +1,13 @@
 import { NextResponse } from "next/server";
-import { createProviderConnection } from "@/models";
+import { getRouteHandlerTranslations } from "@/i18n/routeHandlerTranslations";
 import { isTrustedLoopbackRequest } from "@/shared/utils/apiAuth";
-import { parseTraeCallbackQuery } from "./parseCallback";
 import {
   CSP_HEADER,
   buildContentSecurityPolicy,
   createCspNonce,
   readCspNonce,
 } from "@/server/security/csp.mjs";
+import { handleTraeCallback } from "./handleCallback";
 
 /**
  * GET /authorize
@@ -32,11 +32,17 @@ import {
  * opening window before closing itself — that's how TraeAuthModal knows
  * the import succeeded.
  *
- * State validation: the caller passes its UUID as `login_trace_id` in the
- * authorize URL; Trae echoes it back as `loginTraceID`. The modal verifies
- * the echoed state before trusting the postMessage.
+ * State validation: the dashboard requests a one-time state from
+ * POST /api/oauth/trae/authorize-state and passes it as `login_trace_id` in the
+ * authorize URL; Trae echoes it back as `loginTraceID`. The callback is only
+ * honoured for a state issued that way, and the modal checks the echoed value
+ * before trusting the postMessage.
  */
-function htmlClose(request: Request, message: Record<string, unknown>): NextResponse {
+function htmlClose(
+  request: Request,
+  message: Record<string, unknown>,
+  t: (key: string) => string
+): NextResponse {
   // Embedding values: only emit the small/sanitized status payload — never the
   // raw token. We post to the loopback origin pair (localhost + 127.0.0.1) on
   // this same port rather than "*": Trae forces the callback onto 127.0.0.1,
@@ -47,6 +53,8 @@ function htmlClose(request: Request, message: Record<string, unknown>): NextResp
     type: "trae-oauth-callback",
     ...message,
   }).replace(/</g, "\\u003c");
+  const title = message.success ? t("traeAuthorizationSuccess") : t("traeAuthorizationFailed");
+  const body = message.success ? t("closeAuthorizationWindow") : t("returnToDashboard");
   // CSP without 'unsafe-inline': the inline script runs only with the nonce. src/proxy.ts
   // already sent a nonce CSP for this path (that response header wins), so reuse its nonce;
   // otherwise make one and send the matching policy ourselves.
@@ -57,8 +65,8 @@ function htmlClose(request: Request, message: Record<string, unknown>): NextResp
   });
   return new NextResponse(
     `<!doctype html><html><body style="font:16px sans-serif;padding:40px">
-      <h2 style="margin:0 0 8px">Trae authorization ${message.success ? "✓" : "failed"}</h2>
-      <p>${message.success ? "You can close this window." : "Return to the dashboard."}</p>
+      <h2 style="margin:0 0 8px">${title}</h2>
+      <p>${body}</p>
       <script nonce="${nonce}">
         (function () {
           try {
@@ -79,30 +87,36 @@ function htmlClose(request: Request, message: Record<string, unknown>): NextResp
 }
 
 export async function GET(request: Request) {
+  // Not next-intl/server: a route handler that reaches src/i18n/request.ts bundles every
+  // locale catalog a second time. See src/i18n/routeHandlerTranslations.ts.
+  const t = await getRouteHandlerTranslations("auth");
   // This page runs before any sign-in and stores a connection, so only this computer may use
   // it. Trae always sends the browser back to http://127.0.0.1:<port>/authorize, so the real
   // popup is a loopback peer; a caller from the network or through a tunnel is not.
   if (!isTrustedLoopbackRequest(request)) {
-    return htmlClose(request, {
-      success: false,
-      error: "Trae sign-in can only finish on the computer that runs the gateway",
-    });
+    return htmlClose(
+      request,
+      {
+        success: false,
+        error: "Trae sign-in can only finish on the computer that runs the gateway",
+      },
+      t
+    );
   }
-  const url = new URL(request.url);
-  const q = url.searchParams;
-  const parsed = parseTraeCallbackQuery(q);
-  if (!parsed.ok) {
-    return htmlClose(request, { success: false, error: parsed.error });
-  }
+  const q = new URL(request.url).searchParams;
   try {
-    const connection: any = await createProviderConnection(parsed.record);
-    return htmlClose(request, {
-      success: true,
-      connectionId: connection.id,
-      loginTraceId: q.get("loginTraceID") || null,
-    });
+    const result = await handleTraeCallback(q);
+    return htmlClose(request, result, t);
   } catch (err: any) {
     console.error("[trae callback] error:", err);
-    return htmlClose(request, { success: false, error: "Internal error during callback" });
+    return htmlClose(
+      request,
+      {
+        success: false,
+        error: "Internal error during callback",
+        loginTraceId: q.get("loginTraceID") ?? undefined,
+      },
+      t
+    );
   }
 }

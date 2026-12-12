@@ -1,5 +1,9 @@
 "use client";
 
+import { useTranslations } from "next-intl";
+import { TableCell, TableRow } from "@trouteai/ui-kit/table";
+import { Badge, Button, Checkbox } from "@/shared/components";
+
 export interface FreeProxyRowData {
   id: string;
   source: string;
@@ -28,6 +32,7 @@ export default function FreeProxyRow({
   onAddToPool,
   adding,
 }: FreeProxyRowProps) {
+  const t = useTranslations("settings");
   const qualityColor =
     proxy.qualityScore == null
       ? "text-text-muted"
@@ -36,47 +41,43 @@ export default function FreeProxyRow({
         : proxy.qualityScore >= 50
           ? "text-warning"
           : "text-error";
+  const endpoint = `${proxy.host}:${proxy.port}`;
 
   return (
-    <tr className="border-b border-border/50 hover:bg-surface-alt/30 text-sm">
-      <td className="px-3 py-2">
-        <input
-          type="checkbox"
+    <TableRow>
+      <TableCell className="w-8">
+        <Checkbox
           checked={selected}
           onChange={() => onToggleSelect(proxy.id)}
-          className="rounded"
           disabled={proxy.inPool}
-          aria-label={`Select ${proxy.host}:${proxy.port}`}
+          aria-label={t("proxyFreePoolSelectProxy", { endpoint })}
         />
-      </td>
-      <td className="px-3 py-2 text-text-muted text-xs">{proxy.source}</td>
-      <td className="px-3 py-2 font-mono text-xs">
-        {proxy.host}:{proxy.port}
-      </td>
-      <td className="px-3 py-2 uppercase text-xs">{proxy.type}</td>
-      <td className="px-3 py-2 text-xs">{proxy.countryCode || "—"}</td>
-      <td className={`px-3 py-2 text-xs font-semibold ${qualityColor}`}>
+      </TableCell>
+      <TableCell className="text-text-muted">{proxy.source}</TableCell>
+      <TableCell className="font-mono">{endpoint}</TableCell>
+      <TableCell className="uppercase">{proxy.type}</TableCell>
+      <TableCell>{proxy.countryCode || "—"}</TableCell>
+      <TableCell className={qualityColor}>
         {proxy.qualityScore != null ? proxy.qualityScore : "—"}
-      </td>
-      <td className="px-3 py-2 text-xs">
-        {proxy.latencyMs != null ? `${proxy.latencyMs}ms` : "—"}
-      </td>
-      <td className="px-3 py-2">
+      </TableCell>
+      <TableCell>{proxy.latencyMs != null ? `${proxy.latencyMs}ms` : "—"}</TableCell>
+      <TableCell>
         {proxy.inPool ? (
-          <span className="px-2 py-0.5 rounded text-xs bg-success/15 text-success border border-success/30">
-            in pool
-          </span>
+          <Badge variant="success" size="sm">
+            {t("proxyFreePoolInPool")}
+          </Badge>
         ) : (
-          <button
+          <Button
+            variant="outline"
+            size="icon-sm"
+            icon="add"
             onClick={() => onAddToPool(proxy.id)}
-            disabled={adding}
-            aria-label={`Add ${proxy.host}:${proxy.port} to pool`}
-            className="px-2 py-0.5 rounded text-xs bg-primary/15 text-primary-text border border-primary/30 hover:bg-primary/25 disabled:opacity-50"
-          >
-            {adding ? "..." : "⊕"}
-          </button>
+            loading={adding}
+            aria-label={t("proxyFreePoolAddProxy", { endpoint })}
+            title={adding ? t("proxyFreePoolAdding") : undefined}
+          />
         )}
-      </td>
-    </tr>
+      </TableCell>
+    </TableRow>
   );
 }

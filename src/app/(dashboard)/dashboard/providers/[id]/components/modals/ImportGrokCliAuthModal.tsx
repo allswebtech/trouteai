@@ -2,7 +2,15 @@
 import { useState } from "react";
 import { useTranslations } from "next-intl";
 import { useNotificationStore } from "@/store/notificationStore";
-import { Button, Modal } from "@/shared/components";
+import {
+  Button,
+  Input,
+  Modal,
+  SegmentedControl,
+  SegmentedPanel,
+  SegmentedTabs,
+  Textarea,
+} from "@/shared/components";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 interface ImportGrokCliAuthModalProps {
@@ -135,44 +143,43 @@ export default function ImportGrokCliAuthModal({
         </p>
 
         {/* Tab toggle */}
-        <div className="flex gap-2 border-b border-border pb-3">
-          <button
-            className={`text-sm px-3 py-1 rounded-t ${tab === "upload" ? "font-semibold border-b-2 border-primary text-primary" : "text-text-muted"}`}
-            onClick={() => setTab("upload")}
-          >
-            {t("grokUploadFile")}
-          </button>
-          <button
-            className={`text-sm px-3 py-1 rounded-t ${tab === "paste" ? "font-semibold border-b-2 border-primary text-primary" : "text-text-muted"}`}
-            onClick={() => setTab("paste")}
-          >
-            {t("grokPasteJson")}
-          </button>
-        </div>
+        <SegmentedTabs
+          value={tab}
+          onChange={(next) => setTab(next as typeof tab)}
+          className="gap-4"
+        >
+          <SegmentedControl
+            semantics="tabs"
+            size="sm"
+            options={[
+              { value: "upload", label: t("grokUploadFile") },
+              { value: "paste", label: t("grokPasteJson") },
+            ]}
+          />
 
-        {/* Upload tab */}
-        {tab === "upload" && (
-          <div className="flex flex-col gap-3">
-            <input
+          {/* Upload tab */}
+          <SegmentedPanel value="upload" className="flex flex-col gap-3">
+            <Input
               type="file"
               accept=".json"
+              aria-label={t("grokUploadFile")}
               onChange={handleFileChange}
-              className="text-sm text-text-muted file:mr-3 file:py-2 file:px-4 file:rounded file:border-0 file:text-sm file:font-medium file:bg-primary/10 file:text-primary hover:file:bg-primary/20 cursor-pointer"
+              inputClassName="cursor-pointer py-1 file:mr-3 file:rounded file:border-0 file:bg-bg-subtle file:px-3 file:py-1 file:text-sm file:font-medium file:text-text-main"
             />
-          </div>
-        )}
+          </SegmentedPanel>
 
-        {/* Paste tab */}
-        {tab === "paste" && (
-          <div className="flex flex-col gap-3">
-            <textarea
-              className="w-full h-32 p-3 text-sm font-mono bg-input border border-border rounded-md resize-none focus:outline-none focus:ring-2 focus:ring-primary"
+          {/* Paste tab */}
+          <SegmentedPanel value="paste" className="flex flex-col gap-3">
+            <Textarea
+              mono
+              className="h-32 resize-none text-sm"
+              aria-label={t("grokPasteJson")}
               placeholder='{"https://auth.x.ai::clientId": {"key": "eyJ...", ...}}'
               value={pasteText}
               onChange={(e) => handlePasteChange(e.target.value)}
             />
-          </div>
-        )}
+          </SegmentedPanel>
+        </SegmentedTabs>
 
         {/* Parse error */}
         {parseError && <p className="text-sm text-error">{parseError}</p>}
@@ -192,12 +199,11 @@ export default function ImportGrokCliAuthModal({
                 <p className="text-xs text-warning mt-1">{t("grokRefreshMissing")}</p>
               )}
             </div>
-            <input
-              type="text"
+            <Input
               placeholder={t("grokConnectionName")}
+              aria-label={t("grokConnectionName")}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="w-full p-2 text-sm bg-input border border-border rounded-md focus:outline-none focus:ring-2 focus:ring-primary"
             />
           </div>
         )}

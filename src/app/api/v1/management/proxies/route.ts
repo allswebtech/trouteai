@@ -1,4 +1,5 @@
-import { listProxies } from "@/lib/localDb";
+import { listProxies } from "@/lib/db/proxies";
+import { parseIntegerQueryParam } from "@/lib/api/queryIntegerParam";
 import {
   handleProxyCreate,
   handleProxyDelete,
@@ -7,18 +8,13 @@ import {
 } from "@/lib/api/proxyRegistryRouteHandlers";
 import { createErrorResponseFromUnknown } from "@/lib/api/errorResponse";
 import { requireManagementWriteAuth } from "@/app/api/v1/_helpers/managementWriteAuth";
-import { parseIntegerQueryParam } from "@/lib/api/queryIntegerParam";
 
-/** limit and offset, or the 400 answer when one is not an integer. */
-function toPagination(
-  searchParams: URLSearchParams
-): { ok: true; limit: number; offset: number } | { ok: false; response: Response } {
+function toPagination(searchParams: URLSearchParams): { limit: number; offset: number } | Response {
   const parsedLimit = parseIntegerQueryParam(searchParams, "limit", 50);
-  if (parsedLimit.ok === false) return { ok: false, response: parsedLimit.response };
+  if (parsedLimit.ok === false) return parsedLimit.response;
   const parsedOffset = parseIntegerQueryParam(searchParams, "offset", 0);
-  if (parsedOffset.ok === false) return { ok: false, response: parsedOffset.response };
+  if (parsedOffset.ok === false) return parsedOffset.response;
   return {
-    ok: true,
     limit: Math.max(1, Math.min(200, parsedLimit.value)),
     offset: Math.max(0, parsedOffset.value),
   };
@@ -34,7 +30,7 @@ export async function GET(request: Request) {
     if (lookupResponse) return lookupResponse;
 
     const pagination = toPagination(searchParams);
-    if (pagination.ok === false) return pagination.response;
+    if (pagination instanceof Response) return pagination;
     const { limit, offset } = pagination;
     const result = await listProxies({ includeSecrets: false, limit, offset });
     return Response.json({

@@ -2,13 +2,13 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
-import { NoAuthAccountCard, NoAuthProviderCard } from "@/shared/components";
+import { Button, NoAuthAccountCard, NoAuthProviderCard } from "@/shared/components";
 import { getProviderAlias, supportsNoAuthProviderProxy } from "@/shared/constants/providers";
 import { useNotificationStore } from "@/store/notificationStore";
+import { providerText } from "../providerPageHelpers";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 const ACCOUNT_PROVIDER_NAMES: Record<string, string> = {
-  mimocode: "MiMoCode",
-  opencode: "OpenCode",
   dahl: "Dahl",
 };
 
@@ -80,7 +80,7 @@ export default function NoAuthProviderControls({
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
-          throw new Error(data?.error?.message || data?.error || noAuthT("updateProviderFailed"));
+          throw new Error(extractApiErrorMessage(data, noAuthT("updateProviderFailed")));
         }
         setBlockedProviders(Array.isArray(data.blockedProviders) ? data.blockedProviders : next);
         notify.success(
@@ -98,22 +98,53 @@ export default function NoAuthProviderControls({
     [blockedProviders, noAuthT, notify, providerAlias, providerId, providerName]
   );
 
+  const handleManualApiKeyAdd = useCallback(
+    async (apiKey: string) => {
+      setSavingEnabled(true);
+      try {
+        const response = await fetch("/api/providers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            provider: "dahl",
+            apiKey: apiKey.trim(),
+            name: "Dahl Manual",
+            priority: 1,
+            isActive: true,
+            testStatus: "unknown",
+          }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(extractApiErrorMessage(data, noAuthT("updateProviderFailed")));
+        }
+        notify.success(noAuthT("providerAdded", { provider: providerName }));
+      } catch (error) {
+        notify.error(error instanceof Error ? error.message : noAuthT("updateProviderFailed"));
+      } finally {
+        setSavingEnabled(false);
+      }
+    },
+    [noAuthT, notify, providerName]
+  );
+
   const accountProviderName = ACCOUNT_PROVIDER_NAMES[providerId];
   const host = providerProxy?.host;
   const providerProxyControl = supportsNoAuthProviderProxy(providerId) ? (
-    <button
-      type="button"
+    <Button
+      variant="ghost"
+      size="2xs"
+      icon="vpn_lock"
       onClick={onConfigureProviderProxy}
-      className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium transition-all ${
+      className={
         host
           ? "bg-warning/15 text-warning hover:bg-warning/25"
-          : "bg-surface-2 text-text-muted hover:text-text-main hover:bg-border"
-      }`}
+          : "bg-bg-subtle text-text-muted/50 hover:bg-bg-subtle hover:text-text-muted"
+      }
       title={host ? t("providerProxyTitleConfigured", { host }) : t("providerProxyConfigureHint")}
     >
-      <span className="material-symbols-outlined text-[14px]">vpn_lock</span>
       <span className="max-w-30 truncate">{host || t("providerProxy")}</span>
-    </button>
+    </Button>
   ) : null;
 
   if (accountProviderName) {
@@ -128,12 +159,19 @@ export default function NoAuthProviderControls({
                 const res = await fetch("/api/dahl/tokens", { method: "POST" });
                 const data = await res.json();
                 if (!res.ok || !data.token) {
-                  throw new Error(data?.error || "Failed to create Dahl token");
+                  throw new Error(
+                    extractApiErrorMessage(
+                      data,
+                      providerText(t, "createDahlTokenFailed", "Failed to create Dahl token")
+                    )
+                  );
                 }
                 return data.token as string;
               }
             : undefined
         }
+        showManualKeyInput={providerId === "dahl"}
+        onManualApiKeyAdd={providerId === "dahl" ? handleManualApiKeyAdd : undefined}
         enabled={enabled}
         savingEnabled={savingEnabled}
         onEnabledChange={handleEnabledChange}
@@ -144,6 +182,7 @@ export default function NoAuthProviderControls({
 
   return (
     <NoAuthProviderCard
+      providerId={providerId}
       enabled={enabled}
       saving={savingEnabled}
       onEnabledChange={handleEnabledChange}

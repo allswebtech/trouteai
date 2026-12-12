@@ -1,17 +1,26 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import Icon from "./Icon";
+import {
+  acceptsRelayedCallback,
+  isCallbackStateAcceptable,
+  MANUAL_CALLBACK_ONLY_PROVIDERS,
+} from "./oauthCallbackState";
 import { useTranslations } from "next-intl";
+import { Tabs, TabsList, TabsTrigger } from "@trouteai/ui-kit/tabs";
+
 import Modal from "./Modal";
+import M365OAuthModal from "./M365OAuthModal";
 import Button from "./Button";
 import Input from "./Input";
+import Textarea from "./Textarea";
 import {
   OAuthDeviceCodePanel,
   OAuthLoopbackMismatchPanel,
   OAuthManualInputPanel,
 } from "./OAuthModalPanels";
 import { parseResponseBody, getErrorMessage } from "@/shared/utils/api";
-import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 import { isCredentialBlob, submitCredentialBlob } from "@/shared/components/oauthBlobSubmit";
 import {
   looksLikeCodexSessionJson,
@@ -21,8 +30,16 @@ import GheConfigStep from "@/shared/components/oauthModal/GheConfigStep";
 import GitlabDuoSetupStep from "@/shared/components/oauthModal/GitlabDuoSetupStep";
 import OAuthErrorStep from "@/shared/components/oauthModal/OAuthErrorStep";
 import OAuthWaitingStep from "@/shared/components/oauthModal/OAuthWaitingStep";
+import CopilotPolicyStep from "@/shared/components/oauthModal/CopilotPolicyStep";
+import { getPasteTokenCopyKeys } from "@/shared/components/oauthModal/pasteTokenCopy";
+import { isCodexPersonalAccessToken } from "@trouteai/open-sse/services/codexAccountHeaders.ts";
 import { parseGrokCliPasteToken } from "@/lib/oauth/utils/grokCliAuthJson";
 import { buildGoogleLoopbackHint } from "@/lib/oauth/utils/googleLoopbackHint";
+import { errorMessageFromBody } from "@/shared/utils/fetchError";
+import {
+  OAUTH_CALLBACK_STORAGE_KEY,
+  readOAuthCallbackStorage,
+} from "@/shared/utils/oauthCallbackStorage";
 import {
   buildPkceLoopbackMismatchHint,
   type PkceLoopbackMismatchHint,
@@ -32,8 +49,15 @@ export { formatDeviceCodeRemaining } from "./OAuthModalPanels";
 
 const GOOGLE_OAUTH_PROVIDERS = new Set(["antigravity", "agy"]);
 
+/**
+ * Providers whose OAuth server accepts only loopback redirects (any port, RFC 8252 §7.3).
+ * On a remote install the browser lands on the operator's own loopback and the callback URL
+ * is pasted back, as for the Google providers.
+ */
+const LOOPBACK_REDIRECT_PROVIDERS = new Set(["renderhour"]);
+
 /** Providers that use a local callback server on a random port (PKCE browser flow). */
-const PKCE_CALLBACK_SERVER_PROVIDERS = new Set(["codex", "xai-oauth", "grok-cli"]);
+const PKCE_CALLBACK_SERVER_PROVIDERS = new Set(["codex", "xai-oauth", "grok-cli", "devin-desktop"]);
 
 // grok-cli is wired into BOTH the device-code panel (its default) and
 // the browser PKCE + import-token paths above/below — the user picks
@@ -46,27 +70,63 @@ const DEVICE_CODE_PROVIDERS = new Set([
   "amazon-q",
   "kimi-coding",
   "kilocode",
+  "megabrain",
   "codebuddy-cn",
+  "freebuff",
+  "codebuddy-intl",
   "ghe-copilot",
   "grok-cli",
+  "muse-code",
+  "workbuddy",
+  "qwenwork",
+  "qwenwork-enterprise",
+  // MiniMax Code: the account service issues a device code the user confirms
+  // in the browser; the credential lands in the local MiniMax Code profile.
+  "minimax-code",
 ]);
 
-const TOKEN_PASTE_PROVIDERS = new Set(["windsurf", "devin-cli", "grok-cli"]);
+const TOKEN_PASTE_PROVIDERS = new Set([
+  "devin-desktop",
+  "devin-cli",
+  "grok-cli",
+  "claude",
+  "antigravity",
+  "agy",
+  "codex",
+]);
+const IMPORT_TOKEN_ONLY_PROVIDERS = new Set(["devin-cli"]);
+// Devin Desktop opens on the key import (its long-standing default); browser sign-in is a tab.
+const PASTE_FIRST_PROVIDERS = new Set([...IMPORT_TOKEN_ONLY_PROVIDERS, "devin-desktop", "claude"]);
 
-/**
- * Phase 1 hotfix (2026-05-29): windsurf & devin-cli only support import-token.
- * Their PKCE flow targeting app.devin.ai/editor/signin returned 404 post-rebrand.
- * Phase 2 will reintroduce browser login via Firebase OAuth + RegisterUser.
- */
-const IMPORT_TOKEN_ONLY_PROVIDERS = new Set(["windsurf", "devin-cli"]);
+// Manual-only providers open without an opener: the /callback page then keeps the URL on
+// screen for the operator to copy instead of relaying it and closing.
+function openManualAuthTab(provider: string, authUrl: string): void {
+  if (MANUAL_CALLBACK_ONLY_PROVIDERS.has(provider)) {
+    window.open(authUrl, "oauth_auth", "noopener");
+  } else {
+    window.open(authUrl, "oauth_auth");
+  }
+}
 
-// POST a bare Codex access token to the access-token-only import endpoint;
+// A manual-only attempt ignores relays, but /callback still left its code in localStorage:
+// drop it so a modal opened later does not read it as its own relayed callback.
+function discardUnusedRelayedCallback(provider: string): void {
+  if (!MANUAL_CALLBACK_ONLY_PROVIDERS.has(provider)) return;
+  try {
+    localStorage.removeItem("oauth_callback");
+  } catch {
+    // localStorage may be unavailable
+  }
+}
+
+// POST a bare Codex access token to the access-token-only import endpoint
 // shared by the bare-JWT and session-JSON paste branches.
 async function submitCodexAccessToken(
   accessToken: string,
   name: string | undefined,
   setStep: (s: string) => void,
-  onSuccess?: () => void
+  onSuccess: (() => void) | undefined,
+  fallbackErrorMessage: string
 ): Promise<void> {
   const res = await fetch("/api/oauth/codex/import-token", {
     method: "POST",
@@ -75,7 +135,7 @@ async function submitCodexAccessToken(
   });
   const data = (await parseResponseBody(res)) as Record<string, unknown>;
   if (!res.ok) {
-    throw new Error(getErrorMessage(data, res.status, "Failed to import access token"));
+    throw new Error(getErrorMessage(data, res.status, fallbackErrorMessage));
   }
   setStep("success");
   onSuccess?.();
@@ -100,7 +160,8 @@ function positiveNumberOr(value: unknown, fallback: number): number {
 
 async function pollDeviceCodeOnce(
   provider: string | undefined,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  fallbackErrorMessage: string
 ): Promise<DevicePollResult> {
   try {
     const res = await fetch(`/api/oauth/${provider}/poll`, {
@@ -113,13 +174,16 @@ async function pollDeviceCodeOnce(
     if (data.success) return { status: "success" };
     if (data.error === "slow_down") return { status: "slow_down" };
     if (data.error && !data.pending) {
-      return { status: "error", message: String(data.errorDescription || data.error) };
+      return {
+        status: "error",
+        message: String(data.errorDescription || errorMessageFromBody(data, fallbackErrorMessage)),
+      };
     }
     return { status: "pending" };
   } catch (error) {
     return {
       status: "error",
-      message: error instanceof Error ? error.message : "Authorization failed",
+      message: error instanceof Error ? error.message : fallbackErrorMessage,
     };
   }
 }
@@ -129,7 +193,21 @@ async function pollDeviceCodeOnce(
  * - Localhost: Auto callback via popup message
  * - Remote: Manual paste callback URL
  */
-export default function OAuthModal({
+export default function OAuthModal(props: OAuthModalProps) {
+  if (props.provider === "copilot-m365-web") {
+    return props.isOpen ? (
+      <M365OAuthModal
+        key={props.reauthConnection?.id || "new"}
+        connectionId={props.reauthConnection?.id}
+        onClose={props.onClose}
+        onSuccess={props.onSuccess}
+      />
+    ) : null;
+  }
+  return <LegacyOAuthModal {...props} />;
+}
+
+function LegacyOAuthModal({
   isOpen,
   provider,
   providerInfo,
@@ -146,23 +224,30 @@ export default function OAuthModal({
   const [isDeviceCode, setIsDeviceCode] = useState(false);
   const [deviceData, setDeviceData] = useState(null);
   const [gheUrl, setGheUrl] = useState("");
+  const [enterpriseDomain, setEnterpriseDomain] = useState("");
   const [polling, setPolling] = useState(false);
   const [deviceCodeExpiresAt, setDeviceCodeExpiresAt] = useState<number | null>(null);
-  const [deviceCodeSecondsRemaining, setDeviceCodeSecondsRemaining] = useState<number | null>(null);
+  // Wall-clock tick driving the device-code countdown; ticked by the interval
+  // effect below and re-anchored whenever a device flow (re)starts.
+  const [now, setNow] = useState(() => Date.now());
   // API-key paste mode for direct-token providers.
-  const [showPasteToken, setShowPasteToken] = useState(IMPORT_TOKEN_ONLY_PROVIDERS.has(provider));
+  const [showPasteToken, setShowPasteToken] = useState(PASTE_FIRST_PROVIDERS.has(provider));
   const [pasteToken, setPasteToken] = useState("");
   const [savingToken, setSavingToken] = useState(false);
-  // grok-cli only: device_code is the default method (matches
+  // grok-cli only (rework): device_code is the default method (matches
   // DEVICE_CODE_PROVIDERS); flipping this to true routes startOAuthFlow through
   // the browser PKCE / PKCE_CALLBACK_SERVER_PROVIDERS branch instead.
   const [grokBrowserMode, setGrokBrowserMode] = useState(false);
-  // Structured diagnosis for the LAN-IP loopback mismatch, rendered
+  // github only: gate the device-code flow behind the policy-ambiguous disclosure.
+  // Flipped to true when the user clicks "I understand — Connect" in CopilotPolicyStep.
+  const [copilotPolicyAcknowledged, setCopilotPolicyAcknowledged] = useState(false);
+  // structured diagnosis for the LAN-IP loopback mismatch, rendered
   // by its own step instead of as prose inside the generic red error step.
   const [loopbackHint, setLoopbackHint] = useState<PkceLoopbackMismatchHint | null>(null);
 
   const supportsTokenPaste = TOKEN_PASTE_PROVIDERS.has(provider);
   const importTokenOnly = IMPORT_TOKEN_ONLY_PROVIDERS.has(provider);
+  const pasteCopyKeys = getPasteTokenCopyKeys(provider);
   const popupRef = useRef(null);
   const deviceFlowRunRef = useRef(0);
   const deviceVerificationUrl =
@@ -208,7 +293,6 @@ export default function OAuthModal({
     deviceFlowRunRef.current += 1;
     setPolling(false);
     setDeviceCodeExpiresAt(null);
-    setDeviceCodeSecondsRemaining(null);
   }, []);
 
   // Define all useCallback hooks BEFORE the useEffects that reference them
@@ -219,9 +303,7 @@ export default function OAuthModal({
       if (!authData) return;
       try {
         if (!authData.redirectUri || !authData.codeVerifier) {
-          throw new Error(
-            "OAuth session is incomplete (missing redirect URI or code verifier). Restart the connection and try again."
-          );
+          throw new Error(t("errorSessionIncomplete"));
         }
 
         const normalizedState = typeof state === "string" && state.length > 0 ? state : undefined;
@@ -246,7 +328,7 @@ export default function OAuthModal({
               : null;
           const errMsg = errorObject
             ? (errorObject.message as string) || JSON.stringify(errorObject)
-            : data.error || "Exchange failed";
+            : data.error || t("errorExchangeFailed");
           const details = Array.isArray(errorObject?.details)
             ? (errorObject.details as Array<{ field?: string; message?: string }>)
                 .map((detail) => {
@@ -256,7 +338,7 @@ export default function OAuthModal({
                 .filter(Boolean)
                 .join("; ")
             : "";
-          throw new Error(details ? `${errMsg} (${details})` : errMsg);
+          throw new Error(details ? `${errMsg} (${details})` : String(errMsg));
         }
 
         setStep("success");
@@ -267,22 +349,17 @@ export default function OAuthModal({
           err.message?.toLowerCase().includes("redirect_uri_mismatch") &&
           GOOGLE_OAUTH_PROVIDERS.has(provider)
         ) {
-          setError(
-            "redirect_uri_mismatch: The default Google OAuth credentials only work on localhost. " +
-              "For remote use, configure your own OAuth credentials via environment variables: " +
-              "ANTIGRAVITY_OAUTH_CLIENT_ID and ANTIGRAVITY_OAUTH_CLIENT_SECRET" +
-              ". See the README section 'OAuth on a Remote Server'."
-          );
+          setError(t("errorGoogleRedirectMismatch"));
         } else {
           setError(err.message);
         }
         setStep("error");
       }
     },
-    [authData, provider, onSuccess, reauthConnection]
+    [authData, provider, onSuccess, reauthConnection, t]
   );
 
-  // Save a raw API token directly (windsurf / devin-cli import-token path).
+  // Save a raw API token directly (Devin Desktop / Devin CLI import-token path).
   // For grok-cli, require the full auth.json object so refresh_token is persisted.
   const handleSaveToken = useCallback(async () => {
     const raw = pasteToken.trim();
@@ -299,7 +376,17 @@ export default function OAuthModal({
         }
         token = parsed.token;
       }
-      // POST to /import-token. Grok accepts full auth.json; windsurf/devin accept bare keys.
+      if (provider === "codex") {
+        await submitCodexAccessToken(
+          raw,
+          undefined,
+          setStep,
+          onSuccess,
+          t("errorImportAccessToken")
+        );
+        return;
+      }
+      // POST to /import-token. Grok accepts full auth.json; Devin accepts bare keys.
       const res = await fetch(`/api/oauth/${provider}/import-token`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -310,7 +397,7 @@ export default function OAuthModal({
       });
       const data = (await parseResponseBody(res)) as Record<string, unknown>;
       if (!res.ok) {
-        const errMsg = getErrorMessage(data, res.status, "Save failed");
+        const errMsg = getErrorMessage(data, res.status, t("errorSaveFailed"));
         throw new Error(errMsg);
       }
       setStep("success");
@@ -321,7 +408,7 @@ export default function OAuthModal({
     } finally {
       setSavingToken(false);
     }
-  }, [pasteToken, provider, onSuccess, reauthConnection]);
+  }, [pasteToken, provider, onSuccess, reauthConnection, t]);
 
   // Poll for device code token
   const startPolling = useCallback(
@@ -334,17 +421,22 @@ export default function OAuthModal({
 
       setPolling(true);
       setDeviceCodeExpiresAt(deadline);
+      setNow(Date.now());
 
       while (Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, currentInterval * 1000));
         if (runId !== deviceFlowRunRef.current || Date.now() >= deadline) break;
 
-        const result = await pollDeviceCodeOnce(provider, {
-          deviceCode,
-          connectionId: reauthConnection?.id,
-          codeVerifier,
-          extraData,
-        });
+        const result = await pollDeviceCodeOnce(
+          provider,
+          {
+            deviceCode,
+            connectionId: reauthConnection?.id,
+            codeVerifier,
+            extraData,
+          },
+          t("errorAuthorizationFailed")
+        );
         if (runId !== deviceFlowRunRef.current) return;
 
         if (result.status === "success") {
@@ -370,20 +462,23 @@ export default function OAuthModal({
       }
 
       if (runId === deviceFlowRunRef.current) {
-        setError("Authorization timeout");
+        setError(t("errorAuthorizationTimeout"));
         setStep("error");
         setPolling(false);
         setDeviceCodeExpiresAt(null);
       }
     },
-    [provider, onSuccess, reauthConnection]
+    [provider, onSuccess, reauthConnection, t]
   );
 
-  // Start OAuth flow. `opts.grokBrowser` lets the grok-cli method tabs force a
-  // specific branch synchronously (avoids reading a just-set state value through
-  // a stale closure); when omitted, falls back to the grokBrowserMode state.
+  // Start OAuth flow. Options let method buttons select a branch synchronously
+  // instead of reading a just-set state value through a stale closure.
   const startOAuthFlow = useCallback(
-    async (opts?: { grokBrowser?: boolean }) => {
+    async (opts?: {
+      grokBrowser?: boolean;
+      manualLoopback?: boolean;
+      enterpriseDomain?: string;
+    }) => {
       if (!provider) return;
       try {
         setError(null);
@@ -397,9 +492,20 @@ export default function OAuthModal({
           setDeviceData(null);
           setStep("waiting");
 
+          // GitHub Copilot: show policy-ambiguous disclosure before requesting credentials.
+          if (provider === "github" && !copilotPolicyAcknowledged) {
+            setStep("copilot-policy");
+            return;
+          }
+
           // GHE Copilot needs the enterprise URL collected first (see ghe-config step)
           if (provider === "ghe-copilot" && !gheUrl.trim()) {
             setStep("ghe-config");
+            return;
+          }
+
+          if (provider === "qwenwork-enterprise" && !opts?.enterpriseDomain) {
+            setStep("qwenwork-domain");
             return;
           }
 
@@ -424,10 +530,13 @@ export default function OAuthModal({
             deviceCodeUrl.searchParams.set("gheUrl", gheUrl.trim());
           }
 
+          if (provider === "qwenwork-enterprise") {
+            deviceCodeUrl.searchParams.set("domain", opts.enterpriseDomain);
+          }
           const res = await fetch(deviceCodeUrl.toString());
           const data = (await parseResponseBody(res)) as Record<string, unknown>;
           if (!res.ok) {
-            const errMsg = getErrorMessage(data, res.status, "Request failed");
+            const errMsg = getErrorMessage(data, res.status, t("errorRequestFailed"));
             throw new Error(errMsg);
           }
 
@@ -435,15 +544,23 @@ export default function OAuthModal({
 
           // Open verification URL
           const verifyUrl = data.verification_uri_complete || data.verification_uri;
-          if (typeof verifyUrl === "string" && verifyUrl) window.open(verifyUrl, "oauth_verify");
+          if (typeof verifyUrl === "string" && verifyUrl) {
+            if (provider === "qwenwork-enterprise")
+              window.open(verifyUrl, "_blank", "noopener,noreferrer");
+            else window.open(verifyUrl, "oauth_verify");
+          }
 
-          // Start polling - pass extraData for Kiro (contains _clientId, _clientSecret)
+          // Start polling - pass extraData for Kiro (contains _clientId, _clientSecret).
+          // _authMethod must be forwarded too: pollToken falls back to "builder-id" without it,
+          // which makes postExchange skip the Q Developer profile lookup. An IdC connection then
+          // gets persisted with no profileArn and every usage call returns 403.
           const extraData =
             provider === "kiro" || provider === "amazon-q"
               ? {
                   _clientId: data._clientId,
                   _clientSecret: data._clientSecret,
                   _region: data._region,
+                  _authMethod: data._authMethod,
                 }
               : provider === "ghe-copilot" && gheUrl.trim()
                 ? { gheUrl: gheUrl.trim() }
@@ -463,16 +580,24 @@ export default function OAuthModal({
         // Claude Code and Cline OAuth flows can finish on provider-hosted pages that
         // show an auth code instead of redirecting back to TRouteAI.
         // Start directly in manual mode so users always have an input to paste code/url.
-        // zed-hosted's native-app sign-in always redirects the browser to a local
-        // 127.0.0.1:<port> callback that TRouteAI never listens on (the port is
-        // arbitrary and unrelated to the dashboard's own port) — nothing can
-        // auto-close the popup, so always show the manual paste-URL input.
-        if (provider === "claude" || provider === "cline" || provider === "zed-hosted") {
+        // zed-hosted's native-app sign-in redirects the browser to a local
+        // 127.0.0.1:<native_app_port> callback. On true localhost that port IS the
+        // dashboard's own (buildAuthUrl reuses it), so the redirect lands on the
+        // /callback relay and the popup flow auto-completes. Elsewhere (LAN/remote)
+        // the port is unreachable — nothing can auto-close the popup, so always
+        // show the manual paste-URL input.
+        if (
+          provider === "claude" ||
+          provider === "cline" ||
+          (provider === "zed-hosted" && !isTrueLocalhost)
+        ) {
           forceManual = true;
         }
 
-        // PKCE callback server providers (Codex, Windsurf, Devin CLI): true localhost spins
-        // up a callback server + polls; a LAN IP warns; remote falls through below.
+        // PKCE callback server providers (Codex and Grok Build):
+        // On localhost, spin up a local callback server and poll for the result.
+        // Each provider owns its registered loopback callback. A LAN IP warns.
+        // On remote the server is unreachable — fall through to standard manual flow.
         if (PKCE_CALLBACK_SERVER_PROVIDERS.has(provider)) {
           if (isTrueLocalhost) {
             try {
@@ -480,9 +605,12 @@ export default function OAuthModal({
               const serverData = (await parseResponseBody(serverRes)) as Record<string, unknown>;
               if (!serverRes.ok)
                 throw new Error(
-                  getErrorMessage(serverData, serverRes.status, "Failed to start callback server")
+                  getErrorMessage(serverData, serverRes.status, t("errorCallbackServerFailed"))
                 );
 
+              if (typeof serverData.authUrl !== "string" || !serverData.authUrl) {
+                throw new Error(errorMessageFromBody(serverData, t("errorBrowserUnavailable")));
+              }
               setAuthData({ ...serverData, redirectUri: serverData.redirectUri });
               setStep("waiting");
               popupRef.current = window.open(serverData.authUrl, "oauth_auth");
@@ -512,12 +640,17 @@ export default function OAuthModal({
                 }
 
                 if (pollData.error && !pollData.pending) {
-                  throw new Error(pollData.errorDescription || pollData.error);
+                  throw new Error(
+                    String(
+                      pollData.errorDescription ||
+                        errorMessageFromBody(pollData, t("errorAuthorizationFailed"))
+                    )
+                  );
                 }
               }
 
               setPolling(false);
-              throw new Error("Authorization timeout");
+              throw new Error(t("errorAuthorizationTimeout"));
             } catch (pkceErr) {
               console.warn(
                 `${provider} callback server failed, falling back to manual flow`,
@@ -526,7 +659,7 @@ export default function OAuthModal({
               setPolling(false);
               forceManual = true;
             }
-          } else if (isLocalhost) {
+          } else if (isLocalhost && !opts?.manualLoopback) {
             setLoopbackHint(buildPkceLoopbackMismatchHint(provider, loopbackLocation));
             setStep("loopback-mismatch");
             return;
@@ -537,11 +670,13 @@ export default function OAuthModal({
         // Authorization code flow
         // Redirect URI strategy:
         // - Codex/OpenAI: always port 1455 (registered in OAuth app)
-        // - Windsurf/Devin CLI (remote fallback; true localhost handled above): localhost:port
-        // - Google OAuth providers (antigravity/agy): default to loopback (127.0.0.1 preferred —
-        //   Google docs flag localhost firewall/name-resolution edge cases) so bundled
-        //   native/desktop credentials keep working; the authorize route upgrades this to the
-        //   public callback when custom Google web credentials + a public base URL are configured.
+        // - Devin Desktop/CLI retain the legacy localhost callback path as a fallback
+        // - Google OAuth providers (antigravity/agy): default to loopback so the
+        //   bundled native/desktop credentials keep working. Prefer 127.0.0.1 over
+        //   localhost for the Google native-app handoff; Google documents that localhost
+        //   can run into local firewall/name-resolution edge cases. The authorize route
+        //   upgrades this to the public callback when custom Google web credentials plus
+        //   NEXT_PUBLIC_BASE_URL or TROUTEAI_PUBLIC_BASE_URL are configured.
         // - Other providers on remote: use actual origin (supports PUBLIC_URL env var)
         // - Localhost: use localhost:port
         let redirectUri: string;
@@ -551,9 +686,11 @@ export default function OAuthModal({
           // Fixed native-app loopback callback, distinct ports so both can run concurrently.
           const grokBuildPort = provider === "xai-oauth" ? 56121 : 56122;
           redirectUri = `http://127.0.0.1:${grokBuildPort}/callback`;
-        } else if (provider === "windsurf" || provider === "devin-cli") {
-          // Remote fallback: use TRouteAI's port with the /auth/callback path Windsurf expects.
-          // On true localhost this code is never reached (callback server handles the flow above).
+        } else if (provider === "devin-desktop") {
+          // Fixed loopback registered by the Devin CLI login (paste-URL fallback off-host).
+          redirectUri = "http://127.0.0.1:59653/callback";
+        } else if (provider === "devin-cli") {
+          // Retained callback-path fallback for the retired browser flow.
           const port = window.location.port || "20017";
           redirectUri = `http://localhost:${port}/auth/callback`;
         } else if (GOOGLE_OAUTH_PROVIDERS.has(provider)) {
@@ -561,6 +698,11 @@ export default function OAuthModal({
           // Even in remote deployments we use loopback — user copies the callback URL manually.
           const port = window.location.port || "20017";
           redirectUri = `http://127.0.0.1:${port}/callback`;
+        } else if (LOOPBACK_REDIRECT_PROVIDERS.has(provider)) {
+          // Same origin as the dashboard on localhost, so the /callback relay reaches it.
+          const host = isTrueLocalhost ? window.location.hostname : "localhost";
+          const port = window.location.port || "20017";
+          redirectUri = `http://${host}:${port}/callback`;
         } else if (!isLocalhost) {
           // Behind reverse proxy: use actual origin (e.g., https://trouteai.example.com/callback)
           // Supports PUBLIC_URL env var override, or falls back to window.location.origin.
@@ -581,17 +723,12 @@ export default function OAuthModal({
         );
         const data = (await parseResponseBody(res)) as Record<string, unknown>;
         if (!res.ok) {
-          const errMsg = getErrorMessage(data, res.status, "Authorization failed");
+          const errMsg = getErrorMessage(data, res.status, t("errorAuthorizationFailed"));
           throw new Error(errMsg);
         }
 
-        if (!data.authUrl) {
-          throw new Error(
-            extractApiErrorMessage(
-              data,
-              "Browser OAuth is unavailable for this provider in the current environment. Use the supported auth method instead."
-            )
-          );
+        if (typeof data.authUrl !== "string" || !data.authUrl) {
+          throw new Error(errorMessageFromBody(data, t("errorBrowserUnavailable")));
         }
 
         setAuthData({ ...data, redirectUri: data.redirectUri || redirectUri });
@@ -599,7 +736,7 @@ export default function OAuthModal({
         // For non-true-localhost (LAN IPs, remote) or manual fallback: use manual input mode (user pastes callback URL)
         if (!isTrueLocalhost || forceManual) {
           setStep("input");
-          window.open(data.authUrl, "oauth_auth");
+          openManualAuthTab(provider, data.authUrl);
         } else {
           // Localhost: Open popup and wait for message
           setStep("waiting");
@@ -612,7 +749,7 @@ export default function OAuthModal({
         }
       } catch (err) {
         setError(err.message);
-        setStep("error");
+        setStep(provider === "qwenwork-enterprise" ? "qwenwork-domain" : "error");
       }
     },
     [
@@ -627,37 +764,56 @@ export default function OAuthModal({
       gheUrl,
       invalidateDeviceFlow,
       grokBrowserMode,
+      copilotPolicyAcknowledged,
+      t,
     ]
   );
 
   useEffect(() => {
-    if (!deviceCodeExpiresAt) {
-      setDeviceCodeSecondsRemaining(null);
-      return;
-    }
-
-    const updateRemaining = () => {
-      setDeviceCodeSecondsRemaining(
-        Math.max(0, Math.ceil((deviceCodeExpiresAt - Date.now()) / 1000))
-      );
-    };
-    updateRemaining();
-    const timer = window.setInterval(updateRemaining, 1000);
+    if (!deviceCodeExpiresAt) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [deviceCodeExpiresAt]);
 
-  useEffect(() => {
-    invalidateDeviceFlow();
-    flowStartedRef.current = false;
+  // Derived countdown (replaces the old mirrored deviceCodeSecondsRemaining
+  // state): `now` is re-anchored when the device flow starts and ticked by the
+  // interval effect above.
+  const deviceCodeSecondsRemaining =
+    deviceCodeExpiresAt == null ? null : Math.max(0, Math.ceil((deviceCodeExpiresAt - now) / 1000));
+
+  // When the provider changes, reset the flow state during render (react.dev
+  // "You Might Not Need an Effect") and invalidate any in-flight device flow
+  // in a ref-only effect (refs must not be written during render).
+  const [prevProvider, setPrevProvider] = useState(provider);
+  if (provider !== prevProvider) {
+    setPrevProvider(provider);
+    setPolling(false);
+    setDeviceCodeExpiresAt(null);
     setGrokBrowserMode(false);
-  }, [provider, invalidateDeviceFlow]);
+  }
+
+  useEffect(() => {
+    deviceFlowRunRef.current += 1;
+    flowStartedRef.current = false;
+  }, [provider]);
+
+  // Same split when the modal closes: state reset during render, ref
+  // invalidation in a ref-only effect.
+  const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
+  if (isOpen !== prevIsOpen) {
+    setPrevIsOpen(isOpen);
+    if (!isOpen) {
+      setPolling(false);
+      setDeviceCodeExpiresAt(null);
+    }
+  }
 
   useEffect(() => {
     if (!isOpen) {
-      invalidateDeviceFlow();
+      deviceFlowRunRef.current += 1;
       flowStartedRef.current = false;
     }
-  }, [isOpen, invalidateDeviceFlow]);
+  }, [isOpen]);
 
   useEffect(
     () => () => {
@@ -666,31 +822,51 @@ export default function OAuthModal({
     []
   );
 
-  // Reset state and start OAuth when modal opens
+  // Reset state and start OAuth when modal opens. The synchronous state resets
+  // moved from the old effect into this render-time adjustment (react.dev
+  // "You Might Not Need an Effect"); the flow itself starts in the effect below.
+  const [prevStartKey, setPrevStartKey] = useState<string | null>(null);
+  const startKey = isOpen && provider ? String(provider) : null;
+  if (startKey !== prevStartKey) {
+    setPrevStartKey(startKey);
+    if (startKey) {
+      setShowPasteToken(PASTE_FIRST_PROVIDERS.has(provider));
+      setPasteToken("");
+      setGrokBrowserMode(false);
+      setAuthData(null);
+      setCallbackUrl("");
+      setError(null);
+      setIsDeviceCode(false);
+      setDeviceData(null);
+      setPolling(false);
+      setEnterpriseDomain("");
+      // show GitLab Duo OAuth app / env setup before authorize error. Every other
+      // provider restarts at "waiting", or a paste-first reopen would show the last success.
+      setStep(provider === "gitlab-duo" ? "gitlab-duo-setup" : "waiting");
+    }
+  }
+
   useEffect(() => {
     if (!isOpen || !provider || flowStartedRef.current) return;
-    flowStartedRef.current = true;
-    const startsInPasteMode = IMPORT_TOKEN_ONLY_PROVIDERS.has(provider);
-    // Show GitLab Duo OAuth app / env setup before authorize error.
+    const startsInPasteMode = PASTE_FIRST_PROVIDERS.has(provider);
     const startsInGitlabDuoSetup = provider === "gitlab-duo";
-    setShowPasteToken(startsInPasteMode);
-    setGrokBrowserMode(false);
-    setAuthData(null);
-    setCallbackUrl("");
-    setError(null);
-    setIsDeviceCode(false);
-    setDeviceData(null);
-    setPolling(false);
     if (startsInGitlabDuoSetup) {
-      setStep("gitlab-duo-setup");
+      // Auto-start is skipped — setStep("gitlab-duo-setup") already happened
+      // in the render-time adjustment above.
       return;
     }
-    if (!startsInPasteMode) startOAuthFlow();
+    flowStartedRef.current = true;
+    const run = async () => {
+      if (!startsInPasteMode) startOAuthFlow();
+    };
+    run();
   }, [isOpen, provider, startOAuthFlow]);
 
   // Listen for OAuth callback via multiple methods
   useEffect(() => {
-    if (!authData) return;
+    // A provider with no per-attempt binding (no state, no attempt key) never completes from a
+    // relayed callback: the operator pastes the callback URL instead.
+    if (!authData || !acceptsRelayedCallback(provider)) return;
     callbackProcessedRef.current = false; // Reset when authData changes
 
     // Handler for callback data - only process once
@@ -699,9 +875,9 @@ export default function OAuthModal({
 
       const { code, state, error: callbackError, errorDescription } = data;
 
-      if (authData?.state && state && state !== authData.state) {
+      if (!isCallbackStateAcceptable(authData?.state, state)) {
         callbackProcessedRef.current = true;
-        setError("OAuth state mismatch. Restart the connection and try again.");
+        setError(t("errorStateMismatch"));
         setStep("error");
         return;
       }
@@ -763,31 +939,30 @@ export default function OAuthModal({
 
     // Method 3: localStorage event
     const handleStorage = (event) => {
-      if (event.key === "oauth_callback" && event.newValue) {
+      if (event.key === OAUTH_CALLBACK_STORAGE_KEY && event.newValue) {
         try {
           const data = JSON.parse(event.newValue);
           handleCallback(data);
-          localStorage.removeItem("oauth_callback");
+          localStorage.removeItem(OAUTH_CALLBACK_STORAGE_KEY);
         } catch (e) {
+          // Malformed relay data is unusable; do not leave it behind for the next page load.
+          localStorage.removeItem(OAUTH_CALLBACK_STORAGE_KEY);
           console.log("Failed to parse localStorage data");
         }
       }
     };
     window.addEventListener("storage", handleStorage);
 
-    // Also check localStorage on mount (in case callback already happened)
+    // Also check localStorage on mount (in case callback already happened). The helper
+    // deletes malformed or expired entries instead of leaving the code/state in storage.
     try {
-      const stored = localStorage.getItem("oauth_callback");
-      if (stored) {
-        const data = JSON.parse(stored);
-        // Only use if recent (within 30 seconds)
-        if (data.timestamp && Date.now() - data.timestamp < 30000) {
-          handleCallback(data);
-          localStorage.removeItem("oauth_callback");
-        }
+      const data = readOAuthCallbackStorage(localStorage);
+      if (data) {
+        handleCallback(data);
+        localStorage.removeItem(OAUTH_CALLBACK_STORAGE_KEY);
       }
     } catch {
-      // localStorage may be unavailable or data may be malformed - ignore silently
+      // localStorage may be unavailable - ignore silently
     }
 
     return () => {
@@ -795,7 +970,7 @@ export default function OAuthModal({
       window.removeEventListener("storage", handleStorage);
       if (channel) channel.close();
     };
-  }, [authData, exchangeTokens, provider]);
+  }, [authData, exchangeTokens, provider, t]);
 
   // Detect when OAuth popup is closed without completing authorization
   // Some providers (like Qoder) redirect to their own chat UI instead of sending a callback,
@@ -854,8 +1029,18 @@ export default function OAuthModal({
       // directly instead of a callback URL/code — mirrors the grok-cli
       // raw-token paste pattern. Routed through the access-token-only import
       // endpoint instead of the authorization-code exchange below.
-      if (provider === "codex" && /^eyJ/.test(callbackUrl.trim())) {
-        await submitCodexAccessToken(callbackUrl.trim(), undefined, setStep, onSuccess);
+      const pastedCodexToken = callbackUrl.trim();
+      if (
+        provider === "codex" &&
+        (/^eyJ/.test(pastedCodexToken) || isCodexPersonalAccessToken(pastedCodexToken))
+      ) {
+        await submitCodexAccessToken(
+          pastedCodexToken,
+          undefined,
+          setStep,
+          onSuccess,
+          t("errorImportAccessToken")
+        );
         return;
       }
 
@@ -871,18 +1056,28 @@ export default function OAuthModal({
           result.session.accessToken,
           result.session.email,
           setStep,
-          onSuccess
+          onSuccess,
+          t("errorImportAccessToken")
         );
         return;
       }
 
       if (!authData) {
-        throw new Error(
-          "OAuth session not initialized. Restart the connection flow and try again."
-        );
+        throw new Error(t("errorSessionNotInitialized"));
       }
 
       const input = callbackUrl.trim();
+
+      // zed-hosted: the native-app callback (http://127.0.0.1:<port>/?user_id=...&access_token=...)
+      // carries no ?code= param — the FULL pasted URL (or JSON/query blob) is the
+      // payload. zed-hosted's exchangeToken parses user_id/access_token out of it
+      // and RSA-decrypts the token with the private key held in codeVerifier, so
+      // skip the generic code/state extraction below.
+      if (provider === "zed-hosted") {
+        await exchangeTokens(input, authData?.state || null);
+        return;
+      }
+
       let code = null;
       let state = authData?.state || null;
       let errorParam = null;
@@ -905,10 +1100,10 @@ export default function OAuthModal({
         throw new Error(errorDescription || errorParam);
       }
 
+      discardUnusedRelayedCallback(provider);
+
       if (!code) {
-        throw new Error(
-          "No authorization code found. Paste the callback URL or the Authentication Code."
-        );
+        throw new Error(t("errorNoAuthorizationCode"));
       }
 
       await exchangeTokens(code, state);
@@ -934,7 +1129,7 @@ export default function OAuthModal({
     startOAuthFlow(provider === "grok-cli" ? { grokBrowser: true } : undefined);
   }, [startOAuthFlow, provider]);
 
-  // grok-cli only: switch back to the device_code method
+  // grok-cli only (rework): switch back to the device_code method
   // (the default) after the user previously chose Browser Login.
   const handleDeviceCodeMode = useCallback(() => {
     setShowPasteToken(false);
@@ -957,68 +1152,68 @@ export default function OAuthModal({
             (default) and the browser PKCE login alongside the
             paste-token import. */}
         {supportsTokenPaste && !importTokenOnly && step !== "success" && (
-          <div className="flex gap-2 border-b border-border pb-3">
-            {provider === "grok-cli" && (
-              <button
-                className={`text-sm px-3 py-1 rounded-t ${!showPasteToken && !grokBrowserMode ? "font-semibold border-b-2 border-primary text-primary" : "text-text-muted"}`}
-                onClick={handleDeviceCodeMode}
-              >
-                Device Code
-              </button>
-            )}
-            <button
-              className={`text-sm px-3 py-1 rounded-t ${!showPasteToken && (provider !== "grok-cli" || grokBrowserMode) ? "font-semibold border-b-2 border-primary text-primary" : "text-text-muted"}`}
-              onClick={handleBrowserMode}
-            >
-              Browser Login
-            </button>
-            <button
-              className={`text-sm px-3 py-1 rounded-t ${showPasteToken ? "font-semibold border-b-2 border-primary text-primary" : "text-text-muted"}`}
-              onClick={handlePasteMode}
-            >
-              {provider === "grok-cli" ? "Import auth.json" : "Paste API Key"}
-            </button>
-          </div>
+          <Tabs
+            variant="underline"
+            value={
+              showPasteToken
+                ? "paste"
+                : provider === "grok-cli" && !grokBrowserMode
+                  ? "device"
+                  : "browser"
+            }
+          >
+            <TabsList aria-label={t("title", { providerName: providerInfo.name })}>
+              {provider === "grok-cli" && (
+                <TabsTrigger
+                  value="device"
+                  aria-controls={undefined}
+                  onClick={handleDeviceCodeMode}
+                >
+                  {t("tabDeviceCode")}
+                </TabsTrigger>
+              )}
+              <TabsTrigger value="browser" aria-controls={undefined} onClick={handleBrowserMode}>
+                {t("tabBrowserLogin")}
+              </TabsTrigger>
+              <TabsTrigger value="paste" aria-controls={undefined} onClick={handlePasteMode}>
+                {t(pasteCopyKeys.tab)}
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
         )}
 
-        {/* Paste-token form (Windsurf / Devin CLI) */}
+        {/* Paste-token form (Devin Desktop / Devin CLI / Grok auth.json / Claude setup-token) */}
         {supportsTokenPaste && showPasteToken && step !== "success" && (
           <div className="flex flex-col gap-3">
-            <p className="text-sm text-text-muted">
-              {provider === "windsurf"
-                ? 'In the Windsurf / VS Code IDE, run the "Windsurf: Provide Auth Token" command from the command palette (or click the Jupyter "Get Windsurf Authentication Token" button), then copy the shown token and paste it below. Opening windsurf.com/show-auth-token directly only shows a "Redirecting" page — the IDE must initiate the flow.'
-                : provider === "grok-cli"
-                  ? 'Paste the FULL contents of ~/.grok/auth.json (not just the JWT "key" field). A bare JWT has no refresh_token, so the connection dies after expiry. Prefer the dedicated Import auth.json modal when available.'
-                  : 'Provide your WINDSURF_API_KEY (obtained via `devin auth login`, or via the Windsurf IDE "Windsurf: Provide Auth Token" command).'}
-            </p>
+            <p className="text-sm text-text-muted">{t(pasteCopyKeys.description)}</p>
             {provider === "grok-cli" ? (
-              <textarea
-                className="w-full h-32 p-3 text-sm font-mono bg-input border border-border rounded-md resize-none focus:outline-none focus:ring-2 focus:ring-primary"
+              <Textarea
+                className="h-32 resize-none font-mono text-sm"
                 value={pasteToken}
                 onChange={(e) => setPasteToken(e.target.value)}
-                placeholder='{"https://auth.x.ai::clientId": {"key": "eyJ...", "refresh_token": "..."}}'
-                aria-label="Grok Build auth.json"
+                placeholder={t("grokAuthJsonPlaceholder")}
+                aria-label={t("grokAuthJsonLabel")}
               />
             ) : (
               <Input
                 value={pasteToken}
                 onChange={(e) => setPasteToken(e.target.value)}
-                placeholder="ws-..."
+                placeholder={t(pasteCopyKeys.placeholder)}
                 type="password"
-                label="API Key / Token"
+                label={t(provider === "codex" ? "codexPatTokenLabel" : "apiKeyTokenLabel")}
               />
             )}
-            {error && <p className="text-sm text-red-500">{error}</p>}
+            {error && <p className="text-sm text-error">{error}</p>}
             <div className="flex gap-2">
               <Button
                 onClick={handleSaveToken}
                 fullWidth
                 disabled={!pasteToken.trim() || savingToken}
               >
-                {savingToken ? "Saving…" : "Save Connection"}
+                {savingToken ? t("saving") : t("saveConnection")}
               </Button>
               <Button onClick={handleClose} variant="ghost" fullWidth>
-                Cancel
+                {t("cancel")}
               </Button>
             </div>
           </div>
@@ -1027,6 +1222,17 @@ export default function OAuthModal({
         {/* OAuth flow steps — hidden when paste-token mode is active */}
         {(!supportsTokenPaste || !showPasteToken) && (
           <>
+            {/* GitHub Copilot: policy-ambiguous disclosure before device-code flow */}
+            {provider === "github" && step === "copilot-policy" && (
+              <CopilotPolicyStep
+                startOAuthFlow={() => {
+                  setCopilotPolicyAcknowledged(true);
+                  void startOAuthFlow();
+                }}
+                onClose={handleClose}
+              />
+            )}
+
             {/* GHE Copilot: collect the GitHub Enterprise base URL before starting */}
             {provider === "ghe-copilot" && step === "ghe-config" && (
               <GheConfigStep
@@ -1036,6 +1242,33 @@ export default function OAuthModal({
                 setError={setError}
                 startOAuthFlow={startOAuthFlow}
               />
+            )}
+
+            {provider === "qwenwork-enterprise" && step === "qwenwork-domain" && (
+              <form
+                className="flex flex-col gap-3"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void startOAuthFlow({ enterpriseDomain: enterpriseDomain.trim() });
+                }}
+              >
+                <Input
+                  label={t("qwenworkEnterpriseDomain")}
+                  placeholder="acme.vpc.qwenwork.cn"
+                  value={enterpriseDomain}
+                  onChange={(event) => setEnterpriseDomain(event.target.value)}
+                  autoComplete="off"
+                  required
+                />
+                <Button type="submit" fullWidth disabled={!enterpriseDomain.trim()}>
+                  {t("connect")}
+                </Button>
+                {error && (
+                  <p role="alert" className="text-sm text-error">
+                    {error}
+                  </p>
+                )}
+              </form>
             )}
 
             {provider === "gitlab-duo" && step === "gitlab-duo-setup" && (
@@ -1088,12 +1321,10 @@ export default function OAuthModal({
         {/* Success Step — shown for both OAuth and paste-token flows */}
         {step === "success" && (
           <div className="text-center py-6">
-            <div className="size-16 mx-auto mb-4 rounded-full bg-green-100 dark:bg-green-900/30 flex items-center justify-center">
-              <span className="material-symbols-outlined text-3xl text-green-600">
-                check_circle
-              </span>
+            <div className="size-16 mx-auto mb-4 rounded-full bg-success/10 flex items-center justify-center">
+              <Icon name="check_circle" size={30} className="text-success" />
             </div>
-            <h3 className="text-lg font-semibold mb-2">{t("success")}</h3>
+            <h3 className="text-lg mb-2">{t("success")}</h3>
             <p className="text-sm text-text-muted mb-4">
               {t("successMessage", { providerName: providerInfo.name })}
             </p>
@@ -1108,6 +1339,7 @@ export default function OAuthModal({
           <OAuthLoopbackMismatchPanel
             providerName={providerInfo.name}
             hint={loopbackHint}
+            onManualInput={() => void startOAuthFlow({ manualLoopback: true })}
             onClose={handleClose}
           />
         )}

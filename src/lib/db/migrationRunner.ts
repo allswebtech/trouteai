@@ -1,10 +1,26 @@
 /**
  * Migration Runner — Versioned SQL Migrations for SQLite
  *
- * Reads numbered `.sql` files from the migrations directory and applies
- * them sequentially, tracking applied versions in a `schema_migrations` table.
+ * Reads `.sql` files from the migrations directory and applies them in version
+ * order, tracking applied versions in the `_trouteai_migrations` table.
  *
- * Naming convention: `NNN_description.sql` (e.g., `001_initial_schema.sql`)
+ * Naming convention — two formats share the directory:
+ * - `NNN_description.sql` (e.g. `001_initial_schema.sql`): the legacy sequential
+ *   set, frozen at `245_…` (exactly three digits; the known gaps stay gaps).
+ *   `134`-`137` are TRouteAI's own; the upstream set from `134` on is here as its
+ *   number + 4 (`134` → `138`, ..., `241` → `245`), so the order stays the same.
+ * - `YYYYMMDDHHMMSS_description.sql` (UTC timestamp, 14 digits): every new
+ *   migration, named by the time it was made, so two branches never race for
+ *   the same number.
+ *
+ * Both record the bare digit prefix as the version. Ordering is by the NUMERIC
+ * value of that prefix (`compareMigrationVersions()` in
+ * `migrationRunner/ordering.ts`), never by text: as text `20261113120000` would
+ * sort before `235`. For the three-digit legacy set the two orders are identical.
+ * Pending means "not in the ledger", so a timestamped migration that reaches a
+ * database after a later-dated one still applies exactly once. Namespaced
+ * directories (`TROUTEAI_EXTRA_MIGRATIONS_DIRS`, versions like `ee-134`) always
+ * run after the whole main set.
  *
  * All migrations run within a single transaction — all-or-nothing per file.
  *
@@ -20,28 +36,37 @@ import { fileURLToPath } from "url";
 import type { SqliteAdapter } from "./adapters/types";
 import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
 import {
-  RENAMED_MIGRATION_COMPATIBILITY,
   LEGACY_VERSION_SLOT_MIGRATIONS,
-  SUPERSEDED_DUPLICATE_MIGRATIONS,
-  PHYSICAL_SCHEMA_SENTINELS,
-  INITIAL_SCHEMA_SENTINELS,
   OPTIONAL_FTS5_MIGRATION_VERSIONS,
+  RENAMED_MIGRATION_COMPATIBILITY,
+  SUPERSEDED_DUPLICATE_MIGRATIONS,
 } from "./migrationRunner/constants";
 import { getExtraMigrationFiles } from "./migrationRunner/extraDirs";
-
-const isNodeTestRunnerChild = typeof process.env.NODE_TEST_CONTEXT === "string";
-
-const console = {
-  log: (...args: unknown[]) => {
-    if (!isNodeTestRunnerChild) globalThis.console.log(...args);
-  },
-  warn: (...args: unknown[]) => {
-    if (!isNodeTestRunnerChild) globalThis.console.warn(...args);
-  },
-  error: (...args: unknown[]) => {
-    globalThis.console.error(...args);
-  },
-};
+import {
+  compareMigrationFiles,
+  compareMigrationVersions,
+  isTimestampVersion,
+} from "./migrationRunner/ordering";
+import { migrationConsole as console } from "./migrationRunner/logger";
+import { acquireSnapshotLease } from "./backupRetention";
+import {
+  createPreMigrationBackup,
+  hashFileSync,
+  type PreMigrationBackupReceipt,
+} from "./migrationRunner/preMigrationBackup";
+import {
+  applyMigrationSkippingExistingColumns,
+  detectNameMismatches,
+  getPlausiblePendingCount,
+  hasColumn,
+  hasLedgerRepairCandidates,
+  hasPhysicalTable,
+  hasTable,
+  inferPhysicalSchemaBaseline,
+  isCompatibilitySourceEligible,
+  reconcileRenumberedMigrations,
+  rehomeLegacyVersionSlotMigrations,
+} from "./migrationRunner/schemaState";
 
 /**
  * Resolve the migrations directory path safely across platforms.
@@ -181,7 +206,7 @@ function isOptionalFts5Migration(migration: { version: string; name: string }): 
   return OPTIONAL_FTS5_MIGRATION_VERSIONS.has(migration.version);
 }
 
-function supportsFts5(db: SqliteAdapter): boolean {
+export function supportsFts5(db: SqliteAdapter): boolean {
   const cached = fts5SupportCache.get(db);
   if (cached !== undefined) {
     return cached;
@@ -213,27 +238,36 @@ function isDeferredUnsupportedMigration(
 }
 
 /**
- * Get all migration files sorted by version number.
+ * Get all migration files in application order: the main directory sorted by the
+ * numeric value of the version prefix (legacy `NNN` before timestamped
+ * `YYYYMMDDHHMMSS`; see `migrationRunner/ordering.ts`), then the namespaced extra
+ * directories in their declared order.
+ *
+ * Exported for the ordering tests; the runner itself is the only production caller.
  */
-function getMigrationFiles(): Array<{ version: string; name: string; path: string }> {
+export function getMigrationFiles(): Array<{ version: string; name: string; path: string }> {
   // The extra directories are an independent set: a missing core directory must not
   // make them vanish silently.
   if (!fs.existsSync(MIGRATIONS_DIR)) return getExtraMigrationFiles();
 
-  const files = fs
-    .readdirSync(MIGRATIONS_DIR)
-    .filter((f) => f.endsWith(".sql"))
-    .sort()
-    .map((filename) => {
-      const match = filename.match(/^(\d+)_(.+)\.sql$/);
-      if (!match) return null;
-      return {
-        version: match[1],
-        name: match[2],
-        path: path.join(MIGRATIONS_DIR, filename),
-      };
-    })
-    .filter(Boolean) as Array<{ version: string; name: string; path: string }>;
+  // Numeric, not text, order: as text `20261113120000_x.sql` would sort before
+  // `235_x.sql` and run ahead of the tables it depends on. Files sharing a slot
+  // (superseded duplicates) keep their file-name order, as with the old text sort.
+  const files = (
+    fs
+      .readdirSync(MIGRATIONS_DIR)
+      .filter((f) => f.endsWith(".sql"))
+      .map((filename) => {
+        const match = filename.match(/^(\d+)_(.+)\.sql$/);
+        if (!match) return null;
+        return {
+          version: match[1],
+          name: match[2],
+          path: path.join(MIGRATIONS_DIR, filename),
+        };
+      })
+      .filter(Boolean) as Array<{ version: string; name: string; path: string }>
+  ).sort(compareMigrationFiles);
 
   // Detect version collisions early: two files sharing the same numeric prefix
   // would otherwise be silently skipped by the runner (only the first applied
@@ -261,9 +295,14 @@ function getMigrationFiles(): Array<{ version: string; name: string; path: strin
       .join("; ");
     throw new Error(
       `Migration version collision detected: ${summary}. ` +
-        `Each migration file must have a unique numeric prefix. Rename one of the ` +
-        `colliding files (and add a retroactive guard in isSchemaAlreadyApplied for ` +
-        `DBs that already applied the old number).`
+        `Each migration file must have a unique numeric prefix. Rename ONLY the file ` +
+        `that is not released yet (a new UTC timestamp name); the other one may already ` +
+        `have run on user databases under its current name, and renaming it would apply it ` +
+        `again. If both are released, rename the later one WITHOUT changing its content and ` +
+        `add a RENAMED_MIGRATION_COMPATIBILITY entry from its old version and name to the ` +
+        `new ones, so databases that applied it under the old version do not run it again ` +
+        `(pick a new timestamp near the old one, never the same timestamp with another ` +
+        `name; a schema change goes in a new migration).`
     );
   }
 
@@ -272,7 +311,9 @@ function getMigrationFiles(): Array<{ version: string; name: string; path: strin
   // the upstream one. Their versions are namespaced (`ee-134`), so they cannot
   // collide with a numeric slot, and every downstream consumer here — the applied
   // set, the gap reconciliation, the name-mismatch check — keys on the version
-  // string and needs no further change. Empty and filesystem-free when unset.
+  // string and needs no further change. Empty and filesystem-free when unset. The
+  // combined array is NOT re-sorted: the extras keep their declared order after the
+  // whole main set, including every timestamped migration.
   return [...files, ...getExtraMigrationFiles()];
 }
 
@@ -315,32 +356,141 @@ function getAppliedVersions(db: SqliteAdapter): Set<string> {
 }
 
 /**
- * Get applied migration records (version + name) for mismatch detection.
+ * Get applied migration records (version + name) for mismatch detection, in
+ * numeric version order. `version` is a TEXT column, so the SQL `ORDER BY version`
+ * would put `20261113120000` before `235`; the ordering happens here instead.
  */
 function getAppliedRecords(db: SqliteAdapter): Array<{ version: string; name: string }> {
-  return db
-    .prepare("SELECT version, name FROM _trouteai_migrations ORDER BY version")
-    .all() as Array<{
+  const rows = db.prepare("SELECT version, name FROM _trouteai_migrations").all() as Array<{
     version: string;
     name: string;
   }>;
+  return rows.sort((a, b) => compareMigrationVersions(a.version, b.version));
 }
 
-function hasTable(db: SqliteAdapter, tableName: string): boolean {
-  const row = db
-    .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?")
-    .get(tableName) as { name?: string } | undefined;
-  return Boolean(row?.name);
+/**
+ * Reopen a narrowly selected migration when the table it creates is physically absent.
+ *
+ * Historical databases can carry `074_discovery_results` or the rehomed
+ * `081_inspector_custom_hosts` in the ledger without the table itself (for example after a
+ * version-slot collision or an incomplete manual recovery). Treating either marker as
+ * authoritative leaves an incomplete schema. A same-named view does not count as the table;
+ * replaying the owning migration fails closed instead of silently advancing.
+ *
+ * This intentionally detects table absence only. It is not a general schema-healing layer:
+ * column/rebuild migrations continue to use targeted idempotency checks elsewhere.
+ */
+const REQUIRED_PHYSICAL_MIGRATIONS = [
+  { version: "074", name: "discovery_results", tableName: "discovery_results" },
+  { version: "081", name: "inspector_custom_hosts", tableName: "inspector_custom_hosts" },
+] as const;
+
+function validateRequiredPhysicalMigrationProvenance(
+  db: SqliteAdapter,
+  files: Array<{ version: string; name: string; path: string }>
+): void {
+  for (const required of REQUIRED_PHYSICAL_MIGRATIONS) {
+    if (hasPhysicalTable(db, required.tableName)) continue;
+
+    const migrationExists = files.some(
+      (file) => file.version === required.version && file.name === required.name
+    );
+    if (!migrationExists) continue;
+
+    const occupied = db
+      .prepare("SELECT version, name FROM _trouteai_migrations WHERE version = ?")
+      .get(required.version) as { version: string; name: string } | undefined;
+    if (!occupied || occupied.name === required.name) continue;
+
+    const knownRenumberedCollision = RENAMED_MIGRATION_COMPATIBILITY.some(
+      (compatibility) =>
+        compatibility.fromVersion === occupied.version &&
+        compatibility.fromName === occupied.name &&
+        files.some(
+          (file) => file.version === compatibility.toVersion && file.name === compatibility.toName
+        ) &&
+        isCompatibilitySourceEligible(files, compatibility)
+    );
+    const knownLegacySlotCollision = LEGACY_VERSION_SLOT_MIGRATIONS.some(
+      (legacy) =>
+        legacy.version === occupied.version &&
+        legacy.name === occupied.name &&
+        files.some((file) => file.version === legacy.version && file.name !== legacy.name)
+    );
+    const knownRepairableCollision = knownRenumberedCollision || knownLegacySlotCollision;
+    if (knownRepairableCollision) continue;
+
+    throw new Error(
+      `[Migration] Required table "${required.tableName}" is missing, but version ` +
+        `${required.version} is recorded as unknown migration "${occupied.name}" instead of ` +
+        `"${required.name}". Refusing to treat this database as current.`
+    );
+  }
 }
 
-function hasColumn(db: SqliteAdapter, tableName: string, columnName: string): boolean {
-  const columns = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string }>;
-  return columns.some((column) => column.name === columnName);
+function findAtomicPhysicalReplays(
+  db: SqliteAdapter,
+  files: Array<{ version: string; name: string; path: string }>
+): Set<string> {
+  const replayVersions = new Set<string>();
+
+  for (const required of REQUIRED_PHYSICAL_MIGRATIONS) {
+    if (hasPhysicalTable(db, required.tableName)) continue;
+
+    const migrationExists = files.some(
+      (file) => file.version === required.version && file.name === required.name
+    );
+    if (!migrationExists) continue;
+
+    const applied = db
+      .prepare("SELECT version, name FROM _trouteai_migrations WHERE version = ? AND name = ?")
+      .get(required.version, required.name) as { version: string; name: string } | undefined;
+    if (!applied) continue;
+
+    replayVersions.add(required.version);
+    console.warn(
+      `[Migration] Will atomically replay ${required.version}_${required.name}: ledger recorded ` +
+        `"${applied.name}" but required table "${required.tableName}" is missing.`
+    );
+  }
+
+  return replayVersions;
 }
 
 function ensureColumn(db: SqliteAdapter, tableName: string, columnName: string, ddl: string): void {
   if (!hasColumn(db, tableName, columnName)) {
     db.exec(ddl);
+  }
+}
+
+function hasIndex(db: SqliteAdapter, indexName: string): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)
+  );
+}
+
+/**
+ * Duplicate-column recovery may record a migration only if every column its SQL adds exists.
+ * Throws inside the caller's transaction, so the ledger row is rolled back with it.
+ */
+function assertAddedColumnsPresent(
+  db: SqliteAdapter,
+  migration: { version: string; name: string },
+  sql: string | null
+): void {
+  if (sql === null) return;
+  const code = sql.replace(/\/\*[\s\S]*?\*\//g, "").replace(/--[^\n]*/g, "");
+  const missing: string[] = [];
+  for (const m of code.matchAll(
+    /ALTER\s+TABLE\s+["`]?(\w+)["`]?\s+ADD\s+COLUMN\s+["`]?(\w+)["`]?/gi
+  )) {
+    if (!hasColumn(db, m[1], m[2])) missing.push(`${m[1]}.${m[2]}`);
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `${migration.version}_${migration.name} cannot be recorded: column(s) still missing after ` +
+        `duplicate-column recovery: ${missing.join(", ")}`
+    );
   }
 }
 
@@ -354,11 +504,26 @@ function isSchemaAlreadyApplied(
     case "095":
       return hasColumn(db, "provider_nodes", "custom_headers_json");
     case "005":
-      return hasColumn(db, "combos", "system_message");
+      return (
+        hasColumn(db, "combos", "system_message") &&
+        hasColumn(db, "combos", "tool_filter_regex") &&
+        hasColumn(db, "combos", "context_cache_protection") &&
+        hasIndex(db, "idx_combos_cache_protection")
+      );
     case "007":
       return hasColumn(db, "call_logs", "request_type");
     case "009":
       return hasColumn(db, "call_logs", "requested_model");
+    case "012":
+      // Data-only: 012 adds the cache tokens to tokens_input once. Later rows already store the
+      // total, so a ledger-gap replay after any later migration ran would add them a second time.
+      return Boolean(
+        db
+          .prepare(
+            "SELECT 1 FROM _trouteai_migrations WHERE CAST(version AS INTEGER) > 12 LIMIT 1"
+          )
+          .get()
+      );
     case "018":
       return (
         hasColumn(db, "call_logs", "tokens_cache_read") &&
@@ -381,7 +546,14 @@ function isSchemaAlreadyApplied(
     case "026":
       return hasColumn(db, "call_logs", "cache_source");
     case "027":
-      return hasColumn(db, "skills", "mode");
+      return (
+        hasColumn(db, "skills", "mode") &&
+        hasColumn(db, "skills", "source_provider") &&
+        hasColumn(db, "skills", "tags") &&
+        hasColumn(db, "skills", "install_count") &&
+        hasIndex(db, "idx_skills_mode") &&
+        hasIndex(db, "idx_skills_source_provider")
+      );
     case "028":
       return hasTable(db, "batches") && hasTable(db, "files");
     case "029":
@@ -441,17 +613,17 @@ function isSchemaAlreadyApplied(
       // applied quota_pools under the old 077 number should not re-run as 085.
       return hasTable(db, "quota_pools") && hasTable(db, "quota_allocations");
     case "088":
-      // Quota groups migration (renumbered 087 → 088 on a merge).
+      // Quota groups migration (renumbered 087 → 088 on merge into v3.8.8).
       // The table + column are already present when group_id exists on
       // quota_pools (ensures the backfill UPDATE also ran).
       return hasTable(db, "quota_groups") && hasColumn(db, "quota_pools", "group_id");
     case "089":
       // disable_non_public_models column (renumbered 077 → 089 to avoid
-      // collision with 077_api_key_stream_default_mode on a merge).
+      // collision with 077_api_key_stream_default_mode on merge into v3.8.8).
       return hasColumn(db, "api_keys", "disable_non_public_models");
     case "090":
       // plugin_metrics table (renumbered 077 → 090 to avoid
-      // collision with 077_api_key_stream_default_mode on a merge).
+      // collision with 077_api_key_stream_default_mode on merge into v3.8.8).
       return hasTable(db, "plugin_metrics");
     case "091":
       // plugin_analytics table. The PR's stray db/migrations version
@@ -464,6 +636,107 @@ function isSchemaAlreadyApplied(
       // exists the rebuild ran — skip re-executing the rename/copy/drop, which
       // would fail on the missing proxy_assignments_pre117 table.
       return hasColumn(db, "proxy_assignments", "position");
+    // From here on the versions are upstream's + 4 (see the file header): the comments keep
+    // upstream's numbers. Guards of upstream migrations this tree does not take are left out.
+    case "143":
+      // Retroactive guard for the 134 → 139 renumber: ccr_blocks landed on the 134
+      // slot already taken by proxy_logs_egress_ip. A DB that already applied
+      // ccr_blocks under the old 134 number has the table — skip the re-run.
+      return hasTable(db, "ccr_blocks");
+    case "144":
+      // Retroactive guard for the connection_runtime_state migration renumbered
+      // 135 -> 140 (landed onto the slot already taken
+      // 135_migrate_model_capability_max_token.sql — the same recurring
+      // numbering-race class as the 135/136 -> 137/138 renumber above). A DB
+      // that already ran this under the old 135 number has the table, and a
+      // bare CREATE TABLE re-run would otherwise just no-op (IF NOT EXISTS)
+      // but still burn a version-tracking slot mismatch — guard it the same
+      // way as the other renumbers for consistency.
+      return hasTable(db, "connection_runtime_state");
+    case "147":
+      // A cumulative Radar checkout could have occupied version 143 before the
+      // canonical API-key cache migration landed. Once that legacy row is
+      // reconciled to 153, apply 143 only when its column is genuinely absent.
+      return hasColumn(db, "api_keys", "cache_default_mode");
+    case "176":
+      return (
+        hasColumn(db, "provider_nodes", "daily_quota_reset_timezone") &&
+        hasColumn(db, "provider_nodes", "daily_quota_reset_hour")
+      );
+    case "183":
+      // proxy_logs.upstream_status may already exist if ensureProxyLogsColumns ran first;
+      // a bare ADD COLUMN would then throw. Renumbering the migration means renaming this case
+      // (keyed by version only: a stale "177" here would skip 177_provider_connection_synced_models_at).
+      return hasColumn(db, "proxy_logs", "upstream_status");
+    case "185":
+      // Same shape as 179: ensureProxyLogsColumns may have added proxy_name at boot, so the
+      // bare ADD COLUMN would throw. Keyed by version — a stale number here would answer for
+      // another migration's schema and skip it.
+      return hasColumn(db, "proxy_logs", "proxy_name");
+    case "187":
+      // Same shape as 179/181: ensureProxyLogsColumns may have added
+      // rotation_account at boot. Keyed by version only — a stale number here
+      // would answer for another migration's schema and skip it.
+      return hasColumn(db, "proxy_logs", "rotation_account");
+    case "188":
+      // Same shape as 179/181/183: ensureProxyLogsColumns may have added
+      // correlation_id at boot. Keyed by version only — a stale number here
+      // would answer for another migration's schema and skip it.
+      return hasColumn(db, "proxy_logs", "correlation_id");
+    case "191":
+      // Same shape as 179/181/183/184: ensureProxyLogsColumns may have added
+      // attempt_number at boot. Keyed by version only — a stale number here
+      // would answer for another migration's schema and skip it.
+      return hasColumn(db, "proxy_logs", "attempt_number");
+    case "198":
+      // 194 adds TWO timing columns. Boot-time ensureProxyLogsColumns can
+      // independently install either one; the presence of headers_ms alone
+      // must not mark first_chunk_ms as migrated. The migration runner can
+      // replay only the missing ADD COLUMN via stripExistingAddColumns.
+      return (
+        hasColumn(db, "proxy_logs", "headers_ms") && hasColumn(db, "proxy_logs", "first_chunk_ms")
+      );
+    case "216":
+      // Provider-reported cost columns (renumbered 206 -> 212: the 206 slot
+      // went to 206_codex_wakeup_tasks first). A DB that already applied the old
+      // 206 file has both columns, and a bare ADD COLUMN would throw on the re-run.
+      return (
+        hasColumn(db, "usage_history", "provider_credits") &&
+        hasColumn(db, "usage_history", "provider_cost_usd")
+      );
+    case "234":
+      // Cache-write tier columns (renumbered 213 -> 217 -> 226 -> 227 -> 228 -> 229 -> 230:
+      // the 213 slot went to 213_api_key_preferred_connections first, the 217 slot to
+      // 217_quota_recovery_tickets, the 226 slot to 226_request_cost_ledger_read_indexes, the
+      // 227 slot to 227_quota_recovery_due_cover, the 228 slot to
+      // 228_purge_orphaned_provider_catalogs and the 229 slot to 229_api_key_five_hour_limit,
+      // none of which has a guard here). Keyed by version
+      // only: a stale number would skip those migrations.
+      return [
+        "tokens_cache_creation_5m",
+        "tokens_cache_creation_1h",
+        "cache_creation_tier_status",
+        "cache_write_cost_usd",
+        "cache_write_priced_tokens",
+      ].every((column) => hasColumn(db, "call_logs", column));
+    case "240":
+      // Earlier builds applied this schema at 228, 231 or 233. Name-locked
+      // compatibility frees those slots; also handle a schema ahead of its ledger.
+      return (
+        migration.name === "usage_history_calculated_cost" &&
+        hasColumn(db, "usage_history", "calculated_cost_usd") &&
+        hasColumn(db, "usage_history", "billing_unit") &&
+        hasColumn(db, "usage_history", "billing_quantity") &&
+        hasColumn(db, "usage_history", "billing_unit_price_usd")
+      );
+    case "20261130222148":
+      // The call-log column healer may have installed these ahead of the migration ledger.
+      return (
+        migration.name === "call_logs_quota_metadata" &&
+        ["quota_id", "quota_window", "retry_delay_ms", "reset_at"].every((column) =>
+          hasColumn(db, "call_logs", column)
+        )
+      );
     default:
       return false;
   }
@@ -580,220 +853,31 @@ function applyCompressionCombosMigration(db: SqliteAdapter, migrationPath: strin
   `);
 }
 
-function inferPhysicalSchemaBaseline(db: SqliteAdapter): {
-  version: string;
-  description: string;
-} | null {
-  for (const sentinel of PHYSICAL_SCHEMA_SENTINELS) {
-    if (hasTable(db, sentinel.tableName)) {
-      return {
-        version: sentinel.version,
-        description: sentinel.description,
-      };
-    }
-  }
-
-  const hasInitialSchema = INITIAL_SCHEMA_SENTINELS.every((tableName) => hasTable(db, tableName));
-  if (hasInitialSchema) {
-    return {
-      version: "001",
-      description: "initial schema tables",
-    };
-  }
-
-  return null;
-}
-
-function getPlausiblePendingCount(
-  files: Array<{ version: string; name: string; path: string }>,
-  baselineVersion: string
-): number {
-  const baseline = Number.parseInt(baselineVersion, 10);
-  return files.filter((file) => Number.parseInt(file.version, 10) > baseline).length;
-}
-
 /**
- * Detect migration name mismatches — when a migration version number
- * has been reused/renumbered with a different name. This is a strong signal
- * that the migration tracking is corrupted or migrations were renumbered.
+ * Run a callback while holding SQLite's IMMEDIATE writer transaction.
+ *
+ * Production adapters expose `immediate()` directly. A small number of long-standing
+ * migration tests and external callers still pass a raw better-sqlite3 Database, whose
+ * transaction wrapper exposes `.immediate()` instead. Supporting both shapes here keeps
+ * the safety transaction real: this must never degrade to a plain callback invocation.
  */
-function detectNameMismatches(
-  appliedRecords: Array<{ version: string; name: string }>,
-  files: Array<{ version: string; name: string; path: string }>
-): Array<{ version: string; appliedName: string; diskName: string }> {
-  const appliedByName = new Map(appliedRecords.map((r) => [r.version, r.name]));
-  const mismatches: Array<{ version: string; appliedName: string; diskName: string }> = [];
-
-  for (const file of files) {
-    const appliedName = appliedByName.get(file.version);
-    if (appliedName && appliedName !== file.name) {
-      mismatches.push({
-        version: file.version,
-        appliedName,
-        diskName: file.name,
-      });
-    }
-  }
-
-  return mismatches;
-}
-
-function reconcileRenumberedMigrations(
-  db: SqliteAdapter,
-  files: Array<{ version: string; name: string; path: string }>
-): boolean {
-  let repaired = false;
-
-  for (const compatibility of RENAMED_MIGRATION_COMPATIBILITY) {
-    const hasTargetFile = files.some(
-      (file) => file.version === compatibility.toVersion && file.name === compatibility.toName
-    );
-    const hasSourceFile = files.some(
-      (file) => file.version === compatibility.fromVersion && file.name !== compatibility.fromName
-    );
-
-    if (!hasTargetFile || !hasSourceFile) {
-      continue;
-    }
-
-    const legacyRow = db
-      .prepare("SELECT version, name FROM _trouteai_migrations WHERE version = ? AND name = ?")
-      .get(compatibility.fromVersion, compatibility.fromName) as
-      { version: string; name: string } | undefined;
-    if (!legacyRow) {
-      continue;
-    }
-
-    const targetRow = db
-      .prepare("SELECT version FROM _trouteai_migrations WHERE version = ?")
-      .get(compatibility.toVersion) as { version: string } | undefined;
-
-    const applyRepair = db.transaction(() => {
-      if (targetRow) {
-        db.prepare("DELETE FROM _trouteai_migrations WHERE version = ? AND name = ?").run(
-          compatibility.fromVersion,
-          compatibility.fromName
-        );
-      } else {
-        db.prepare(
-          "UPDATE _trouteai_migrations SET version = ?, name = ? WHERE version = ? AND name = ?"
-        ).run(
-          compatibility.toVersion,
-          compatibility.toName,
-          compatibility.fromVersion,
-          compatibility.fromName
-        );
-      }
+function runImmediateTransaction<T>(db: SqliteAdapter, fn: () => T): T {
+  const adapterImmediate = (db as Partial<SqliteAdapter>).immediate;
+  if (typeof adapterImmediate === "function") {
+    let result!: T;
+    adapterImmediate.call(db, () => {
+      result = fn();
     });
-
-    applyRepair();
-    repaired = true;
-    console.warn(
-      `[Migration] Reconciled renamed migration ${compatibility.fromVersion}_${compatibility.fromName} ` +
-        `to ${compatibility.toVersion}_${compatibility.toName} to preserve pending migrations.`
-    );
-
-    // After the compat rewrite, verify the old version slot is now free.
-    // A residual row (from a failed prior run, manual intervention, or edge-case
-    // UPDATE conflict) at the old version would shadow a NEW migration file
-    // placed at that version number — e.g. 028_create_files_and_batches.sql
-    // would be skipped because getAppliedVersions() still sees version "028".
-    const residualRow = db
-      .prepare("SELECT version, name FROM _trouteai_migrations WHERE version = ?")
-      .get(compatibility.fromVersion) as { version: string; name: string } | undefined;
-    if (residualRow) {
-      console.warn(
-        `[Migration] ⚠️  Residual row at version ${compatibility.fromVersion} ` +
-          `(name: "${residualRow.name}") still present after compat rewrite — ` +
-          `removing to unblock new migration at this version slot.`
-      );
-      db.prepare("DELETE FROM _trouteai_migrations WHERE version = ?").run(
-        compatibility.fromVersion
-      );
-    }
+    return result;
   }
 
-  return repaired;
-}
-
-function rehomeLegacyVersionSlotMigrations(
-  db: SqliteAdapter,
-  files: Array<{ version: string; name: string; path: string }>
-): boolean {
-  let repaired = false;
-  const diskNamesByVersion = new Map(files.map((file) => [file.version, file.name]));
-
-  for (const legacy of LEGACY_VERSION_SLOT_MIGRATIONS) {
-    const diskName = diskNamesByVersion.get(legacy.version);
-    if (!diskName || diskName === legacy.name) {
-      continue;
-    }
-
-    const legacyRow = db
-      .prepare("SELECT version, name FROM _trouteai_migrations WHERE version = ? AND name = ?")
-      .get(legacy.version, legacy.name) as { version: string; name: string } | undefined;
-    if (!legacyRow) {
-      continue;
-    }
-
-    const legacyVersion = `legacy-${legacy.version}-${legacy.name}`;
-    const applyRepair = db.transaction(() => {
-      const existingLegacyRow = db
-        .prepare("SELECT version FROM _trouteai_migrations WHERE version = ?")
-        .get(legacyVersion) as { version: string } | undefined;
-
-      if (existingLegacyRow) {
-        db.prepare("DELETE FROM _trouteai_migrations WHERE version = ? AND name = ?").run(
-          legacy.version,
-          legacy.name
-        );
-        return;
-      }
-
-      db.prepare("UPDATE _trouteai_migrations SET version = ? WHERE version = ? AND name = ?").run(
-        legacyVersion,
-        legacy.version,
-        legacy.name
-      );
-    });
-
-    applyRepair();
-    repaired = true;
-    console.warn(
-      `[Migration] Rehomed legacy migration ${legacy.version}_${legacy.name} ` +
-        `to ${legacyVersion} so current ${legacy.version}_${diskName} can apply.`
-    );
+  const rawTransaction = db.transaction(fn) as ReturnType<SqliteAdapter["transaction"]> & {
+    immediate?: () => T;
+  };
+  if (typeof rawTransaction.immediate !== "function") {
+    throw new Error("[Migration] Database adapter does not support IMMEDIATE transactions.");
   }
-
-  return repaired;
-}
-
-/**
- * Create a pre-migration backup of the SQLite database using VACUUM INTO.
- * Returns the backup path on success, null on failure.
- */
-function createPreMigrationBackup(db: SqliteAdapter): string | null {
-  try {
-    const sqliteFile = db.name;
-    if (!sqliteFile || sqliteFile === ":memory:") return null;
-
-    const backupDir = path.join(path.dirname(sqliteFile), "db_backups");
-    if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true });
-    }
-
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const backupPath = path.join(backupDir, `db_${timestamp}_pre-migration.sqlite`);
-    const escapedBackupPath = backupPath.replace(/'/g, "''");
-
-    db.exec(`VACUUM INTO '${escapedBackupPath}'`);
-    console.log(`[Migration] Pre-migration backup created: ${backupPath}`);
-    return backupPath;
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.warn(`[Migration] Failed to create pre-migration backup: ${message}`);
-    return null;
-  }
+  return rawTransaction.immediate();
 }
 
 /**
@@ -805,15 +889,273 @@ function createPreMigrationBackup(db: SqliteAdapter): string | null {
  * 2. Aborts if too many pending migrations on an existing DB (likely wipe)
  * 3. Creates automatic backup before running any migrations
  */
-export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }): number {
+export function runMigrations(
+  db: SqliteAdapter,
+  options?: { isNewDb?: boolean; databaseExistedBeforeInitialization?: boolean }
+): number {
+  // Pin the restore point for the whole run so pruning in any process keeps it until the
+  // upgrade ends, whether it succeeds or throws.
+  const lease = { release: () => {} };
+  try {
+    return runMigrationsLeased(db, options, lease);
+  } finally {
+    lease.release();
+  }
+}
+
+function leasePreMigrationBackup(
+  db: SqliteAdapter,
+  lease: { release: () => void },
+  receipt: PreMigrationBackupReceipt | null
+): PreMigrationBackupReceipt | null {
+  if (receipt) {
+    lease.release();
+    lease.release = acquireSnapshotLease(
+      path.join(path.dirname(db.name), "db_backups"),
+      receipt.path
+    );
+  }
+  return receipt;
+}
+
+function runMigrationsLeased(
+  db: SqliteAdapter,
+  options: { isNewDb?: boolean; databaseExistedBeforeInitialization?: boolean } | undefined,
+  lease: { release: () => void }
+): number {
   const isNewDb = options?.isNewDb === true;
+  // `isNewDb` also covers a setup-created skeleton so it can bypass the mass-migration
+  // false positive. Snapshot eligibility must use the independent physical-file fact:
+  // that skeleton can already contain provider credentials and other operator state.
+  const databaseExistedBeforeInitialization =
+    options?.databaseExistedBeforeInitialization ?? !isNewDb;
   ensureMigrationsTable(db);
 
   const files = filterSupersededDuplicateMigrations(getMigrationFiles());
-  rehomeLegacyVersionSlotMigrations(db, files);
-  reconcileRenumberedMigrations(db, files);
-  const applied = getAppliedVersions(db);
-  const appliedRecords = getAppliedRecords(db);
+  validateRequiredPhysicalMigrationProvenance(db, files);
+  let preMigrationBackup: PreMigrationBackupReceipt | null = null;
+  let plan!: {
+    atomicPhysicalReplays: Set<string>;
+    appliedRecords: Array<{ version: string; name: string }>;
+    pending: typeof files;
+    deferredUnsupported: typeof files;
+    highestAppliedBeforeMigrations: number;
+  };
+  let count = 0;
+
+  const preliminaryApplied = getAppliedVersions(db);
+  const preliminaryAtomicReplays = findAtomicPhysicalReplays(db, files);
+  const preliminaryPending = files.filter(
+    (file) => !preliminaryApplied.has(file.version) || preliminaryAtomicReplays.has(file.version)
+  );
+  const preliminaryDeferred = preliminaryPending.filter((migration) =>
+    isDeferredUnsupportedMigration(db, migration)
+  );
+  const preliminaryActionable = preliminaryPending.filter(
+    (migration) => !preliminaryDeferred.some((deferred) => deferred.version === migration.version)
+  );
+  const preliminaryHasRepairCandidates = hasLedgerRepairCandidates(db, files);
+
+  // Preserve the historical read-only/no-op path. Merely checking an already-current
+  // database must not acquire a writer lock (or fail SQLITE_BUSY because another supported
+  // host currently owns one). Safety state is recomputed under IMMEDIATE whenever work exists.
+  if (preliminaryActionable.length === 0 && !preliminaryHasRepairCandidates) {
+    const numericApplied = Array.from(preliminaryApplied)
+      .map((version) => Number.parseInt(version, 10))
+      .filter((version) => !Number.isNaN(version));
+    plan = {
+      atomicPhysicalReplays: preliminaryAtomicReplays,
+      appliedRecords: getAppliedRecords(db),
+      pending: preliminaryPending,
+      deferredUnsupported: preliminaryDeferred,
+      highestAppliedBeforeMigrations: numericApplied.length > 0 ? Math.max(...numericApplied) : 0,
+    };
+  }
+
+  // sql.js export() finalizes its active SAVEPOINT, so exporting from inside
+  // `db.immediate()` would make a later safety throw unable to roll repairs back.
+  // Its adapter is synchronous and in-memory, so no JavaScript writer can interleave
+  // between this preflight/export and the immediately following savepoint.
+  if (
+    !plan &&
+    db.driver === "sql.js" &&
+    (preliminaryActionable.length > 0 || preliminaryHasRepairCandidates)
+  ) {
+    const needsSnapshot =
+      (preliminaryActionable.length > 0 || preliminaryHasRepairCandidates) &&
+      db.name !== ":memory:" &&
+      databaseExistedBeforeInitialization;
+
+    if (needsSnapshot) {
+      preMigrationBackup = leasePreMigrationBackup(db, lease, createPreMigrationBackup(db));
+      if (!preMigrationBackup) {
+        throw new Error(
+          "[Migration] Refusing to migrate an existing database without a durable snapshot. " +
+            "The DATA_DIR filesystem must support atomic hard-link publication."
+        );
+      }
+    }
+  }
+
+  // Hold SQLite's native writer lock through snapshot selection, compatibility repairs,
+  // and the mass-safety decision. Native adapters open a separate read-only connection
+  // for VACUUM INTO while competing writers remain blocked. The outer transaction then
+  // commits before migrations so the repository's one-transaction-per-file contract stays
+  // intact: an earlier successful migration remains committed if a later file fails.
+  if (!plan)
+    runImmediateTransaction(db, () => {
+      const appliedBeforeRepair = getAppliedVersions(db);
+      const hadAppliedBeforeRepair = appliedBeforeRepair.size > 0;
+      const preliminaryAtomicReplays = findAtomicPhysicalReplays(db, files);
+      const preliminaryPending = files.filter(
+        (file) =>
+          !appliedBeforeRepair.has(file.version) || preliminaryAtomicReplays.has(file.version)
+      );
+      const preliminaryActionable = preliminaryPending.filter(
+        (migration) => !isDeferredUnsupportedMigration(db, migration)
+      );
+      const mayWriteExistingDatabase =
+        preliminaryActionable.length > 0 || hasLedgerRepairCandidates(db, files);
+      const needsSnapshot =
+        mayWriteExistingDatabase && db.name !== ":memory:" && databaseExistedBeforeInitialization;
+
+      if (needsSnapshot && !preMigrationBackup) {
+        if (db.driver === "sql.js") {
+          throw new Error(
+            "[Migration] sql.js safety state changed after its pre-transaction snapshot preflight; " +
+              "refusing to export from inside the rollback savepoint."
+          );
+        }
+        preMigrationBackup = leasePreMigrationBackup(db, lease, createPreMigrationBackup(db));
+        if (!preMigrationBackup) {
+          throw new Error(
+            "[Migration] Refusing to migrate an existing database without a durable snapshot. " +
+              "The DATA_DIR filesystem must support atomic hard-link publication."
+          );
+        }
+      }
+
+      rehomeLegacyVersionSlotMigrations(db, files);
+      reconcileRenumberedMigrations(db, files);
+
+      const atomicPhysicalReplays = findAtomicPhysicalReplays(db, files);
+      const applied = getAppliedVersions(db);
+      const appliedRecords = getAppliedRecords(db);
+      const pending = files.filter(
+        (file) => !applied.has(file.version) || atomicPhysicalReplays.has(file.version)
+      );
+      const deferredUnsupported = pending.filter((migration) =>
+        isDeferredUnsupportedMigration(db, migration)
+      );
+      const actionablePending = pending.filter(
+        (migration) =>
+          !deferredUnsupported.some((deferred) => deferred.version === migration.version)
+      );
+      const isFreshSeedOnly =
+        applied.size === 1 &&
+        applied.has("001") &&
+        inferPhysicalSchemaBaseline(db) === null &&
+        hasTable(db, "provider_connections");
+      const requiresDurableBackup =
+        actionablePending.length > 0 &&
+        db.name !== ":memory:" &&
+        databaseExistedBeforeInitialization;
+
+      // Recompute under the same writer transaction as repairs and fail before any
+      // ledger mutation can commit if the durable-snapshot requirement is not met.
+      if (requiresDurableBackup && !preMigrationBackup) {
+        throw new Error(
+          "[Migration] Refusing to migrate an existing database without a durable snapshot. " +
+            "The DATA_DIR filesystem must support atomic hard-link publication."
+        );
+      }
+
+      const isTestEnvironment = isAutomatedTestProcess();
+      const maxPendingMigrations = resolveMaxPendingMigrations();
+      if (
+        actionablePending.length > 0 &&
+        !isTestEnvironment &&
+        !isNewDb &&
+        !isFreshSeedOnly &&
+        maxPendingMigrations > 0 &&
+        (applied.size > 0 || hadAppliedBeforeRepair) &&
+        actionablePending.length > maxPendingMigrations
+      ) {
+        const physicalBaseline = inferPhysicalSchemaBaseline(db);
+        const plausiblePendingCount = physicalBaseline
+          ? getPlausiblePendingCount(files, physicalBaseline.version)
+          : null;
+
+        if (plausiblePendingCount !== null && actionablePending.length <= plausiblePendingCount) {
+          console.warn(
+            `[Migration] Allowing ${actionablePending.length} pending migrations on an existing database ` +
+              `because the physical schema only proves ${physicalBaseline?.version} ` +
+              `(${physicalBaseline?.description}).`
+          );
+        } else {
+          const schemaHint =
+            physicalBaseline && plausiblePendingCount !== null
+              ? ` Physical schema already shows ${physicalBaseline.version} ` +
+                `(${physicalBaseline.description}), so at most ${plausiblePendingCount} pending ` +
+                `migration(s) are expected from a legitimate upgrade.`
+              : "";
+          const bypassHint =
+            ` To bypass this check (e.g. after restoring a backup where the migration ` +
+            `tracking table was wiped), set TROUTEAI_MAX_PENDING_MIGRATIONS=0 in your ` +
+            `server.env or DATA_DIR/.env and restart.`;
+          const msg =
+            `[Migration] 🛑 ABORT: Detected ${actionablePending.length} pending migrations on an existing database ` +
+            `(threshold is ${maxPendingMigrations}). ` +
+            `This usually means the migration tracking table was accidentally wiped. ` +
+            `Running all migrations from scratch will cause data loss or schema errors.` +
+            schemaHint +
+            bypassHint;
+
+          if (memoizedSafetyAbort && memoizedSafetyAbort.message === msg) {
+            console.error(
+              `[Migration] 🛑 ABORT (repeat — see earlier detail): ` +
+                `${actionablePending.length} pending > threshold ${maxPendingMigrations}. ` +
+                `Set TROUTEAI_MAX_PENDING_MIGRATIONS=0 to bypass.`
+            );
+            throw memoizedSafetyAbort;
+          }
+          console.error(msg);
+          memoizedSafetyAbort = new MigrationSafetyAbortError(msg);
+          throw memoizedSafetyAbort;
+        }
+      }
+
+      if (
+        preMigrationBackup &&
+        hashFileSync(preMigrationBackup.path) !== preMigrationBackup.sha256
+      ) {
+        throw new Error(
+          "[Migration] Refusing to migrate because the pre-migration snapshot changed before use."
+        );
+      }
+
+      const numericApplied = Array.from(applied)
+        .map((version) => Number.parseInt(version, 10))
+        .filter((version) => !Number.isNaN(version));
+      const highestAppliedBeforeMigrations =
+        numericApplied.length > 0 ? Math.max(...numericApplied) : 0;
+
+      plan = {
+        atomicPhysicalReplays,
+        appliedRecords,
+        pending,
+        deferredUnsupported,
+        highestAppliedBeforeMigrations,
+      };
+    });
+
+  const {
+    atomicPhysicalReplays,
+    appliedRecords,
+    pending,
+    deferredUnsupported,
+    highestAppliedBeforeMigrations,
+  } = plan;
 
   // ── Safety Check 1: Detect migration name mismatches (renumbering) ──
   const mismatches = detectNameMismatches(appliedRecords, files);
@@ -836,34 +1178,25 @@ export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }
     );
   }
 
-  // ── Gap Reconciliation: Identify non-contiguous missing migrations ──
-  // Do not rely on any highest-version-applied heuristic. We must explicitly
-  // iterate through all missing files on disk and apply them if they are missing
-  // from the _trouteai_migrations table.
-  const numericApplied = Array.from(applied)
-    .map((v) => Number.parseInt(v, 10))
-    .filter((n) => !Number.isNaN(n));
-  const highestApplied = numericApplied.length > 0 ? Math.max(...numericApplied) : 0;
-  const pending = files.filter((f) => {
-    const isMissing = !applied.has(f.version);
-    if (isMissing && Number(f.version) < highestApplied) {
+  for (const migration of pending) {
+    if (Number(migration.version) < highestAppliedBeforeMigrations) {
+      if (isTimestampVersion(migration.version)) {
+        // Timestamped migrations from parallel branches routinely land after a later-dated
+        // one; pending is "not in the ledger", so this is the normal path, not a gap.
+        console.log(
+          `[Migration] Applying ${migration.version}_${migration.name}, dated before the ` +
+            `latest applied migration ${highestAppliedBeforeMigrations}: it reached this ` +
+            `database later. Expected for timestamped migrations; each applies exactly once.`
+        );
+        continue;
+      }
       console.warn(
         `[Migration] 🔄 RECONCILIATION: Found missing intermediate migration ` +
-          `${f.version}_${f.name} (highest applied is ${highestApplied}). ` +
+          `${migration.version}_${migration.name} ` +
+          `(highest applied is ${highestAppliedBeforeMigrations}). ` +
           `This gap will be back-filled to ensure schema integrity.`
       );
     }
-    return isMissing;
-  });
-  const deferredUnsupported = pending.filter((migration) =>
-    isDeferredUnsupportedMigration(db, migration)
-  );
-  const actionablePending = pending.filter(
-    (migration) => !deferredUnsupported.some((deferred) => deferred.version === migration.version)
-  );
-
-  if (pending.length === 0) {
-    return 0; // Nothing to do
   }
 
   if (deferredUnsupported.length > 0) {
@@ -876,84 +1209,29 @@ export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }
     );
   }
 
-  // ── Safety Check 2: Mass-migration detection (abort if existing DB + many migrations) ──
-  // Skip in test environments where fresh DBs legitimately have many pending migrations.
-  const isTestEnvironment = isAutomatedTestProcess();
-
-  // Resolve the threshold at call time so TROUTEAI_MAX_PENDING_MIGRATIONS
-  // can override the default (0 disables the check). The abort message below
-  // interpolates this resolved value, so it auto-reflects any override.
-  const maxPendingMigrations = resolveMaxPendingMigrations();
-
-  if (
-    !isTestEnvironment &&
-    !isNewDb &&
-    process.env.DISABLE_SQLITE_AUTO_BACKUP !== "true" &&
-    maxPendingMigrations > 0 &&
-    applied.size > 0 &&
-    actionablePending.length > maxPendingMigrations
-  ) {
-    const physicalBaseline = inferPhysicalSchemaBaseline(db);
-    const plausiblePendingCount = physicalBaseline
-      ? getPlausiblePendingCount(files, physicalBaseline.version)
-      : null;
-
-    if (plausiblePendingCount !== null && actionablePending.length <= plausiblePendingCount) {
-      console.warn(
-        `[Migration] Allowing ${actionablePending.length} pending migrations on an existing database ` +
-          `because the physical schema only proves ${physicalBaseline?.version} ` +
-          `(${physicalBaseline?.description}).`
-      );
-    } else {
-      const schemaHint =
-        physicalBaseline && plausiblePendingCount !== null
-          ? ` Physical schema already shows ${physicalBaseline.version} ` +
-            `(${physicalBaseline.description}), so at most ${plausiblePendingCount} pending ` +
-            `migration(s) are expected from a legitimate upgrade.`
-          : "";
-      const bypassHint =
-        ` To bypass this check (e.g. after restoring a backup where the migration ` +
-        `tracking table was wiped), set TROUTEAI_MAX_PENDING_MIGRATIONS=0 in your ` +
-        `server.env or DATA_DIR/.env and restart.`;
-      const msg =
-        `[Migration] 🛑 ABORT: Detected ${actionablePending.length} pending migrations on an existing database ` +
-        `(threshold is ${maxPendingMigrations}). ` +
-        `This usually means the migration tracking table was accidentally wiped. ` +
-        `Running all migrations from scratch will cause data loss or schema errors.` +
-        schemaHint +
-        bypassHint;
-
-      // Memoize so the cascade of downstream ensureDbInitialized() calls
-      // that re-open the DB throw the SAME instance and only log once.
-      if (memoizedSafetyAbort && memoizedSafetyAbort.message === msg) {
-        console.error(
-          `[Migration] 🛑 ABORT (repeat — see earlier detail): ` +
-            `${actionablePending.length} pending > threshold ${maxPendingMigrations}. ` +
-            `Set TROUTEAI_MAX_PENDING_MIGRATIONS=0 to bypass.`
-        );
-        throw memoizedSafetyAbort;
-      }
-      console.error(msg);
-      memoizedSafetyAbort = new MigrationSafetyAbortError(msg);
-      throw memoizedSafetyAbort;
-    }
+  if (preMigrationBackup && hashFileSync(preMigrationBackup.path) !== preMigrationBackup.sha256) {
+    throw new Error(
+      "[Migration] Refusing to migrate because the pre-migration snapshot changed before use."
+    );
   }
-
-  // ── Safety Check 3: Pre-migration backup ──
-  // Skip backup if it's a completely fresh database (0 applied and all pending)
-  // or if running in tests (where AUTO_BACKUP might be disabled)
-  if (applied.size > 0 && process.env.DISABLE_SQLITE_AUTO_BACKUP !== "true") {
-    createPreMigrationBackup(db);
-  }
-
-  let count = 0;
 
   for (const migration of pending) {
-    if (isDeferredUnsupportedMigration(db, migration)) {
-      continue;
-    }
+    if (isDeferredUnsupportedMigration(db, migration)) continue;
 
+    let genericSql: string | null = null;
     const applyMigration = db.transaction(() => {
+      if (atomicPhysicalReplays.has(migration.version)) {
+        const removed = db
+          .prepare("DELETE FROM _trouteai_migrations WHERE version = ? AND name = ?")
+          .run(migration.version, migration.name);
+        if (removed.changes !== 1) {
+          throw new Error(
+            `[Migration] Atomic replay lost its expected ledger marker for ` +
+              `${migration.version}_${migration.name}.`
+          );
+        }
+      }
+
       if (isSchemaAlreadyApplied(db, migration)) {
         // Expected on a fresh database (earlier steps already created these columns).
         console.log(
@@ -967,6 +1245,7 @@ export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }
         applyCompressionCombosMigration(db, migration.path);
       } else {
         const sql = fs.readFileSync(migration.path, "utf-8");
+        genericSql = sql;
         db.exec(sql);
       }
       db.prepare("INSERT INTO _trouteai_migrations (version, name) VALUES (?, ?)").run(
@@ -977,28 +1256,35 @@ export function runMigrations(db: SqliteAdapter, options?: { isNewDb?: boolean }
 
     try {
       applyMigration();
-      count++;
+      count += 1;
       console.log(`[Migration] Applied: ${migration.version}_${migration.name}`);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
-      // "duplicate column name" means the column already exists — end state achieved, mark applied.
-      if (message.includes("duplicate column name")) {
-        const applyMarkerOnly = db.transaction(() => {
-          db.prepare(
-            "INSERT OR IGNORE INTO _trouteai_migrations (version, name) VALUES (?, ?)"
-          ).run(migration.version, migration.name);
-        });
-        applyMarkerOnly();
-        count++;
+      if (
+        message.includes("duplicate column name") &&
+        !atomicPhysicalReplays.has(migration.version)
+      ) {
+        const skipped = db.transaction(() => {
+          const skippedColumns = applyMigrationSkippingExistingColumns(db, migration, genericSql);
+          assertAddedColumnsPresent(db, migration, genericSql);
+          return skippedColumns;
+        })() as string[];
+        count += 1;
         console.log(
-          `[Migration] Applied (column pre-exists): ${migration.version}_${migration.name}`
+          `[Migration] Applied (column pre-exists): ${migration.version}_${migration.name}` +
+            (skipped.length > 0 ? ` (skipped existing: ${skipped.join(", ")})` : "")
         );
       } else {
         console.error(`[Migration] FAILED: ${migration.version}_${migration.name} — ${message}`);
-        throw err; // Re-throw to prevent DB from starting in inconsistent state
+        throw err;
       }
     }
   }
+
+  // Retention intentionally does not run inside the migration window. Another process
+  // may still be using a different snapshot as its in-flight restore point. Manual and
+  // scheduled backup paths continue to enforce the operator's retention policy; retries
+  // here are bounded by the deterministic content address instead of destructive pruning.
 
   if (count > 0) {
     console.log(`[Migration] ${count} migration(s) applied successfully.`);

@@ -51,15 +51,30 @@ check(
   ]) === 1
 );
 check("the key made on Home is named Coding tool", CODING_TOOL_KEY_NAME === "Coding tool");
-check("the provider map shows unless switched off", shouldShowProviderTopologyOnHome(undefined) === true);
-check("the provider map hides when switched off", shouldShowProviderTopologyOnHome(false) === false);
+check(
+  "the provider map shows unless switched off",
+  shouldShowProviderTopologyOnHome(undefined) === true
+);
+check(
+  "the provider map hides when switched off",
+  shouldShowProviderTopologyOnHome(false) === false
+);
 check("the provider map shows when switched on", shouldShowProviderTopologyOnHome(true) === true);
 
 const page = fs.readFileSync("src/app/(dashboard)/home/page.tsx", "utf8");
+const banner = fs.readFileSync("src/app/(dashboard)/dashboard/BootstrapBanner.tsx", "utf8");
 check(
-  "the security banner comes after the page body",
-  page.indexOf("<BootstrapBanner") > page.indexOf("<HomePageClient")
+  "the security banner gets the real path of the secrets file",
+  /path\.join\(resolveDataDir\(\), "server\.env"\)/.test(page) &&
+    /<BootstrapBanner envFilePath=\{envFilePath\} \/>/.test(page)
 );
-check("the all-set card is gone", !fs.existsSync("src/app/(dashboard)/dashboard/home-start/GetStartedCard.tsx"));
+check(
+  "the banner shows that path before any guess",
+  /const dataDir =\s*envFilePath \|\|/.test(banner)
+);
+check(
+  "the all-set card is gone",
+  !fs.existsSync("src/app/(dashboard)/dashboard/home-start/GetStartedCard.tsx")
+);
 
 process.exit(failed ? 1 : 0);

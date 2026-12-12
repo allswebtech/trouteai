@@ -27,6 +27,7 @@
 
 import fs from "fs";
 import path from "path";
+import { compareDigitStrings } from "./ordering";
 
 /** Env var holding `namespace=dir` entries separated by `path.delimiter`. */
 export const EXTRA_MIGRATIONS_DIRS_ENV = "TROUTEAI_EXTRA_MIGRATIONS_DIRS";
@@ -38,6 +39,11 @@ export const EXTRA_MIGRATIONS_DIRS_ENV = "TROUTEAI_EXTRA_MIGRATIONS_DIRS";
  */
 const NAMESPACE_PATTERN = /^[a-z][a-z0-9]*$/;
 const MAX_NAMESPACE_LENGTH = 16;
+
+function compareRaw(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
 
 /** Same shape the runner's own directory listing produces. */
 const MIGRATION_FILE_PATTERN = /^(\d+)_(.+)\.sql$/;
@@ -153,13 +159,17 @@ export function readNamespacedMigrationFiles(entry: ExtraMigrationDir): Namespac
     );
   }
 
-  return parsed
-    .sort((a, b) => Number.parseInt(a.number, 10) - Number.parseInt(b.number, 10))
-    .map((f) => ({
-      version: `${entry.namespace}-${f.number}`,
-      name: f.name,
-      path: path.join(entry.dir, f.filename),
-    }));
+  return (
+    parsed
+      // Same numeric comparison as the main set (arbitrary precision, raw-string tie-break),
+      // so `ee-2` runs before `ee-10` and a long prefix can never tie by rounding.
+      .sort((a, b) => compareDigitStrings(a.number, b.number) || compareRaw(a.filename, b.filename))
+      .map((f) => ({
+        version: `${entry.namespace}-${f.number}`,
+        name: f.name,
+        path: path.join(entry.dir, f.filename),
+      }))
+  );
 }
 
 /**

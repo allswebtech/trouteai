@@ -18,6 +18,9 @@ const check = (name: string, ok: boolean, detail = "") => {
   write(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 };
 
+// The health route gives its full view (lockouts, quota, secrets) only to a signed-in caller, even
+// with sign-in off: its requests carry a dashboard session made with a throwaway secret.
+process.env.JWT_SECRET = "made-up-" + crypto.randomUUID();
 const { updateSettings } = await import("../../src/lib/db/settings.ts");
 const { createProviderConnection } = await import("../../src/lib/db/providers.ts");
 const healthRoute = await import("../../src/app/api/monitoring/health/route.ts");
@@ -25,6 +28,12 @@ const providersRoute = await import("../../src/app/api/providers/route.ts");
 const clientRoute = await import("../../src/app/api/providers/client/route.ts");
 
 await updateSettings({ requireLogin: false });
+const { signDashboardSession } = await import("../../src/server/auth/dashboardSession.ts");
+const healthCookie = `auth_token=${await signDashboardSession()}`;
+const healthGet = () =>
+  healthRoute.GET(
+    new Request("http://localhost/api/monitoring/health", { headers: { cookie: healthCookie } })
+  );
 const API_KEY = "sk-" + "made-up-runtime-key-0001";
 const ACCESS = "tok-" + "made-up-access-0002";
 const REFRESH = "tok-" + "made-up-refresh-0003";
@@ -81,7 +90,7 @@ const bodies: Record<string, string> = {};
 globalThis.fetch = (async (input: string) => {
   const url = String(input);
   let res: Response;
-  if (url === "/api/monitoring/health") res = await healthRoute.GET();
+  if (url === "/api/monitoring/health") res = await healthGet();
   else if (url === "/api/providers/client") res = await clientRoute.GET();
   else if (url === "/api/providers")
     res = await providersRoute.GET(new Request(`http://localhost${url}`));

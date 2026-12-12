@@ -2,6 +2,7 @@
 // object ("constructor", "__proto__") is an unknown model and gets the default price, never a
 // function or Object.prototype read as its price.
 import { getModelPricing } from "../../open-sse/services/providerCostData.ts";
+import { getPricingForModel } from "../../src/shared/constants/pricing.ts";
 
 let failed = false;
 function check(name: string, ok: boolean, detail = "") {
@@ -24,9 +25,17 @@ for (const name of ["constructor", "__proto__", "Constructor"]) {
   );
 }
 
-// Known names keep their price.
+// Known names keep their price: the shared pricing catalog answers before the built-in table.
 const fable = getModelPricing("anthropic", "claude-fable-5");
-check("claude-fable-5 keeps its price", fable.inputCostPer1M === 15 && fable.outputCostPer1M === 75);
+const listed = getPricingForModel("anthropic", "claude-fable-5");
+check(
+  "claude-fable-5 keeps its catalog price",
+  !!listed &&
+    fable.inputCostPer1M === Number(listed.input) &&
+    fable.outputCostPer1M === Number(listed.output) &&
+    fable.isFree === false,
+  `${fable.inputCostPer1M}/${fable.outputCostPer1M}`
+);
 const kimi = getModelPricing("kimi", "KIMI-K2-THINKING");
 check("names are matched without case", kimi.isFree === true);
 const unknown = getModelPricing("example", "some-new-model");

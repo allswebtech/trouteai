@@ -6,6 +6,8 @@
  * (which rewrites ctx.body), combo agent middleware (also rewrites ctx.body), the config
  * cascade, the per-target timeout, and the reasoning-token-buffer flag. Behaviour is
  * byte-identical to the inline block it replaces — it just reads/writes via ComboContext.
+ *
+ * See _tasks/quality/2026-06-19-DESIGN-godfiles-decomposition.md §4.
  */
 import { normalizeRoutingStrategy } from "../../../src/shared/constants/routingStrategies.ts";
 import {
@@ -13,13 +15,15 @@ import {
   resolveUniversalHandoffConfig,
   SKIP_UNIVERSAL_HANDOFF_FLAG,
 } from "../contextHandoff.ts";
-import { getLastSessionModel } from "../../../src/lib/db/contextHandoffs.ts";
+import { getLastSessionModelUsage } from "../../../src/lib/db/contextHandoffs.ts";
+import { scopeHandoffSessionId } from "./handoffSessionScope.ts";
 import { applyComboAgentMiddleware } from "../comboAgentMiddleware.ts";
 import { resolveComboSetupConfig, resolveComboTargetTimeoutMsForCombo } from "../comboConfig.ts";
 import { resolveResilienceSettings } from "../../../src/lib/resilience/settings";
 import { FETCH_TIMEOUT_MS } from "../../config/constants.ts";
 import { deriveComboSessionKey } from "./autoStrategy.ts";
 import type { ComboContext } from "./context.ts";
+import { getStrategyTraits } from "./strategyRegistry.ts";
 
 export interface ComboSetup {
   strategy: ReturnType<typeof normalizeRoutingStrategy>;
@@ -28,6 +32,8 @@ export interface ComboSetup {
   universalHandoffConfig: ReturnType<typeof resolveUniversalHandoffConfig>;
   effectiveSessionId: string | null;
   pinnedModel: string | null;
+  pinnedModelUsedAtMs: number | null;
+  pinnedModelSinceMs: number | null;
   clientRequestedStream: boolean;
   config: ReturnType<typeof resolveComboSetupConfig>;
   comboTargetTimeoutMs: number;
@@ -36,14 +42,14 @@ export interface ComboSetup {
 }
 
 /**
- * Server-side context cache pinning (replaces the <trouteaiModel> tag roundtrip): re-pins the
+ * Server-side context cache pinning (replaces the <omniModel> tag roundtrip): re-pins the
  * combo to the model used last for this session via session_model_history — no client-side
  * tag injection, no visible output pollution. Rewrites ctx.body when a model is pinned.
  *
- * When the client sends no session id (most OpenAI-compatible clients), fall back to a
+ * when the client sends no session id (most OpenAI-compatible clients), fall back to a
  * stable conversation fingerprint derived from the body so the combo still re-pins across
  * turns. ONLY engaged when context_cache_protection is truthy — when off, behaviour is
- * unchanged (combos rotate as before, no pin read/write, no <trouteaiModel> tag).
+ * unchanged (combos rotate as before, no pin read/write, no <omniModel> tag).
  *
  * Extracted from phaseComboSetup to keep that function under the complexity ceiling and to
  * further the combo god-file decomposition.
@@ -51,33 +57,46 @@ export interface ComboSetup {
 function resolveContextCachePin(ctx: ComboContext): {
   effectiveSessionId: string | null;
   pinnedModel: string | null;
+  pinnedModelUsedAtMs: number | null;
+  pinnedModelSinceMs: number | null;
 } {
   const { combo, relayOptions, log } = ctx;
   const effectiveSessionId: string | null = combo.context_cache_protection
-    ? (relayOptions?.sessionId ?? deriveComboSessionKey(ctx.body))
+    ? scopeHandoffSessionId(
+        relayOptions?.sessionId ?? deriveComboSessionKey(ctx.body),
+        relayOptions?.apiKeyId
+      )
     : null;
-  let pinnedModel: string | null = null;
+  const emptyPin = {
+    effectiveSessionId,
+    pinnedModel: null,
+    pinnedModelUsedAtMs: null,
+    pinnedModelSinceMs: null,
+  };
   if (
-    combo.context_cache_protection &&
-    effectiveSessionId &&
-    !(ctx.body as Record<string, unknown>)?.[SKIP_UNIVERSAL_HANDOFF_FLAG]
+    !combo.context_cache_protection ||
+    !effectiveSessionId ||
+    (ctx.body as Record<string, unknown>)?.[SKIP_UNIVERSAL_HANDOFF_FLAG]
   ) {
-    const pinned = getLastSessionModel(effectiveSessionId, combo.name);
-    if (pinned) {
-      ctx.body = { ...ctx.body, model: pinned };
-      pinnedModel = pinned;
-      log.info("COMBO", `Context cache: pinned model=${pinned} (server-side)`);
-    }
+    return emptyPin;
   }
-  return { effectiveSessionId, pinnedModel };
+  const usage = getLastSessionModelUsage(effectiveSessionId, combo.name);
+  if (!usage?.modelStr) return emptyPin;
+
+  const pinnedModel = usage.modelStr;
+  ctx.body = { ...ctx.body, model: pinnedModel };
+  const { usedAtMs: pinnedModelUsedAtMs = null, sinceMs: pinnedModelSinceMs = null } = usage;
+  log.info("COMBO", `Context cache: pinned model=${pinnedModel} (server-side)`);
+  return { effectiveSessionId, pinnedModel, pinnedModelUsedAtMs, pinnedModelSinceMs };
 }
 
 export function phaseComboSetup(ctx: ComboContext): ComboSetup {
   const { combo, settings, relayOptions } = ctx;
 
   const strategy = normalizeRoutingStrategy(combo.strategy || "priority");
-  const relayConfig =
-    strategy === "context-relay" ? resolveContextRelayConfig(relayOptions?.config || null) : null;
+  const relayConfig = getStrategyTraits(strategy).contextRelay
+    ? resolveContextRelayConfig(relayOptions?.config || null)
+    : null;
 
   const resilienceSettings = settings
     ? resolveResilienceSettings(settings)
@@ -90,7 +109,8 @@ export function phaseComboSetup(ctx: ComboContext): ComboSetup {
   );
 
   // Server-side context cache pinning (rewrites ctx.body when a model is pinned).
-  const { effectiveSessionId, pinnedModel } = resolveContextCachePin(ctx);
+  const { effectiveSessionId, pinnedModel, pinnedModelUsedAtMs, pinnedModelSinceMs } =
+    resolveContextCachePin(ctx);
 
   // ── Combo Agent Middleware ────────────────────────────────
   // Apply system_message override, tool_filter_regex.
@@ -101,6 +121,7 @@ export function phaseComboSetup(ctx: ComboContext): ComboSetup {
     "" // provider/model not yet known — resolved per-model in loop
   );
   ctx.body = agentBody;
+
   const clientRequestedStream = ctx.body?.stream === true;
 
   // Use config cascade before dispatch so all strategies, pinned context routes,
@@ -122,6 +143,8 @@ export function phaseComboSetup(ctx: ComboContext): ComboSetup {
     universalHandoffConfig,
     effectiveSessionId,
     pinnedModel,
+    pinnedModelUsedAtMs,
+    pinnedModelSinceMs,
     clientRequestedStream,
     config,
     comboTargetTimeoutMs,

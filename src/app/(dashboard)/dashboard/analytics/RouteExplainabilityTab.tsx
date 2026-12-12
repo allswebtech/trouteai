@@ -1,11 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
+import { Progress } from "@trouteai/ui-kit/progress";
+import Select from "@/shared/components/Select";
+import Button from "@/shared/components/Button";
+import Icon from "@/shared/components/Icon";
 import Badge from "@/shared/components/Badge";
 import Card from "@/shared/components/Card";
 import { Skeleton } from "@/shared/components/Loading";
-import { Fold, GroupHead, Rows, Stat, StatGrid } from "@/shared/components/easy";
 import { cn } from "@/shared/utils/cn";
 import { useProviderNodeMap, resolveProviderName } from "@/lib/display/useProviderNodeMap";
 
@@ -203,7 +206,15 @@ function getStatusVariant(status: number) {
 }
 
 function RouteMetric({ icon, label, value }: { icon: string; label: string; value: string }) {
-  return <Stat icon={icon} label={label} value={value} />;
+  return (
+    <Card.Section>
+      <div className="ci-eyebrow flex items-center gap-2" data-weight="medium">
+        <Icon name={icon} size={16} />
+        {label}
+      </div>
+      <div className="mt-2 text-xl font-semibold text-text-main">{value}</div>
+    </Card.Section>
+  );
 }
 
 function ExplainabilitySkeleton() {
@@ -215,29 +226,33 @@ function ExplainabilitySkeleton() {
   );
 }
 
-function FactorCard({ factor, plain }: { factor: ExplanationFactor; plain: (text: string) => string }) {
+function FactorCard({ factor }: { factor: ExplanationFactor }) {
   const t = useTranslations("analytics");
   const contributionPct = Math.round(factor.contribution * 100);
   const weightPct = Math.round(factor.weight * 100);
 
   return (
-    <div className="px-4 py-3">
+    <Card.Section>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="text-sm font-semibold text-text-main">{factor.name}</div>
-          <div className="mt-1 break-words text-xs text-text-muted">{plain(factor.value)}</div>
+          <div className="mt-1 truncate text-xs text-text-muted">{factor.value}</div>
         </div>
         <Badge variant={getToneVariant(factor.status)} size="sm">
           {contributionPct}%
         </Badge>
       </div>
-      <div className="mt-3 h-2 overflow-hidden rounded-full bg-surface-2">
-        <div className="h-full rounded-full bg-primary" style={{ width: `${contributionPct}%` }} />
-      </div>
+      <Progress
+        className="mt-3"
+        aria-label={factor.name}
+        aria-valuetext={`${contributionPct}%`}
+        value={contributionPct}
+        animate={false}
+      />
       <div className="mt-2 text-xs text-text-muted">
-        {t("routeWeight", { weight: weightPct })} · {plain(factor.details)}
+        {t("routeWeight", { weight: weightPct })} · {factor.details}
       </div>
-    </div>
+    </Card.Section>
   );
 }
 
@@ -249,11 +264,16 @@ function TargetTimeline({ targets }: { targets: ExplainTarget[] }) {
   }
 
   return (
-    <Rows>
+    <div className="flex flex-col gap-3">
       {targets.map((target) => (
         <div
           key={`${target.id}-${target.comboExecutionKey || target.comboStepId || target.provider}`}
-          className={cn("px-4 py-3", target.outcome === "selected" && "bg-primary-soft")}
+          className={cn(
+            "rounded-lg border p-4",
+            target.outcome === "selected"
+              ? "border-primary/30 bg-primary/5"
+              : "border-border bg-surface-2"
+          )}
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0">
@@ -281,7 +301,7 @@ function TargetTimeline({ targets }: { targets: ExplainTarget[] }) {
           </div>
         </div>
       ))}
-    </Rows>
+    </div>
   );
 }
 
@@ -310,8 +330,7 @@ function WhyThisTargetCard({ replay }: { replay: DecisionReplay | undefined }) {
   const candidates = recompute?.candidates ?? [];
 
   return (
-    <Fold title={t("routeWhyTarget")}>
-      <p className="mb-3 text-xs text-text-muted">{t("routeWhyTargetSubtitle")}</p>
+    <Card title={t("routeWhyTarget")} subtitle={t("routeWhyTargetSubtitle")} icon="psychology">
       <div className="flex flex-col gap-4">
         <div className="rounded-lg border border-primary/20 bg-primary/5 p-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -340,7 +359,7 @@ function WhyThisTargetCard({ replay }: { replay: DecisionReplay | undefined }) {
         </div>
 
         {recompute ? (
-          <div className="rounded-card border border-border bg-surface p-4">
+          <Card.Section>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="text-sm font-semibold text-text-main">
@@ -376,7 +395,7 @@ function WhyThisTargetCard({ replay }: { replay: DecisionReplay | undefined }) {
                 value={recompute.recomputedSelectedExecutionKey || "n/a"}
               />
             </div>
-          </div>
+          </Card.Section>
         ) : (
           <div className="rounded-lg border border-warning/20 bg-warning/10 p-4 text-sm text-text-muted">
             {t("routeNoRecomputeCandidates")}
@@ -428,16 +447,14 @@ function WhyThisTargetCard({ replay }: { replay: DecisionReplay | undefined }) {
           <ul className="flex flex-col gap-2 text-xs text-text-muted">
             {replay.warnings.map((warning) => (
               <li key={warning} className="flex items-start gap-2">
-                <span className="material-symbols-outlined mt-0.5 text-[15px] text-warning">
-                  info
-                </span>
+                <Icon name="info" size={15} className="mt-0.5 text-warning" />
                 <span>{warning}</span>
               </li>
             ))}
           </ul>
         ) : null}
       </div>
-    </Fold>
+    </Card>
   );
 }
 
@@ -453,15 +470,6 @@ export default function RouteExplainabilityTab({
   const [explanation, setExplanation] = useState<RouteExplainabilityResponse | null>(null);
   const [logsLoading, setLogsLoading] = useState(true);
   const [explanationLoading, setExplanationLoading] = useState(false);
-  // The trace text is written with provider ids; a person reads the provider's name.
-  const plainIds = (text: string) => {
-    let out = text;
-    const ids = new Set<string>();
-    if (explanation?.selectedTarget.provider) ids.add(explanation.selectedTarget.provider);
-    for (const target of explanation?.relatedTargets ?? []) if (target.provider) ids.add(target.provider);
-    for (const id of ids) out = out.split(id).join(resolveProviderName(id, nodeMap));
-    return out;
-  };
   const [error, setError] = useState<string | null>(null);
 
   const fetchLogs = useCallback(
@@ -520,14 +528,18 @@ export default function RouteExplainabilityTab({
 
   useEffect(() => {
     const controller = new AbortController();
-    fetchLogs(controller.signal);
+    void (async () => {
+      await fetchLogs(controller.signal);
+    })();
     return () => controller.abort();
   }, [fetchLogs]);
 
   useEffect(() => {
     if (!selectedId) return;
     const controller = new AbortController();
-    fetchExplanation(selectedId, controller.signal);
+    void (async () => {
+      await fetchExplanation(selectedId, controller.signal);
+    })();
     return () => controller.abort();
   }, [fetchExplanation, selectedId]);
 
@@ -544,54 +556,60 @@ export default function RouteExplainabilityTab({
     }
   }, [selectedId]);
 
+  const selectedLog = useMemo(
+    () => logs.find((log) => log.id === selectedId) || null,
+    [logs, selectedId]
+  );
+
   return (
-    <div className="flex min-w-0 max-w-full flex-col gap-6 [overflow-wrap:anywhere]">
-      <section>
-        <p className="mb-3 max-w-3xl text-sm text-text-muted">
-          {analyticsText(
-            t,
-            "routeTraceDescription",
-            "Inspect the persisted request trace: selected target, routing factors, fallback evidence, current scoring replay, latency, tokens and target health."
-          )}
-        </p>
-        <label htmlFor="route-trace-log" className="mb-1.5 block text-xs font-semibold text-text-muted">
-          {analyticsText(t, "routeTraceRequestLog", "Request log")}
-        </label>
-        <select
-          id="route-trace-log"
-          value={selectedId}
-          onChange={(event) => setSelectedId(event.target.value)}
-          disabled={logsLoading || logs.length === 0}
-          className="focus-ring min-h-[var(--tap)] w-full min-w-0 rounded-control border border-border-strong bg-surface px-3 text-sm text-text-main disabled:cursor-not-allowed disabled:opacity-60 wide:max-w-xl"
-        >
-          {logs.map((log) => (
-            <option key={log.id} value={log.id}>
-              {formatDate(log.timestamp)} · HTTP {log.status} ·{" "}
-              {log.comboName || resolveProviderName(log.provider, nodeMap) || t("direct")} ·{" "}
-              {log.model || log.requestedModel || log.id}
-            </option>
-          ))}
-        </select>
-      </section>
+    <div className="flex flex-col gap-6">
+      <div className="flex flex-col gap-4 rounded-xl border border-border bg-surface p-5 shadow-sm lg:flex-row lg:items-center lg:justify-between">
+        <div>
+          <h2 className="ci-heading" data-size="lg">
+            {analyticsText(t, "routeTraceTitle", "Route Trace View")}
+          </h2>
+          <p className="mt-1 max-w-3xl text-sm text-text-muted">
+            {analyticsText(
+              t,
+              "routeTraceDescription",
+              "Inspect the persisted request trace: selected target, routing factors, fallback evidence, current scoring replay, latency, tokens and target health."
+            )}
+          </p>
+        </div>
+        <div className="flex min-w-0 flex-col gap-2 sm:min-w-90">
+          <Select
+            label={analyticsText(t, "routeTraceRequestLog", "Request log")}
+            value={selectedId}
+            onChange={(event) => setSelectedId(event.target.value)}
+            disabled={logsLoading || logs.length === 0}
+          >
+            {logs.map((log) => (
+              <option key={log.id} value={log.id}>
+                {formatDate(log.timestamp)} · HTTP {log.status} ·{" "}
+                {log.comboName || resolveProviderName(log.provider, nodeMap) || t("direct")} ·{" "}
+                {log.model || log.requestedModel || log.id}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </div>
 
       {logsLoading || explanationLoading ? <ExplainabilitySkeleton /> : null}
 
       {!logsLoading && !explanationLoading && error ? (
         <Card className="p-8">
           <div className="flex flex-col items-center justify-center gap-3 text-center">
-            <span className="material-symbols-outlined text-[40px] text-error">route_off</span>
+            <Icon name="route_off" size={40} className="text-error" />
             <div className="font-medium text-text-main">{t("routeUnableToLoad")}</div>
             <div className="text-sm text-text-muted">{error}</div>
-            <button
-              type="button"
+            <Button
+              icon="refresh"
               onClick={() =>
                 logs.length > 0 && selectedId ? fetchExplanation(selectedId) : fetchLogs()
               }
-              className="inline-flex items-center gap-2 rounded-control bg-primary px-4 py-2 text-sm font-medium text-on-primary hover:bg-primary-hover"
             >
-              <span className="material-symbols-outlined text-[18px]">refresh</span>
               {t("retry")}
-            </button>
+            </Button>
           </div>
         </Card>
       ) : null}
@@ -599,7 +617,7 @@ export default function RouteExplainabilityTab({
       {!logsLoading && !explanationLoading && !error && logs.length === 0 ? (
         <Card className="p-10">
           <div className="flex flex-col items-center justify-center gap-4 text-center">
-            <span className="material-symbols-outlined text-[40px] text-text-muted">route</span>
+            <Icon name="route" size={40} className="text-text-muted/70" />
             <div className="text-base font-medium text-text-main">{t("routeNoRequestLogs")}</div>
             <div className="max-w-md text-sm text-text-muted">
               {t("routeNoRequestLogsDescription")}
@@ -609,11 +627,14 @@ export default function RouteExplainabilityTab({
       ) : null}
 
       {!logsLoading && !explanationLoading && explanation ? (
-        <div className="grid grid-cols-[minmax(0,1fr)] gap-6 xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)]">
-          <div className="flex min-w-0 flex-col gap-6">
-            <section>
-              <GroupHead title={t("routeDecisionSummary")} />
-              <div className="flex flex-col gap-3">
+        <div className="grid gap-6 xl:grid-cols-[0.85fr_1.15fr]">
+          <div className="flex flex-col gap-6">
+            <Card
+              title={t("routeDecisionSummary")}
+              subtitle={selectedLog?.id || explanation.requestId}
+              icon="alt_route"
+            >
+              <div className="flex flex-col gap-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant={explanation.routeType === "combo" ? "primary" : "default"}>
                     {explanation.routeType}
@@ -633,8 +654,8 @@ export default function RouteExplainabilityTab({
                     {t("routeConfidence", { confidence: explanation.confidence })}
                   </Badge>
                 </div>
-                <p className="break-words text-sm text-text-muted">{plainIds(explanation.summary)}</p>
-                <StatGrid wideCols={2}>
+                <p className="text-sm text-text-muted">{explanation.summary}</p>
+                <div className="grid gap-3 sm:grid-cols-2">
                   <RouteMetric
                     icon="analytics"
                     label={t("routeScore")}
@@ -655,13 +676,12 @@ export default function RouteExplainabilityTab({
                     label={t("routeAvgTargetLatency")}
                     value={formatDuration(explanation.targetStats.avgLatencyMs)}
                   />
-                </StatGrid>
+                </div>
               </div>
-            </section>
+            </Card>
 
-            <section>
-              <GroupHead title={t("routeSelectedTarget")} />
-              <Rows>
+            <Card title={t("routeSelectedTarget")} icon="my_location">
+              <div className="grid gap-3 text-sm">
                 {[
                   [
                     t("provider"),
@@ -669,7 +689,9 @@ export default function RouteExplainabilityTab({
                   ],
                   [t("model"), explanation.selectedTarget.model || t("notAvailable")],
                   [t("account"), explanation.selectedTarget.account || t("notAvailable")],
+                  [t("connection"), explanation.selectedTarget.connectionId || t("notAvailable")],
                   [t("combo"), explanation.comboUsed || t("direct")],
+                  [t("routeStep"), explanation.selectedTarget.comboStepId || t("notAvailable")],
                   [
                     t("tokens"),
                     t("routeTokenCounts", {
@@ -680,104 +702,79 @@ export default function RouteExplainabilityTab({
                 ].map(([label, value]) => (
                   <div
                     key={label}
-                    className="flex items-start justify-between gap-4 px-4 py-3 text-sm"
+                    className="flex items-start justify-between gap-4 border-b border-border pb-2 last:border-b-0 last:pb-0"
                   >
                     <span className="text-text-muted">{label}</span>
-                    <span className="min-w-0 break-words text-right font-medium text-text-main">
+                    <span className="max-w-[65%] truncate text-right font-medium text-text-main">
                       {value}
                     </span>
                   </div>
                 ))}
-              </Rows>
-              <Fold title={t("routeTechnicalDetail")}>
-                <div className="grid gap-2 text-sm">
-                  {[
-                    [t("connection"), explanation.selectedTarget.connectionId || t("notAvailable")],
-                    [t("routeStep"), explanation.selectedTarget.comboStepId || t("notAvailable")],
-                  ].map(([label, value]) => (
-                    <div key={label} className="flex items-start justify-between gap-4">
-                      <span className="text-text-muted">{label}</span>
-                      <span className="min-w-0 break-all text-right font-medium text-text-main">{value}</span>
-                    </div>
-                  ))}
-                </div>
-              </Fold>
-            </section>
+              </div>
+            </Card>
 
             <WhyThisTargetCard replay={explanation.decisionReplay} />
 
-            <Fold title={t("routeEvidence")} count={explanation.evidence.length}>
+            <Card title={t("routeEvidence")} icon="fact_check">
               <div className="flex flex-col gap-2">
                 {explanation.evidence.map((item) => (
                   <div
                     key={item.label}
-                    className="flex items-center justify-between gap-3 rounded-control bg-surface-2 px-3 py-2 text-sm"
+                    className="flex items-center justify-between gap-3 rounded-lg bg-surface-2 px-3 py-2 text-sm"
                   >
-                    <span className="shrink-0 text-text-muted">{item.label}</span>
-                    <Badge
-                      variant={getToneVariant(item.tone)}
-                      size="sm"
-                      className="min-w-0 max-w-[65%] whitespace-normal break-all text-right"
-                    >
+                    <span className="text-text-muted">{item.label}</span>
+                    <Badge variant={getToneVariant(item.tone)} size="sm">
                       {item.value}
                     </Badge>
                   </div>
                 ))}
               </div>
-            </Fold>
+            </Card>
           </div>
 
           <div className="flex flex-col gap-6">
-            <section>
-              <GroupHead title={t("routeFactors")} />
-              <p className="mb-2.5 text-xs text-text-muted">{t("routeFactorsSubtitle")}</p>
-              <Rows>
+            <Card title={t("routeFactors")} subtitle={t("routeFactorsSubtitle")} icon="schema">
+              <div className="grid gap-3 lg:grid-cols-2">
                 {explanation.decision.factors.map((factor) => (
-                  <FactorCard key={factor.name} factor={factor} plain={plainIds} />
+                  <FactorCard key={factor.name} factor={factor} />
                 ))}
-              </Rows>
-            </section>
+              </div>
+            </Card>
 
-            <section>
-              <GroupHead title={t("routeFallbackTimeline")} />
-              <p className="mb-2.5 text-xs text-text-muted">{t("routeFallbackTimelineSubtitle")}</p>
+            <Card
+              title={t("routeFallbackTimeline")}
+              subtitle={t("routeFallbackTimelineSubtitle")}
+              icon="timeline"
+            >
               <TargetTimeline targets={explanation.relatedTargets} />
-            </section>
+            </Card>
 
-            <div className="flex flex-col gap-6">
-              <section>
-                <GroupHead title={t("routeRecommendations")} />
-                <ul className="flex flex-col gap-2 rounded-card bg-surface px-4 py-3 text-sm text-text-muted shadow-[var(--shadow-1)]">
+            <div className="grid gap-6 lg:grid-cols-2">
+              <Card title={t("routeRecommendations")} icon="tips_and_updates">
+                <ul className="flex flex-col gap-2 text-sm text-text-muted">
                   {explanation.recommendations.map((item) => (
                     <li key={item} className="flex items-start gap-2">
-                      <span className="material-symbols-outlined mt-0.5 text-[16px] text-primary">
-                        check_circle
-                      </span>
+                      <Icon name="check_circle" size={16} className="mt-0.5 text-primary" />
                       <span>{item}</span>
                     </li>
                   ))}
                 </ul>
-              </section>
+              </Card>
 
-              <section>
-                <GroupHead title={t("routeLimitations")} />
+              <Card title={t("routeLimitations")} icon="info">
                 {explanation.limitations.length > 0 ? (
-                  <ul className="flex flex-col gap-2 rounded-card bg-surface px-4 py-3 text-sm text-text-muted shadow-[var(--shadow-1)]">
+                  <ul className="flex flex-col gap-2 text-sm text-text-muted">
                     {explanation.limitations.map((item) => (
                       <li key={item} className="flex items-start gap-2">
-                        <span className="material-symbols-outlined mt-0.5 text-[16px] text-warning">
-                          info
-                        </span>
+                        <Icon name="info" size={16} className="mt-0.5 text-warning" />
                         <span>{item}</span>
                       </li>
                     ))}
                   </ul>
                 ) : (
-                  <div className="rounded-card bg-surface px-4 py-3 text-sm text-text-muted shadow-[var(--shadow-1)]">
-                    {t("routeNoKnownLimitations")}
-                  </div>
+                  <div className="text-sm text-text-muted">{t("routeNoKnownLimitations")}</div>
                 )}
-              </section>
+              </Card>
             </div>
           </div>
         </div>

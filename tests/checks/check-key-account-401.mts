@@ -21,7 +21,7 @@ const quiet = { info() {}, warn() {}, debug() {}, error() {} };
 // Every executor of these providers: refresh calls are counted and never reach a network.
 const refreshCalls: Record<string, number> = {};
 for (const provider of ["openai", "groq", "gigachat", "deepseek"]) {
-  const executor = getExecutor(provider) as { refreshCredentials: unknown };
+  const executor = (await getExecutor(provider)) as { refreshCredentials: unknown };
   executor.refreshCredentials = async () => {
     refreshCalls[provider] = (refreshCalls[provider] || 0) + 1;
     return null;

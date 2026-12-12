@@ -139,7 +139,12 @@ for (const strategy of ["priority", "round-robin"]) {
     "claude-opus-5.5",
     "Too many requests, please wait before trying again.",
     429,
-    null,
+    undefined, // candidate aliases
+    false, // not a combo
+    null, // no shadowed node
+    null, // correlation id
+    null, // last error code
+    null, // unserved message
     3
   ) as Response;
   const json = await response.json().catch(() => ({}));

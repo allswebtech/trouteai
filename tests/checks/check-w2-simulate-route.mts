@@ -1,7 +1,8 @@
 // POST /api/playground/simulate-route is what the Combo Playground page calls: it sends the id
 // of a saved combo and shows which targets would be tried, in order. Saved combos keep their
 // steps in `models`; the answer must list them (with a configured provider shown as such) and
-// must not be a 500 carrying an internal error text. An inline combo keeps its old answer.
+// must not be a 500 carrying an internal error text; a nested combo step lists that combo's
+// targets. An inline combo keeps its old answer.
 // In-process, no network.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-simulate-route.mts
@@ -99,6 +100,55 @@ check(
   "an inline combo that names an account still finds it",
   r.status === 200 && r.json?.targets?.[0]?.status === "available",
   `status ${r.status} ${JSON.stringify(r.json?.targets?.[0] ?? null)}`
+);
+
+// A saved combo with a nested combo step lists the nested combo's targets in place, as a
+// request would reach them; a missing nested combo or a cycle adds none and says so.
+await createCombo({
+  name: "shop-outer",
+  strategy: "priority",
+  models: [
+    { kind: "combo-ref", comboName: "shop-chain" },
+    "openai/gpt-made-up-large",
+    { kind: "combo-ref", comboName: "shop-gone" },
+  ],
+});
+r = await ask({ comboId: "shop-outer" });
+const nested: Array<Record<string, unknown>> = Array.isArray(r.json?.targets)
+  ? r.json.targets
+  : [];
+check(
+  "a nested combo expands to its targets in order",
+  r.status === 200 &&
+    nested.length === 3 &&
+    String(nested[0].model).includes("gpt-made-up-mini") &&
+    nested[1].provider === "anthropic" &&
+    String(nested[2].model).includes("gpt-made-up-large"),
+  `status ${r.status} ${JSON.stringify(nested.map((t) => [t.provider, t.model]))}`
+);
+check(
+  "a missing nested combo is named in a warning",
+  Array.isArray(r.json?.warnings) &&
+    r.json.warnings.some((w: string) => w.includes("shop-gone")) &&
+    !r.json.warnings.some((w: string) => w.includes('"shop-chain"')),
+  JSON.stringify(r.json?.warnings)
+);
+
+await createCombo({
+  name: "shop-loop-a",
+  strategy: "priority",
+  models: [{ kind: "combo-ref", comboName: "shop-loop-b" }],
+});
+await createCombo({
+  name: "shop-loop-b",
+  strategy: "priority",
+  models: ["openai/gpt-made-up-mini", { kind: "combo-ref", comboName: "shop-loop-a" }],
+});
+r = await ask({ comboId: "shop-loop-a" });
+check(
+  "a cycle of nested combos answers once, without repeating targets",
+  r.status === 200 && r.json?.targets?.length === 1,
+  `status ${r.status} ${JSON.stringify(r.json?.targets?.map((t: any) => t.model))}`
 );
 
 r = await ask({ comboId: "no-such-combo" });

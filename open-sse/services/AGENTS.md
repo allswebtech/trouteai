@@ -19,9 +19,12 @@ core. List them with `ls open-sse/services/*.ts`; larger services have their own
 ## Services by area
 
 - **Limits:** `rateLimitManager.ts` (per key and provider, checked before a request is sent),
-  `usage.ts` and `usage/` (provider usage and reset times), `tokenLimitCounter.ts`.
+  `usage.ts` and `usage/` (provider usage and reset times), `tokenLimitCounter.ts`,
+  `ollamaPurchasedCredits.ts` (a verified purchased balance counts before the plan's quota).
 - **Accounts and tokens:** `tokenRefresh.ts` and `tokenRefresh/` (OAuth token refresh),
-  `accountFallback.ts` (switching accounts on a limit, model lockout), `sessionManager.ts`.
+  `accountFallback.ts` (switching accounts on a limit, model lockout), `sessionManager.ts`,
+  `providerConnectionPool.ts` (the connections of an alias or custom node, for direct sign-in
+  and combo discovery; the caller's access and pin filters still apply).
 - **Routing decisions:** `wildcardRouter.ts`, `intentClassifier.ts`, `taskAwareRouter.ts`,
   `targetRequestSanitizer.ts` (last parameter clean-up before the executor), `thinkingBudget.ts`,
   `contextManager.ts`.

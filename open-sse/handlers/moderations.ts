@@ -5,8 +5,13 @@ import { CORS_HEADERS } from "../utils/cors.ts";
  * Handles POST /v1/moderations (OpenAI Moderations API format).
  */
 
-import { getModerationProvider, parseModerationModel } from "../config/moderationRegistry.ts";
-import { errorResponse } from "../utils/error.ts";
+import {
+  getModerationProvider,
+  parseModerationModel,
+  MODERATION_PROVIDERS,
+} from "../config/moderationRegistry.ts";
+import { errorResponse, sanitizeErrorMessage } from "../utils/error.ts";
+import { buildSanitizedUpstreamErrorResponse } from "../utils/upstreamErrorResponse.ts";
 import { attachTRouteAIMetaHeaders } from "@/domain/trouteaiResponseMeta";
 import { generateRequestId } from "@/shared/utils/requestId";
 
@@ -33,7 +38,7 @@ export async function handleModeration({ body, credentials }) {
   if (!providerConfig) {
     return errorResponse(
       400,
-      `No moderation provider found for model "${model}". Available: openai`
+      `No moderation provider found for model "${model}". Available: ${Object.keys(MODERATION_PROVIDERS).join(", ")}`
     );
   }
 
@@ -57,12 +62,11 @@ export async function handleModeration({ body, credentials }) {
 
     if (!res.ok) {
       const errText = await res.text();
-      return new Response(errText, {
+      return buildSanitizedUpstreamErrorResponse({
         status: res.status,
-        headers: {
-          "Content-Type": "application/json",
-          ...CORS_HEADERS,
-        },
+        rawBody: errText,
+        fallbackMessage: `Moderation provider returned HTTP ${res.status}`,
+        headers: CORS_HEADERS,
       });
     }
 
@@ -77,6 +81,10 @@ export async function handleModeration({ body, credentials }) {
     });
     return new Response(JSON.stringify(data), { status: 200, headers });
   } catch (err) {
-    return errorResponse(500, `Moderation request failed: ${err.message}`);
+    const safeDetail =
+      sanitizeErrorMessage(err)
+        .replace(/^[A-Za-z]*Error:\s*/, "")
+        .trim() || "unknown upstream failure";
+    return errorResponse(500, `Moderation request failed: ${safeDetail}`);
   }
 }

@@ -589,7 +589,7 @@ export class KiroService {
 
   /**
    * The Q profile region where a long-lived API key works, found by asking each candidate
-   * region's model list in turn (by default us-east-1, then eu-central-1). Throws when no
+   * region's model list in turn. Throws when no
    * candidate accepts the key: "Invalid Kiro API key" when one answered 401/403, else
    * "Kiro unavailable".
    */
@@ -632,14 +632,16 @@ export class KiroService {
     const isAuto = requested === KIRO_API_KEY_AUTO_REGION;
     // An API key's chat requests go to q.<region> of a Q profile region only, so a key kept
     // with any other region would be checked in one place and used in another.
-    if (!isAuto && !(KIRO_API_KEY_REGIONS as readonly string[]).includes(requested)) {
+    // The hosts are built from the known region list itself, never from the request's text.
+    const named = KIRO_API_KEY_REGIONS.find((known) => known === requested);
+    if (!isAuto && !named) {
       throw new Error(
         `Invalid region for a Kiro API key: use auto, ${KIRO_API_KEY_REGIONS.join(" or ")}`
       );
     }
     const region = await this.detectApiKeyRegion(
       accessToken,
-      isAuto ? KIRO_API_KEY_REGIONS : [requested]
+      named ? [named] : KIRO_API_KEY_REGIONS
     );
     assertValidAwsRegion(region);
 

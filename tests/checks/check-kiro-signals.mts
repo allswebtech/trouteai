@@ -7,6 +7,10 @@
 // 3. A refusal is counted by masked account and request size.
 // 4. The memory sample line gives rss and heap in MB.
 // 5. A new large conversation avoids an account that already serves a large request.
+// 6. A refusal before any content is marked (x-trouteai-refused-before-content), also when the
+//    fallback model refused too or could not be asked; a normal answer, an answer of the fallback
+//    model and a refusal after thinking are not. chatCore does not count a marked answer as a
+//    success of the account (onRequestSuccess), and says so on its result.
 //
 //   sh tests/checks/run.sh check-kiro-signals.mts
 import { KiroExecutor } from "../../open-sse/executors/kiro.ts";
@@ -21,6 +25,7 @@ import {
 } from "../../open-sse/executors/kiro/refusalTally.ts";
 import { memorySampleLine } from "../../src/lib/memorySample.ts";
 import * as leastBusy from "../../open-sse/services/combo/leastBusy.ts";
+import { KIRO_REFUSED_BEFORE_CONTENT_HEADER } from "../../open-sse/executors/kiro.ts";
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -254,6 +259,175 @@ console.log = (...args: unknown[]) => void logged.push(args.map(String).join(" "
   endLarge();
   endLarge();
   check("a large request ends once", leastBusy.largeRunningCount("combo:q:alpha") === 0);
+}
+
+// 6. The mark of a refusal before any content.
+{
+  const realWarn = console.warn;
+  console.warn = () => {};
+  const realFetch = globalThis.fetch;
+  const refusal = (category = "") => [
+    frame("metadataEvent", {
+      stopReason: "CONTENT_FILTERED",
+      stopDetails: {
+        refusal: {
+          ...(category && { category }),
+          explanation: "The selected model cannot continue this conversation.",
+        },
+      },
+    }),
+    frame("contextUsageEvent", { contextUsagePercentage: 1 }),
+  ];
+  const plain = (text: string) => [
+    frame("assistantResponseEvent", { content: text }),
+    frame("metadataEvent", { stopReason: "END_TURN" }),
+    frame("contextUsageEvent", { contextUsagePercentage: 1 }),
+  ];
+  type Canned = Uint8Array[] | { status: number };
+  // Kiro in place of fetch: the answers in turn for the chat calls, a profile for anything else.
+  const withKiro = async <T,>(answers: Canned[], fn: () => Promise<T>) => {
+    let n = 0;
+    globalThis.fetch = (async (url: unknown) => {
+      if (!String(url).includes("generateAssistantResponse")) {
+        return new Response(JSON.stringify({ profiles: [] }), { status: 200 });
+      }
+      const a = answers[n++];
+      if (!a) throw new Error(`no answer for chat call ${n}`);
+      if (!Array.isArray(a)) return new Response("{}", { status: a.status });
+      return upstream(a);
+    }) as unknown as typeof fetch;
+    try {
+      return { value: await fn(), calls: n };
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  };
+  const CREDENTIALS = {
+    accessToken: "fake-kiro-access-token",
+    connectionId: "fake-connection-1",
+    providerSpecificData: {
+      profileArn: "arn:aws:codewhisperer:us-east-1:000000000000:profile/FAKEPROFILE",
+      authMethod: "builder-id",
+    },
+  };
+  const kiroBody = (modelId: string, directive = false) => ({
+    conversationState: {
+      chatTriggerType: "MANUAL",
+      conversationId: "c",
+      currentMessage: {
+        userInputMessage: {
+          content: `${directive ? "<thinking_mode>enabled</thinking_mode><max_thinking_length>32000</max_thinking_length>\n\n" : ""}Why does the build fail?`,
+          modelId,
+          origin: "AI_EDITOR",
+        },
+      },
+      history: [],
+    },
+  });
+  const mark = async (modelId: string, answers: Canned[], directive = false) => {
+    const { value, calls } = await withKiro(answers, async () => {
+      const { response } = (await new KiroExecutor().execute({
+        model: modelId,
+        body: kiroBody(modelId, directive),
+        stream: true,
+        credentials: CREDENTIALS,
+        log: null,
+      } as never)) as { response: Response };
+      const text = await response.text();
+      return { header: response.headers.get(KIRO_REFUSED_BEFORE_CONTENT_HEADER), text };
+    });
+    return { ...value, calls };
+  };
+  const noFallback = await mark("claude-sonnet-5", [refusal()]);
+  check(
+    "a refusal before content on a model without a fallback is marked",
+    noFallback.header === "1" &&
+      noFallback.calls === 1 &&
+      noFallback.text.includes("content_filter"),
+    JSON.stringify({ header: noFallback.header, calls: noFallback.calls })
+  );
+  const bothRefuse = await mark("claude-opus-5.5", [refusal(), refusal()]);
+  check(
+    "a refusal before content that the fallback model refuses too is marked",
+    bothRefuse.header === "1" && bothRefuse.calls === 2,
+    JSON.stringify({ header: bothRefuse.header, calls: bothRefuse.calls })
+  );
+  const fallbackFails = await mark("claude-opus-5.5", [refusal(), { status: 429 }]);
+  check(
+    "a refusal before content whose fallback model cannot be asked is marked",
+    fallbackFails.header === "1" && fallbackFails.calls === 2,
+    JSON.stringify({ header: fallbackFails.header, calls: fallbackFails.calls })
+  );
+  const fallbackAnswers = await mark("claude-opus-5.5", [refusal(), plain("hello")]);
+  check(
+    "a refusal answered by the fallback model is not marked",
+    fallbackAnswers.header === null && fallbackAnswers.text.includes("hello"),
+    JSON.stringify({ header: fallbackAnswers.header, calls: fallbackAnswers.calls })
+  );
+  const normal = await mark("claude-sonnet-5", [plain("hello")]);
+  check(
+    "a normal answer is not marked",
+    normal.header === null && normal.text.includes("hello"),
+    JSON.stringify({ header: normal.header })
+  );
+  const afterThinking = await mark(
+    "claude-sonnet-5",
+    [
+      [frame("reasoningContentEvent", { text: THINKING }), ...refusal("REASONING_EXTRACTION")],
+      plain("hello"),
+    ],
+    true
+  );
+  check(
+    "a REASONING_EXTRACTION refusal after thinking is not marked",
+    afterThinking.header === null && afterThinking.calls === 2,
+    JSON.stringify({ header: afterThinking.header, calls: afterThinking.calls })
+  );
+
+  // chatCore: a marked answer is not a success of the account.
+  const { handleChatCore } = await import("../../open-sse/handlers/chatCore.ts");
+  const quiet = { info() {}, warn() {}, debug() {}, error() {} };
+  const throughChatCore = async (stream: boolean, answer: Uint8Array[]) => {
+    let successes = 0;
+    const { value } = await withKiro([answer], async () => {
+      const result = (await handleChatCore({
+        body: {
+          model: "kiro/claude-sonnet-5",
+          stream,
+          messages: [{ role: "user", content: "Why does the build fail?" }],
+        },
+        modelInfo: { provider: "kiro", model: "claude-sonnet-5" },
+        credentials: {
+          ...CREDENTIALS,
+          expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        },
+        log: quiet,
+        onRequestSuccess: async () => void successes++,
+      } as never)) as {
+        success?: boolean;
+        refusedBeforeContent?: boolean;
+        response?: Response;
+      };
+      await result.response?.text().catch(() => "");
+      return result;
+    });
+    return { success: value.success, refused: value.refusedBeforeContent, successes };
+  };
+  for (const stream of [false, true]) {
+    const refused = await throughChatCore(stream, refusal());
+    const answered = await throughChatCore(stream, plain("hello"));
+    check(
+      `chatCore (${stream ? "stream" : "non-stream"}): a refusal before content is not counted as a success of the account, its result says refusedBeforeContent`,
+      refused.success === true && refused.successes === 0 && refused.refused === true,
+      JSON.stringify(refused)
+    );
+    check(
+      `chatCore (${stream ? "stream" : "non-stream"}): a normal answer is counted as a success`,
+      answered.success === true && answered.successes === 1 && answered.refused === undefined,
+      JSON.stringify(answered)
+    );
+  }
+  console.warn = realWarn;
 }
 
 console.log = realLog;

@@ -4,10 +4,7 @@
 // A plain one-line error still reads the same.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-exec-error-text.mts
-const { ChatGptWebExecutor, __resetChatGptWebCachesForTesting } =
-  await import("../../open-sse/executors/chatgpt-web.ts");
-const { __setTlsFetchOverrideForTesting } =
-  await import("../../open-sse/services/chatgptTlsClient.ts");
+const { ChatGptWebExecutor } = await import("../../open-sse/executors/chatgpt-web.ts");
 const { BlackboxWebExecutor } = await import("../../open-sse/executors/blackbox-web.ts");
 const { BedrockExecutor } = await import("../../open-sse/executors/bedrock.ts");
 
@@ -26,48 +23,57 @@ const PLAIN = "connect ECONNREFUSED";
 const isClean = (body: string) =>
   !body.includes(SECRET) && !body.includes("/srv/example") && !body.includes("    at ");
 
-async function chatgpt(failAt: "session" | "sentinel" | "conversation", message: string) {
-  __resetChatGptWebCachesForTesting();
-  __setTlsFetchOverrideForTesting(async (url: string) => {
-    const reply = (text: string) => ({ status: 200, headers: new Headers(), text, body: null });
-    if (url.endsWith("/api/auth/session")) {
+// ChatGPT Web runs a browser turn; the stub session stands in for the browser and fails where
+// asked: when the session is made, or inside the turn.
+const STORAGE_STATE = JSON.stringify({
+  cookies: [
+    {
+      name: "__Secure-next-auth.session-token",
+      value: "made-up-" + "session-cookie",
+      domain: ".chatgpt.com",
+      path: "/",
+      expires: -1,
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+    },
+  ],
+  origins: [],
+});
+
+async function chatgpt(failAt: "session" | "turn", message: string) {
+  const executor = new ChatGptWebExecutor({
+    createSession: async () => {
       if (failAt === "session") throw new Error(message);
-      return reply(
-        JSON.stringify({
-          accessToken: "made-up-" + "access-value",
-          expires: new Date(Date.now() + 3_600_000).toISOString(),
-          user: { id: "user-example" },
-        })
-      );
-    }
-    if (url.includes("/sentinel/chat-requirements")) {
-      if (failAt === "sentinel") throw new Error(message);
-      return reply("{}");
-    }
-    if (url.endsWith("/backend-api/f/conversation")) throw new Error(message);
-    if (url === "https://chatgpt.com/") return reply("<html></html>");
-    return reply("{}");
+      return {} as never;
+    },
+    runTurn: async () => {
+      throw new Error(message);
+    },
   });
-  const executor = new ChatGptWebExecutor();
   const { response } = await executor.execute({
     model: "gpt-5.5",
     body: { messages: [{ role: "user", content: "hello" }] },
     stream: false,
-    credentials: { apiKey: "made-up-" + "session-cookie" },
+    credentials: { apiKey: STORAGE_STATE, connectionId: "conn-example" },
     signal: new AbortController().signal,
     log: null,
     clientHeaders: {},
   } as never);
-  __setTlsFetchOverrideForTesting(null);
   return { status: response.status, body: await response.text() };
 }
 
-for (const failAt of ["session", "sentinel", "conversation"] as const) {
+for (const failAt of ["session", "turn"] as const) {
   const nasty = await chatgpt(failAt, NASTY);
   check(`chatgpt-web ${failAt}: 502`, nasty.status === 502, `status ${nasty.status}`);
   check(
     `chatgpt-web ${failAt}: error text sanitized`,
     isClean(nasty.body),
+    nasty.body.slice(0, 200)
+  );
+  check(
+    `chatgpt-web ${failAt}: the error keeps its reason`,
+    nasty.body.includes("upstream refused"),
     nasty.body.slice(0, 200)
   );
   const plain = await chatgpt(failAt, PLAIN);

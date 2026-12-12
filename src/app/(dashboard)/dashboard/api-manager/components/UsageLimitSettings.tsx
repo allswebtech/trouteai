@@ -1,26 +1,29 @@
 "use client";
 
-import { Input } from "@/shared/components";
+import Toggle from "@/shared/components/Toggle";
+
+import Input from "@/shared/components/Input";
 import { useTranslations } from "next-intl";
 
 export function UsageLimitSettings({
   enabled,
   dailyLimitUsd,
   weeklyLimitUsd,
-  enabledLabel,
-  disabledLabel,
+  fiveHourLimitUsd,
   onEnabledChange,
   onDailyLimitUsdChange,
   onWeeklyLimitUsdChange,
+  onFiveHourLimitUsdChange,
 }: {
   enabled: boolean;
   dailyLimitUsd: string;
   weeklyLimitUsd: string;
-  enabledLabel: string;
-  disabledLabel: string;
+  /** Rolling 5-hour USD window (spend ages out 5 h after each request). */
+  fiveHourLimitUsd: string;
   onEnabledChange: (enabled: boolean) => void;
   onDailyLimitUsdChange: (value: string) => void;
   onWeeklyLimitUsdChange: (value: string) => void;
+  onFiveHourLimitUsdChange: (value: string) => void;
 }) {
   const t = useTranslations("usageLimits");
   return (
@@ -30,46 +33,47 @@ export function UsageLimitSettings({
           <p className="text-sm font-medium text-text-main">{t("usdUsageQuota")}</p>
           <p className="text-xs text-text-muted">{t("usdUsageQuotaDescription")}</p>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
-          onClick={() => onEnabledChange(!enabled)}
-          className={`inline-flex shrink-0 items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
-            enabled
-              ? "bg-success/15 text-success border border-success/30"
-              : "bg-surface-2 text-text-muted border border-border"
-          }`}
-        >
-          <span className="material-symbols-outlined text-[14px]">paid</span>
-          {enabled ? enabledLabel : disabledLabel}
-        </button>
+        <Toggle
+          size="sm"
+          className="shrink-0"
+          checked={enabled}
+          onChange={onEnabledChange}
+          ariaLabel={t("usdUsageQuota")}
+        />
       </div>
       <div className="mt-3 grid grid-cols-2 gap-2">
-        <div>
-          <label className="text-xs text-text-muted mb-1 block">{t("dailyQuotaUsd")}</label>
-          <Input
-            type="number"
-            min={0}
-            step="0.01"
-            value={dailyLimitUsd}
-            onChange={(event) => onDailyLimitUsdChange(event.target.value)}
-            placeholder="0.00"
-          />
-        </div>
-        <div>
-          <label className="text-xs text-text-muted mb-1 block">{t("weeklyQuotaUsd")}</label>
-          <Input
-            type="number"
-            min={0}
-            step="0.01"
-            value={weeklyLimitUsd}
-            onChange={(event) => onWeeklyLimitUsdChange(event.target.value)}
-            placeholder="0.00"
-          />
-        </div>
+        <Input
+          label={t("dailyQuotaUsd")}
+          type="number"
+          min={0}
+          step="0.01"
+          value={dailyLimitUsd}
+          onChange={(event) => onDailyLimitUsdChange(event.target.value)}
+          placeholder="0.00"
+        />
+        <Input
+          label={t("weeklyQuotaUsd")}
+          type="number"
+          min={0}
+          step="0.01"
+          value={weeklyLimitUsd}
+          onChange={(event) => onWeeklyLimitUsdChange(event.target.value)}
+          placeholder="0.00"
+        />
       </div>
-      <p className="mt-2 text-[11px] text-text-muted">{t("quotaWindowDescription")}</p>
+      <div className="mt-2">
+        <Input
+          label={t("fiveHourQuotaUsd")}
+          type="number"
+          min={0}
+          step="0.01"
+          value={fiveHourLimitUsd}
+          onChange={(event) => onFiveHourLimitUsdChange(event.target.value)}
+          placeholder="0.00"
+        />
+        <p className="mt-1 text-xs text-text-muted">{t("fiveHourQuotaHint")}</p>
+      </div>
+      <p className="mt-2 text-xs text-text-muted">{t("quotaWindowDescription")}</p>
     </div>
   );
 }

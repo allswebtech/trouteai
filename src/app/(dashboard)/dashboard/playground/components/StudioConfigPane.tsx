@@ -1,8 +1,14 @@
 "use client";
 
+import { Field } from "@trouteai/ui-kit/field";
+import Button from "@/shared/components/Button";
+import Input from "@/shared/components/Input";
+import Select from "@/shared/components/Select";
+import Textarea from "@/shared/components/Textarea";
+
 // src/app/(dashboard)/dashboard/playground/components/StudioConfigPane.tsx
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslations } from "next-intl";
 import ParamSliders, { type PlaygroundParams } from "./ParamSliders";
 import type { PlaygroundEndpoint } from "@/lib/playground/codeExport";
@@ -27,20 +33,17 @@ export interface ConfigState {
   provider?: string;
   systemPrompt: string;
   params: PlaygroundParams;
-  // Resolved reasoning-control spec for the selected model (which controls to show + the
+  // resolved reasoning-control spec for the selected model (which controls to show + the
   // effort tiers). Kept here so the tabs (ChatTab) can gate `effort`/`thinking` on the request
   // body to models that actually support thinking.
   reasoning?: ReasoningControlSpec;
 }
 
+export type ConfigStateSetter = Dispatch<SetStateAction<ConfigState>>;
+
 interface StudioConfigPaneProps {
   configState: ConfigState;
-  setConfigState: (s: ConfigState) => void;
-  /** Phone: the pane is a full-screen sheet, shown only while this is true. */
-  mobileOpen?: boolean;
-  onMobileClose?: () => void;
-  /** Phone: extra controls at the top of the sheet (the other tabs). */
-  mobileExtra?: ReactNode;
+  setConfigState: ConfigStateSetter;
 }
 
 const ENDPOINT_OPTIONS: Array<{ value: PlaygroundEndpoint; labelKey: string }> = [
@@ -61,19 +64,15 @@ const ENDPOINT_OPTIONS: Array<{ value: PlaygroundEndpoint; labelKey: string }> =
 
 /**
  * Right-side collapsible config pane for PlaygroundStudio.
- * Slots:
- *   - SLOT_PRESETS: PresetPicker goes here
- *   - SLOT_IMPROVE: ImprovePromptButton goes here
+ * Slots for F7:
+ *   - SLOT_PRESETS: PresetPicker will be injected here
+ *   - SLOT_IMPROVE: ImprovePromptButton will be injected here
  */
-export default function StudioConfigPane({
-  configState,
-  setConfigState,
-  mobileOpen = false,
-  onMobileClose,
-  mobileExtra,
-}: StudioConfigPaneProps) {
+export default function StudioConfigPane({ configState, setConfigState }: StudioConfigPaneProps) {
   const t = useTranslations("common");
   const tp = useTranslations("playground");
+  const modelLabelId = useId();
+  const systemPromptId = useId();
   const [collapsed, setCollapsed] = useState(false);
   // search/filter query for the Model dropdown — flat provider catalogs (e.g.
   // 50+ OpenRouter models) made the plain <select> unusable without scrolling.
@@ -84,13 +83,13 @@ export default function StudioConfigPane({
     providerOptions,
     loading: loadingProviders,
   } = useProviderOptions(configState.provider ?? "");
-  // Filter models by the selected provider's catalog namespace. Compatible providers
+  // filter models by the selected provider's catalog namespace. Compatible providers
   // emit models under their node prefix (e.g. "myprefix/gpt-4o"), not under the connection id,
   // so use the option's modelPrefix when present; fall back to the id for built-in providers.
   const selectedProviderOption = providerOptions.find(
     (opt: { value: string; modelPrefix?: string }) => opt.value === provider
   );
-  // A custom OpenAI/Anthropic-compatible connection emits catalog models under a
+  // a custom OpenAI/Anthropic-compatible connection emits catalog models under a
   // node prefix, NOT under its connection id. When the prefix doesn't resolve, filtering
   // by the raw connection id matched nothing and emptied the selector ("NONE shown").
   const isCompatibleConnectionId =
@@ -108,7 +107,7 @@ export default function StudioConfigPane({
     loading: loadingModels,
   } = useAvailableModels(modelFilterKey);
 
-  // Filter the dropdown by the search query, but always keep the currently selected
+  // filter the dropdown by the search query, but always keep the currently selected
   // model in the list even when it doesn't match — otherwise typing a query would silently
   // change the active selection out from under the user.
   const filteredModels = useMemo(() => {
@@ -119,181 +118,183 @@ export default function StudioConfigPane({
     return filtered;
   }, [availableModels, modelQuery, configState.model]);
 
-  // Resolve the reasoning controls for the currently selected model from the capability
+  // resolve the reasoning controls for the currently selected model from the capability
   // flags the /models catalog exposes (supportsThinking / effort_tiers).
   const reasoningSpec = resolveReasoningControls(modelCapabilities[configState.model]);
 
-  // Selecting a provider resets the model to "", and nothing picked a default —
+  // selecting a provider resets the model to "", and nothing picked a default —
   // so the active model stayed empty and the chat failed with "Set a model". Auto-select
   // the first available model once the list resolves (mirrors the provider-detail chat).
   useEffect(() => {
-    const next = pickDefaultModel(configState.model, availableModels);
-    if (next !== null) setConfigState({ ...configState, model: next });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [availableModels, configState.model]);
+    setConfigState((current) => {
+      const next = pickDefaultModel(current.model, availableModels);
+      return next === null ? current : { ...current, model: next };
+    });
+  }, [availableModels, configState.model, setConfigState]);
 
-  // Keep the resolved reasoning spec on configState so the tabs (ChatTab) can gate the
+  // keep the resolved reasoning spec on configState so the tabs (ChatTab) can gate the
   // `effort`/`thinking` request fields on models that support thinking. Sync only when it changes.
   useEffect(() => {
-    const current = configState.reasoning;
-    const changed =
-      !current ||
-      current.show !== reasoningSpec.show ||
-      current.effortOptions.join(",") !== reasoningSpec.effortOptions.join(",");
-    if (changed) setConfigState({ ...configState, reasoning: reasoningSpec });
+    setConfigState((current) => {
+      const changed =
+        !current.reasoning ||
+        current.reasoning.show !== reasoningSpec.show ||
+        current.reasoning.effortOptions.join(",") !== reasoningSpec.effortOptions.join(",");
+      return changed ? { ...current, reasoning: reasoningSpec } : current;
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reasoningSpec.show, reasoningSpec.effortOptions.join(",")]);
+  }, [reasoningSpec.show, reasoningSpec.effortOptions.join(","), setConfigState]);
 
   function update<K extends keyof ConfigState>(key: K, value: ConfigState[K]) {
-    setConfigState({ ...configState, [key]: value });
+    setConfigState((current) => ({ ...current, [key]: value }));
   }
 
-  if (collapsed && !mobileOpen) {
+  if (collapsed) {
     return (
-      <div className="hidden md:flex flex-col items-center w-8 shrink-0">
-        <button
+      <div className="flex w-full shrink-0 items-center justify-end border-t border-border md:w-8 md:flex-col md:justify-start md:border-t-0">
+        <Button
+          variant="ghost"
+          size="icon-sm"
           onClick={() => setCollapsed(false)}
-          className="mt-2 p-1.5 rounded hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-text-main transition-colors"
+          tone="muted"
+          className="mt-2"
           title={tp("expandConfig")}
           aria-label={tp("expandConfig")}
-        >
-          <span className="material-symbols-outlined text-[18px]">settings</span>
-        </button>
+          icon="settings"
+        />
       </div>
     );
   }
 
   return (
     <aside
-      className={`${
-        mobileOpen ? "fixed inset-0 z-50 flex" : "hidden md:flex"
-      } md:static md:inset-auto md:z-auto w-full md:w-72 shrink-0 border-l border-border bg-surface flex-col overflow-y-auto`}
+      className="flex max-h-[45vh] min-h-0 w-full shrink flex-col overflow-y-auto border-t border-border bg-bg-alt md:max-h-none md:w-72 md:shrink-0 md:border-t-0 md:border-l"
       aria-label={tp("configPane")}
-      data-testid="playground-config"
     >
       {/* Header */}
       <div className="flex items-center justify-between px-4 py-3 border-b border-border">
-        <span className="text-sm font-semibold text-text-main">{tp("configPane")}</span>
-        <button
+        <span className="ci-eyebrow" data-weight="medium">
+          {tp("configPane")}
+        </span>
+        <Button
+          variant="ghost"
+          size="icon-sm"
           onClick={() => setCollapsed(true)}
-          className="hidden md:block p-1 rounded hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-text-main transition-colors"
+          tone="muted"
           title={tp("collapseConfig")}
           aria-label={tp("collapseConfig")}
-        >
-          <span className="material-symbols-outlined text-[16px]">chevron_right</span>
-        </button>
-        <button
-          type="button"
-          onClick={onMobileClose}
-          data-testid="playground-sheet-close"
-          className="md:hidden inline-flex size-11 items-center justify-center rounded hover:bg-black/5 dark:hover:bg-white/5 text-text-muted hover:text-text-main transition-colors"
-          title={t("close")}
-          aria-label={t("close")}
-        >
-          <span className="material-symbols-outlined text-[20px]">close</span>
-        </button>
+          icon="chevron_right"
+        />
       </div>
 
       <div className="flex flex-col gap-5 p-4">
-        {mobileExtra}
-
-        {/* PresetPicker */}
+        {/* PresetPicker — injected by F7 */}
         <PresetPicker configState={configState} setConfigState={setConfigState} />
 
         {/* Endpoint */}
-        <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-medium text-text-muted">{tp("endpointLabel")}</label>
-          <select
-            value={configState.endpoint}
-            onChange={(e) => update("endpoint", e.target.value as PlaygroundEndpoint)}
-            className="w-full text-xs bg-surface border border-border rounded-control px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary text-text-main"
-          >
-            {ENDPOINT_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {tp(`endpointOptions.${opt.labelKey}`)} — {endpointToPath(opt.value)}
-              </option>
-            ))}
-          </select>
-        </div>
+        <Select
+          label={tp("endpointLabel")}
+          value={configState.endpoint}
+          onChange={(e) => update("endpoint", e.target.value as PlaygroundEndpoint)}
+          nativeSize="xs"
+        >
+          {ENDPOINT_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {tp(`endpointOptions.${opt.labelKey}`)} — {endpointToPath(opt.value)}
+            </option>
+          ))}
+        </Select>
 
         {/* Provider */}
-        <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-medium text-text-muted">{tp("provider")}</label>
-          <select
-            value={provider}
-            onChange={(e) => {
-              setProvider(e.target.value);
-              update("provider", e.target.value);
-              update("model", "");
-            }}
-            disabled={loadingProviders}
-            className="w-full text-xs bg-surface border border-border rounded-control px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary text-text-main"
-          >
-            <option value="">{tp("autoProvider")}</option>
-            {providerOptions.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </div>
+        <Select
+          label={tp("provider")}
+          value={provider}
+          onChange={(e) => {
+            const nextProvider = e.target.value;
+            setProvider(nextProvider);
+            setConfigState((current) => ({
+              ...current,
+              provider: nextProvider,
+              model: "",
+            }));
+          }}
+          disabled={loadingProviders}
+          nativeSize="xs"
+        >
+          <option value="">{tp("autoProvider")}</option>
+          {providerOptions.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </Select>
 
         {/* Model */}
         <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-medium text-text-muted">{tp("model")}</label>
+          {/* Same typography as the kit Field labels of Endpoint/Provider/System prompt. */}
+          <span id={modelLabelId} className="ci-label">
+            {tp("model")}
+          </span>
           {availableModels.length > 0 ? (
             <>
               {availableModels.length > 1 && (
-                <input
+                <Input
                   type="text"
                   value={modelQuery}
                   onChange={(e) => setModelQuery(e.target.value)}
                   placeholder={t("search")}
                   aria-label={t("search")}
-                  className="w-full text-xs bg-surface border border-border rounded-control px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary text-text-main"
+                  icon="search"
+                  size="xs"
                 />
               )}
-              <select
+              <Select
+                aria-labelledby={modelLabelId}
                 value={configState.model}
                 onChange={(e) => update("model", e.target.value)}
                 disabled={loadingModels}
-                className="w-full text-xs bg-surface border border-border rounded-control px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary text-text-main"
+                nativeSize="xs"
               >
                 {filteredModels.map((m) => (
                   <option key={m} value={m}>
                     {m}
                   </option>
                 ))}
-              </select>
+              </Select>
             </>
           ) : (
-            <input
+            <Input
               type="text"
+              aria-labelledby={modelLabelId}
               value={configState.model}
               onChange={(e) => update("model", e.target.value)}
               placeholder={tp("modelPlaceholder")}
-              className="w-full text-xs bg-surface border border-border rounded-control px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary text-text-main"
+              size="xs"
             />
           )}
         </div>
 
         {/* System prompt */}
         <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-medium text-text-muted">{tp("systemPrompt")}</label>
-          <textarea
-            value={configState.systemPrompt}
-            onChange={(e) => update("systemPrompt", e.target.value)}
-            placeholder={tp("systemPromptPlaceholder")}
-            rows={4}
-            className="w-full text-xs bg-surface border border-border rounded-control px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary text-text-main resize-y"
-          />
-          {/* ImprovePromptButton */}
+          <Field label={tp("systemPrompt")} htmlFor={systemPromptId}>
+            <Textarea
+              id={systemPromptId}
+              value={configState.systemPrompt}
+              onChange={(e) => update("systemPrompt", e.target.value)}
+              placeholder={tp("systemPromptPlaceholder")}
+              rows={4}
+              className="text-xs resize-y"
+            />
+          </Field>
+          {/* ImprovePromptButton — injected by F7 */}
           <ImprovePromptButton configState={configState} setConfigState={setConfigState} />
         </div>
 
         {/* Param sliders */}
         <div className="flex flex-col gap-1.5">
-          <span className="text-xs font-medium text-text-muted">{tp("parametersLabel")}</span>
+          <span className="ci-eyebrow" data-weight="medium">
+            {tp("parametersLabel")}
+          </span>
           <ParamSliders params={configState.params} setParams={(p) => update("params", p)} />
         </div>
 

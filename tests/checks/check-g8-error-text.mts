@@ -20,6 +20,7 @@ type Json = any;
 // A password is set, so a request without a session or key is refused.
 process.env.INITIAL_PASSWORD = ["check", "pass", "word"].join("-");
 const { extractApiErrorMessage } = await import("../../src/shared/http/apiErrorMessage.ts");
+const { errorMessageFromBody } = await import("../../src/shared/utils/fetchError.ts");
 const codexImport = await import("../../src/app/api/providers/codex-auth/import/route.ts");
 const codexConnect = await import("../../src/app/api/codex/connect/[token]/route.ts");
 const { updateSettings } = await import("../../src/lib/db/settings.ts");
@@ -90,6 +91,12 @@ for (const r of reached) {
     typeof text === "string" && text.length > 0 && text !== "fallback" && !shown.error,
     text
   );
+  const other = errorMessageFromBody(r.body, "fallback");
+  check(
+    `${r.name}: errorMessageFromBody gives its message as text`,
+    typeof other === "string" && other.length > 0 && other !== "fallback" && !renders(other).error,
+    other
+  );
 }
 
 // No visible change for a string error, an empty body, or a body that is not JSON.
@@ -102,7 +109,9 @@ check("no body: the page's own text", extractApiErrorMessage(null, "f") === "f")
 check("an empty body: the page's own text", extractApiErrorMessage({}, "f") === "f");
 check("an array body: the page's own text", extractApiErrorMessage([], "f") === "f");
 
-// Every page that showed `data.error` from an API answer reads it through the helper now.
+// Every page that showed `data.error` from an API answer reads it through a helper now:
+// extractApiErrorMessage, or errorMessageFromBody (src/shared/utils/fetchError.ts), which
+// reads a string or an error object the same way.
 const PAGES = [
   "src/app/connect/codex/[token]/CodexConnectClient.tsx",
   "src/app/(dashboard)/dashboard/providers/[id]/components/modals/ImportGrokCliAuthModal.tsx",
@@ -130,7 +139,8 @@ for (const page of PAGES) {
     .filter(Boolean);
   check(
     `${page.split("/").pop()}: no API error value shown as it is`,
-    lines.length === 0 && source.includes("extractApiErrorMessage"),
+    lines.length === 0 &&
+      (source.includes("extractApiErrorMessage") || source.includes("errorMessageFromBody")),
     lines.length ? `lines ${lines.join(", ")}` : ""
   );
 }

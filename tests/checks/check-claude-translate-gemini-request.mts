@@ -63,6 +63,13 @@ for (const [label, value] of [
 }
 
 // ── reused tool_use ids ───────────────────────────────────────────────────────
+// A tool call goes to Gemini as a native functionCall (and its result as a functionResponse)
+// only when a thought signature is known for it; history without one is sent as context text.
+// Every call id below has a stored signature, so the pairing is seen on the native parts.
+clearGeminiThoughtSignatureMemoryForTests();
+for (const id of ["toolu_1", "call_0", "dup", "later", "x", "a", "b", "img"]) {
+  storeGeminiThoughtSignature(id, `SIG_${id}`);
+}
 const toolUse = (id: string, name: string) => ({ type: "tool_use", id, name, input: {} });
 const toolResult = (id: string, content: unknown = "ok") => ({
   type: "tool_result",
@@ -125,7 +132,8 @@ const responses = (req: any) =>
   );
 }
 {
-  // A result with no tool_use before it falls back to the conversation map, then "unknown".
+  // A result with no tool_use before it falls back to the conversation map; a result for an
+  // id no call has (so no signature either) goes as context text naming "unknown".
   const req = gemini({
     messages: [
       user([toolResult("later"), toolResult("nowhere")]),
@@ -136,8 +144,9 @@ const responses = (req: any) =>
   const names = responses(req).map((r: any) => r.name);
   check(
     "a result before its call uses the map, an unknown id stays unknown",
-    json(names) === json(["Write", "unknown", "Write"]),
-    json(names)
+    json(names) === json(["Write", "Write"]) &&
+      json(req.contents).includes('previous_tool_result_context source=\\"unknown\\"'),
+    json({ names, contents: req.contents })
   );
 }
 {
@@ -249,11 +258,15 @@ const toolTurn = (resultContent: unknown, extra: unknown[] = []) =>
       user([toolResult("a", [PNG]), toolResult("b", "done"), { type: "text", text: "next" }]),
     ],
   });
-  const kinds = req.contents[2].parts.map((p: any) => Object.keys(p)[0]);
+  const parts = req.contents[2].parts;
+  const kinds = parts.map((p: any) => Object.keys(p)[0]);
+  // Text after the last tool result is folded into that result, so the turn ends on a
+  // functionResponse (Gemini 4 refuses a tool-answer turn that ends on anything else).
   check(
-    "media goes in front of the first functionResponse, other parts keep their order",
-    json(kinds) === json(["inlineData", "functionResponse", "functionResponse", "text"]),
-    json(kinds)
+    "media goes in front of the first functionResponse, the turn ends on a functionResponse",
+    json(kinds) === json(["inlineData", "functionResponse", "functionResponse"]) &&
+      parts[2].functionResponse.response.result === "done\nnext",
+    json(parts)
   );
 }
 {

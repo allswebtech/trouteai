@@ -2,7 +2,8 @@
 // Kiro sign-in files and saves them as an account. Only someone at this computer may start it:
 // from another machine it is refused before any sign-in check, even with a dashboard session, and
 // the local-only bypass list cannot open it (neither the path itself nor a parent such as
-// /api/oauth/). The other Kiro routes and the Cursor import keep their behaviour.
+// /api/oauth/). The other Kiro routes keep their behaviour; the Cursor import and the export
+// archive start a process here, so the bypass list cannot open them either.
 // In-process, no server, no network. Run from the repository root:
 //   sh tests/checks/run.sh check-kiro-auto-import-local.mts
 import { randomUUID } from "node:crypto";
@@ -98,8 +99,9 @@ await applyRuntimeSettings(
   { force: true, source: "check" }
 );
 check(
-  "with /api/oauth/cursor/ in the bypass list the Cursor import opens to a remote session",
-  (await outcome(CURSOR, "203.0.113.9", true)).allow === true
+  "with /api/oauth/cursor/ in the bypass list the Cursor import stays refused (it starts a process)",
+  refusedAsLocalOnly(await outcome(CURSOR, "203.0.113.9", true)) &&
+    !isLocalOnlyBypassableByManageScope(CURSOR)
 );
 check(
   "…and the Kiro import stays refused",
@@ -150,12 +152,16 @@ for (const prefix of [
   check(`saving bypass prefix "${prefix}" is refused`, !saves(prefix));
 }
 for (const prefix of [CURSOR, "/api/db-backups/exportAll", "/api/oauth/cursor/"]) {
-  check(`saving bypass prefix "${prefix}" is still allowed`, saves(prefix));
+  check(`saving bypass prefix "${prefix}" is refused (it reaches a process start)`, !saves(prefix));
 }
+check(
+  "a read-only prefix may still be saved",
+  saves("/api/resilience/connections")
+);
 check(
   "the helper says the same for a sibling name",
   !isSpawnCapableBypassPrefix("/api/oauth/kiro/import") &&
-    !isSpawnCapableBypassPrefix("/api/oauth/cursor/")
+    isSpawnCapableBypassPrefix("/api/oauth/cursor/")
 );
 
 // A list saved before such a path was refused (it holds "/api/oauth/" or "/api/") must not lock the

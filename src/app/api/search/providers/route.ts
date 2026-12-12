@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
+import { AIMLAPI_TOOLBOX_MAX_COST_USD } from "@trouteai/open-sse/config/aimlapiToolbox.ts";
 import {
   SEARCH_PROVIDERS,
-  SEARCH_CREDENTIAL_FALLBACKS,
+  getSearchCredentialFallbacks,
 } from "@trouteai/open-sse/config/searchRegistry.ts";
 import { isAuthenticated } from "@/shared/utils/apiAuth";
 import { getProviderCredentials } from "@/sse/services/auth";
@@ -38,7 +39,7 @@ const FETCH_PROVIDERS: FetchProviderDef[] = [
   },
   {
     id: "jina-reader",
-    name: "Jina Reader",
+    name: "Jina Reader (r.jina.ai)",
     costPerQuery: 0.0005,
     freeMonthlyQuota: 1000,
     fetchFormats: ["markdown", "text"],
@@ -56,6 +57,41 @@ const FETCH_PROVIDERS: FetchProviderDef[] = [
     costPerQuery: 0,
     freeMonthlyQuota: 0,
     fetchFormats: ["markdown", "html"],
+  },
+  {
+    id: "nimble-search",
+    name: "Nimble Extract",
+    costPerQuery: 0.005,
+    freeMonthlyQuota: 0,
+    fetchFormats: ["markdown", "html", "links", "screenshot"],
+  },
+  {
+    id: "anysearch-search",
+    name: "AnySearch",
+    costPerQuery: 0,
+    freeMonthlyQuota: 0,
+    fetchFormats: ["markdown"],
+  },
+  {
+    id: "parallel-search",
+    name: "Parallel Extract",
+    costPerQuery: 0.001,
+    freeMonthlyQuota: 0,
+    fetchFormats: ["markdown"],
+  },
+  {
+    id: "keenable-search",
+    name: "Keenable Fetch",
+    costPerQuery: 0,
+    freeMonthlyQuota: 0,
+    fetchFormats: ["markdown"],
+  },
+  {
+    id: "aimlapi",
+    name: "AI/ML API Toolbox",
+    costPerQuery: AIMLAPI_TOOLBOX_MAX_COST_USD,
+    freeMonthlyQuota: 0,
+    fetchFormats: ["markdown"],
   },
 ];
 
@@ -78,13 +114,9 @@ async function resolveProviderStatus(
   useCredentialFallback = true
 ): Promise<ProviderStatus> {
   try {
-    const credentials = await getProviderCredentials(
-      providerId,
-      null,
-      null,
-      null,
-      QUIET_PROBE
-    ).catch(() => null);
+    const credentials = await getProviderCredentials(providerId, null, null, null, QUIET_PROBE).catch(
+      () => null
+    );
 
     // Active credentials available
     if (credentials && !isAllRateLimitedCredentials(credentials)) {
@@ -94,8 +126,7 @@ async function resolveProviderStatus(
     // All rate limited — check fallback before returning rate_limited
     if (isAllRateLimitedCredentials(credentials)) {
       if (useCredentialFallback) {
-        const fallbackId = SEARCH_CREDENTIAL_FALLBACKS[providerId];
-        if (fallbackId) {
+        for (const fallbackId of getSearchCredentialFallbacks(providerId)) {
           const fallbackCreds = await getProviderCredentials(
             fallbackId,
             null,
@@ -113,22 +144,23 @@ async function resolveProviderStatus(
 
     // null → no credentials; try fallback
     if (useCredentialFallback) {
-      const fallbackId = SEARCH_CREDENTIAL_FALLBACKS[providerId];
-      if (fallbackId) {
+      let fallbackRateLimited = false;
+      for (const fallbackId of getSearchCredentialFallbacks(providerId)) {
         const fallbackCreds = await getProviderCredentials(
-          fallbackId,
-          null,
-          null,
-          null,
-          QUIET_PROBE
-        ).catch(() => null);
+            fallbackId,
+            null,
+            null,
+            null,
+            QUIET_PROBE
+          ).catch(() => null);
         if (fallbackCreds && !isAllRateLimitedCredentials(fallbackCreds)) {
           return "configured";
         }
         if (isAllRateLimitedCredentials(fallbackCreds)) {
-          return "rate_limited";
+          fallbackRateLimited = true;
         }
       }
+      if (fallbackRateLimited) return "rate_limited";
     }
 
     return "missing";

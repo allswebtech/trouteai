@@ -1,9 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Button } from "@/shared/components";
-import { Rows, GroupHead, FieldBlock, Fold } from "@/shared/components/easy";
+import { Alert } from "@trouteai/ui-kit/alert";
+import { Field } from "@trouteai/ui-kit/field";
+import { Badge, Card, Button, Textarea } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
 
 const EMPTY_PAYLOAD_RULES_TEMPLATE = {
   default: [],
@@ -56,6 +58,21 @@ function getErrorMessage(payload: unknown, fallback: string): string {
   return fallback;
 }
 
+async function fetchPayloadRulesResult(
+  fallbackMessage: string
+): Promise<{ text?: string; error?: string }> {
+  try {
+    const response = await fetch("/api/settings/payload-rules");
+    const payload = await response.json();
+    if (!response.ok) {
+      throw new Error(getErrorMessage(payload, fallbackMessage));
+    }
+    return { text: JSON.stringify(payload, null, 2) };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : fallbackMessage };
+  }
+}
+
 export default function PayloadRulesTab() {
   const t = useTranslations("settings");
   const tCommon = useTranslations("common");
@@ -63,6 +80,9 @@ export default function PayloadRulesTab() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<StatusMessage | null>(null);
+  const editorId = useId();
+  const editorHintId = `${editorId}-hint`;
+  const editorErrorId = `${editorId}-error`;
 
   const parsedEditor = useMemo(() => {
     try {
@@ -89,30 +109,28 @@ export default function PayloadRulesTab() {
     };
   }, [parsedEditor.value]);
 
+  const applyConfigResult = useCallback((result: { text?: string; error?: string }) => {
+    if (result.text !== undefined) setEditorValue(result.text);
+    if (result.error !== undefined) setMessage({ type: "error", text: result.error });
+    setLoading(false);
+  }, []);
+
   const loadConfig = useCallback(async () => {
     setLoading(true);
     setMessage(null);
-    try {
-      const response = await fetch("/api/settings/payload-rules");
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(getErrorMessage(payload, tCommon("failedToLoad")));
-      }
-
-      setEditorValue(JSON.stringify(payload, null, 2));
-    } catch (error) {
-      setMessage({
-        type: "error",
-        text: error instanceof Error ? error.message : tCommon("failedToLoad"),
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, [tCommon]);
+    applyConfigResult(await fetchPayloadRulesResult(tCommon("failedToLoad")));
+  }, [applyConfigResult, tCommon]);
 
   useEffect(() => {
-    loadConfig();
-  }, [loadConfig]);
+    let cancelled = false;
+    void (async () => {
+      const result = await fetchPayloadRulesResult(tCommon("failedToLoad"));
+      if (!cancelled) applyConfigResult(result);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyConfigResult, tCommon]);
 
   const handleReset = () => {
     setEditorValue(EMPTY_PAYLOAD_RULES_TEXT);
@@ -156,101 +174,112 @@ export default function PayloadRulesTab() {
     }
   };
 
-  const kinds = [
-    ["payloadRuleDefaultTitle", "payloadRuleDefaultDesc", summary.default],
-    ["payloadRuleOverrideTitle", "payloadRuleOverrideDesc", summary.override],
-    ["payloadRuleFilterTitle", "payloadRuleFilterDesc", summary.filter],
-    ["payloadRuleDefaultRawTitle", "payloadRuleDefaultRawDesc", summary.defaultRaw],
+  const ruleCards = [
+    ["payloadRuleDefaultTitle", "payloadRuleDefaultDesc"],
+    ["payloadRuleOverrideTitle", "payloadRuleOverrideDesc"],
+    ["payloadRuleFilterTitle", "payloadRuleFilterDesc"],
+    ["payloadRuleDefaultRawTitle", "payloadRuleDefaultRawDesc"],
   ] as const;
-  const total = summary.default + summary.override + summary.filter + summary.defaultRaw;
 
   return (
-    <>
-      <GroupHead title={t("expertPayloadGroup")} />
-      <Fold
-        title={t("payloadRulesTitle")}
-        count={total || undefined}
-        flush
-        keepMounted
-        className="mt-0"
-      >
-        <p className="px-4 pb-1 pt-3 text-[12.5px] leading-snug text-text-muted">
-          {t("payloadRulesDesc")}
-        </p>
-        <Rows flat>
-          {kinds.map(([title, desc, n]) => (
-            <div key={title} data-easy="row" className="flex min-h-12 items-center gap-3 px-4 py-2">
-              <span className="min-w-0 flex-1">
-                <span className="block text-[13.5px] font-[550] text-text-main">{t(title)}</span>
-                <span className="block text-[12.5px] leading-snug text-text-muted">{t(desc)}</span>
-              </span>
-              <span className="inline-flex h-6 min-w-[26px] items-center justify-center rounded-full bg-surface-2 px-2 text-xs font-semibold tabular-nums text-text-muted">
-                {n}
-              </span>
-            </div>
+    <Card title={t("payloadRulesTitle")} subtitle={t("payloadRulesDesc")} icon="data_object">
+      <div className="flex flex-col gap-5">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+          {ruleCards.map(([titleKey, descKey]) => (
+            <Card.Section key={titleKey}>
+              <p className="text-sm font-medium">{t(titleKey)}</p>
+              <p className="text-xs text-text-muted mt-1">{t(descKey)}</p>
+            </Card.Section>
           ))}
-          <FieldBlock
-            title={
-              <span className="flex items-center justify-between gap-3">
-                {t("payloadEditorTitle")}
-                <span className="text-xs font-normal text-text-muted">
-                  {loading ? tCommon("loading") : t("payloadEditorReady")}
-                </span>
-              </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge>
+            {t("payloadRuleDefaultTitle")}: {summary.default}
+          </Badge>
+          <Badge>
+            {t("payloadRuleOverrideTitle")}: {summary.override}
+          </Badge>
+          <Badge>
+            {t("payloadRuleFilterTitle")}: {summary.filter}
+          </Badge>
+          <Badge>
+            {t("payloadRuleDefaultRawTitle")}: {summary.defaultRaw}
+          </Badge>
+        </div>
+
+        {message && (
+          <Alert
+            variant={
+              message.type === "success" ? "success" : message.type === "info" ? "info" : "critical"
             }
-            sub={t("payloadEditorDesc")}
-          >
-            <textarea
+            icon={
+              <Icon
+                name={
+                  message.type === "success"
+                    ? "check_circle"
+                    : message.type === "info"
+                      ? "info"
+                      : "error"
+                }
+                size={16}
+              />
+            }
+            description={message.text}
+            dismissLabel={tCommon("close")}
+            onDismiss={() => setMessage(null)}
+          />
+        )}
+
+        <Field
+          htmlFor={editorId}
+          label={t("payloadEditorTitle")}
+          hint={<span id={editorHintId}>{t("payloadEditorDesc")}</span>}
+          error={
+            parsedEditor.error ? (
+              <span id={editorErrorId} role="alert">
+                {t("payloadJsonParseError", { error: parsedEditor.error })}
+              </span>
+            ) : undefined
+          }
+        >
+          <div className="rounded-xl border border-border overflow-hidden">
+            <div
+              className="flex justify-end px-4 py-2 border-b border-border bg-bg-subtle text-xs text-text-muted"
+              role="status"
+            >
+              {loading ? tCommon("loading") : t("payloadEditorReady")}
+            </div>
+            <Textarea
+              id={editorId}
+              aria-describedby={parsedEditor.error ? editorErrorId : editorHintId}
               value={editorValue}
               onChange={(event) => {
                 setEditorValue(event.target.value);
                 if (message?.type === "error") setMessage(null);
               }}
+              error={Boolean(parsedEditor.error)}
               spellCheck={false}
-              rows={16}
-              aria-label={t("payloadEditorTitle")}
-              className="min-h-[300px] w-full resize-y rounded-control border border-border-strong bg-surface px-3 py-3 font-mono text-[13px] leading-6 text-text-main focus:border-primary focus:outline-none"
+              rows={22}
+              mono
+              className="w-full rounded-none border-0 px-4 py-4 text-sm leading-6 resize-y min-h-[420px]"
               disabled={loading || saving}
             />
-            {parsedEditor.error && (
-              <p className="mt-2 text-xs text-error">
-                {t("payloadJsonParseError", { error: parsedEditor.error })}
-              </p>
-            )}
-            {message && (
-              <p
-                className={`mt-2 flex items-start gap-1.5 text-xs ${
-                  message.type === "success"
-                    ? "text-success"
-                    : message.type === "info"
-                      ? "text-primary-text"
-                      : "text-error"
-                }`}
-              >
-                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                  {message.type === "success"
-                    ? "check_circle"
-                    : message.type === "info"
-                      ? "info"
-                      : "error"}
-                </span>
-                {message.text}
-              </p>
-            )}
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button variant="secondary" onClick={loadConfig} disabled={loading || saving}>
-                {tCommon("refresh")}
-              </Button>
-              <Button variant="secondary" onClick={handleReset} disabled={loading || saving}>
-                {tCommon("reset")}
-              </Button>
-              <Button onClick={handleSave} disabled={loading || saving || !!parsedEditor.error}>
-                {saving ? t("saving") : t("savePayloadRules")}
-              </Button>
-            </div>
-          </FieldBlock>
-        </Rows>
-      </Fold>
-    </>
+          </div>
+        </Field>
+
+        <div className="flex flex-wrap gap-2">
+          <Button variant="secondary" onClick={loadConfig} disabled={loading || saving}>
+            {tCommon("refresh")}
+          </Button>
+          <Button variant="secondary" onClick={handleReset} disabled={loading || saving}>
+            {tCommon("reset")}
+          </Button>
+          <Button onClick={handleSave} disabled={loading || saving || !!parsedEditor.error}>
+            {saving ? t("saving") : t("savePayloadRules")}
+          </Button>
+        </div>
+      </div>
+    </Card>
   );
 }

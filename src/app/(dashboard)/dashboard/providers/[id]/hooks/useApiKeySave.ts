@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * useApiKeySave
+ * useApiKeySave — Phase 1s
  *
  * Owns the handleSaveApiKey async function that was previously inline in
  * ProviderDetailPageClient. Extracts it into a custom hook so the client
@@ -15,6 +15,7 @@ import type React from "react";
 import { providerUsesCuratedModelsOnly } from "@/lib/providers/modelListingCapability";
 import type { ProviderMessageTranslator } from "../providerPageHelpers";
 import type { ImportProgress } from "./useModelImportHandlers";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 type UseApiKeySaveParams = {
   providerId: string;
@@ -32,6 +33,19 @@ type UseApiKeySaveParams = {
   t: ProviderMessageTranslator;
 };
 
+// the unified Kimi Code dashboard card shares one page/providerId
+// ("kimi-coding") between OAuth and API-key auth. "kimi-coding" is an
+// OAuth-primary managed id and is NOT an admitted API-key/dual-auth connection
+// id (see isManagedProviderConnectionId in src/lib/providers/catalog.ts), so
+// posting it here 400s with "Invalid provider". The dedicated managed
+// API-key id "kimi-coding-apikey" IS admitted — remap only the POST payload
+// so the saved connection lands under the correct managed id. The OAuth flow
+// (handleOAuthSuccess in ProviderDetailPageClient.tsx) does not go through
+// this hook, so it keeps posting "kimi-coding" unchanged.
+export function resolveApiKeySaveProviderId(providerId: string): string {
+  return providerId === "kimi-coding" ? "kimi-coding-apikey" : providerId;
+}
+
 export function useApiKeySave({
   providerId,
   fetchConnections,
@@ -44,11 +58,26 @@ export function useApiKeySave({
 }: UseApiKeySaveParams) {
   const handleSaveApiKey = useCallback(
     async (formData: Record<string, unknown>) => {
+      // callers that only want to add one manual model (rather than
+      // importing an upstream provider's entire catalog) can pass `skipModelSync: true`
+      // to opt out of the automatic post-save full /sync-models call. This flag is a
+      // client-side intent signal only — keep it out of the persisted connection
+      // payload and relay it only through the non-persisted request header below.
+      const { skipModelSync, ...connectionFormData } = formData;
+      const autoFetchModels =
+        (connectionFormData.providerSpecificData as Record<string, unknown> | null | undefined)
+          ?.autoFetchModels === true;
       try {
         const res = await fetch("/api/providers", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ provider: providerId, ...formData }),
+          headers: {
+            "Content-Type": "application/json",
+            ...(autoFetchModels || skipModelSync ? { "X-Skip-Model-Sync": "true" } : {}),
+          },
+          body: JSON.stringify({
+            provider: resolveApiKeySaveProviderId(providerId),
+            ...connectionFormData,
+          }),
         });
         if (res.ok) {
           const connectionData = await res.json();
@@ -59,7 +88,13 @@ export function useApiKeySave({
 
           // Most providers sync their live catalog after connection creation. Curated-only
           // providers intentionally use the registry list and must not show an import flow.
-          if (newConnection?.id && !providerUsesCuratedModelsOnly(providerId)) {
+          // callers may also opt out explicitly via `skipModelSync`.
+          if (
+            newConnection?.id &&
+            !providerUsesCuratedModelsOnly(providerId) &&
+            autoFetchModels &&
+            !skipModelSync
+          ) {
             setShowImportModal(true);
             setImportProgress({
               current: 0,
@@ -141,11 +176,17 @@ export function useApiKeySave({
           }
           return null;
         }
+        // Even if the server returned an error, the connection may have been
+        // persisted (e.g. post-commit housekeeping failed after the DB write).
+        // Refresh the list so the UI picks it up on next render.
+        void fetchConnections();
         const data = await res.json().catch(() => ({}));
-        const errorMsg = data.error?.message || data.error || t("failedSaveConnection");
+        const errorMsg = extractApiErrorMessage(data, t("failedSaveConnection"));
         return errorMsg;
       } catch (error) {
         console.log("Error saving connection:", error);
+        // The connection may still have been persisted despite the network error.
+        void fetchConnections();
         return t("failedSaveConnectionRetry");
       }
     },

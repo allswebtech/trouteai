@@ -33,12 +33,16 @@ import { getModelSpec } from "@/shared/constants/modelSpecs";
 
 export const NO_THINKING_PREFIX = "no-think/";
 
-// Ids that already carry a Claude reasoning-effort suffix (the catalog's effort variants, see
-// claudeEffortVariants.ts). A no-think variant of one would lose the suffix's effort at dispatch:
-// applyNoThinkingAlias sets reasoning_effort "none" first, and an explicit effort wins over the
-// suffix. Kiro's "-max" variant counts too, on Claude ids only (other models have real base ids
-// that end in "-max").
+// Ids that already carry a Claude reasoning-effort suffix (see
+// claudeEffortVariants.ts's identical constant) — a no-think variant of an effort
+// variant would combine two independent TRouteAI catalog conventions on the same
+// id. Dispatch-time, applyNoThinkingAlias pre-sets reasoning_effort:"none" before
+// applyClaudeEffortVariant's hasExplicitClaudeEffort() check runs, so the pre-set
+// "none" is treated as explicit and the suffix's implied effort is silently
+// discarded — semantically incoherent, so never advertise the combination.
 const CLAUDE_EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low)$/i;
+// Kiro's "-max" effort variant counts too, on Claude ids only (other models have real base ids
+// that end in "-max").
 const CLAUDE_MAX_VARIANT_RE = /-max$/i;
 const CLAUDE_NAME_RE = /claude/i;
 
@@ -160,19 +164,24 @@ function normalizeProviderPrefix(
  * @param aliasToCanonical - When provided, the inner provider prefix of each variant id is
  *   normalized to its canonical form (e.g. "cc" → "claude"). Pass this when the catalog is
  *   emitting canonical-prefixed ids so no-think variants stay consistent with the prefix mode.
+ * @param options.featureEnabled - `false` returns the models untouched (feature flag off).
  */
 export function appendNoThinkingVariants<T extends CatalogModelEntry>(
   models: T[],
-  aliasToCanonical?: Record<string, string>
+  aliasToCanonical?: Record<string, string>,
+  options?: { featureEnabled?: boolean }
 ): T[] {
   if (!Array.isArray(models)) return models;
+  // the catalog passes the DISABLE_THINKING_LEVEL_VARIANTS feature flag here; when
+  // the alias feature is switched off no variant is appended (the call site typed this
+  // third argument before it existed — TS2554 on the release tip).
+  if (options?.featureEnabled === false) return models;
   const variants: T[] = [];
   for (const model of models) {
     if (!shouldExposeNoThinkingAlias(model)) continue;
     const rawId = model.id as string;
     const qualifiedId = aliasToCanonical ? normalizeProviderPrefix(rawId, aliasToCanonical) : rawId;
     const aliasId = toNoThinkingAlias(qualifiedId);
-    // root carries no provider prefix: the provider-scoped models route uses it verbatim.
     const bareRoot = toNoThinkingAlias(bareModelName(qualifiedId));
     const variant: T = { ...model, id: aliasId, root: bareRoot };
     if (typeof model.name === "string" && model.name) {

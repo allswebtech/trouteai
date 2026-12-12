@@ -15,7 +15,8 @@ import { NextResponse } from "next/server";
 import { buildErrorBody } from "@trouteai/open-sse/utils/error";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { PoolUpdateSchema } from "@/shared/schemas/quota";
-import { getPool, updatePool, deletePool } from "@/lib/localDb";
+import { getPool, updatePool, deletePool } from "@/lib/db/quotaPools";
+import { setPoolMemberBreakdown, withMemberBreakdown } from "@/lib/db/quotaMemberBreakdown";
 import { logAuditEvent, getAuditRequestContext } from "@/lib/compliance/index";
 import { reconcilePoolExclusivity } from "@/lib/quota/quotaKey";
 
@@ -33,7 +34,7 @@ export async function GET(request: Request, { params }: RouteParams): Promise<Re
     if (!pool) {
       return NextResponse.json(buildErrorBody(404, "Pool not found"), { status: 404 });
     }
-    return NextResponse.json({ pool });
+    return NextResponse.json({ pool: withMemberBreakdown([pool])[0] });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to get pool";
     return NextResponse.json(buildErrorBody(500, message), { status: 500 });
@@ -51,19 +52,7 @@ export async function PATCH(request: Request, { params }: RouteParams): Promise<
     if (!parsed.success) {
       return NextResponse.json(buildErrorBody(400, parsed.error.message), { status: 400 });
     }
-
-    // Capture prev allocations BEFORE the update so we know which keys are leaving.
-    // Only needed when `exclusive` is explicitly present in the request body.
     const exclusivePresent = body !== null && typeof body === "object" && "exclusive" in body;
-    const prevApiKeyIds: string[] = [];
-    if (exclusivePresent) {
-      const existingPool = getPool(id);
-      if (existingPool) {
-        for (const alloc of existingPool.allocations) {
-          prevApiKeyIds.push(alloc.apiKeyId);
-        }
-      }
-    }
 
     // Combos must be reconciled when the pool's group OR connection set changes,
     // since the qtSd/ combo name embeds <groupSlug>/<provider>. Each provider in a
@@ -83,6 +72,13 @@ export async function PATCH(request: Request, { params }: RouteParams): Promise<
       }
     }
 
+    // The previous keys are read with no await before the synchronous write, so no other
+    // request can change the pool in between.
+    // Keys allocated before the update, to know which keys are leaving.
+    // Only needed when `exclusive` is explicitly present in the request body.
+    const prevApiKeyIds: string[] = exclusivePresent
+      ? (getPool(id)?.allocations ?? []).map((alloc) => alloc.apiKeyId)
+      : [];
     let pool: ReturnType<typeof updatePool>;
     try {
       pool = updatePool(id, parsed.data);
@@ -101,6 +97,9 @@ export async function PATCH(request: Request, { params }: RouteParams): Promise<
     }
     if (!pool) {
       return NextResponse.json(buildErrorBody(404, "Pool not found"), { status: 404 });
+    }
+    if (parsed.data.memberBreakdown !== undefined) {
+      setPoolMemberBreakdown(id, parsed.data.memberBreakdown);
     }
 
     if (combosNeedResync) {
@@ -132,7 +131,7 @@ export async function PATCH(request: Request, { params }: RouteParams): Promise<
       requestId: ctx.requestId,
     });
 
-    return NextResponse.json({ pool });
+    return NextResponse.json({ pool: withMemberBreakdown([pool])[0] });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to update pool";
     return NextResponse.json(buildErrorBody(500, message), { status: 500 });
@@ -145,7 +144,7 @@ export async function DELETE(request: Request, { params }: RouteParams): Promise
 
   try {
     const { id } = await params;
-    const existed = deletePool(id);
+    const existed = await deletePool(id);
     if (!existed) {
       return NextResponse.json(buildErrorBody(404, "Pool not found"), { status: 404 });
     }

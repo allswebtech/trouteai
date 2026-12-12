@@ -4,8 +4,12 @@ import {
   CLAUDE_CODE_CLIENT_VERSION,
   CLAUDE_CODE_RUNTIME_VERSION,
   CLAUDE_CODE_SDK_PACKAGE_VERSION,
+  getClaudeCodeClientBillingVersion,
+  getClaudeCodeClientVersion,
   getClaudeCodeUserAgent,
 } from "@/shared/constants/claudeCodeClient";
+import { modelSupportsContext1mBeta } from "./context1m.ts";
+import { usesCcWireImage } from "../services/ccWireImageBuiltins.ts";
 
 export const ANTHROPIC_VERSION_HEADER = "2023-06-01";
 
@@ -32,8 +36,8 @@ const ANTHROPIC_BETA_BASE = Object.freeze([
 const CLAUDE_OAUTH_EXTRA_BETAS = Object.freeze(["fine-grained-tool-streaming-2025-05-14"]);
 
 export const ANTHROPIC_BETA_FULL = ANTHROPIC_BETA_BASE.join(",");
-// A plain API-key request is neither OAuth nor the Claude Code client: those identity betas stay
-// in the full and the subscription sets only.
+// Plain API-key requests do not use the Claude Code wire protocol or OAuth.
+// Keep those identity betas in the full/OAuth sets, not in the API defaults.
 export const ANTHROPIC_BETA_API_KEY = ANTHROPIC_BETA_BASE.filter(
   (beta) => beta !== "oauth-2025-04-20" && beta !== CLAUDE_CODE_BETA
 ).join(",");
@@ -44,45 +48,280 @@ export const ANTHROPIC_BETA_CLAUDE_OAUTH = [
 ].join(",");
 
 /**
- * Client-negotiated `anthropic-beta` values that are forwarded on top of TRouteAI's own set.
- * The list is an allowlist, not a blind passthrough: each entry is a beta Claude Code itself
- * puts on the wire (read from its 2.1.330 request headers and binary) or one that gates a
- * body field the passthrough keeps. Without the beta the service refuses the field with
- * 400 "Extra inputs are not permitted" (or a message naming the beta), so dropping it breaks
- * the request while the body field still travels:
- *   - per-turn-control / mid-conversation-output-config: message-level `output_config`
- *     (effort changed mid-conversation);
- *   - mid-conversation-tool-changes / inline-tools: tool changes and `tool_addition` blocks
- *     inside `messages`;
- *   - thinking-token-count, thinking-display-updates, thinking-binding-controls: thinking
- *     counters, `thinking.display: "updates"` and `thinking.block_binding`;
- *   - dangerous-tool-use / afk-mode: the auto-mode classifier pair (`safeguards` field);
- *   - message-threads: the top-level `thread` field;
- *   - server-side-fallback (both dates): the top-level `fallbacks` field;
- *   - fast-mode: the top-level `speed` field;
- *   - timing, effort, code-execution: per-turn timing, effort and the code tool;
- *   - tool-search-tool: deferred tools.
- * Two are gated in `mergeClientAnthropicBeta`: `context-1m` on the model that will answer
- * (a combo can move a request to a model the beta is refused for) and `skills` on a
- * code-execution tool in the body (refused without one).
+ * Anthropic Skills beta flag. Must only be emitted when a code_execution tool
+ * is declared in the request body; sending it on tool-less requests causes
+ * upstream Anthropic to reject with HTTP 400.
+ */
+export const SKILLS_BETA_HEADER = "skills-2025-10-02";
+
+/**
+ * Append an Anthropic Beta header token to an existing headers object.
+ * Preserves case of existing anthropic-beta / Anthropic-Beta header,
+ * deduplicates tokens, and creates anthropic-beta if not present.
+ */
+export function appendAnthropicBetaHeader(
+  headers: Record<string, string>,
+  betaHeader: string
+): void {
+  const existingKey = Object.keys(headers).find((key) => key.toLowerCase() === "anthropic-beta");
+  if (!existingKey) {
+    headers["anthropic-beta"] = betaHeader;
+    return;
+  }
+
+  const existingValues = String(headers[existingKey] || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+
+  if (!existingValues.includes(betaHeader)) {
+    headers[existingKey] = [...existingValues, betaHeader].join(",");
+  }
+}
+
+/**
+ * Remove an Anthropic Beta header token from an existing headers object.
+ * Preserves case of existing anthropic-beta / Anthropic-Beta header.
+ */
+export function removeAnthropicBetaHeader(
+  headers: Record<string, string>,
+  betaHeader: string
+): void {
+  if (!headers || typeof headers !== "object") return;
+  const existingKey = Object.keys(headers).find((key) => key.toLowerCase() === "anthropic-beta");
+  if (!existingKey) return;
+
+  const existingValues = String(headers[existingKey] || "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value) => value && value !== betaHeader);
+
+  if (existingValues.length > 0) {
+    headers[existingKey] = existingValues.join(",");
+  } else {
+    delete headers[existingKey];
+  }
+}
+
+/**
+ * Detect whether a request body contains an Anthropic code_execution tool.
+ * Anthropic requires the skills-2025-10-02 beta header only when a code_execution
+ * tool is present in the request body; sending it on tool-less requests causes
+ * upstream to reject with HTTP 400.
+ *
+ * Accepts both parsed JSON objects and serialized JSON strings for robustness.
+ */
+export function hasCodeExecutionTool(body: unknown): boolean {
+  if (!body) return false;
+  let parsed: unknown = body;
+  if (typeof body === "string") {
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return false;
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return false;
+  const tools = (parsed as { tools?: unknown }).tools;
+  if (!Array.isArray(tools) || tools.length === 0) return false;
+  return tools.some((tool) => {
+    if (!tool || typeof tool !== "object") return false;
+    const t = tool as { type?: unknown; name?: unknown; function?: { name?: unknown } };
+    if (
+      typeof t.type === "string" &&
+      (t.type === "code_execution" || t.type.startsWith("code_execution_"))
+    ) {
+      return true;
+    }
+    if (t.name === "code_execution") {
+      return true;
+    }
+    if (
+      t.type === "function" &&
+      t.function &&
+      typeof t.function === "object" &&
+      t.function.name === "code_execution"
+    ) {
+      return true;
+    }
+    return false;
+  });
+}
+
+/**
+ * Append the Skills beta header to outbound Anthropic-family request headers
+ * if and only if a code_execution tool is present in the request body.
+ *
+ * Single source of truth across base executor, default executor, and provider headers.
+ */
+export function maybeAppendSkillsBeta(
+  headers: Record<string, string>,
+  provider: string | undefined | null,
+  body: unknown,
+  extraCondition = false
+): void {
+  if (!headers || typeof headers !== "object") return;
+  if (!hasCodeExecutionTool(body)) return;
+
+  const p = typeof provider === "string" ? provider : "";
+  const isAnthropicFamily =
+    p === "anthropic" ||
+    p === "claude" ||
+    p.startsWith("anthropic-compatible-") ||
+    usesCcWireImage(p) ||
+    extraCondition;
+
+  if (isAnthropicFamily) {
+    appendAnthropicBetaHeader(headers, SKILLS_BETA_HEADER);
+  }
+}
+
+/**
+ * Synchronize the Skills beta header with the finalized request body.
+ * If the body contains a code_execution tool, ensures skills-2025-10-02 is present.
+ * If the body does not contain a code_execution tool (or tools were stripped/transformed),
+ * ensures skills-2025-10-02 is removed.
+ */
+export function syncSkillsBeta(
+  headers: Record<string, string>,
+  provider: string | undefined | null,
+  body: unknown,
+  extraCondition = false
+): void {
+  if (!headers || typeof headers !== "object") return;
+  const p = typeof provider === "string" ? provider : "";
+  const isAnthropicFamily =
+    p === "anthropic" ||
+    p === "claude" ||
+    p.startsWith("anthropic-compatible-") ||
+    usesCcWireImage(p) ||
+    extraCondition;
+
+  if (!isAnthropicFamily) return;
+
+  if (hasCodeExecutionTool(body)) {
+    appendAnthropicBetaHeader(headers, SKILLS_BETA_HEADER);
+  } else {
+    removeAnthropicBetaHeader(headers, SKILLS_BETA_HEADER);
+  }
+}
+
+/** Anthropic beta that admits `role: "system"` turns inside `messages[]`. */
+export const MID_CONVERSATION_SYSTEM_BETA = "mid-conversation-system-2026-04-07";
+
+/** Whether a Claude body still carries a system-role turn inside `messages[]`. */
+export function hasMidConversationSystemTurn(body: unknown): boolean {
+  const messages = (body as Record<string, unknown> | null | undefined)?.messages;
+  if (!Array.isArray(messages)) return false;
+  return messages.some((message) => {
+    const role = (message as Record<string, unknown> | null)?.role;
+    return typeof role === "string" && role.toLowerCase() === "system";
+  });
+}
+
+/**
+ * Client-negotiated `anthropic-beta` values that are safe to forward to the
+ * claude.ai backend on top of TRouteAI's own set. Kept to betas the backend
+ * actually accepts and that TRouteAI does not otherwise emit — so a blind
+ * passthrough cannot reintroduce the over-sending fingerprint/rejection bugs
+ * Currently: deferred-tool negotiation and the
+ * client's own `[1m]` long-context negotiation (context-1m). selectBetaFlags
+ * deliberately emits context-1m only for Opus (never FORCE it — long-context
+ * credit gate); forwarding it when the CLIENT negotiated it matches what real
+ * Claude Code sends for `/model <id>[1m]` and is required for >200K-context
+ * requests on models/accounts where the beta is enforced.
+ *
+ * dangerous-tool-use-2026-09-03 is the auto-mode classifier pair: Claude Code
+ * v2.1.278+ sends it together with the top-level `safeguards` request field and
+ * reads the answer back from `message_delta.delta.safeguard_results`. The body
+ * field already survives the claude to claude passthrough, so dropping only the
+ * beta left the upstream with a field it was not asked to act on: no results
+ * come back, the client latches "something on the path to the API dropped it"
+ * and falls back to its own billed classifier requests for the rest of the
+ * session. Forwarding the pair intact is what makes a gateway session eligible
+ * (https://code.claude.com/docs/en/auto-mode-classifier-billing).
+ *
+ * afk-mode-2026-01-31 is the second beta Claude Code attaches while auto mode is
+ * active (captured on the wire). Dropping it strips the auto-mode
+ * negotiation the upstream expects next to the classifier pair.
+ *
+ * The per-message effort betas gate Anthropic's message-level `output_config`
+ * (an effort-only system message carrying `output_config.effort`, sent by
+ * Claude Code to change effort mid-conversation). Without its beta upstream
+ * rejects the body field the passthrough kept with
+ * `400 messages.N.output_config: Extra inputs are not permitted` —
+ * the same field-travels/beta-drops shape as the dangerous-tool-use pair above.
+ * Two tokens are kept, each with a hard source:
+ *   - `mid-conversation-output-config-2026-07-01` — Anthropic's documented
+ *     beta for the feature ("Per-message effort is in beta and requires the
+ *     beta header ...", https://platform.claude.com/docs/en/build-with-claude/effort;
+ *     the doc's curl example uses the exact directive shape we receive).
+ *     This is the token selectBetaFlags derives from the body shape below.
+ *   - `per-turn-control-2026-07-01` — the token Claude Code itself puts on
+ *     the wire, captured/claude-code@2.1.282
+ *     (`C("per_message_effort","per-turn-control-2026-07-01")` in the shipped
+ *     binary). Forwarding it is what keeps a real Claude Code session working
+ *     through the proxy.
+ * AWS Bedrock's adaptive-thinking guide documents the same schema gate and
+ * quotes the exact 400 above; it also lists `mid-conversation-effort-2026-08-01`
+ * and `per-message-effort-2026-07-01` as aliases. Those two are deliberately
+ * trimmed: no known client sends them, and TRouteAI's Bedrock executor does
+ * not negotiate `anthropic_beta` at all.
+ *
+ * `timing-2026-09-09` and `inline-tools-2026-09-15` are the other two per-turn
+ * betas Claude Code puts on the wire, captured/claude-code@2.1.284
+ * (`C("per_turn_timing","timing-2026-09-09")` and
+ * `C("inline_tools","inline-tools-2026-09-15")` in the shipped binary). The
+ * inline-tools beta gates message-level `tool_addition` blocks; without it
+ * upstream rejects the body with a 400 whose message reads
+ * "`tool_addition` blocks require anthropic-beta".
+ *
+ * `server-side-fallback-2026-06-01` and `server-side-fallback-2026-07-01` gate the top-level
+ * `fallbacks` body parameter (server-side model fallback) that Claude Code sends by default on
+ * the models that support it, captured/claude-code@2.1.295
+ * (`R("server_side_fallback","server-side-fallback-2026-06-01")` and
+ * `R("server_side_fallback_category","server-side-fallback-2026-07-01")` in the shipped binary).
+ * The `fallbacks` field travels through the passthrough; without its beta upstream rejects the
+ * body with `400 fallbacks: Extra inputs are not permitted`.
+ *
+ * `fast-mode-2026-02-01` gates the top-level `speed` body parameter (Anthropic Fast Mode) that
+ * Claude Code sends on both `/fast on` and `/fast off`. The `speed` field travels through the
+ * passthrough; without its beta upstream rejects the body with a 400 whose message reads
+ * "To use the `speed` parameter with '<model>', send the `anthropic-beta: fast-mode-2026-02-01`
+ * header".
  */
 export const FORWARDABLE_CLIENT_BETAS = Object.freeze([
   "tool-search-tool-2025-10-19",
   "context-1m-2025-08-07",
   "code-execution-2025-08-25",
   "skills-2025-10-02",
+  // effort-2025-11-24 is a client-negotiated beta (Claude Code sends it on every
+  // request). selectBetaFlags no longer force-adds it as a side-effect of the ATU
+  // gate, so a client that sent it must keep it through the merge —
+  // otherwise its effort negotiation is silently dropped.
   "effort-2025-11-24",
+  // Per-message effort (message-level output_config) — sources in doc comment above.
   "mid-conversation-output-config-2026-07-01",
   "per-turn-control-2026-07-01",
+  // Tool changes and `tool_addition` blocks inside `messages`.
   "mid-conversation-tool-changes-2026-07-01",
+  // Thinking counters.
   "thinking-token-count-2026-05-13",
+  // Fable 5.1 betas (@ai-sdk/anthropic sends both automatically): without them
+  // upstream rejects `thinking.block_binding` / `thinking.display` with 400.
   "thinking-binding-controls-2026-08-01",
   "thinking-display-updates-2026-08-18",
   "dangerous-tool-use-2026-09-03",
   "afk-mode-2026-01-31",
   "timing-2026-09-09",
   "inline-tools-2026-09-15",
+  // Top-level `thread` {type:create|continue,previous_message_id}, captured from
+  // @anthropic-ai/claude-code@2.1.291 (`v("message_threads","message-threads-2026-08-12")`).
+  // The body field passes through; without this beta upstream 400s "thread: Extra inputs".
   "message-threads-2026-08-12",
+  // Top-level `fallbacks` (server-side model fallback), captured from
+  // @anthropic-ai/claude-code@2.1.295 — see the doc comment above. The body field passes through;
+  // without these betas upstream 400s "fallbacks: Extra inputs are not permitted".
   "server-side-fallback-2026-06-01",
   "server-side-fallback-2026-07-01",
   "fast-mode-2026-02-01",
@@ -94,85 +333,80 @@ export const CONTEXT_1M_BETA = "context-1m-2025-08-07";
 export const SKILLS_BETA = "skills-2025-10-02";
 export const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18";
 
-/**
- * Models the long-context beta is accepted for. Models whose 1M window is native
- * (Opus 5 and 5.5, Fable 5.1 and 5.2, Haiku 5.5) are not on it.
- */
-const CONTEXT_1M_BETA_MODELS = [
-  "claude-fable-5",
-  "claude-sonnet-5",
-  "claude-sonnet-5-5",
-  "claude-sonnet-4-6",
-  "claude-opus-4-8",
-  "claude-opus-4-7",
-  "claude-opus-4-6",
-];
+export { modelSupportsContext1mBeta };
 
 /**
- * True when the model that will answer accepts the long-context beta. A dated alias
- * (`-20251001`) matches its base id; a newer version does not match an older one
- * (`claude-fable-5-2` is not `claude-fable-5`).
- */
-export function modelSupportsContext1mBeta(model: string | null | undefined): boolean {
-  const normalized = String(model || "")
-    .trim()
-    .toLowerCase()
-    .replace(/^.*\//, "")
-    .replace(/(\d)\.(\d)/g, "$1-$2")
-    .replace(/-\d{8}$/, "");
-  return CONTEXT_1M_BETA_MODELS.some(
-    (id) =>
-      normalized === id ||
-      (normalized.startsWith(`${id}-`) && !/^\d/.test(normalized.slice(id.length + 1)))
-  );
-}
-
-/** Whether a Claude body declares a code-execution tool (the skills beta needs one). */
-export function hasCodeExecutionTool(body: unknown): boolean {
-  const tools = (body as { tools?: unknown } | null | undefined)?.tools;
-  if (!Array.isArray(tools)) return false;
-  return tools.some((tool) => {
-    const t = tool as { type?: unknown; name?: unknown } | null;
-    if (!t || typeof t !== "object") return false;
-    return (
-      (typeof t.type === "string" && t.type.startsWith("code_execution")) ||
-      t.name === "code_execution"
-    );
-  });
-}
-
-/**
- * Union an `anthropic-beta` comma-list with the allowlisted client-negotiated betas,
- * keeping the base order and appending only new tokens (deduped, case-insensitive). A
- * client beta is added only when it is on `allow`, so this never adds a beta the client did
- * not send. With `model`, `context-1m` is forwarded only for a model that accepts it; with
- * `body`, `skills` only when a code-execution tool is declared.
+ * Union an `anthropic-beta` comma-list with the allowlisted client-negotiated
+ * betas, preserving base order and appending only NEW tokens (deduped,
+ * case-insensitive). The client beta is added only if it is on `allow`, so this
+ * never forces betas the client did not request nor leaks betas the backend
+ * rejects. (tool-search-tool dropped on the Claude OAuth path).
+ *
+ * `model` (optional) gate: when a resolved upstream model is supplied and it does
+ * NOT support the long-context beta, `context-1m-2025-08-07` is dropped from the
+ * merged allowlist instead of being forwarded blind. Combo/fallback
+ * can re-route a request whose client negotiated `[1m]` for a more capable sibling
+ * onto a model that does not qualify (e.g. a Haiku) — Anthropic rejects the beta
+ * there with "long context beta is not yet available for this subscription"
+ * When no model is supplied (legacy callers without model resolution),
+ * the prior forwarding behavior is preserved.
+ *
+ * `body` (optional) gate: when supplied, `skills-2025-10-02` is forwarded only
+ * if the request body contains a `code_execution` tool. Sending the
+ * skills beta on tool-less requests causes upstream Anthropic to reject with
+ * HTTP 400 "Skills beta requires the code_execution tool". When omitted or null,
+ * backward-compatible allowlist forwarding is preserved.
  */
 export function mergeClientAnthropicBeta(
   base: string,
   clientBeta: string | null | undefined,
+  allow?: readonly string[],
+  gates?: { model?: string | null; body?: unknown }
+): string;
+export function mergeClientAnthropicBeta(
+  base: string,
+  clientBeta: string | null | undefined,
+  allow?: readonly string[],
+  model?: string | null,
+  body?: unknown
+): string;
+export function mergeClientAnthropicBeta(
+  base: string,
+  clientBeta: string | null | undefined,
   allow: readonly string[] = FORWARDABLE_CLIENT_BETAS,
-  gates: { model?: string | null; body?: unknown } = {}
+  modelOrGates?: string | null | { model?: string | null; body?: unknown },
+  bodyArg?: unknown
 ): string {
+  // Two call shapes: (allow, { model, body }) and (allow, model, body).
+  let model: string | null | undefined;
+  let body: unknown;
+  if (typeof modelOrGates === "object" && modelOrGates) {
+    model = modelOrGates.model;
+    body = modelOrGates.body;
+  } else {
+    model = typeof modelOrGates === "string" ? modelOrGates : null;
+    body = bodyArg;
+  }
   const baseList = base
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
   if (typeof clientBeta !== "string" || !clientBeta.trim()) return baseList.join(",");
   const seen = new Set(baseList.map((s) => s.toLowerCase()));
-  const allowSet = new Set(
-    allow
-      .map((s) => s.toLowerCase())
-      .filter((lower) => {
-        if (lower === CONTEXT_1M_BETA && gates.model) {
-          return modelSupportsContext1mBeta(gates.model);
-        }
-        if (lower === SKILLS_BETA && gates.body !== undefined) {
-          return hasCodeExecutionTool(gates.body);
-        }
-        return true;
-      })
-  );
+  const allowList = allow
+    .map((s) => s.toLowerCase())
+    .filter((lower) => {
+      if (lower === CONTEXT_1M_BETA) {
+        if (model === undefined || model === null || model === "") return true;
+        return modelSupportsContext1mBeta(model);
+      }
+      if (lower === SKILLS_BETA) {
+        if (body === undefined) return true;
+        return hasCodeExecutionTool(body);
+      }
+      return true;
+    });
+  const allowSet = new Set(allowList);
   for (const token of clientBeta
     .split(",")
     .map((s) => s.trim())
@@ -187,27 +421,52 @@ export function mergeClientAnthropicBeta(
 }
 
 /**
- * Merge the client's negotiated `anthropic-beta` into an outgoing header set. `seedWhenAbsent` is
- * for Anthropic-format upstreams with no beta set of their own (`anthropic-compatible-*`): the
- * header then starts empty, so the allowlist still decides what goes and nothing the client did
- * not send is added. A merge that leaves nothing sets no header. `alsoAllow` adds betas to the
- * allowlist for this call only. Mutates `headers`.
+ * Apply the client's negotiated `anthropic-beta` to an outbound header set.
+ *
+ * `seedWhenAbsent` is for Anthropic-format upstreams that carry no static beta
+ * set of their own (`anthropic-compatible-*`): without it the caller had no
+ * `anthropic-beta` key to merge into, skipped the merge entirely, and forwarded
+ * no client beta at all rather than a filtered one. The seeded base is empty, so
+ * the allowlist still decides what travels and the gateway never invents betas a
+ * third-party upstream did not advertise. A merge that survives to nothing leaves
+ * the header unset instead of emitting an empty one.
+ *
+ * Same seeded path: when a connection opts into keepMidConversationSystem, chatCore keeps
+ * mid-conversation system turns inside messages[] for these relays
+ * (open-sse/services/claudeMidConversationSystem.ts), so the client's own
+ * `mid-conversation-system-2026-04-07` token is forwarded too when the client sent it —
+ * never invented, and only while such a turn is still in the body (with the opt-in off every
+ * turn is hoisted first, so the header stays exactly as before).
  */
 export function applyClientAnthropicBeta(
   headers: Record<string, string>,
   clientBeta: string | null | undefined,
-  options: { seedWhenAbsent?: boolean; model?: string | null; alsoAllow?: readonly string[] } = {}
+  options: {
+    seedWhenAbsent?: boolean;
+    model?: string | null;
+    body?: unknown;
+    alsoAllow?: readonly string[];
+  } = {}
 ): void {
   if (typeof clientBeta !== "string" || !clientBeta.trim()) return;
   const existingKey = Object.keys(headers).find((key) => key.toLowerCase() === "anthropic-beta");
   const key = existingKey ?? (options.seedWhenAbsent ? "anthropic-beta" : null);
   if (!key) return;
-  const allow = options.alsoAllow?.length
-    ? [...FORWARDABLE_CLIENT_BETAS, ...options.alsoAllow]
-    : FORWARDABLE_CLIENT_BETAS;
-  const merged = mergeClientAnthropicBeta(headers[key] ?? "", clientBeta, allow, {
-    model: options.model,
-  });
+  // `alsoAllow` adds betas to the allowlist for this call only.
+  const extra = [
+    ...(options.alsoAllow ?? []),
+    ...(options.seedWhenAbsent && hasMidConversationSystemTurn(options.body)
+      ? [MID_CONVERSATION_SYSTEM_BETA]
+      : []),
+  ];
+  const allow = extra.length ? [...FORWARDABLE_CLIENT_BETAS, ...extra] : undefined;
+  const merged = mergeClientAnthropicBeta(
+    headers[key] ?? "",
+    clientBeta,
+    allow,
+    options.model,
+    options.body
+  );
   if (merged) headers[key] = merged;
 }
 
@@ -297,8 +556,51 @@ export function normalizeAnthropicHeaderVariants(headers: Record<string, string>
 }
 
 export const CLAUDE_CLI_VERSION = CLAUDE_CODE_CLIENT_VERSION;
+export function getClaudeCliVersion(): string {
+  return getClaudeCodeClientVersion();
+}
 export const CLAUDE_CLI_BUILD_REVISION = CLAUDE_CODE_CLIENT_BUILD_REVISION;
+/** Captured-pin snapshot. Wire billing uses getClaudeCliBillingVersion(). */
 export const CLAUDE_CLI_BILLING_VERSION = CLAUDE_CODE_CLIENT_BILLING_VERSION;
+export function getClaudeCliBillingVersion(): string {
+  return getClaudeCodeClientBillingVersion();
+}
+/** Module-load snapshot of the pin (or env if set before import). Wire UA uses getClaudeCodeUserAgent(). */
 export const CLAUDE_CLI_USER_AGENT = getClaudeCodeUserAgent("cli");
+export { getClaudeCodeUserAgent };
 export const CLAUDE_CLI_STAINLESS_PACKAGE_VERSION = CLAUDE_CODE_SDK_PACKAGE_VERSION;
 export const CLAUDE_CLI_STAINLESS_RUNTIME_VERSION = CLAUDE_CODE_RUNTIME_VERSION;
+
+/**
+ * Merge a Claude-Code-shaped header set over the outbound headers, dropping any
+ * case variant of the same name first — undici would otherwise concatenate the two
+ * into a single rejected value.
+ */
+export function mergeCcHeaders(
+  headers: Record<string, string>,
+  ccHeaders: Record<string, string>
+): void {
+  const ccKeysLower = new Set(Object.keys(ccHeaders).map((k) => k.toLowerCase()));
+  for (const key of Object.keys(headers)) {
+    if (ccKeysLower.has(key.toLowerCase())) delete headers[key];
+  }
+  Object.assign(headers, ccHeaders);
+}
+
+/**
+ * Stainless SDK metadata for the Claude wire image. OS/arch follow the host running
+ * the signed binary; the runtime version is pinned to the captured CLI, not TRouteAI's
+ * Node. Mutates `headers`.
+ */
+export function applyStainlessHeaders(
+  headers: Record<string, string>,
+  parts: { arch: string; os: string }
+): void {
+  headers["X-Stainless-Arch"] = parts.arch;
+  headers["X-Stainless-Lang"] = "js";
+  headers["X-Stainless-OS"] = parts.os;
+  headers["X-Stainless-Runtime"] = "node";
+  headers["X-Stainless-Runtime-Version"] = CLAUDE_CLI_STAINLESS_RUNTIME_VERSION;
+  headers["X-Stainless-Retry-Count"] = "0";
+  delete headers["X-Stainless-Os"];
+}

@@ -1,7 +1,8 @@
-// The year heatmap on the analytics and costs pages puts each month name over the first week
-// column that holds a day of that month. The day keys are local dates ("YYYY-MM-DD"), so the
-// month of a column must be read as a local date too: read as UTC midnight, a week that starts
-// on the 1st counts in the month before west of UTC, and the month name moves one column right.
+// The year heatmap on the analytics and costs pages (the kit calendar) puts each month name over
+// the week columns whose first day is in that month. The day keys are local dates ("YYYY-MM-DD"),
+// so the month of a column must come from the date key itself: read as a moment and shown in
+// local time, a week that starts on the 1st counts in the month before west of UTC, and the month
+// name moves one column right. A month that holds only one column gets no name (no room).
 // In-process, no server; "today" is held at 6 Dec 2026 noon, a year in which 1 Feb, 1 Mar and
 // 1 Nov 2026 each start a week column (Sunday).
 // Run from the repository root:
@@ -35,7 +36,8 @@ const { NextIntlClientProvider } = await import("next-intl");
 const { ActivityHeatmap } = await import("../../src/shared/components/analytics/charts.tsx");
 const messages = JSON.parse(fs.readFileSync("src/i18n/messages/en.json", "utf8"));
 
-// The labels as the page shows them: [name, column] from "left: <13 * column>px".
+// The labels as the page shows them: [name, first column] from the month row of the calendar
+// head (a named cell spans its weeks; the first cell is the weekday column).
 function renderedLabels(timeZone: string): Array<[string, number]> {
   const html = renderToStaticMarkup(
     createElement(
@@ -44,15 +46,20 @@ function renderedLabels(timeZone: string): Array<[string, number]> {
       createElement(ActivityHeatmap, { activityMap: {} })
     )
   );
+  const head = html.match(/<thead><tr>([\s\S]*?)<\/tr><\/thead>/)?.[1] ?? "";
+  const cells = [...head.matchAll(/<(th|td)([^>]*)>([^<]*)<\/\1>/g)].slice(1);
   const out: Array<[string, number]> = [];
-  const re = /left:(\d+)px[^>]*>([^<]+)<\/span>/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) out.push([m[2], Number(m[1]) / 13]);
+  let column = 0;
+  for (const [, tag, attrs, text] of cells) {
+    const span = Number(attrs.match(/colSpan="(\d+)"/i)?.[1] ?? 1);
+    if (tag === "th" && text) out.push([text, column]);
+    column += span;
+  }
   return out;
 }
 
-// The columns the labels belong to, from local dates only: the first column whose first day
-// is in a new month.
+// The columns the labels belong to, from local dates only: 365 days up to today, weeks from
+// Sunday, a column's month is the month of its first day, a month needs two columns for a name.
 function expectedLabels(): Array<[string, number]> {
   const names = [
     "Jan",
@@ -69,21 +76,18 @@ function expectedLabels(): Array<[string, number]> {
     "Dec",
   ];
   const today = new RealDate(fixedNow);
-  const first = new RealDate(today);
-  first.setDate(first.getDate() - 364);
-  const out: Array<[string, number]> = [];
-  let last = -1;
-  for (let i = 0; i <= 364; i++) {
+  const first = new RealDate(today.getFullYear(), today.getMonth(), today.getDate() - 364);
+  const lead = first.getDay();
+  const weeks = Math.ceil((lead + 365) / 7);
+  const runs: Array<{ month: number; year: number; start: number; span: number }> = [];
+  for (let week = 0; week < weeks; week++) {
     const d = new RealDate(first);
-    d.setDate(d.getDate() + i);
-    const slot = first.getDay() + i;
-    if (slot % 7 !== 0 && i !== 0) continue;
-    if (d.getMonth() !== last) {
-      out.push([names[d.getMonth()], Math.floor(slot / 7)]);
-      last = d.getMonth();
-    }
+    d.setDate(d.getDate() + Math.max(0, week * 7 - lead));
+    const run = runs[runs.length - 1];
+    if (run && run.month === d.getMonth() && run.year === d.getFullYear()) run.span++;
+    else runs.push({ month: d.getMonth(), year: d.getFullYear(), start: week, span: 1 });
   }
-  return out;
+  return runs.filter((r) => r.span > 1).map((r) => [names[r.month], r.start]);
 }
 
 for (const timeZone of ["America/New_York", "UTC", "Asia/Tokyo"]) {

@@ -48,3 +48,61 @@ export function hasSseDoneMarker(rawSSE: unknown): boolean {
   }
   return false;
 }
+
+/**
+ * Parsed bodies that carry the cut-stream verdict. A WeakSet, so the marker never reaches a
+ * serialized response body and dies with the object. It tells a cut stream apart from a
+ * `length` / `max_tokens` / `incomplete` the upstream sent itself, which a client sees the same
+ * way, so a combo can fail over on a cut stream.
+ */
+const truncatedStreamBodies = new WeakSet<object>();
+
+/**
+ * Tag `body` (a parser result) as the product of a stream cut before its terminal signal.
+ * `cut: false` leaves it untagged, so parsers can pass their verdict straight through.
+ */
+export function markTruncatedStreamBody<T>(body: T, cut = true): T {
+  if (cut && body && typeof body === "object") truncatedStreamBodies.add(body);
+  return body;
+}
+
+/** True when `body` was produced from a stream cut before its terminal signal. */
+export function isTruncatedStreamBody(body: unknown): boolean {
+  return !!body && typeof body === "object" && truncatedStreamBodies.has(body);
+}
+
+/**
+ * True when a buffered tool call's accumulated `arguments` is a complete JSON object. Function
+ * call arguments are always a JSON object, so a cut in the middle of the call leaves text that
+ * fails to parse or is empty. Empty text counts as complete only when the upstream closed the
+ * call itself (`closedByUpstream`: Claude `content_block_stop`, Responses
+ * `function_call_arguments.done` / `output_item.done`), because a tool without arguments can
+ * stream nothing before its close event.
+ */
+export function isCompleteToolCallArguments(args: unknown, closedByUpstream = false): boolean {
+  const text = typeof args === "string" ? args.trim() : "";
+  if (text.length === 0) return closedByUpstream;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Tool calls a cut stream may still present. When the stream reached its terminal signal
+ * (`streamCut` false), or every call is complete, the calls pass through unchanged. Otherwise
+ * ALL of them are withheld, not only the broken one: a message that still carries `tool_calls`
+ * is re-labelled `finish_reason: "tool_calls"` by the parser and by both client normalizations,
+ * which would hide the cut and let the client run a partial plan of a turn the model never
+ * finished. With no calls left the turn reads as cut short.
+ */
+export function withholdCutToolCalls<T>(
+  streamCut: boolean,
+  toolCalls: T[],
+  isComplete: (toolCall: T) => boolean
+): T[] {
+  if (!streamCut || toolCalls.every(isComplete)) return toolCalls;
+  return [];
+}

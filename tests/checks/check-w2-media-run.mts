@@ -35,12 +35,27 @@ const CARDS = [
   "WebSearchExampleCard.tsx",
 ];
 
-/** The options object of the Run request: from `fetch(ENDPOINT_PATH, {` to its `body:` line. */
+/**
+ * The options object of the Run request: from `fetch(ENDPOINT_PATH, {` to its `body` entry
+ * (`body: ...` or the shorthand `body,`). When the headers are a variable (`headers,` or
+ * `headers: name`), the object literal that variable is set to is added, so a header built
+ * before the call is seen too. The cURL sample further down is never part of it.
+ */
 function runRequestHead(source: string): string | null {
   const start = source.indexOf("await fetch(ENDPOINT_PATH, {");
   if (start < 0) return null;
-  const end = source.indexOf("body:", start);
-  return end < 0 ? null : source.slice(start, end);
+  const bodyAt = source.slice(start).search(/\bbody\s*[:,]/);
+  if (bodyAt < 0) return null;
+  const head = source.slice(start, start + bodyAt);
+  const named = /\bheaders(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*,/.exec(head);
+  if (!named) return head;
+  const name = named[1] ?? "headers";
+  const decl = new RegExp(
+    `const ${name.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}\\b[^=]*=\\s*\\{`
+  ).exec(source);
+  if (!decl) return null;
+  const close = source.indexOf("};", decl.index);
+  return close < 0 ? null : head + source.slice(decl.index, close);
 }
 
 for (const card of CARDS) {

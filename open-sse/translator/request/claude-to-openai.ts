@@ -1,6 +1,16 @@
+import { OPENAI_SERVICE_TIERS, SERVICE_TIER_PROVIDERS } from "../../config/serviceTier.ts";
+import { ADAPTIVE_EFFORT, isAdaptiveEffort } from "../../services/adaptiveEffort.ts";
 import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
+import {
+  isClaudeServerWebSearchTool,
+  isSoleClaudeServerWebSearchTool,
+} from "../helpers/claudeServerWebSearch.ts";
+import {
+  isOpenAIStrictCompatibleSchema,
+  readClaudeOutputSchema,
+} from "../helpers/claudeOutputFormat.ts";
 import { chatStrictFrom } from "../helpers/toolStrict.ts";
 import { meetsOpenAIStrictSchema } from "../helpers/openaiStrictSchema.ts";
 import {
@@ -8,6 +18,8 @@ import {
   claudeReasoningEffort,
   claudeThinkingBudget,
   claudeSystemText,
+  invalidRequestError,
+  normalizeOpenAIReasoningEffort,
   normalizeToolSchema,
   readClaudeContent,
   stripAnthropicBillingHeader,
@@ -18,17 +30,20 @@ import {
   regroupToolResults,
 } from "../helpers/toolResultOrder.ts";
 
+// The translator pipeline (translator/index.ts) hoists the directive's effort before this step.
+export { hoistSystemDirectiveEffort } from "../helpers/claudeRequestParts.ts";
+
 type JsonRecord = Record<string, unknown>;
 const TOOL_CHOICE_ANY = ["a", "n", "y"].join("");
 
-function isClaudeServerWebSearchTool(tool: unknown): tool is JsonRecord {
-  if (!tool || typeof tool !== "object" || Array.isArray(tool)) return false;
-  const record = tool as JsonRecord;
-  return (
-    record.name === "web_search" &&
-    typeof record.type === "string" &&
-    /^web_search_\d{8}$/.test(record.type)
-  );
+function hasAutomaticEffortForOpenAITarget(body: JsonRecord, credentials: unknown): boolean {
+  const target =
+    credentials && typeof credentials === "object"
+      ? (credentials as JsonRecord)._targetFormat
+      : null;
+  if (target !== FORMATS.OPENAI && target !== FORMATS.OPENAI_RESPONSES) return false;
+  const thinking = body.thinking as JsonRecord | null | undefined;
+  return thinking?.type === "adaptive" || isAdaptiveEffort(body.reasoning_effort);
 }
 
 function toStringArray(value: unknown): string[] {
@@ -61,13 +76,26 @@ function hasClaudeServerWebSearchTool(tools: unknown): boolean {
   return Array.isArray(tools) && tools.some((tool) => isClaudeServerWebSearchTool(tool));
 }
 
-function shouldUseNativeResponsesWebSearch(credentials: unknown): boolean {
-  return (
-    credentials !== null &&
-    typeof credentials === "object" &&
-    !Array.isArray(credentials) &&
-    (credentials as JsonRecord)._targetFormat === FORMATS.OPENAI_RESPONSES
-  );
+// Target formats whose translator understands the native web-search marker
+// `{ type: "web_search" }` that convertClaudeServerWebSearchTool emits: OpenAI
+// Responses consumes it directly, and the Gemini/Antigravity lane maps it to
+// Google Search grounding (`{ googleSearch: {} }`) in
+// geminiToolsSanitizer.ts::toGeminiGoogleSearchTool. Every other target keeps
+// receiving the plain `web_search` function the server tool degrades to.
+const NATIVE_WEB_SEARCH_TARGET_FORMATS = new Set<string>([
+  FORMATS.OPENAI_RESPONSES,
+  FORMATS.GEMINI,
+  FORMATS.ANTIGRAVITY,
+]);
+
+function nativeWebSearchTargetFormat(credentials: unknown): string | null {
+  if (credentials === null || typeof credentials !== "object" || Array.isArray(credentials)) {
+    return null;
+  }
+  const targetFormat = (credentials as JsonRecord)._targetFormat;
+  return typeof targetFormat === "string" && NATIVE_WEB_SEARCH_TARGET_FORMATS.has(targetFormat)
+    ? targetFormat
+    : null;
 }
 
 // Convert Claude request to OpenAI format
@@ -162,6 +190,28 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     }
   }
 
+  // Some models (DeepSeek-V4 and similar) write the answer in the user's language and then go on
+  // with English planning in the same content field instead of reasoning_content. When the
+  // operator set TROUTEAI_SYSTEM_INSTRUCTION_APPEND, it is appended to the system message here,
+  // so the directive reaches the model on the Claude Messages -> OpenAI Chat path too (the
+  // response side strips such a preamble in directivePreambleStripper.ts).
+  const systemAppend = process.env.TROUTEAI_SYSTEM_INSTRUCTION_APPEND?.trim();
+  if (systemAppend) {
+    const sysIndex = result.messages.findIndex((m) => m.role === "system");
+    if (sysIndex >= 0) {
+      const sys = result.messages[sysIndex];
+      if (typeof sys.content === "string") {
+        sys.content = sys.content + "\n\n" + systemAppend;
+      } else if (Array.isArray(sys.content)) {
+        (sys.content as JsonRecord[]).push({ type: "text", text: systemAppend });
+      } else {
+        sys.content = systemAppend;
+      }
+    } else {
+      result.messages.unshift({ role: "system", content: systemAppend });
+    }
+  }
+
   // Convert messages
   if (body.messages && Array.isArray(body.messages)) {
     for (let i = 0; i < body.messages.length; i++) {
@@ -215,14 +265,52 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
       : "[No response received]",
   }));
 
-  const useNativeResponsesWebSearch = shouldUseNativeResponsesWebSearch(credentials);
+  // GLM-family gateways (Z.AI / Zhipu, behind opencode-go / opencode-zen / glm-* targets) refuse
+  // a messages array with NO role:"user" turn (`400 [1214] The messages parameter is illegal`).
+  // Claude Code agent loops produce such payloads: every user turn carries only tool_result
+  // blocks (now role:"tool") and compaction can drop the first prompt. When the caller flags a
+  // GLM-family upstream (_ensureUserTurn), a minimal user turn goes at the end, so every earlier
+  // byte stays the same for the upstream's prompt cache.
+  const ensureUserTurn =
+    credentials !== null &&
+    typeof credentials === "object" &&
+    !Array.isArray(credentials) &&
+    (credentials as JsonRecord)._ensureUserTurn === true;
+  if (ensureUserTurn && !result.messages.some((m) => m && m.role === "user")) {
+    result.messages.push({ role: "user", content: "(continue)" });
+  }
+
+  // Nothing is left to send: the client sent no message, or the conversion dropped them all (for
+  // example one lone tool_result whose tool_use is not in the request). An empty `messages`
+  // array only fails upstream, so it is refused here. Kiro builds its own history (a placeholder
+  // turn), the same on its direct path.
+  if (!keepThinkingSignature && result.messages.length === 0 && Array.isArray(body.messages)) {
+    throw invalidRequestError(
+      "No message of the request can be sent upstream: a tool_result needs the tool_use that it answers"
+    );
+  }
+
+  const nativeWebSearchTarget = nativeWebSearchTargetFormat(credentials);
+  const useResponsesWebSearch = nativeWebSearchTarget === FORMATS.OPENAI_RESPONSES;
+  // Gemini/Antigravity grounding is on only when the Claude server tool is the request's SOLE
+  // tool (Claude Code's WebSearch sub-request). An agent turn that also declares its own
+  // functions keeps them: grounding there would drop them (Antigravity refuses a built-in tool
+  // mixed with functionDeclarations), so in the mixed case the server tool is dropped instead.
+  const geminiGroundingTarget =
+    nativeWebSearchTarget === FORMATS.GEMINI || nativeWebSearchTarget === FORMATS.ANTIGRAVITY;
+  const useGeminiGrounding = geminiGroundingTarget && isSoleClaudeServerWebSearchTool(body.tools);
 
   // Tools
   if (body.tools && Array.isArray(body.tools)) {
     const normalizedTools = body.tools
       .map((tool) => {
-        if (useNativeResponsesWebSearch && isClaudeServerWebSearchTool(tool)) {
-          return convertClaudeServerWebSearchTool(tool);
+        if (isClaudeServerWebSearchTool(tool)) {
+          if (useResponsesWebSearch || useGeminiGrounding) {
+            return convertClaudeServerWebSearchTool(tool);
+          }
+          // Mixed Gemini/Antigravity request: drop the server tool rather than degrade it to a
+          // plain `web_search` function (the Antigravity envelope strips it anyway).
+          if (geminiGroundingTarget) return null;
         }
 
         if (!tool || typeof tool !== "object" || Array.isArray(tool)) return null;
@@ -265,7 +353,7 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
   if (body.tool_choice) {
     result.tool_choice = convertToolChoice(
       body.tool_choice,
-      useNativeResponsesWebSearch && hasClaudeServerWebSearchTool(body.tools)
+      useResponsesWebSearch && hasClaudeServerWebSearchTool(body.tools)
     );
     if (
       typeof body.tool_choice === "object" &&
@@ -289,6 +377,20 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
     } else if (outputFormat.type === "json_object" || outputFormat.type === "json") {
       result.response_format = { type: "json_object" };
     }
+  } else if (!keepThinkingSignature) {
+    // Other OpenAI-format targets get the schema as structured output; strict only where OpenAI's
+    // strict mode takes it (every object closed, every property required).
+    const outputSchema = readClaudeOutputSchema(body);
+    if (outputSchema) {
+      result.response_format = {
+        type: "json_schema",
+        json_schema: {
+          name: "structured_output",
+          schema: outputSchema,
+          strict: isOpenAIStrictCompatibleSchema(outputSchema),
+        },
+      };
+    }
   }
 
   // Reasoning effort: map Claude-side thinking controls to OpenAI reasoning_effort. An effort
@@ -302,6 +404,21 @@ export function claudeToOpenAIRequest(model, body, stream, credentials: unknown 
   const reasoningEffort = claudeReasoningEffort(body, keepMaxEffort);
   if (reasoningEffort) {
     result.reasoning_effort = reasoningEffort;
+  } else if (
+    !keepMaxEffort &&
+    !(body.thinking?.type === "enabled" && typeof body.thinking.budget_tokens === "number")
+  ) {
+    // Other targets: thinking switched off goes on as an explicit "none" (the dispatch sanitizer
+    // fits it to the provider), and adaptive thinking on an OpenAI target as the automatic
+    // effort the adaptive-effort step resolves.
+    if (
+      body.thinking?.type === "disabled" ||
+      normalizeOpenAIReasoningEffort(body.reasoning_effort) === "none"
+    ) {
+      result.reasoning_effort = "none";
+    } else if (hasAutomaticEffortForOpenAITarget(body, credentials)) {
+      result.reasoning_effort = ADAPTIVE_EFFORT;
+    }
   }
   // On to Kiro: a thinking budget the client named (and no effort) is the length Kiro is asked,
   // as on the direct path; openai-to-kiro reads it.
@@ -328,16 +445,12 @@ const OPENAI_TOOL_TURNS = {
   resultId: (msg: JsonRecord) => msg.tool_call_id,
 };
 
-// OpenAI service_tier values. Anthropic's "standard_only" maps to "default"; "fast" is the alias
-// the Codex path already takes for "priority".
-const OPENAI_SERVICE_TIERS = new Set(["auto", "default", "flex", "priority", "scale"]);
+// Anthropic's "standard_only" maps to OpenAI's "default"; "fast" is the alias the Codex path
+// already takes for "priority". Which tiers and providers take it: config/serviceTier.ts.
 const CLAUDE_TO_OPENAI_SERVICE_TIER = new Map([
   ["standard_only", "default"],
   ["fast", "priority"],
 ]);
-// Only targets known to take a top-level service_tier get it; strict OpenAI-compatible gateways
-// refuse unknown fields with a 400.
-const SERVICE_TIER_PROVIDERS = new Set(["openai", "codex"]);
 
 /** The client's service_tier to keep across the Claude -> OpenAI step, or undefined to drop it. */
 function resolveOpenAIServiceTier(tier: unknown, credentials: unknown): string | undefined {
@@ -396,6 +509,17 @@ function convertClaudeMessage(
       : msg.role === "system"
         ? "system"
         : "assistant";
+
+  // A content that is one bare block object (not an array) is that one block, as in openai-to-claude.
+  // Not on to Kiro: its two paths (direct and through this step) read such a turn the same way.
+  if (
+    !kiroTarget &&
+    msg.content &&
+    typeof msg.content === "object" &&
+    !Array.isArray(msg.content)
+  ) {
+    msg = { ...msg, content: [msg.content] };
+  }
 
   // Simple string content
   if (typeof msg.content === "string") {

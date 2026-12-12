@@ -3,7 +3,10 @@
 // and the redirect target pass this guard, and a hostname's DNS answers pass it too. An IPv4
 // address written as IPv6 (::ffff:127.0.0.1, which URL parsing turns into ::ffff:7f00:1)
 // reaches the same IPv4 service, so it must be refused like the IPv4 form. Public addresses
-// stay allowed. Only a listener on this machine is used. Run from the repository root:
+// stay allowed. Loopback and private addresses are refused with allowLocal off, which is what the
+// subscription service passes (check-libb-subscription-redirect.mts proves it through the service).
+// Cloud metadata, link-local and 0.0.0.0 are refused in both modes, in every written form.
+// Only a listener on this machine is used. Run from the repository root:
 //   sh tests/checks/run.sh check-w2-subscription-guard.mts
 import { createServer } from "node:http";
 import {
@@ -17,18 +20,30 @@ function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 }
 
-const refused: string[] = [
+const strict = { allowLocal: false };
+const local: string[] = [
   "http://127.0.0.1:9/",
   "http://[::1]:9/",
   "http://[::ffff:127.0.0.1]:9/",
   "http://[::ffff:7f00:1]:9/",
-  "http://[::ffff:169.254.169.254]/latest/meta-data/",
   "http://[0:0:0:0:0:ffff:10.0.0.1]/",
+  "http://[0000:0000:0000:0000:0000:ffff:7f00:1]/",
   "http://[::ffff:192.168.1.10]/",
-  "http://[::ffff:0.0.0.0]/",
 ];
-for (const url of refused) {
-  check(`${url} is refused`, isSubscriptionFetchUrlAllowed(url) === false);
+for (const url of local) {
+  check(`${url} is refused without local addresses`, isSubscriptionFetchUrlAllowed(url, strict) === false);
+  check(`${url} is allowed with local addresses`, isSubscriptionFetchUrlAllowed(url) === true);
+}
+const alwaysRefused: string[] = [
+  "http://169.254.169.254/latest/meta-data/",
+  "http://[::ffff:169.254.169.254]/latest/meta-data/",
+  "http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+  "http://[::ffff:0.0.0.0]/",
+  "http://0.0.0.0/",
+  "http://[fe80::1]/",
+];
+for (const url of alwaysRefused) {
+  check(`${url} is refused in both modes`, isSubscriptionFetchUrlAllowed(url) === false && isSubscriptionFetchUrlAllowed(url, strict) === false);
 }
 
 const allowed: string[] = [
@@ -38,12 +53,12 @@ const allowed: string[] = [
   "http://[2001:4860:4860::8888]/sub",
 ];
 for (const url of allowed) {
-  check(`${url} stays allowed`, isSubscriptionFetchUrlAllowed(url) === true);
+  check(`${url} stays allowed`, isSubscriptionFetchUrlAllowed(url, strict) === true);
 }
 
 check(
-  "a DNS answer ::ffff:127.0.0.1 is blocked",
-  isAnyResolvedAddressBlocked([{ address: "::ffff:127.0.0.1", family: 6 }]) === true
+  "a DNS answer ::ffff:127.0.0.1 is blocked without local addresses",
+  isAnyResolvedAddressBlocked([{ address: "::ffff:127.0.0.1", family: 6 }], strict) === true
 );
 check(
   "a DNS answer ::ffff:a9fe:a9fe is blocked",

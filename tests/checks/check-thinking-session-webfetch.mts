@@ -125,23 +125,45 @@ const check = (name: string, ok: boolean, detail = "") => {
       content: `${i} ${long}`,
     })),
   ];
-  const notices = [20, 31].map((turns) => {
-    const { body } = compressContext(
-      { model: "m", messages: conversation(turns) },
-      { maxTokens: 2000, reserveTokens: 0 }
-    );
-    const messages = (body as { messages: Array<{ role: string; content: unknown }> }).messages;
-    return messages.find(
-      (m) =>
-        m.role === "system" && typeof m.content === "string" && m.content.includes("compressed")
-    )?.content;
-  });
+  const NOTICE = "[Context compressed: earlier messages removed to fit context window]";
+  type Msg = { role: string; content: unknown };
+  const compressed = (messages: Msg[]) =>
+    (
+      compressContext({ model: "m", messages }, { maxTokens: 2000, reserveTokens: 0 }).body as {
+        messages: Msg[];
+      }
+    ).messages;
+  // The notice is merged into the leading system message (one system message, at index 0, for
+  // gateways that refuse a later one), after the system text so that text stays the prefix.
+  const runs = [20, 31].map((turns) => compressed(conversation(turns)));
+  const notices = runs.map((messages) => messages[0]?.content);
   check(
     "compression: the notice carries no count",
-    notices[0] === "[Context compressed: earlier messages removed to fit context window]",
+    notices[0] === `You are helpful.\n${NOTICE}`,
     String(notices[0])
   );
   check("compression: two different drops give the same notice", notices[0] === notices[1]);
+  check(
+    "compression: one system message, the first",
+    runs.every((messages) => messages.filter((m) => m.role === "system").length === 1)
+  );
+  const bare = compressed(conversation(20).slice(1));
+  check(
+    "compression: without a system message the notice is its own first message",
+    bare[0]?.role === "system" && bare[0]?.content === NOTICE
+  );
+  const blocks = compressed([
+    { role: "system", content: [{ type: "text", text: "You are helpful." }] },
+    ...conversation(20).slice(1),
+  ]);
+  const blockTexts = Array.isArray(blocks[0]?.content)
+    ? (blocks[0].content as Array<{ text?: string }>).map((b) => b.text)
+    : [];
+  check(
+    "compression: a block system message keeps its blocks first, the notice last",
+    blockTexts.length === 2 && blockTexts[0] === "You are helpful." && blockTexts[1] === NOTICE,
+    JSON.stringify(blockTexts)
+  );
 }
 
 // ---- web_fetch fallback in the client's format ----------------------------------------------

@@ -12,6 +12,7 @@
  *   const settings = await dbCache.getSettings();
  */
 
+import { registerSettingsReader } from "@trouteai/open-sse/utils/registeredSettingsReader.ts";
 type CacheEntry<T> = {
   value: T;
   expiresAt: number;
@@ -19,8 +20,6 @@ type CacheEntry<T> = {
 
 export class TTLCache<T> {
   private cache = new Map<string, CacheEntry<T>>();
-  // Loads in flight, one per key: concurrent misses wait for the same read instead of each
-  // running it (a pricing table loaded once per caller after a sync could exhaust memory).
   private pending = new Map<string, Promise<T>>();
   private readonly ttlMs: number;
   private readonly maxSize: number;
@@ -110,6 +109,17 @@ export async function getCachedSettings(): Promise<Record<string, unknown>> {
   return settingsCache.load("settings", async () => {
     const { getSettings } = await import("@/lib/db/settings");
     return getSettings();
+  });
+}
+
+/**
+ * getCachedSettings() plus `savedMaxBodySizeMb`, for the request body limit checks. It shares the
+ * settings cache, so a saved limit applies as soon as updateSettings() invalidates it.
+ */
+export async function getCachedBodySizeSettings(): Promise<Record<string, unknown>> {
+  return settingsCache.load("bodySizeSettings", async () => {
+    const { getSettings, getSavedRequestBodyLimitMb } = await import("@/lib/db/settings");
+    return { ...(await getSettings()), savedMaxBodySizeMb: getSavedRequestBodyLimitMb() };
   });
 }
 
@@ -225,6 +235,17 @@ export async function setCachedLKGP(
   lkgpCache.invalidate(`lkgp:${comboName}:${modelId}`);
 }
 
+/**
+ * Invalidate one persisted LKGP pin by its `${comboName}:${modelId}` storage key,
+ * or every cached LKGP pin when no key is provided. Used both when a target
+ * fails (`clearLKGP`) and when its provider connection is deleted
+ * (`deleteLKGPByConnectionIds`), so a stale pin cannot be served from memory
+ * for the rest of the TTL window.
+ */
+export function invalidateCachedLKGP(pinKey?: string): void {
+  lkgpCache.invalidate(pinKey ? `lkgp:${pinKey}` : undefined);
+}
+
 // ──────────────── Combo Cache Invalidation Signal ────────────────
 //
 // The nested-combo expansion caches live in request handlers
@@ -247,23 +268,53 @@ export function getCombosCacheVersion(): number {
   return combosCacheVersion;
 }
 
+// ──────────────── Combo Name / Mapping Read Cache ────────────────
+//
+// apiKeyPolicy.resolveRequestedComboName and model.ts.getCombo issue up to 3
+// getComboByName queries per request, and resolveComboForModel runs for every
+// non-combo model. Entries are keyed by combosCacheVersion, so combo or
+// mapping writes (invalidateDbCache("combos")) bust them immediately — same
+// contract as the handler-level caches above. 10s TTL mirrors
+// getCombosCachedForChat.
+const COMBO_LOOKUP_TTL_MS = 10_000;
+const comboByNameCache = new TTLCache<Record<string, unknown> | null>(COMBO_LOOKUP_TTL_MS, 500);
+const comboForModelCache = new TTLCache<Record<string, unknown> | null>(COMBO_LOOKUP_TTL_MS, 500);
+
+/** Cached getComboByName — version-keyed, so combo writes take effect at once. */
+export async function getCachedComboByName(name: string): Promise<Record<string, unknown> | null> {
+  const key = `${getCombosCacheVersion()}:${name}`;
+  return comboByNameCache.load(key, async () => {
+    const { getComboByName } = await import("@/lib/db/combos");
+    return getComboByName(name);
+  });
+}
+
+/** Cached resolveComboForModel — same version-keyed contract as above. */
+export async function getCachedComboForModel(
+  model: string
+): Promise<Record<string, unknown> | null> {
+  const key = `${getCombosCacheVersion()}:${model}`;
+  return comboForModelCache.load(key, async () => {
+    const { resolveComboForModel } = await import("@/lib/db/modelComboMappings");
+    return resolveComboForModel(model);
+  });
+}
+
 // ──────────────── Model Catalog Cache Invalidation Signal ────────────────
 //
-// There is a request-shape-keyed (prefix/isCodex/apiKey) TTL cache around the
-// unified /v1/models builder (src/app/api/v1/models/catalog.ts) to coalesce
-// concurrent/bursty GETs. That cache key does not vary with the underlying DB
-// state the builder reads (connections, settings, combos), so a write followed by
-// a read within the ~1.5s TTL replayed the pre-write response. Same import-cycle
+// added a request-shape-keyed (prefix/isCodex/apiKey/configuredOnly) TTL
+// cache around the unified /v1/models builder (src/app/api/v1/models/catalog.ts)
+// to coalesce concurrent/bursty GETs. That cache key does not vary with the
+// underlying DB state the builder reads (connections, settings, combos), so
+// writes need an explicit invalidation signal. Same import-cycle
 // constraint as combosCacheVersion above (a db module must not import the route
-// module) — catalog.ts instead compares this version on every access and drops its
-// whole cache the moment it moves, so any write that calls invalidateDbCache() makes
-// the next read miss immediately instead of waiting out the TTL.
+// module): catalogCache.ts compares this version on every access and builder
+// completion, then hard-invalidates snapshots and old-generation work when it moves.
 let modelCatalogCacheVersion = 0;
 
 /**
- * Current model-catalog-cache version. `getUnifiedModelsResponse()` folds this
- * into its response cache key; a change means settings/connections/combos were
- * written since the cache was populated and the cached body is stale.
+ * Current model-catalog-cache version. A change means catalog-backed state was
+ * written and the next read must synchronously build the new generation.
  */
 export function getModelCatalogCacheVersion(): number {
   return modelCatalogCacheVersion;
@@ -275,11 +326,16 @@ export function invalidateModelCatalogCache(): void {
 }
 
 /**
- * Connection fields written by the request path's error and cooldown handling. The catalog
- * builder reads `isActive`, `providerSpecificData.excludedModels` and, for the client list,
- * whether `testStatus` is terminal (src/app/api/v1/models/catalogRoutable.ts); none of the
- * other fields. These writes come with every 429, cooldown and recovery, and each one used to
- * drop the cached /v1/models answer, so busy gateways rebuilt the catalog on nearly every call.
+ * Connection fields written by the chat path's error/cooldown machinery.
+ * The unified model catalog builder consumes ONLY `isActive` and
+ * `providerSpecificData.excludedModels` from a connection row (see
+ * src/app/api/v1/models/catalog.ts and hasEligibleConnectionForModel) — none of
+ * the fields below appear anywhere in the catalog build. Writing them is
+ * high-frequency runtime bookkeeping (measured 2026-09-17: ~2.6 writes/min on a
+ * live gateway — 429 cooldowns, markAccountUnavailable, clearAccountError), and
+ * every one of those writes used to bump `modelCatalogCacheVersion` through
+ * `invalidateDbCache("connections")`, dropping the memoized /v1/models body so
+ * the endpoint paid its full ~7 s rebuild on nearly every call.
  */
 const CONNECTION_RUNTIME_STATE_FIELDS = new Set([
   "testStatus",
@@ -292,7 +348,6 @@ const CONNECTION_RUNTIME_STATE_FIELDS = new Set([
   "backoffLevel",
 ]);
 
-/** Statuses an account is never picked in; the client model list leaves their names out. */
 const TERMINAL_CONNECTION_STATUSES = new Set(["banned", "expired", "credits_exhausted"]);
 
 /** True when the catalog treats an account with this status as unusable. */
@@ -327,9 +382,11 @@ export function isConnectionRuntimeStateUpdate(
 export type UpdateOpts = { skipModelCatalog?: boolean };
 
 /**
- * Cache invalidation for `updateProviderConnection()`: a runtime-state-only update keeps the
- * connection read caches fresh without dropping the /v1/models answer; anything else drops it
- * too, so a configuration edit shows in the model list at once.
+ * Cache invalidation for `updateProviderConnection()`: runtime-state-only
+ * updates (cooldowns, error fields) keep the connection read caches fresh
+ * without dropping the memoized /v1/models catalog — the builder never reads
+ * these fields. Anything else falls back to the full invalidation so config
+ * edits stay immediately visible in the catalog.
  */
 export function invalidateConnectionUpdate(
   id: string,
@@ -337,6 +394,8 @@ export function invalidateConnectionUpdate(
   previous?: { testStatus?: unknown },
   opts?: UpdateOpts
 ): void {
+  // A caller that vouches its write is catalog-irrelevant (OAuth token rotation, credentials
+  // only, see updateProviderCredentials) opts in explicitly.
   if (opts?.skipModelCatalog || isConnectionRuntimeStateUpdate(data, previous)) {
     invalidateDbCache("connections", id, { skipModelCatalog: true });
   } else {
@@ -346,18 +405,26 @@ export function invalidateConnectionUpdate(
 
 /**
  * Invalidate caches (call after writes to any of: settings, pricing,
- * connections, combos, nodes).
+ * connections, combos, nodes, model capability/context metadata).
  *
  * When scope is `"connections"` and an `id` is provided, only that
  * connection's by-ID cache entry is invalidated (the filter-keyed raw
  * cache must still be fully cleared since overlapping filter results
  * cannot be selectively invalidated).
  *
- * `skipModelCatalog`: the caller wrote only fields the /v1/models builder never reads
- * (backoff, cooldown, error fields, or a status change that keeps the account usable). The
- * read caches are still cleared, the cached catalog answer is kept. Structural writes
- * (create, edit, delete, a status that makes an account unusable or usable again) leave it
- * out so the list shows them at once.
+ * `skipModelCatalog`: the unified `/v1/models` builder
+ * (`src/app/api/v1/models/catalog.ts`) never reads routing/health-only
+ * connection fields — `backoffLevel`, `testStatus`, `rateLimitedUntil`,
+ * `lastError*`, `errorCode` — only structural fields such as
+ * `excludedModels` or enabled/disabled. A caller that only touched those
+ * routing fields (e.g. `resetConnectionBackoff`) should still bust the
+ * connections read cache but must NOT bump `modelCatalogCacheVersion`:
+ * doing so was busting the entire `/v1/models` response cache on every
+ * routine backoff auto-recovery during normal request routing, far more
+ * often than the cache's own 60s TTL / 30s stale-while-revalidate window
+ * intends, forcing frequent expensive cold rebuilds. Structural connection
+ * writes (create/update/delete) must keep the default (omit this flag) so
+ * the catalog still reflects them immediately.
  */
 let pricingVersion = 0;
 /** Changes every time the pricing is changed or reset; lets a reader keep a derived copy. */
@@ -366,9 +433,9 @@ export function getPricingVersion(): number {
 }
 
 export function invalidateDbCache(
-  scope?: "settings" | "pricing" | "connections" | "combos" | "nodes",
+  scope?: "settings" | "pricing" | "connections" | "combos" | "nodes" | "model-capabilities",
   id?: string,
-  opts?: UpdateOpts
+  opts?: { skipModelCatalog?: boolean }
 ): void {
   if (!scope || scope === "settings") settingsCache.invalidate();
   if (!scope || scope === "pricing") {
@@ -392,3 +459,6 @@ export function invalidateDbCache(
   // combo definitions, respectively) — pricing does too, via isFreeModel().
   invalidateModelCatalogCache();
 }
+
+// Lets open-sse read cached settings without importing src/ (boundary ratchet).
+registerSettingsReader(getCachedSettings);

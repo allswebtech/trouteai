@@ -6,15 +6,13 @@ export function sanitizeChatRequestBody(
   sourceFormat: string,
   targetFormat: string
 ): Record<string, unknown> {
-  // The outbound protocol decides the token field. A Responses client routed to a Chat, Claude,
-  // Gemini or Kiro target gets `max_tokens`, which those translators read; `max_output_tokens`
-  // would be carried along unread and the client's limit lost.
   const prefersResponsesTokenField = targetFormat === FORMATS.OPENAI_RESPONSES;
-  // A Claude-format body is translated through claude-to-openai first, and that translator reads
-  // `max_tokens` — the field Claude clients send. Renaming it to max_output_tokens here (a
-  // Responses target) would drop the output cap before the translator sees it, so the upstream
-  // request would ship with no output limit. Leave Claude token fields alone; the Responses
-  // request normaliser renames them later on the translated body.
+  // Claude-format bodies are translated through claude-to-openai first, and that
+  // translator reads `max_tokens` — the field Claude clients send. Renaming it
+  // here (Responses target) drops the output cap before the translator can see
+  // it, so the upstream request ships with no limit. Leave Claude token fields
+  // alone: normalizeOpenAIResponsesRequest performs the same rename on the
+  // translated body. OpenAI-shaped sources keep the outbound-only rule.
   const skipResponsesTokenRename = sourceFormat === FORMATS.CLAUDE;
 
   if (prefersResponsesTokenField && !skipResponsesTokenRename) {
@@ -54,7 +52,7 @@ export function sanitizeChatRequestBody(
   }
 
   if (Array.isArray(body.tools)) {
-    body.tools = body.tools.filter((tool: Record<string, unknown>) => {
+    const tools = body.tools.filter((tool: Record<string, unknown>) => {
       const toolType = typeof tool.type === "string" ? tool.type : "";
       if (toolType && toolType !== "function" && !tool.function && tool.name === undefined) {
         return true;
@@ -64,7 +62,7 @@ export function sanitizeChatRequestBody(
       return name && String(name).trim().length > 0;
     });
 
-    body.tools = body.tools.map((tool) => sanitizeOpenAITool(tool) as (typeof body.tools)[number]);
+    body.tools = tools.map((tool) => sanitizeOpenAITool(tool));
   }
 
   return body;

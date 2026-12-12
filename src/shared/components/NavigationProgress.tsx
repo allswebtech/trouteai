@@ -92,8 +92,9 @@ export default function NavigationProgress() {
 
   return (
     <div className="pointer-events-none fixed inset-x-0 top-0 z-[9999] h-0.5" aria-hidden="true">
+      {/* Bar and glow are the kit accent (Classic lime, Editions copper), never a literal. */}
       <div
-        className="h-full origin-left bg-primary transition-[width,opacity] duration-200 ease-out"
+        className="h-full origin-left bg-primary shadow-[0_0_8px_color-mix(in_srgb,var(--color-primary)_60%,transparent)] transition-[width,opacity] duration-200 ease-out"
         style={{
           width: `${progress}%`,
           opacity: progress >= 100 ? 0 : 1,

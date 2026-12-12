@@ -33,33 +33,43 @@ export function getLegacyDotDataDir() {
   return path.join(safeHomeDir(), `.${APP_NAME}`);
 }
 
+function hasDatabase(dir: string): boolean {
+  try {
+    return fs.statSync(path.join(dir, "storage.sqlite")).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function getDefaultDataDir() {
   const homeDir = safeHomeDir();
   const legacyDir = getLegacyDotDataDir();
 
-  // Preserve legacy path if it exists to avoid data loss on updates (e.g., Windows migration)
-  if (fs.existsSync(legacyDir)) {
-    try {
-      if (fs.statSync(legacyDir).isDirectory()) {
-        return legacyDir;
-      }
-    } catch {
-      // Ignore stat errors
-    }
+  let legacyIsDir = false;
+  try {
+    legacyIsDir = fs.statSync(legacyDir).isDirectory();
+  } catch {
+    // Ignore stat errors
   }
 
+  let platformDir: string | null = null;
   if (runtimePlatform() === "win32") {
     const appData = process.env.APPDATA || path.join(homeDir, "AppData", "Roaming");
-    return path.join(appData, APP_NAME);
+    platformDir = path.join(appData, APP_NAME);
+  } else {
+    // Support XDG on Linux/macOS when explicitly configured.
+    const xdgConfigHome = normalizeConfiguredPath(process.env.XDG_CONFIG_HOME);
+    if (xdgConfigHome) platformDir = path.join(xdgConfigHome, APP_NAME);
   }
 
-  // Support XDG on Linux/macOS when explicitly configured.
-  const xdgConfigHome = normalizeConfiguredPath(process.env.XDG_CONFIG_HOME);
-  if (xdgConfigHome) {
-    return path.join(xdgConfigHome, APP_NAME);
+  // Preserve legacy path if it exists to avoid data loss on updates (e.g., Windows migration),
+  // unless the platform dir holds the database and the legacy dir does not: other code creates
+  // ~/.trouteai/<sub> directly, and that alone must not move an XDG/APPDATA install to an
+  // empty database.
+  if (legacyIsDir && !(platformDir && !hasDatabase(legacyDir) && hasDatabase(platformDir))) {
+    return legacyDir;
   }
-
-  return legacyDir;
+  return platformDir ?? legacyDir;
 }
 
 export function resolveDataDir({ isCloud = false }: { isCloud?: boolean } = {}): string {
@@ -84,14 +94,95 @@ export function resolveDataDir({ isCloud = false }: { isCloud?: boolean } = {}):
  * Use this only at the single startup site that owns directory creation
  * (currently `db/core.ts`); everywhere else keep using the pure resolver.
  */
+/**
+ * true when this process looks like a test run rather than a server start.
+ *
+ * `NODE_TEST_CONTEXT` is set by `node --test` in every spawned test process, `VITEST` by
+ * vitest, and `NODE_ENV=test` by the npm scripts — between them they cover both runners
+ * plus the AGENTS.md single-file command, which does NOT load
+ * `tests/_setup/isolateDataDir.ts`.
+ */
+export function isTestContext(): boolean {
+  return (
+    process.env.NODE_ENV === "test" ||
+    !!process.env.VITEST ||
+    !!process.env.NODE_TEST_CONTEXT ||
+    process.execArgv.includes("--test") ||
+    process.argv.includes("--test")
+  );
+}
+
+/**
+ * `node --eval` / `node -e` (and their print variants) are common shapes used by
+ * one-off import probes.
+ * Such a process has no application entry point from which to establish storage intent,
+ * so defaulting it to the operator's durable database is unsafe. A deliberate production
+ * inspection can still opt in with an explicit DATA_DIR (preferred) or
+ * TROUTEAI_ALLOW_DEFAULT_DATA_DIR=1.
+ */
+function isEvalProbeContext(): boolean {
+  return process.execArgv.some(
+    (arg) =>
+      arg === "--eval" ||
+      arg === "-e" ||
+      arg === "-pe" ||
+      arg === "-ep" ||
+      arg.startsWith("--eval=") ||
+      arg === "--print" ||
+      arg === "-p" ||
+      arg.startsWith("--print=")
+  );
+}
+
+/** Process-wide redirect target, so repeated calls share one DB instead of one per call. */
+let testContextDataDir: string | null = null;
+let testContextCleanupRegistered = false;
+
 export function resolveWritableDataDir({ isCloud = false }: { isCloud?: boolean } = {}): string {
   const resolved = resolveDataDir({ isCloud });
+  const configured = normalizeConfiguredPath(process.env.DATA_DIR);
 
   // Cloud/serverless never owns a writable home dir; leave its sentinel alone.
   if (isCloud) return resolved;
 
+  // a test/eval-probe run that never chose a DATA_DIR would otherwise open the
+  // OPERATOR'S REAL database (~/.trouteai/storage.sqlite — live provider credentials).
+  // Redirect to a throwaway dir instead of throwing: the documented single-file command
+  // (`node --import tsx/esm --test tests/unit/x.test.ts`) does not load the isolation
+  // setup, and a hard failure there would only teach people to disable the guard.
+  // `TROUTEAI_ALLOW_DEFAULT_DATA_DIR=1` opts back in, so the intent is recorded.
+  if (
+    !configured &&
+    (isTestContext() || isEvalProbeContext()) &&
+    process.env.TROUTEAI_ALLOW_DEFAULT_DATA_DIR !== "1"
+  ) {
+    if (!testContextDataDir) {
+      testContextDataDir = fs.mkdtempSync(path.join(os.tmpdir(), `${APP_NAME}-testctx-`));
+      if (!testContextCleanupRegistered) {
+        testContextCleanupRegistered = true;
+        process.once("exit", () => {
+          if (!testContextDataDir) return;
+          try {
+            fs.rmSync(testContextDataDir, {
+              recursive: true,
+              force: true,
+              maxRetries: 5,
+              retryDelay: 25,
+            });
+          } catch {
+            // An unclean exit is left to the operating system's temp-directory policy.
+          }
+        });
+      }
+      console.warn(
+        `[DATA_DIR] test/eval context without DATA_DIR → using '${testContextDataDir}' instead of ` +
+          `'${resolved}'. Set DATA_DIR explicitly (or load tests/_setup/isolateDataDir.ts) to silence this.`
+      );
+    }
+    return testContextDataDir;
+  }
+
   // No explicit override → already the default user dir; nothing to fall back to.
-  const configured = normalizeConfiguredPath(process.env.DATA_DIR);
   if (!configured) return resolved;
 
   try {

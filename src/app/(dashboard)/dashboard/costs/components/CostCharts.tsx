@@ -1,23 +1,21 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { Card } from "@/shared/components";
+import { CHART_SERIES, getSeriesColor } from "@/shared/components/analytics/chartColors";
+import { chartTheme } from "@trouteai/ui-kit/chart-theme";
+import { LineChart } from "@trouteai/ui-kit/reporting-charts";
 import {
   ResponsiveContainer,
   PieChart,
   Pie,
   Cell,
   Tooltip,
-  LineChart,
-  Line,
   XAxis,
   YAxis,
-  CartesianGrid,
   BarChart,
   Bar,
 } from "recharts";
-import { CHART_SERIES_PALETTE } from "@/shared/constants/chartPalette";
-
-const CHART_COLORS = CHART_SERIES_PALETTE;
 
 function createCurrencyFormatter(locale: string) {
   return new Intl.NumberFormat(locale, {
@@ -53,12 +51,14 @@ export function ProviderSpendCard({
   const chartRows = rows.slice(0, 6).map((row, index) => ({
     name: row.provider,
     value: row.cost,
-    fill: CHART_COLORS[index % CHART_COLORS.length],
+    fill: getSeriesColor(index),
   }));
 
   return (
     <Card className="p-5">
-      <h3 className="text-sm font-semibold text-text-main mb-4">{title}</h3>
+      <h3 className="ci-eyebrow mb-4" data-weight="medium">
+        {title}
+      </h3>
       <div className="flex flex-col gap-4 md:flex-row md:items-center">
         <div className="w-full md:w-45 h-45">
           <ResponsiveContainer width="100%" height="100%">
@@ -76,12 +76,8 @@ export function ProviderSpendCard({
                 ))}
               </Pie>
               <Tooltip
+                {...chartTheme.tooltip}
                 formatter={(value: number) => currencyFormatter.format(value || 0)}
-                contentStyle={{
-                  background: "var(--surface)",
-                  border: "1px solid var(--color-border)",
-                  borderRadius: "12px",
-                }}
               />
             </PieChart>
           </ResponsiveContainer>
@@ -94,14 +90,9 @@ export function ProviderSpendCard({
                   className="w-2.5 h-2.5 rounded-full shrink-0"
                   style={{ background: row.fill }}
                 />
-                <span
-                  className="font-medium text-text-main truncate max-w-[120px]"
-                  title={row.name}
-                >
-                  {row.name}
-                </span>
+                <span className="font-medium truncate max-w-[120px]">{row.name}</span>
               </div>
-              <span className="text-text-main tabular-nums shrink-0">
+              <span className="text-text-muted shrink-0">
                 {currencyFormatter.format(row.value)}
               </span>
             </div>
@@ -121,52 +112,28 @@ export function CostTrendCard({
   rows: UsageAnalyticsTrendRow[];
   locale: string;
 }) {
+  const tc = useTranslations("common");
   const currencyFormatter = createCurrencyFormatter(locale);
   const chartRows = rows.map((row) => ({
-    date: row.date.slice(5),
-    cost: row.cost || 0,
+    id: row.date,
+    label: row.date.slice(5),
+    values: { cost: row.cost || 0 },
   }));
 
   return (
     <Card className="p-5">
-      <h3 className="text-sm font-semibold text-text-main mb-4">{title}</h3>
-      <div className="h-55">
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={chartRows} margin={{ top: 5, right: 12, left: 0, bottom: 0 }}>
-            <CartesianGrid stroke="var(--color-border)" vertical={false} />
-            <XAxis
-              dataKey="date"
-              tick={{ fontSize: 10, fill: "var(--text-muted)" }}
-              axisLine={false}
-              tickLine={false}
-              interval={Math.max(Math.floor(chartRows.length / 8), 0)}
-            />
-            <YAxis
-              tick={{ fontSize: 10, fill: "var(--text-muted)" }}
-              axisLine={false}
-              tickLine={false}
-              tickFormatter={(value) => currencyFormatter.format(value).replace(".00", "")}
-              width={48}
-            />
-            <Tooltip
-              formatter={(value: number) => currencyFormatter.format(value || 0)}
-              contentStyle={{
-                background: "var(--surface)",
-                border: "1px solid var(--color-border)",
-                borderRadius: "12px",
-              }}
-            />
-            <Line
-              type="monotone"
-              dataKey="cost"
-              stroke="var(--color-primary)"
-              strokeWidth={2.5}
-              dot={false}
-              activeDot={{ r: 4 }}
-            />
-          </LineChart>
-        </ResponsiveContainer>
-      </div>
+      <h3 className="ci-eyebrow mb-4" data-weight="medium">
+        {title}
+      </h3>
+      <LineChart
+        ariaLabel={title}
+        data={chartRows}
+        series={[{ key: "cost", label: title, color: CHART_SERIES.cost }]}
+        valueFormatter={(value) => currencyFormatter.format(value)}
+        yTickFormatter={(value) => currencyFormatter.format(value).replace(".00", "")}
+        unavailableLabel={tc("notAvailable")}
+        height={220}
+      />
     </Card>
   );
 }
@@ -189,38 +156,29 @@ export function WeeklyPatternCard({
 
   return (
     <Card className="p-5">
-      <h3 className="text-sm font-semibold text-text-main mb-4">{title}</h3>
+      <h3 className="ci-eyebrow mb-4" data-weight="medium">
+        {title}
+      </h3>
       <div className="h-40">
         <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={chartData} margin={{ top: 5, right: 5, left: 0, bottom: 0 }}>
-            <XAxis
-              dataKey="day"
-              tick={{ fontSize: 11, fill: "var(--text-muted)" }}
-              axisLine={false}
-              tickLine={false}
-            />
+          <BarChart data={chartData} margin={chartTheme.margin}>
+            <XAxis {...chartTheme.xAxis} dataKey="day" interval={0} />
             <YAxis
-              tick={{ fontSize: 10, fill: "var(--text-muted)" }}
-              axisLine={false}
-              tickLine={false}
+              {...chartTheme.yAxis}
               tickFormatter={(value) =>
                 new Intl.NumberFormat(locale, {
                   notation: "compact",
                 }).format(Number(value || 0))
               }
-              width={40}
             />
             <Tooltip
+              {...chartTheme.tooltip}
+              cursor={{ fill: "var(--color-surface-2)" }}
               formatter={(value: number) =>
                 `${new Intl.NumberFormat(locale).format(value || 0)} ${tokensLabel}`
               }
-              contentStyle={{
-                background: "var(--surface)",
-                border: "1px solid var(--color-border)",
-                borderRadius: "12px",
-              }}
             />
-            <Bar dataKey="tokens" fill="var(--color-primary)" radius={[4, 4, 0, 0]} />
+            <Bar dataKey="tokens" fill="var(--color-chart-3)" radius={[4, 4, 0, 0]} />
           </BarChart>
         </ResponsiveContainer>
       </div>

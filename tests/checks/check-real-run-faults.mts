@@ -118,6 +118,22 @@ console.log = (...a: unknown[]) => {
   check("11 issues: not all operational", h("ok", 11) === "problems");
   check("a process that is not healthy says so", h("ok", 0, "degraded") === "process");
   check("account, no issue: all operational", h("ok", 0) === "ok");
+  // The page itself draws its line from the helper and asks whether an account can answer.
+  const fs = await import("node:fs");
+  const page = fs.readFileSync("src/app/(dashboard)/dashboard/health/page.tsx", "utf8");
+  check(
+    "the Health page draws its line from the headline",
+    /import \{ healthHeadline \} from "@\/lib\/health\/headline"/.test(page) &&
+      /healthHeadline\(\{[^}]*readyReason/.test(page) &&
+      !/data\.status === "healthy" \? t\("allOperational"\)/.test(page)
+  );
+  check(
+    "the Health page asks whether an account can answer",
+    /fetch\("\/api\/health\/ready(\?report=1)?"\)/.test(page) && /setReadyReason\(/.test(page)
+  );
+  for (const key of ["noAccountYet", "noAccountCanAnswer", "somethingHasProblems"]) {
+    check(`the Health page says "${key}"`, page.includes(`t("${key}"`));
+  }
 }
 
 console.warn = realWarn;

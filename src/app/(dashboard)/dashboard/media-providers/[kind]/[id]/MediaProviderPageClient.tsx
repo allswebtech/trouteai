@@ -1,9 +1,20 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { useTranslations } from "next-intl";
-import { Button } from "@/shared/components";
+import { SectionHeader } from "@trouteai/ui-kit/page-header";
+import Badge from "@/shared/components/Badge";
+import Button from "@/shared/components/Button";
+import EmptyState from "@/shared/components/EmptyState";
+import Icon from "@/shared/components/Icon";
+import Toggle from "@/shared/components/Toggle";
+import {
+  isConnectionMediaKind,
+  isMediaServiceEnabled,
+  type ConnectionMediaKind,
+} from "@/shared/constants/serviceKinds";
+import { InlineCode } from "@trouteai/ui-kit/inline-code";
 import MediaProviderHeader from "../../components/MediaProviderHeader";
 import MediaProviderKindNav from "../../components/MediaProviderKindNav";
 import type { MediaKind } from "../../components/mediaKinds";
@@ -22,6 +33,7 @@ interface Connection {
   name?: string | null;
   testStatus?: string | null;
   isActive?: boolean;
+  providerSpecificData?: unknown;
   lastErrorAt?: string | null;
   lastError?: string | null;
 }
@@ -37,10 +49,78 @@ interface MediaProviderPageClientProps {
   freeNote?: string;
 }
 
+function MediaConnectionToggle({
+  connection,
+  kind,
+  kindLabel,
+  onUpdate,
+}: {
+  connection: Connection;
+  kind: ConnectionMediaKind;
+  kindLabel: string;
+  onUpdate: (connection: Connection) => void;
+}) {
+  const t = useTranslations("media");
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const globallyDisabled = connection.isActive === false;
+  const checked = !globallyDisabled && isMediaServiceEnabled(connection.providerSpecificData, kind);
+
+  async function update(enabled: boolean) {
+    setSaving(true);
+    setFailed(false);
+    try {
+      const response = await fetch(`/api/providers/${encodeURIComponent(connection.id)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mediaService: { kind, enabled } }),
+      });
+      if (!response.ok) {
+        setFailed(true);
+        return;
+      }
+      const { connection: saved } = (await response.json()) as { connection: Connection };
+      if (saved?.id !== connection.id) {
+        setFailed(true);
+        return;
+      }
+      onUpdate(saved);
+    } catch {
+      setFailed(true);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="flex items-center gap-2">
+      {globallyDisabled && <Badge size="sm">{t("connectionDisabledGlobally")}</Badge>}
+      {failed && (
+        <span role="alert" className="text-xs text-error">
+          {t("connectionMediaUpdateFailed")}
+        </span>
+      )}
+      <Toggle
+        size="sm"
+        checked={checked}
+        disabled={globallyDisabled || saving}
+        onChange={update}
+        ariaLabel={t("useConnectionForKind", {
+          connection: connection.name ?? connection.id,
+          kind: kindLabel,
+        })}
+      />
+    </div>
+  );
+}
+
 function renderPlayground(
   kind: MediaKind,
   providerId: string,
-  imageToTextCopy: { title: string; description: React.ReactNode }
+  bridgeCopy: {
+    imageToText: { title: string; description: React.ReactNode; cta: string };
+    sttCta: string;
+  }
 ) {
   switch (kind) {
     case "embedding":
@@ -50,7 +130,17 @@ function renderPlayground(
     case "tts":
       return <TtsExampleCard providerId={providerId} />;
     case "stt":
-      return <SttExampleCard providerId={providerId} />;
+      return (
+        <div className="flex flex-col gap-3">
+          <SttExampleCard providerId={providerId} />
+          <Link
+            href="/dashboard/settings/modality-bridge?tab=audio"
+            className="text-xs text-primary hover:underline"
+          >
+            {bridgeCopy.sttCta}
+          </Link>
+        </div>
+      );
     case "webSearch":
       return <WebSearchExampleCard providerId={providerId} />;
     case "webFetch":
@@ -64,12 +154,20 @@ function renderPlayground(
     case "imageToText":
       // Endpoint /api/v1/images/understanding does not exist yet — omitted.
       return (
-        <div className="flex flex-col gap-2 border border-border bg-surface rounded-card p-6">
+        <div className="flex flex-col gap-2 border border-dashed border-border rounded-xl p-6">
           <div className="flex items-center gap-2 text-text-muted">
-            <span className="material-symbols-outlined text-[20px]">image_search</span>
-            <h3 className="text-sm font-medium">{imageToTextCopy.title}</h3>
+            <Icon name="image_search" size={20} />
+            <h3 className="ci-heading" data-size="sm">
+              {bridgeCopy.imageToText.title}
+            </h3>
           </div>
-          <p className="text-xs text-text-muted">{imageToTextCopy.description}</p>
+          <p className="text-xs text-text-muted">{bridgeCopy.imageToText.description}</p>
+          <Link
+            href="/dashboard/settings/modality-bridge?tab=vision"
+            className="text-xs text-primary hover:underline"
+          >
+            {bridgeCopy.imageToText.cta}
+          </Link>
         </div>
       );
     default:
@@ -88,7 +186,6 @@ export default function MediaProviderPageClient({
   freeNote,
 }: MediaProviderPageClientProps) {
   const t = useTranslations("media");
-  const router = useRouter();
   const [connections, setConnections] = useState<Connection[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -114,15 +211,23 @@ export default function MediaProviderPageClient({
   }, [providerId]);
 
   const backHref = `/dashboard/media-providers/${activeKind}`;
+  const connectionKind = isConnectionMediaKind(activeKind) ? activeKind : null;
+
+  function updateConnection(saved: Connection) {
+    setConnections((current) =>
+      current.map((connection) =>
+        connection.id === saved.id ? { ...connection, ...saved } : connection
+      )
+    );
+  }
 
   return (
     <div className="flex flex-col gap-6">
       {activeKind === "stt" && providerId === "openrouter" && (
-        <div className="text-xs text-text-muted border border-border bg-surface rounded-card p-3 flex items-start gap-2">
-          <span className="material-symbols-outlined text-[16px] text-text-muted mt-0.5">info</span>
+        <div className="text-xs text-text-muted border border-border rounded-lg p-3 flex items-start gap-2">
+          <Icon name="info" size={16} className="text-info mt-0.5" />
           <span>
-            <strong>Existing connection:</strong> OpenRouter speech-to-text models use your
-            configured OpenRouter connection. No separate credential is required.
+            <strong>{t("existingConnection")}:</strong> {t("openrouterSttDescription")}
           </span>
         </div>
       )}
@@ -141,44 +246,34 @@ export default function MediaProviderPageClient({
 
       {/* Connections */}
       <div className="flex flex-col gap-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-text-main">
-            {t("connections", { count: connections.length })}
-          </h2>
-          <Button
-            size="sm"
-            icon="add"
-            onClick={() => {
-              router.push(`/dashboard/providers/${providerId}`);
-            }}
-          >
-            {t("addConnection")}
-          </Button>
-        </div>
-
-        {loading ? (
-          <div className="py-8 text-center text-sm text-text-muted">{t("loading")}</div>
-        ) : connections.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-2 py-10 border border-border bg-surface rounded-card text-sm">
-            <div
-              className="flex size-10 items-center justify-center rounded-card border border-border bg-surface-2 text-text-muted"
-              aria-hidden="true"
-            >
-              <span className="material-symbols-outlined text-[20px]">key_off</span>
-            </div>
-            <span className="text-sm font-semibold text-text-main">{t("noConnections")}</span>
+        <SectionHeader
+          title={t("connections", { count: connections.length })}
+          actions={
             <Button
               size="sm"
               icon="add"
               onClick={() => {
-                router.push(`/dashboard/providers/${providerId}`);
+                window.location.href = `/dashboard/providers/${providerId}`;
               }}
             >
               {t("addConnection")}
             </Button>
-          </div>
+          }
+        />
+
+        {loading ? (
+          <div className="py-8 text-center text-sm text-text-muted">{t("loading")}</div>
+        ) : connections.length === 0 ? (
+          <EmptyState
+            icon="key_off"
+            title={t("noConnections")}
+            actionLabel={t("addConnection")}
+            onAction={() => {
+              window.location.href = `/dashboard/providers/${providerId}`;
+            }}
+          />
         ) : (
-          <div className="flex flex-col divide-y divide-border rounded-card border border-border overflow-hidden">
+          <div className="flex flex-col divide-y divide-border rounded-xl border border-border overflow-hidden">
             {connections.map((conn) => (
               <div key={conn.id} className="flex items-center gap-3 px-4 py-3 bg-surface">
                 <span
@@ -190,16 +285,17 @@ export default function MediaProviderPageClient({
                         : "bg-text-muted"
                   }`}
                 />
-                <span
-                  className="text-sm font-medium text-text-main flex-1 truncate"
-                  title={conn.name ?? conn.id}
-                >
-                  {conn.name ?? conn.id}
-                </span>
-                {conn.isActive === false && (
-                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-surface-2 text-text-muted">
-                    {t("disabled")}
-                  </span>
+                <span className="text-sm font-medium flex-1 truncate">{conn.name ?? conn.id}</span>
+                {connectionKind ? (
+                  <MediaConnectionToggle
+                    key={connectionKind}
+                    connection={conn}
+                    kind={connectionKind}
+                    kindLabel={kindLabel}
+                    onUpdate={updateConnection}
+                  />
+                ) : (
+                  conn.isActive === false && <Badge size="sm">{t("disabled")}</Badge>
                 )}
               </div>
             ))}
@@ -209,10 +305,14 @@ export default function MediaProviderPageClient({
 
       {/* Playground */}
       {renderPlayground(activeKind, providerId, {
-        title: t("imageToText"),
-        description: t.rich("imageToTextComingSoon", {
-          code: (chunks) => <code className="font-mono bg-bg-subtle px-1 rounded">{chunks}</code>,
-        }),
+        imageToText: {
+          title: t("imageToText"),
+          description: t.rich("imageToTextBridgeAvailable", {
+            code: (chunks) => <InlineCode>{chunks}</InlineCode>,
+          }),
+          cta: t("imageToTextBridgeCta"),
+        },
+        sttCta: t("sttBridgeCta"),
       })}
     </div>
   );

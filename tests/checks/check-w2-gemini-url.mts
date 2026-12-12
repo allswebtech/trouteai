@@ -29,11 +29,19 @@ check(
 );
 
 const sent = "gemini/%2e%2e/%2e%2e/v1beta/cachedContents?";
+// Routing refuses a model name with an encoded dot segment, "?" or "#" for every provider, so
+// this one never reaches an executor; the URL cases below still prove the executor's escaping.
 const routed = await getModelInfoCore(sent, null);
 check(
-  "the client model name reaches the Gemini executor as it was sent",
-  routed.provider === "gemini" && routed.model === "%2e%2e/%2e%2e/v1beta/cachedContents?",
+  "a model name with an encoded dot segment and ? is refused before any executor",
+  routed.provider === null && routed.model === null,
   JSON.stringify(routed)
+);
+const plain = await getModelInfoCore("gemini/gemini-2.5-pro", null);
+check(
+  "a plain Gemini model name still routes to Gemini as sent",
+  plain.provider === "gemini" && plain.model === "gemini-2.5-pro",
+  JSON.stringify(plain)
 );
 
 for (const model of [

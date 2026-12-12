@@ -2,9 +2,8 @@ import { DEFAULT_MAX_TOKENS, DEFAULT_MIN_TOKENS } from "../../config/constants.t
 
 export interface AdjustMaxTokensOptions {
   /**
-   * Keep a positive explicit client cap (max_tokens / max_completion_tokens) instead of raising
-   * it to the tool floor, so a small cap the client chose (a 1-token cache warm-up, a short
-   * classifier call) stays what it asked for.
+   * Keep a positive explicit client cap (max_tokens / max_completion_tokens) instead of
+   * raising it to the tool floor, so e.g. a 1-token prompt-cache warm request stays 1 token.
    */
   honorExplicitCap?: boolean;
 }

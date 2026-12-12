@@ -7,7 +7,11 @@
  * Alerts are deduplicated per session (5-minute window).
  */
 
-import { registerQuotaFetcher, type QuotaFetcher } from "./quotaPreflight.ts";
+import {
+  registerQuotaFetcher,
+  resolveDynamicQuotaFetcher,
+  type QuotaFetcher,
+} from "./quotaPreflight.ts";
 import { getSessionInfo } from "./sessionManager.ts";
 import { setIdleAwareInterval } from "@/lib/idleState";
 
@@ -98,6 +102,10 @@ setIdleAwareInterval(
 );
 // Registry mirror from quotaPreflight (same Map reference via re-export)
 const quotaFetcherRegistry = new Map<string, QuotaFetcher>();
+export function getMonitorFetcher(provider: string): QuotaFetcher | undefined {
+  return quotaFetcherRegistry.get(provider);
+}
+
 export function registerMonitorFetcher(provider: string, fetcher: QuotaFetcher): void {
   quotaFetcherRegistry.set(provider, fetcher);
   registerQuotaFetcher(provider, fetcher);
@@ -201,7 +209,12 @@ function scheduleNextPoll(sessionId: string, intervalMs: number): void {
     }
 
     try {
-      const fetcher = quotaFetcherRegistry.get(provider);
+      let fetcher = quotaFetcherRegistry.get(provider);
+      // Dynamic fallback: for compatible-provider connections with the
+      // aggregator flag + feature flag, use the generalized New-API fetcher.
+      if (!fetcher && current.connectionSnapshot) {
+        fetcher = resolveDynamicQuotaFetcher(provider, current.connectionSnapshot);
+      }
       if (!fetcher) {
         current.status = current.lastQuotaPercent === null ? "idle" : current.status;
         scheduleNextPoll(sessionId, NORMAL_INTERVAL_MS);

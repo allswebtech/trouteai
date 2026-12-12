@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { reorderCombos } from "@/lib/localDb";
+import { reorderCombos } from "@/lib/db/combos";
 import { reorderCombosSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";

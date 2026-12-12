@@ -32,10 +32,14 @@ export function register(
   }
 }
 
+// The formats come from requests: a pair with no registered translator gives undefined,
+// never some other value to call.
 export function getRequestTranslator(from: string, to: string) {
-  return requestRegistry.get(makeKey(from, to));
+  const translator = requestRegistry.get(makeKey(from, to));
+  return typeof translator === "function" ? translator : undefined;
 }
 
 export function getResponseTranslator(from: string, to: string) {
-  return responseRegistry.get(makeKey(from, to));
+  const translator = responseRegistry.get(makeKey(from, to));
+  return typeof translator === "function" ? translator : undefined;
 }

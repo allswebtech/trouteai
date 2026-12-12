@@ -1,5 +1,6 @@
 import nextVitals from "eslint-config-next/core-web-vitals";
 import tseslint from "typescript-eslint";
+import { WORKER_ENTRIES } from "./scripts/build/bundleWorkers.mjs";
 
 // Every rule runs as "error". Pre-existing violations are frozen per file+rule in
 // config/quality/eslint-suppressions.json (ESLint bulk suppressions), so only NEW
@@ -47,6 +48,11 @@ const eslintConfig = [
       "scripts/**",
       "bin/**",
       "app.cjs",
+      // The UI kit is a vendored snapshot, linted where it comes from (as upstream's config does).
+      "packages/ui-kit/**",
+      // The worker bundles npm run build writes beside their sources (git-ignored): the
+      // sources are linted, the bundles hold every dependency they pull in.
+      ...WORKER_ENTRIES.map((entry) => `${entry}.js`),
     ],
   },
 ];

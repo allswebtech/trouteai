@@ -8,6 +8,7 @@ import path from "node:path";
 
 import { getDbInstance } from "../../src/lib/db/core.ts";
 import { runMigrations } from "../../src/lib/db/migrationRunner.ts";
+import { PREFIX_DUPLICATE_INDEXES } from "../../src/lib/db/schemaColumns.ts";
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -68,6 +69,9 @@ for (const file of files) {
 // 025 renames the old call log table; the start copies its rows out and drops it (core.ts).
 want.delete("table:call_logs_v1_legacy");
 const have = { table: objects("table"), index: objects("index"), trigger: objects("trigger") };
+// The start drops an old index that a wider one covers (schemaColumns.ts): it counts while the
+// wider one is there.
+const coveredBy = new Map<string, string>(PREFIX_DUPLICATE_INDEXES.map(([old, wide]) => [old, wide]));
 const missing: string[] = [];
 for (const [key, file] of want) {
   const [kind, name] = key.split(/:(.*)/s);
@@ -78,7 +82,8 @@ for (const [key, file] of want) {
   } else {
     ok =
       (have as Record<string, Set<string>>)[kind].has(name) ||
-      (kind === "table" && objects("view").has(name));
+      (kind === "table" && objects("view").has(name)) ||
+      (kind === "index" && have.index.has(coveredBy.get(name) ?? ""));
   }
   if (!ok) missing.push(`${key} (${file})`);
 }

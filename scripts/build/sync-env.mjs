@@ -29,7 +29,8 @@ import { fileURLToPath } from "node:url";
 function resolveRootDir(rootDir) {
   if (rootDir) return rootDir;
   try {
-    return dirname(dirname(fileURLToPath(import.meta.url)));
+    // This file is <root>/scripts/build/sync-env.mjs: three levels up is the root.
+    return dirname(dirname(dirname(fileURLToPath(import.meta.url))));
   } catch {
     return process.cwd();
   }
@@ -69,15 +70,23 @@ function parseEnvEntry(line) {
   if (eqIndex < 1) return null;
 
   const key = trimmed.slice(0, eqIndex).trim();
-  const value = unquoteEnvValue(trimmed.slice(eqIndex + 1).trim());
+  const value = readEnvValue(trimmed.slice(eqIndex + 1));
   return [key, value];
 }
 
-function unquoteEnvValue(value) {
-  if (value.length < 2) return value;
-  const quote = value[0];
-  if ((quote !== '"' && quote !== "'") || value[value.length - 1] !== quote) return value;
-  return value.slice(1, -1);
+/**
+ * The value part of a KEY=VALUE line, by the same rule as parseEnvValue in bootstrap-env.mjs
+ * (the start script's reader) and Next's own .env loader: a quoted value is taken verbatim;
+ * outside quotes a `#` after whitespace starts a comment, and a value that is only a comment
+ * is empty.
+ */
+function readEnvValue(raw) {
+  const value = String(raw).trim();
+  if (!value || value.startsWith("#")) return "";
+  const quoted = value.match(/^(['"])([\s\S]*)\1\s*(?:#.*)?$/);
+  if (quoted) return quoted[2];
+  const commentIdx = value.search(/\s#/);
+  return (commentIdx === -1 ? value : value.slice(0, commentIdx)).trim();
 }
 
 function parseExampleEntries(content, scope = "full") {
@@ -120,6 +129,10 @@ function parseExampleEntries(content, scope = "full") {
   return entries;
 }
 
+/**
+ * What a sync would add to .env from .env.example, without writing anything.
+ * @param {{ rootDir?: string; scope?: string }} [options] rootDir: the folder with both files (default: the package root); scope: "full" or "oauth"
+ */
 export function getEnvSyncPlan({ rootDir, scope = "full" } = {}) {
   const root = resolveRootDir(rootDir);
   const envExamplePath = join(root, ".env.example");
@@ -162,6 +175,10 @@ function replaceBlankSecret(content, key, value) {
   return pattern.test(content) ? content.replace(pattern, `${key}=${value}`) : content;
 }
 
+/**
+ * Adds the keys .env lacks from .env.example (creates .env on a full sync).
+ * @param {{ rootDir?: string; quiet?: boolean; scope?: string }} [options] rootDir and scope as in getEnvSyncPlan; quiet: no log lines
+ */
 export function syncEnv({ rootDir, quiet = false, scope = "full" } = {}) {
   const log = quiet ? () => {} : (message) => process.stderr.write(`[sync-env] ${message}\n`);
   const root = resolveRootDir(rootDir);

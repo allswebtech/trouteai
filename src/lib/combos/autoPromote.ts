@@ -62,7 +62,7 @@ interface PromoteComboDeps {
  * / absent. `updateCombo` is injected so this stays unit-testable without a DB.
  */
 export async function promoteSuccessfulComboModel(
-  combo: { id?: unknown; name?: unknown; models?: unknown } | null | undefined,
+  combo: { id?: unknown; name?: unknown; models?: unknown; strategy?: unknown } | null | undefined,
   winningModel: string | null | undefined,
   settings: Record<string, unknown> | null | undefined,
   deps: PromoteComboDeps

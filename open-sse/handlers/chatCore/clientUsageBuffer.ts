@@ -1,5 +1,5 @@
 /**
- * chatCore client usage buffer/estimate (chatCore god-file
+ * chatCore client usage buffer/estimate (Quality Gate v2 / Fase 9 — chatCore god-file
  * decomposition).
  *
  * Extracted from handleChatCore's non-streaming success path: add a buffer to the response usage
@@ -8,7 +8,7 @@
  * `translatedResponse.usage` in place — byte-identical to the previous inline block, including the
  * `?.usage` guard, the `JSON.stringify(... || "")` content-length, and the `> 0` estimate gate.
  *
- * Scoping: `addBufferToUsage()` now keeps the safety margin OUT of the client-visible
+ * scoping: `addBufferToUsage()` now keeps the safety margin OUT of the client-visible
  * metering fields (prompt_tokens/input_tokens/total_tokens) for normal API clients, so billing
  * reflects real upstream usage. Claude-Code-compatible providers are the one exception — the
  * buffer's original purpose (see `usageTracking.ts` module docstring) is CLI context-window
@@ -22,6 +22,9 @@ import {
   addBufferToUsage as defaultAddBuffer,
   filterUsageForFormat as defaultFilterUsage,
   estimateUsage as defaultEstimateUsage,
+  isEmptyUsage,
+  sanitizeProviderUsageForRequest,
+  type UsageLike,
 } from "../../utils/usageTracking.ts";
 
 type ResponseLike =
@@ -44,35 +47,6 @@ const DEFAULT_DEPS: ClientUsageBufferDeps = {
   estimateUsage: defaultEstimateUsage,
 };
 
-/** True when a usage object is present but every token field is zero/absent.
- * Web/unofficial providers often emit `{prompt_tokens:0,completion_tokens:0,total_tokens:0}`
- * because the upstream has no metering. Treating that as "has usage" makes
- * `addBufferToUsage` turn zeros into a constant `USAGE_TOKEN_BUFFER` (default 2000),
- * so every request shows exactly 2000 tokens. Prefer estimating instead. */
-function isEmptyUsage(usage: unknown): boolean {
-  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return true;
-  const u = usage as Record<string, unknown>;
-  const fields = [
-    "prompt_tokens",
-    "completion_tokens",
-    "total_tokens",
-    "input_tokens",
-    "output_tokens",
-    "promptTokenCount",
-    "candidatesTokenCount",
-    "totalTokenCount",
-  ];
-  let sawNumber = false;
-  for (const key of fields) {
-    const v = u[key];
-    if (typeof v !== "number" || !Number.isFinite(v)) continue;
-    sawNumber = true;
-    if (v > 0) return false;
-  }
-  // No positive counts (or no numeric fields at all) → treat as empty.
-  return true;
-}
-
 /** context_budget_* → visible-field mapping folded back in for Claude-Code-compatible
  * responses only (see module docstring above). */
 const CONTEXT_BUDGET_TO_VISIBLE_FIELD: Record<string, string> = {
@@ -91,7 +65,7 @@ function foldContextBudgetIntoVisibleUsage(usage: Record<string, unknown>): void
 }
 
 export interface ApplyClientUsageBufferOptions {
-  /** Claude-Code-compatible providers only — see module docstring. */
+  /** Claude-Code-compatible providers only (scoping) — see module docstring. */
   preserveContextBudgetInVisibleUsage?: boolean;
   /** A Claude upstream answering a Claude client: keep every usage field the service sent. */
   keepUpstreamUsageFields?: boolean;
@@ -100,14 +74,25 @@ export interface ApplyClientUsageBufferOptions {
 export function applyClientUsageBuffer(
   translatedResponse: ResponseLike,
   body: unknown,
-  clientResponseFormat: unknown,
+  clientResponseFormat: string,
   options: ApplyClientUsageBufferOptions = {},
   deps: ClientUsageBufferDeps = DEFAULT_DEPS
 ): void {
   const { preserveContextBudgetInVisibleUsage = false, keepUpstreamUsageFields = false } = options;
+  if (translatedResponse?.usage) {
+    translatedResponse.usage = sanitizeProviderUsageForRequest(
+      translatedResponse.usage as UsageLike,
+      body,
+      clientResponseFormat
+    );
+  }
+
   // Add buffer and filter usage for client (to prevent CLI context errors)
-  if (translatedResponse?.usage && !isEmptyUsage(translatedResponse.usage)) {
-    const buffered = deps.addBufferToUsage(translatedResponse.usage) as Record<string, unknown>;
+  if (translatedResponse?.usage && !isEmptyUsage(translatedResponse.usage as UsageLike)) {
+    const buffered = deps.addBufferToUsage(translatedResponse.usage as UsageLike) as Record<
+      string,
+      unknown
+    >;
     if (preserveContextBudgetInVisibleUsage) {
       foldContextBudgetIntoVisibleUsage(buffered);
     }

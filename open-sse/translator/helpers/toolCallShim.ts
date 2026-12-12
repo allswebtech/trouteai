@@ -9,7 +9,8 @@
 // keyed by the tool name. The transformer must accept arbitrary input and
 // return a JSON-safe value.
 
-type ShimFn = (input: unknown) => unknown;
+type ToolSchema = Record<string, unknown>;
+type ShimFn = (input: unknown, schema?: ToolSchema) => unknown;
 
 function coerceToArray(v: unknown): unknown[] {
   if (Array.isArray(v)) return v;
@@ -43,19 +44,58 @@ function isValidPdfPagesArg(filePath: unknown, pages: unknown): boolean {
   );
 }
 
-// Some models name the Read path `path` or `filePath`; Claude Code requires `file_path`. Only
-// used when `file_path` is missing or empty.
-function sanitizeFilePathArg(args: Record<string, unknown>): void {
-  if (typeof args.file_path === "string" && args.file_path) return;
-  const alias = [args.path, args.filePath].find((v) => typeof v === "string" && v);
+const READ_PATH_KEYS = ["file_path", "filePath", "path"] as const;
+
+/**
+ * The declared parameters schema of a tool, from the map the stream state carries. The exact
+ * spelling wins; a restored Claude tool name may differ only in case.
+ */
+export function findToolCallSchema(
+  name: string | undefined | null,
+  schemas?: Map<string, ToolSchema> | null
+): ToolSchema | undefined {
+  if (!name || !(schemas instanceof Map)) return undefined;
+  const exact = schemas.get(name);
+  if (exact) return exact;
+  const lower = name.toLowerCase();
+  for (const [key, schema] of schemas) {
+    if (key.toLowerCase() === lower) return schema;
+  }
+  return undefined;
+}
+
+function sanitizeFilePathArg(args: Record<string, unknown>, schema?: ToolSchema): void {
+  const properties = schema?.properties;
+  const declared =
+    properties && typeof properties === "object" && !Array.isArray(properties)
+      ? READ_PATH_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(properties, key))
+      : [];
+  const isPath = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+  if (declared.length > 0) {
+    // Prefer the client's valid declared field over a conflicting upstream alias.
+    const path = [...declared, ...READ_PATH_KEYS].map((key) => args[key]).find(isPath);
+    if (!path) return;
+    for (const key of READ_PATH_KEYS) {
+      if (declared.includes(key)) {
+        if (!isPath(args[key])) args[key] = path;
+      } else {
+        delete args[key];
+      }
+    }
+    return;
+  }
+  // No recognizable client path schema: Claude Code's Read takes `file_path` only and refuses
+  // an unexpected key, so a sent file_path is left alone and an alias moves into it.
+  if (isPath(args.file_path)) return;
+  const alias = [args.path, args.filePath].find(isPath);
   if (!alias) return;
   args.file_path = alias;
   if (typeof args.path === "string") delete args.path;
   if (typeof args.filePath === "string") delete args.filePath;
 }
 
-function sanitizeReadArgs(args: Record<string, unknown>): void {
-  sanitizeFilePathArg(args);
+function sanitizeReadArgs(args: Record<string, unknown>, schema?: ToolSchema): void {
+  sanitizeFilePathArg(args, schema);
   // Coerce numeric-string limit/offset (some non-Anthropic models stringify everything).
   if (typeof args.limit === "string" && /^\d+$/.test(args.limit)) {
     args.limit = Number(args.limit);
@@ -75,33 +115,13 @@ function sanitizeReadArgs(args: Record<string, unknown>): void {
   }
   if (typeof args.offset === "number" && args.offset < 0) args.offset = 0;
 
-  if ("pages" in args && !isValidPdfPagesArg(args.file_path, args.pages)) {
+  if (
+    "pages" in args &&
+    !isValidPdfPagesArg(args.file_path ?? args.filePath ?? args.path, args.pages)
+  ) {
     delete args.pages;
   }
 }
-
-const TOOL_SHIMS: Record<string, ShimFn> = {
-  // Claude Code Read rejects bad params and retries — wasting tokens with non-Anthropic
-  // models that emit oversized limits, negative offsets, stringified numbers, or stray
-  // `pages` on non-PDF files. Buffer and emit one cleaned JSON delta so the client never
-  // sees the bad fields. See `sanitizeReadArgs` for the per-field rules.
-  Read: (input) => {
-    if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
-    const patched = { ...(input as Record<string, unknown>) };
-    sanitizeReadArgs(patched);
-    return patched;
-  },
-  submit_pr_review: (input) => {
-    if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
-    const patched = { ...(input as Record<string, unknown>) };
-    for (const key of ["functionalChanges", "findings"]) {
-      patched[key] = coerceToArray(patched[key]);
-    }
-    return patched;
-  },
-};
-
-type ToolSchema = Record<string, unknown>;
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -115,15 +135,14 @@ function declaredTypes(schema: unknown): string[] {
 // True when the schema declares a property that a model may send as a JSON string.
 function declaresStructuredProperty(schema: ToolSchema | undefined | null): boolean {
   const props = asRecord(schema?.properties);
-  if (!props) return false;
-  return Object.values(props).some((p) => {
+  return Object.values(props ?? {}).some((p) => {
     const types = declaredTypes(p);
     return !types.includes("string") && (types.includes("array") || types.includes("object"));
   });
 }
 
-// Decode a string only when the schema says array/object (and never string) and the text
-// parses to that type; undefined means "leave the string as it is".
+// Decode a string only when the schema says array/object (and never string) and the
+// text parses to that type; undefined means "leave the string as it is".
 function decodeStructuredString(value: string, types: string[]): unknown {
   const wantArray = types.includes("array");
   const wantObject = types.includes("object");
@@ -139,8 +158,7 @@ function decodeStructuredString(value: string, types: string[]): unknown {
     : undefined;
 }
 
-// Repair one value against its schema; anything else comes back unchanged. The walk follows
-// the schema (properties, items), so its depth is the schema's, not the model's.
+// Repair one value against its schema; anything else comes back unchanged. `changed.v` records a repair.
 function repairValue(value: unknown, schema: unknown, changed: { v: boolean }): unknown {
   if (typeof value === "string") {
     const parsed = decodeStructuredString(value, declaredTypes(schema));
@@ -167,10 +185,10 @@ function repairValue(value: unknown, schema: unknown, changed: { v: boolean }): 
 }
 
 /**
- * Repair tool arguments that a model sent as JSON in a string (`"tags":"[\"a\"]"`), which strict
- * clients reject. A whole-arguments string is unwrapped once; then a value is decoded only where
- * the declared schema says array or object (never string). Returns `raw` byte for byte when
- * there is no schema, nothing to repair, or any doubt.
+ * Repair tool arguments that a model sent as JSON-in-a-string (e.g. `"tags":"[\"a\"]"`).
+ * Strict clients reject those. A whole-arguments string is unwrapped once; then each
+ * value is decoded only where the declared schema says array/object. Returns `raw`
+ * byte for byte when there is no schema, no repair, or any doubt.
  */
 export function repairToolArguments(raw: string, schema?: ToolSchema | null): string {
   if (!schema || !raw) return raw;
@@ -190,24 +208,43 @@ export function repairToolArguments(raw: string, schema?: ToolSchema | null): st
   return changed.v ? JSON.stringify(repaired) : raw;
 }
 
-/** The declared parameters schema of a tool, from the map the stream state carries. */
-export function findToolCallSchema(
-  name: string | undefined | null,
-  schemas: Map<string, ToolSchema> | null | undefined
-): ToolSchema | undefined {
-  if (!name || !(schemas instanceof Map)) return undefined;
-  return schemas.get(name);
+const TOOL_SHIMS: Record<string, ShimFn> = {
+  // Claude Code Read rejects bad params and retries — wasting tokens with non-Anthropic
+  // models that emit oversized limits, negative offsets, stringified numbers, or stray
+  // `pages` on non-PDF files. Buffer and emit one cleaned JSON delta so the client never
+  // sees the bad fields. See `sanitizeReadArgs` for the per-field rules.
+  Read: (input, schema) => {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
+    const patched = { ...(input as Record<string, unknown>) };
+    sanitizeReadArgs(patched, schema);
+    return patched;
+  },
+  submit_pr_review: (input) => {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
+    const patched = { ...(input as Record<string, unknown>) };
+    for (const key of ["functionalChanges", "findings"]) {
+      patched[key] = coerceToArray(patched[key]);
+    }
+    return patched;
+  },
+};
+
+function resolveToolCallShim(name: string | undefined | null): ShimFn | undefined {
+  if (typeof name !== "string" || !name) return undefined;
+  if (Object.prototype.hasOwnProperty.call(TOOL_SHIMS, name)) return TOOL_SHIMS[name];
+  const lower = name.toLowerCase();
+  for (const [key, fn] of Object.entries(TOOL_SHIMS)) {
+    if (key.toLowerCase() === lower) return fn;
+  }
+  return undefined;
 }
 
-/** True for a registered shim, or when `schema` declares array/object parameters to repair. */
+/** True for registered shims, or when `schema` declares array/object parameters to repair. */
 export function hasToolCallShim(
   name: string | undefined | null,
   schema?: ToolSchema | null
 ): boolean {
-  return (
-    (typeof name === "string" && Object.prototype.hasOwnProperty.call(TOOL_SHIMS, name)) ||
-    declaresStructuredProperty(schema)
-  );
+  return Boolean(resolveToolCallShim(name)) || declaresStructuredProperty(schema);
 }
 
 /**
@@ -221,8 +258,8 @@ export function applyToolCallShimToBuffer(
   raw: string,
   schema?: ToolSchema | null
 ): string {
-  const shim = Object.prototype.hasOwnProperty.call(TOOL_SHIMS, name) ? TOOL_SHIMS[name] : null;
-  // An empty buffer is a call without arguments: it must still be a JSON object, never "".
+  const shim = resolveToolCallShim(name);
+  // An empty buffer is a zero-argument call: it must still be a JSON object, never "".
   if (!shim) return raw ? repairToolArguments(raw, schema) : "{}";
   raw = repairToolArguments(raw, schema);
 
@@ -233,7 +270,7 @@ export function applyToolCallShimToBuffer(
     parsed = {};
   }
 
-  const patched = shim(parsed);
+  const patched = shim(parsed, schema ?? undefined);
   return JSON.stringify(patched);
 }
 

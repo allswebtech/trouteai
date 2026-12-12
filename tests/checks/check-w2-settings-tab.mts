@@ -1,5 +1,5 @@
 // The old settings address /dashboard/settings?tab=<name> sends the browser to the page of that
-// name, and an unknown name to the general page. A name that is only a built-in property of every
+// name, and an unknown name (or no name) to the general page. A name that is only a built-in property of every
 // object (toString, constructor, __proto__) is an unknown name too: it must not become the
 // address. In-process, no server. Run from the repository root:
 //   sh tests/checks/run.sh check-w2-settings-tab.mts
@@ -48,7 +48,10 @@ for (const tab of [
   check(`?tab=${tab} opens the general page`, got === "/dashboard/settings/general", got);
 }
 
-check("no ?tab shows the list of settings", (await target(undefined)) === "(no redirect)");
+check(
+  "no ?tab opens the general page",
+  (await target(undefined)) === "/dashboard/settings/general"
+);
 
 write(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

@@ -30,6 +30,7 @@ export type ClassificationReason =
   | "dashboard_prefix"
   | "setup_wizard"
   | "public_connect_page"
+  | "public_quota_page"
   | "client_api_v1"
   | "client_api_mcp"
   | "client_api_alias"
@@ -57,12 +58,21 @@ export interface RouteClassification {
  * handlers via assertAuth().
  */
 export interface AuthSubject {
-  kind: "client_api_key" | "dashboard_session" | "management_key" | "anonymous";
+  kind:
+    | "client_api_key"
+    | "dashboard_session"
+    | "management_key"
+    | "anonymous"
+    | "sso_user"
+    | "relay_token";
   /**
    * Stable identifier of the principal:
    *  - hashed key id for API keys
    *  - "dashboard" for the single-tenant dashboard session
    *  - "anonymous" for unauthenticated PUBLIC requests
+   *  - the Entra objectId (oid) for "sso_user" — stable per user per tenant,
+   *    and the lookup key the policy layer uses to find the shadow API key
+   *  - "relay_<prefix>" for a relay token, which opens the relay chat route only
    */
   id: string;
   /**

@@ -2,6 +2,7 @@
 // Pure function — no React dependency. Reusable outside of hooks.
 
 import type { StreamMetrics } from "@/shared/schemas/playground";
+import { resolveGenerationMs } from "@/shared/utils/logTps";
 
 export interface ComputeMetricsArgs {
   /** ms timestamp of when the request was dispatched. null = not started. */
@@ -16,7 +17,7 @@ export interface ComputeMetricsArgs {
   tokensOut: number;
   /**
    * Optional pricing to compute costUsd.
-   * `estimated: true` marks that this is a client-side estimate.
+   * `estimated: true` marks that this is a client-side estimate (D13).
    */
   pricing?: {
     inUsdPer1k: number;
@@ -28,8 +29,13 @@ export interface ComputeMetricsArgs {
 /**
  * Computes client-perceived streaming metrics from timing + token counts.
  *
- * All timing values are "client-perceived" — measured from the browser's
+ * All timing values are "client-perceived" (D12) — measured from the browser's
  * perspective, not the server's. UI should label these "(client-side estimate)".
+ *
+ * `tps` is GENERATION throughput — tokens over (totalMs - ttftMs) when
+ * the first chunk timing is known, matching the gateway rule in
+ * open-sse/utils/generationThroughput.ts ("tok/s MUST exclude TTFT"). Without
+ * a first-chunk timestamp it falls back to the full client-perceived window.
  */
 export function computeMetrics(args: ComputeMetricsArgs): StreamMetrics {
   const { startedAt, firstChunkAt, finishedAt, tokensIn, tokensOut, pricing } = args;
@@ -38,7 +44,11 @@ export function computeMetrics(args: ComputeMetricsArgs): StreamMetrics {
 
   const totalMs = finishedAt != null && startedAt != null ? finishedAt - startedAt : null;
 
-  const tps = totalMs != null && totalMs > 0 && tokensOut > 0 ? tokensOut / (totalMs / 1000) : null;
+  const generationMs = resolveGenerationMs(totalMs, ttftMs);
+  const tps =
+    generationMs != null && generationMs > 0 && tokensOut > 0
+      ? tokensOut / (generationMs / 1000)
+      : null;
 
   const costUsd =
     pricing != null

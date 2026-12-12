@@ -2,6 +2,11 @@
 
 import { useTranslations } from "next-intl";
 import { useEffect, useState } from "react";
+import { Progress } from "@trouteai/ui-kit/progress";
+import { RadialMeter } from "@trouteai/ui-kit/radial-meter";
+
+import Icon from "@/shared/components/Icon";
+import Badge from "@/shared/components/Badge";
 import { Card } from "@/shared/components";
 
 interface DiversityProviderStat {
@@ -61,13 +66,16 @@ export default function DiversityScoreCard() {
   const scorePercentage = Math.round((data.score || 0) * 100);
 
   let riskColor = "text-success";
+  let riskTone: "success" | "warning" | "danger" = "success";
   let riskLabel = t("diversityHealthy");
 
   if (scorePercentage < 40) {
     riskColor = "text-error";
+    riskTone = "danger";
     riskLabel = t("diversityRiskHigh");
   } else if (scorePercentage < 70) {
     riskColor = "text-warning";
+    riskTone = "warning";
     riskLabel = t("diversityRiskModerate");
   }
 
@@ -78,15 +86,10 @@ export default function DiversityScoreCard() {
   return (
     <Card className="p-5">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-        <div className="flex min-w-0 items-center gap-2">
-          <span
-            className="material-symbols-outlined text-[18px] text-text-muted"
-            aria-hidden="true"
-          >
-            pie_chart
-          </span>
-          <h3 className="text-sm font-semibold text-text-main">{t("diversityScoreTitle")}</h3>
+      <div className="flex items-center justify-between gap-3 mb-4">
+        <div className="flex items-center gap-2">
+          <Icon name="pie_chart" size={20} className="text-primary" />
+          <h3 className="text-text-main">{t("diversityScoreTitle")}</h3>
           <span className="text-xs text-text-muted hidden sm:inline">
             — {t("diversityScoreDesc")}
           </span>
@@ -98,49 +101,24 @@ export default function DiversityScoreCard() {
               mins: Math.round(data.ttlMs / 60000),
             })}
           </span>
-          <span
-            className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${
-              scorePercentage < 40
-                ? "bg-error/10 text-error"
-                : scorePercentage < 70
-                  ? "bg-warning/10 text-warning"
-                  : "bg-success/10 text-success"
-            }`}
+          <Badge
+            variant={scorePercentage < 40 ? "error" : scorePercentage < 70 ? "warning" : "success"}
+            className="shrink-0"
           >
             {t("diversityShannonEntropy")}
-          </span>
+          </Badge>
         </div>
       </div>
 
       {/* Horizontal layout: gauge + risk label + provider bars */}
       <div className="flex flex-col sm:flex-row items-center gap-5">
         {/* Gauge */}
-        <div className="relative shrink-0 h-20 w-20">
-          <svg className="h-full w-full -rotate-90" viewBox="0 0 36 36">
-            <path
-              className="text-border/70"
-              strokeWidth="3.5"
-              stroke="currentColor"
-              fill="none"
-              d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
-            />
-            <path
-              className={riskColor}
-              strokeWidth="3.5"
-              strokeDasharray={`${scorePercentage}, 100`}
-              stroke="currentColor"
-              fill="none"
-              strokeLinecap="round"
-              d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
-            />
-          </svg>
-          <div className="absolute inset-0 flex flex-col items-center justify-center">
-            <span className={`text-lg font-semibold tabular-nums ${riskColor}`}>
-              {scorePercentage}%
-            </span>
-            <span className="text-[10px] text-text-muted">{t("diversityScoreLabel")}</span>
-          </div>
-        </div>
+        <RadialMeter
+          value={scorePercentage}
+          tone={riskTone}
+          label={t("diversityScoreLabel")}
+          className="shrink-0"
+        />
 
         {/* Risk label */}
         <div className="shrink-0 text-center sm:text-left">
@@ -151,7 +129,7 @@ export default function DiversityScoreCard() {
         </div>
 
         {/* Divider */}
-        <div className="hidden sm:block w-px h-14 bg-border shrink-0" />
+        <div className="hidden sm:block w-px h-14 bg-border/30 shrink-0" />
 
         {/* Provider bars */}
         <div className="flex-1 min-w-0 w-full">
@@ -169,12 +147,13 @@ export default function DiversityScoreCard() {
                       {Math.round(stat.share * 100)}%
                     </span>
                   </div>
-                  <div className="h-1.5 rounded-full bg-surface-2 overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-primary"
-                      style={{ width: `${Math.round(stat.share * 100)}%` }}
-                    />
-                  </div>
+                  <Progress
+                    value={stat.share * 100}
+                    size="sm"
+                    tone={riskTone}
+                    animate={false}
+                    aria-label={provider}
+                  />
                 </div>
               ))}
             </div>

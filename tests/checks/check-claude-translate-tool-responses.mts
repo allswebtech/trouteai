@@ -81,19 +81,35 @@ check("args: JSON string of an empty object kept", coerceToolCallArguments("{}")
   }));
   const megabytes =
     history.reduce((n, m) => n + m.tool_calls[0].function.arguments.length, 0) / 1e6;
-  const runs = 10;
-  let total = 0;
-  for (let r = 0; r < runs + 2; r++) {
-    const body = { messages: structuredClone(history) };
-    const t0 = performance.now();
-    ensureToolCallIds(body, {});
-    if (r >= 2) total += performance.now() - t0;
+  // Validating the arguments costs about one parse of them: both are timed in this thread's CPU
+  // time, in turns, the fastest of the runs each (a slow or busy computer slows both alike). A
+  // run is three requests, long enough for a CPU clock that moves in steps of a scheduler tick.
+  const cpuMs = () => {
+    const used = process.threadCpuUsage();
+    return (used.user + used.system) / 1000;
+  };
+  let validate = Infinity;
+  let parse = Infinity;
+  for (let r = 0; r < 6; r++) {
+    const bodies = [0, 1, 2].map(() => ({ messages: structuredClone(history) }));
+    let at = cpuMs();
+    for (const body of bodies) ensureToolCallIds(body, {});
+    if (r >= 1) validate = Math.min(validate, (cpuMs() - at) / 3);
+    at = cpuMs();
+    for (let k = 0; k < 3; k++) {
+      for (const m of history) JSON.parse(m.tool_calls[0].function.arguments);
+    }
+    if (r >= 1) parse = Math.min(parse, (cpuMs() - at) / 3);
   }
-  const perRequest = total / runs;
+  const ratio = validate / Math.max(parse, 0.5);
   write(
-    `INFO  ensureToolCallIds over ${megabytes.toFixed(1)} MB of arguments: ${perRequest.toFixed(2)} ms`
+    `INFO  ensureToolCallIds over ${megabytes.toFixed(1)} MB of arguments: ${validate.toFixed(2)} ms of CPU, one parse ${parse.toFixed(2)} ms`
   );
-  check("argument validation stays small per request", perRequest < 100, `${perRequest} ms`);
+  check(
+    "argument validation costs about one parse of the arguments (under 3 times)",
+    ratio < 3,
+    `${validate.toFixed(2)} ms against ${parse.toFixed(2)} ms, ${ratio.toFixed(2)} times`
+  );
 }
 
 // --- fixMissingToolResponses: multi-call OpenAI turn, only the first answered ---
@@ -579,33 +595,57 @@ check("args: JSON string of an empty object kept", coerceToolCallArguments("{}")
   );
 
   // 15k turns of [assistant(c1, c2), tool(c1), user, tool(c2)]: 60k messages, a displaced
-  // result in every turn (the step-by-step rule took about 10 s here).
+  // result in every turn (the step-by-step rule took about 10 s here, quadratic in the turns).
+  // The repair's time grows with the history, not faster: four times the turns take about four
+  // times as long, in this thread's CPU time, the fastest of three runs each, in turns (a slow or
+  // busy computer slows both alike, and the fastest run is the one it held back least). The
+  // quarter is timed as four histories in one run, long enough for a CPU clock that moves in
+  // steps of a scheduler tick.
+  const history = (turns: number) => {
+    const messages: any[] = [];
+    for (let t = 0; t < turns; t++) {
+      messages.push(
+        { role: "assistant", content: null, tool_calls: [tc2(`x${t}`), tc2(`y${t}`)] },
+        { role: "tool", tool_call_id: `x${t}`, content: "" },
+        { role: "user", content: "steer" },
+        { role: "tool", tool_call_id: `y${t}`, content: "" }
+      );
+    }
+    return { messages };
+  };
+  const cpuMs = () => {
+    const used = process.threadCpuUsage();
+    return (used.user + used.system) / 1000;
+  };
+  const repairMs = (...bodies: Array<{ messages: any[] }>) => {
+    const at = cpuMs();
+    for (const one of bodies) repairDisplacedToolResults(one);
+    return cpuMs() - at;
+  };
   const turns = 15_000;
-  const messages: any[] = [];
-  for (let t = 0; t < turns; t++) {
-    messages.push(
-      { role: "assistant", content: null, tool_calls: [tc2(`x${t}`), tc2(`y${t}`)] },
-      { role: "tool", tool_call_id: `x${t}`, content: "" },
-      { role: "user", content: "steer" },
-      { role: "tool", tool_call_id: `y${t}`, content: "" }
-    );
+  repairMs(history(turns / 4)); // warm up
+  let smallMs = Infinity;
+  let ms = Infinity;
+  let body: { messages: any[] } = { messages: [] };
+  for (let run = 0; run < 3; run++) {
+    const quarters = [0, 1, 2, 3].map(() => history(turns / 4));
+    smallMs = Math.min(smallMs, repairMs(...quarters) / 4);
+    body = history(turns);
+    ms = Math.min(ms, repairMs(body));
   }
-  const body = { messages };
-  const t0 = performance.now();
-  repairDisplacedToolResults(body);
-  const ms = performance.now() - t0;
   write(
-    `INFO  ${messages.length} messages, ${turns} displaced results repaired in ${ms.toFixed(1)} ms`
+    `INFO  ${body.messages.length} messages, ${turns} displaced results repaired in ${ms.toFixed(1)} ms of CPU (${smallMs.toFixed(1)} ms for a quarter)`
   );
   const okOrder = body.messages.every((m: any, x: number) =>
     x % 4 === 2
       ? m.role === "tool" && m.tool_call_id.startsWith("y")
       : x % 4 !== 3 || m.role === "user"
   );
+  const ratio = ms / Math.max(smallMs, 0.5);
   check(
-    "15k displaced results: all moved, in a time bound",
-    okOrder && ms < 300,
-    `${ms.toFixed(1)} ms`
+    "15k displaced results: all moved, in time that grows with the turns (4 times the turns, under 8 times the time)",
+    okOrder && ratio < 8,
+    `${smallMs.toFixed(1)} ms for 3,750 turns, ${ms.toFixed(1)} ms for 15,000, ${ratio.toFixed(1)} times`
   );
 }
 

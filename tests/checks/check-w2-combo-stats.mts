@@ -26,7 +26,7 @@ const statsRoute = await import("../../src/app/api/provider-stats/route.ts");
 // Two requests through the combo "shop": 1 s and 2 s, so the average is 1.5 s.
 recordComboRequest("shop", "openai/gpt-4o", { success: true, latencyMs: 1000 });
 recordComboRequest("shop", "openai/gpt-4o", { success: true, latencyMs: 2000 });
-const data = await (await statsRoute.GET()).json();
+const data = await (await statsRoute.GET(new Request("http://localhost/api/provider-stats"))).json();
 const shop = data?.comboMetrics?.shop;
 check(
   "the route sends the combo with its average time",
@@ -46,7 +46,8 @@ check(
   helpersAt > 0 && componentAt > helpersAt && blockAt > componentAt && blockEnd > blockAt
 );
 const moduleText = `${source.slice(helpersAt, componentAt)}
-export function renderCombo(h, Fragment, data, t, GroupHead, Rows, ScrollX) {
+export function renderCombo(h, Fragment, data, t, kit) {
+  const { Card, Table, TableHeader, TableBody, TableRow, TableHead, TableCell, formatComboSuccessRate } = kit;
   return <>${source.slice(blockAt, blockEnd)}</>;
 }`;
 const { code } = transformSync(moduleText, {
@@ -60,21 +61,34 @@ const moduleFile = path.join(process.env.DATA_DIR || os.tmpdir(), "combo-stats-b
 fs.writeFileSync(moduleFile, code);
 const { renderCombo } = await import(pathToFileURL(moduleFile).href);
 
-// Plain stand-ins for the page's layout parts; t gives the message key.
+// Plain stand-ins for the page's kit parts (the card shows its title); t gives the message key.
 const Box = ({ children }: { children?: ReactNode }) => createElement("div", null, children);
-const GroupHead = ({ title }: { title: string }) => createElement("h2", null, title);
+const Card = ({ title, children }: { title?: string; children?: ReactNode }) =>
+  createElement("section", null, createElement("h2", null, title), children);
+const { formatComboSuccessRate } = await import("../../src/lib/usage/providerStatsFormatters.ts");
+const kit = {
+  Card,
+  Table: Box,
+  TableHeader: Box,
+  TableBody: Box,
+  TableRow: Box,
+  TableHead: Box,
+  TableCell: Box,
+  formatComboSuccessRate,
+};
 const t = (key: string) => key;
 const html = renderToStaticMarkup(
-  createElement(() => renderCombo(createElement, Fragment, data, t, GroupHead, Box, Box))
+  createElement(() => renderCombo(createElement, Fragment, data, t, kit))
 );
 check(
   "the combo block is shown for the combo",
   html.includes("shop") && html.includes("comboMetrics")
 );
+// The block is one table now (it scrolls on a phone): its "Avg total" cell shows the time.
 const shown = html.split("1.5s").length - 1;
 check(
-  "the phone rows and the table show the average time 1.5s",
-  shown === 2,
+  "the table shows the average time 1.5s",
+  shown === 1,
   `"1.5s" ${shown} times; dashes ${html.split("—").length - 1}`
 );
 

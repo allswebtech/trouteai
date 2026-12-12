@@ -13,7 +13,7 @@ import {
 } from "../config/kiroIdentity.ts";
 import { createHash } from "node:crypto";
 import { v4 as uuidv4 } from "uuid";
-import { refreshKiroToken } from "../services/tokenRefresh.ts";
+import { getAccessToken } from "../services/tokenRefresh.ts";
 import {
   isExternalIdpAuthMethod,
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_HEADER,
@@ -179,6 +179,14 @@ const KIRO_REFUSAL_FALLBACK: Record<string, string> = {
   "claude-opus-5": "claude-opus-4.8",
   "claude-sonnet-5.5": "claude-sonnet-5",
 };
+
+/**
+ * Internal header on a Kiro answer that is a refusal before any content (also after the fallback
+ * model refused too, or could not be asked). chatCore then does not count the answer as a
+ * success of the account, so a refusal cannot clear the account's request-rejected cooldown.
+ * Like every x-trouteai- header it is never forwarded to the client.
+ */
+export const KIRO_REFUSED_BEFORE_CONTENT_HEADER = "x-trouteai-refused-before-content";
 
 export function kiroRefusalFallbackModel(modelId: string): string {
   if (process.env.TROUTEAI_KIRO_REFUSAL_FALLBACK === "0") return "";
@@ -861,8 +869,11 @@ export class KiroExecutor extends BaseExecutor {
       headers,
       transformedBody: sent,
     });
-    const refusalAnswer = (category: string, explanation: string) =>
-      result(kiroRefusalSseResponse(model, category, explanation, answerFormat));
+    const refusalAnswer = (category: string, explanation: string) => {
+      const refusal = kiroRefusalSseResponse(model, category, explanation, answerFormat);
+      refusal.headers.set(KIRO_REFUSED_BEFORE_CONTENT_HEADER, "1");
+      return result(refusal);
+    };
     const ask = (payload: string, signal: AbortSignal | null | undefined) =>
       fetch(url, { method: "POST", headers, body: payload, signal });
     // Every refusal Kiro gives is counted by account and request size and logged in one line.
@@ -1020,6 +1031,8 @@ export class KiroExecutor extends BaseExecutor {
     });
     if (answeringModel !== model)
       response.headers.set("x-trouteai-answering-model", answeringModel);
+    // The last answer looked at is a refusal before any content: nothing but the refusal follows.
+    if (peeked.refused) response.headers.set(KIRO_REFUSED_BEFORE_CONTENT_HEADER, "1");
     return result(response, sentBody);
   }
 
@@ -1076,12 +1089,11 @@ export class KiroExecutor extends BaseExecutor {
     if (!credentials.refreshToken) return null;
 
     try {
-      // Use centralized refreshKiroToken function (handles both AWS SSO OIDC and Social Auth)
-      const result = await refreshKiroToken(
-        credentials.refreshToken,
-        credentials.providerSpecificData,
-        log
-      );
+      // Through getAccessToken, as the refresh before a request: the requests that meet a 401 on
+      // one account share one refresh (Kiro's refresh tokens work once), Kiro's refreshes run one
+      // at a time, and inside that lane a token another request already rotated, or a newer one
+      // the account holds, is taken without a second call.
+      const result = await getAccessToken(this.provider, credentials, log);
 
       if (!result || result.error) return result;
 

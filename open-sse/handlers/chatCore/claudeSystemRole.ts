@@ -7,7 +7,18 @@
  * chat role, so they must be hoisted. `developer` is OpenAI's Responses-API rename of `system` and
  * is treated identically. Mutates the payload in place; behaviour is byte-identical to the previous
  * top-level definition (still re-exported from chatCore.ts for existing importers/tests).
+ *
+ * `relocateHoistedCacheBoundary` keeps that hoist from destroying the client's prompt-cache
+ * layout; both hoisting implementations share it.
  */
+
+// Re-exported from its canonical home in claudeCodeConstraints.ts so existing
+// importers of this module keep working.
+import { relocateDirectiveOnlyMessages } from "../../services/claudeCodeConstraints.ts";
+import { resolveClaudeMidConversationSystemPolicy } from "../../services/claudeMidConversationSystem.ts";
+import { FORMATS } from "../../translator/formats.ts";
+
+export { relocateDirectiveOnlyMessages };
 
 /**
  * Models that take a `role: "system"` turn inside `messages` (no beta header): an instruction
@@ -227,6 +238,21 @@ export function extractSystemRoleMessages(
         }
       }
     }
+    // Directive payload (message-level output_config, as emitted by Claude
+    // Code clients): the message itself is lifted away, so fold its output
+    // configuration into the top-level parameter instead of silently dropping
+    // it — whatever shape the content had. An explicit top-level output_config
+    // wins, and among several directive messages the first one wins.
+    if (payload.output_config == null) {
+      const directive = sm as Record<string, unknown>;
+      if (
+        directive.output_config != null &&
+        typeof directive.output_config === "object" &&
+        !Array.isArray(directive.output_config)
+      ) {
+        payload.output_config = directive.output_config;
+      }
+    }
   }
   if (extraBlocks.length > 0) {
     const existingSystem = payload.system;
@@ -239,4 +265,107 @@ export function extractSystemRoleMessages(
     }
   }
   payload.messages = staying;
+}
+
+/**
+ * Hoists the leading run of text-bearing system-role messages (everything
+ * before the first real user/assistant turn) into the top-level `system`
+ * parameter. Anthropic treats `messages[0]` as the initial system prompt
+ * position and rejects any non-directive system-role message there ("use the
+ * top-level 'system' parameter for the initial system prompt"), which is
+ * exactly where the Output Styles injection lands on the mid-conversation
+ * system passthrough (provider `claude` + 1M-context models). Only the leading
+ * run is hoisted so genuine mid-conversation system turns keep their position
+ * and cache prefix; empty (directive-only) messages in the run are left in
+ * place for relocateDirectiveOnlyMessages to handle.
+ */
+export function hoistLeadingTextSystemMessages(payload: Record<string, unknown>): void {
+  if (!Array.isArray(payload.messages) || payload.messages.length === 0) return;
+  const messages = payload.messages as Array<Record<string, unknown>>;
+  const isSystemRole = (role: unknown): boolean =>
+    typeof role === "string" &&
+    (role.toLowerCase() === "system" || role.toLowerCase() === "developer");
+
+  const blocks: Array<Record<string, unknown>> = [];
+  const kept: Array<Record<string, unknown>> = [];
+  let i = 0;
+  for (; i < messages.length; i++) {
+    const m = messages[i];
+    if (m == null || typeof m !== "object" || !isSystemRole(m.role)) break;
+    if (typeof m.content === "string") {
+      if (m.content.length > 0) blocks.push({ type: "text", text: m.content });
+      continue;
+    }
+    if (Array.isArray(m.content) && m.content.length > 0) {
+      let hoisted = false;
+      for (const block of m.content as Array<Record<string, unknown>>) {
+        if (block?.type === "text" && typeof block.text === "string" && block.text.length > 0) {
+          blocks.push({ type: "text", text: block.text });
+          hoisted = true;
+        }
+      }
+      if (!hoisted) kept.push(m);
+      continue;
+    }
+    kept.push(m);
+  }
+  if (blocks.length === 0) return;
+
+  const existing = payload.system;
+  if (typeof existing === "string" && existing.length > 0) {
+    payload.system = [{ type: "text", text: existing }, ...blocks];
+  } else if (Array.isArray(existing)) {
+    payload.system = [...(existing as Array<Record<string, unknown>>), ...blocks];
+  } else {
+    payload.system = blocks;
+  }
+  payload.messages = [...kept, ...messages.slice(i)];
+}
+
+/** Routing context of a native Claude upstream call (the target format is always Claude). */
+export type SystemRoleRoute = {
+  provider?: string | null;
+  /** The model sent upstream (keepsMidConversationSystem decides by it). */
+  model?: string | null;
+  sourceFormat?: string | null;
+  /** The connection's providerSpecificData (carries the keepMidConversationSystem opt-in). */
+  providerSpecificData?: unknown;
+};
+
+/**
+ * Picks how system/developer turns leave messages[] before a native Claude upstream call.
+ * Upstreams that accept mid-conversation system turns (resolveClaudeMidConversationSystemPolicy:
+ * per-connection keepMidConversationSystem opt-in) only get the leading run hoisted
+ * (and directive-only messages moved off messages[0]), so later turns keep their position
+ * and the cache prefix stays stable. Accepting `system` turns says nothing about OpenAI
+ * `developer` turns, so a body carrying one keeps the full hoist.
+ */
+export function liftSystemRoleMessages(
+  payload: Record<string, unknown>,
+  route?: SystemRoleRoute
+): void {
+  // Anthropic's own API on a model that takes them: a valid system turn stays where the client
+  // put it, an invalid one is lifted.
+  if (keepsMidConversationSystem(route?.provider, route?.model)) {
+    extractSystemRoleMessages(payload, { keepMidConversation: true });
+    return;
+  }
+  const preserveMidConversationSystem = resolveClaudeMidConversationSystemPolicy({
+    provider: route?.provider,
+    sourceFormat: route?.sourceFormat,
+    targetFormat: FORMATS.CLAUDE,
+    providerSpecificData: route?.providerSpecificData,
+  });
+  const messages = Array.isArray(payload.messages)
+    ? (payload.messages as Array<{ role?: unknown }>)
+    : [];
+  const hasDeveloperTurn = messages.some(
+    (m) => typeof m?.role === "string" && m.role.toLowerCase() === "developer"
+  );
+  if (preserveMidConversationSystem && !hasDeveloperTurn) {
+    hoistLeadingTextSystemMessages(payload);
+    relocateDirectiveOnlyMessages(payload);
+    return;
+  }
+  extractSystemRoleMessages(payload);
 }

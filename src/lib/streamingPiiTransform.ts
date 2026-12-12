@@ -9,17 +9,30 @@ import {
   omitEmittedOpaqueReasoningFromFlush,
   type EnvelopeLocation,
 } from "./sseTextTransform";
-import { sanitizePII } from "./piiSanitizer";
+import { sanitizePII, getPiiResponseMode, hasLivePiiOwnerPatterns } from "./piiSanitizer";
 import {
   bufferField,
+  ensureResponsesTextDeltaIds,
   flushOpenAiTextBuffers,
+  responsesTextTailDelta,
   type BufferedField,
   type TextBuffers,
 } from "./sseTextBuffers";
 
-// The generic flush skips metadata with the same rule as the live pass (classifyField, the
-// envelope's own usage subtree and token log probabilities), so fields such as `provider` or `native_finish_reason` are
-// never cleared to "" or filled with buffered answer text.
+const RECORD_STATS = { recordStats: true } as const;
+
+// With the owner's own patterns on, a scan of a held-back buffer costs one bounded run of those
+// patterns (piiPatternBudget.ts: about 0.1 to 0.25 ms, far more than the delta it scans), so a
+// buffer is scanned once it holds this many characters more than the window, not at every delta.
+// The masking is the same: whatever is sent had the whole window after it in the scanned text,
+// and a match that spans deltas is in the buffer whole when the scan comes. Without own patterns
+// every delta is scanned, as before. The detect-only scan of warn mode takes the same steps.
+const OWNER_PATTERN_SCAN_STEP = 64;
+
+// Skip recognized system metadata (same `classifyField`/METADATA_KEYS and envelope
+// `isMetadataSubtree` guard as sanitizeObject in sseTextTransform.ts) so fields like
+// `provider`, `native_finish_reason`, or envelope `usage.usage_evidence` are never
+// cleared to "" or refilled with buffered answer text during generic flush.
 function clearGenericDeltas(obj: any, parentKey = "", location: EnvelopeLocation = "root"): void {
   if (!obj || typeof obj !== "object") return;
   const isArray = Array.isArray(obj);
@@ -92,7 +105,7 @@ export interface PiiTransformOptions {
   windowSize?: number;
 }
 
-/** Mask PII in a streamed answer, with a held-back tail of its own per block or choice. */
+/** Sanitize streamed PII while preserving independent tails for each block or choice. */
 export function createPiiSseTransform(options?: PiiTransformOptions): TransformStream {
   const choiceBuffers = new Map<string, TextBuffers>();
 
@@ -121,6 +134,27 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
   }
   const W = windowSize;
 
+  // warn mode with own patterns: the detect-only scan, a step of text at a time (the bytes
+  // still go out at once, unchanged)
+  const warnHeld = new Map<string, string>();
+  const warnScan = (text: string, key: string, isStopSignal: boolean) => {
+    if (!hasLivePiiOwnerPatterns()) {
+      sanitizePII(text);
+      return;
+    }
+    const held = (warnHeld.get(key) ?? "") + text;
+    if (!isStopSignal && held.length < OWNER_PATTERN_SCAN_STEP) {
+      warnHeld.set(key, held);
+      return;
+    }
+    warnHeld.delete(key);
+    sanitizePII(held);
+  };
+  const warnScanRest = () => {
+    for (const held of warnHeld.values()) sanitizePII(held);
+    warnHeld.clear();
+  };
+
   const processor = (
     text: string,
     category: FieldCategory,
@@ -133,12 +167,30 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
     if (field === "toolArgs" || field === "partialJson") {
       return text;
     }
+    // warn/off never mutate the payload: detect-only, emit the original bytes immediately
+    // (no sliding-window buffering/re-chunking) so the stream stays byte-identical.
+    const mode = getPiiResponseMode();
+    if (mode === "warn" || mode === "off") {
+      if (mode === "warn") warnScan(text, `${index}:${field}`, isStopSignal);
+      return text;
+    }
     if (isSnapshot) {
-      return sanitizePII(text).text;
+      return sanitizePII(text, false, RECORD_STATS).text;
     }
     const buffers = getBuffers(index);
     buffers[field] += text;
-    const { text: sanitized, endMatchIndex } = sanitizePII(buffers[field], !isStopSignal);
+    if (
+      !isStopSignal &&
+      buffers[field].length < W + OWNER_PATTERN_SCAN_STEP &&
+      hasLivePiiOwnerPatterns()
+    ) {
+      return "";
+    }
+    const { text: sanitized, endMatchIndex } = sanitizePII(
+      buffers[field],
+      !isStopSignal,
+      RECORD_STATS
+    );
     let emitLength = isStopSignal ? sanitized.length : Math.max(0, sanitized.length - W);
 
     // Cap emitLength at the start of any PII that touched the end of the buffer
@@ -160,15 +212,16 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
     return toEmit;
   };
 
-  /** A block stop finalizes that block only: another open block may still extend a match. */
+  /** Finalize only the closing Claude block; other blocks may still extend a PII match. */
   const onFlush = (lastJson: any, isJsonStream = false, lastContentJson: any = null): any => {
+    warnScanRest();
     const closingKey = `${typeof lastJson?.index === "number" ? lastJson.index : 0}_0`;
     for (const [index, buffers] of choiceBuffers.entries()) {
       if (lastJson?.type === "content_block_stop" && index !== closingKey) continue;
       for (const key of Object.keys(buffers)) {
         const field = key as BufferedField;
         if (buffers[field]) {
-          buffers[field] = sanitizePII(buffers[field]).text;
+          buffers[field] = sanitizePII(buffers[field], false, RECORD_STATS).text;
         }
       }
     }
@@ -209,9 +262,10 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
       return null;
     }
 
-    // 1. Claude: one typed delta per held-back field and content block. A block stop drains
-    // that block only; message end and the end of the stream drain them all. A `ping` last is
-    // still a Claude stream, and an error frame drains them all before it goes out.
+    // 1. Claude format: one correctly typed delta per held-back field, per content block.
+    // A block stop drains that block only; message termination and EOF drain all tails.
+    // A trailing `ping` is still a Claude stream, and an error frame drains all tails before it
+    // goes out.
     if (
       typeof lastJson.type === "string" &&
       (lastJson.type.startsWith("message") ||
@@ -258,7 +312,7 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
       return frames.length === 1 ? frames[0] : frames;
     }
 
-    // 2. OpenAI Chat Completions: the held-back tails only.
+    // 2. OpenAI Chat Completions
     if (lastJson.choices && Array.isArray(lastJson.choices)) {
       return flushOpenAiTextBuffers(
         { get: getBuffers, takeAll: () => Array.from(choiceBuffers) },
@@ -268,9 +322,17 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
 
     // 3. Responses API
     if (typeof lastJson.type === "string" && lastJson.type.startsWith("response.")) {
-      const finalJson = JSON.parse(JSON.stringify(lastJson));
-      const idx = typeof finalJson.output_index === "number" ? finalJson.output_index : 0;
+      const idx = typeof lastJson.output_index === "number" ? lastJson.output_index : 0;
       const buffers = getBuffers(`${idx}_0`);
+      // Never clone a terminal event (output_item.done etc.) — that replays it with the same
+      // sequence_number. Emit the buffered text as a fresh text delta instead.
+      if (!lastJson.type.endsWith(".delta")) {
+        if (!buffers.content) return null;
+        const delta = buffers.content;
+        buffers.content = "";
+        return responsesTextTailDelta(lastJson, idx, delta);
+      }
+      const finalJson = JSON.parse(JSON.stringify(lastJson));
       if (buffers.content) {
         finalJson.delta = buffers.content;
         buffers.content = "";
@@ -281,6 +343,7 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
         };
         buffers.toolArgs = "";
       }
+      ensureResponsesTextDeltaIds(finalJson, idx);
       return finalJson;
     }
 
@@ -329,4 +392,61 @@ export function createPiiSseTransform(options?: PiiTransformOptions): TransformS
   return createSseTextTransform(processor, onFlush, undefined, {
     releaseResponsesLane: (key) => choiceBuffers.delete(key),
   });
+}
+
+/**
+ * Per-request gate for the streaming PII transform. Same truth as the
+ * non-streaming post-call guardrail: `pii-masker` in the disabled list
+ * skips the transform so bytes pass through untouched.
+ */
+export interface PiiGate {
+  piiDisabledGuardrails: string[];
+}
+
+/**
+ * Decide whether the PII transform joins the chain. Pure: the list comes
+ * from the resolver, already normalized (`pii_masker` reads as
+ * `pii-masker`).
+ */
+export function isPiiTransformEnabled(gate: PiiGate): boolean {
+  return !gate.piiDisabledGuardrails.includes("pii-masker");
+}
+
+/**
+ * Resolve the per-request gate from injected readers.
+ * `resolveDisabledGuardrails` defaults to the production reader; tests
+ * inject fakes. Fail-open to the historical behavior on reader errors.
+ */
+export async function resolvePiiGate(args: {
+  resolveDisabledGuardrails?: (input: {
+    apiKeyInfo?: unknown;
+    body?: unknown;
+    headers?: unknown;
+  }) => string[];
+  apiKeyInfo?: unknown;
+  body?: unknown;
+  headers?: unknown;
+}): Promise<PiiGate> {
+  let disabled: string[] = [];
+  try {
+    if (args.resolveDisabledGuardrails) {
+      disabled =
+        args.resolveDisabledGuardrails({
+          apiKeyInfo: args.apiKeyInfo,
+          body: args.body,
+          headers: args.headers,
+        }) ?? [];
+    } else {
+      const { resolveDisabledGuardrails } = await import("./guardrails");
+      disabled =
+        resolveDisabledGuardrails({
+          apiKeyInfo: args.apiKeyInfo as Record<string, unknown> | null | undefined,
+          body: args.body,
+          headers: args.headers as Headers | Record<string, unknown> | null | undefined,
+        }) ?? [];
+    }
+  } catch {
+    disabled = [];
+  }
+  return { piiDisabledGuardrails: disabled };
 }

@@ -3,22 +3,22 @@
  * Pure data literal; re-exported by the providers.ts barrel. No behavior change.
  */
 export const NOAUTH_PROVIDERS = {
-  opencode: {
-    id: "opencode",
-    alias: "oc",
-    name: "OpenCode Free",
+  "devin-cli-agentic": {
+    id: "devin-cli-agentic",
+    alias: "dva",
+    name: "Devin CLI Agentic Bridge",
     icon: "terminal",
-    color: "#E87040",
-    textIcon: "OC",
-    website: "https://opencode.ai",
+    color: "#635BFF",
+    textIcon: "DV",
+    website: "https://docs.devin.ai/work-with-devin/devin-cli",
     noAuth: true,
-    hasFree: true,
+    hasFree: false,
     serviceKinds: ["llm"],
-    authHint: "No API key required — uses OpenCode's public free endpoint.",
-    freeNote:
-      "No API key required — public OpenCode endpoint with Kimi, GLM, Qwen, MiMo, MiniMax models.",
+    isLocalCli: true,
+    toolCalling: "emulated",
+    authHint: "Authentication is owned by the official Devin CLI in its isolated bridge volume.",
     notice: {
-      text: "OpenCode Free uses the public OpenCode endpoint (https://opencode.ai/zen/v1). No signup or API key needed. Rate limits apply.",
+      text: "This provider accepts only the official Devin CLI over local ACP stdio and never falls back to another provider.",
     },
   },
   "duckduckgo-web": {
@@ -29,62 +29,49 @@ export const NOAUTH_PROVIDERS = {
     color: "#DE5833",
     textIcon: "DDG",
     website: "https://duckduckgo.com/duckchat",
+    subscriptionRisk: true,
+    riskNoticeVariant: "unofficial-service",
     noAuth: true,
     hasFree: true,
     serviceKinds: ["llm"],
     freeNote: "Free — anonymous access to multiple AI models via DuckDuckGo.",
     authHint: "No credentials required — DuckDuckGo AI Chat is anonymous and free.",
+    // Shown on its dashboard card: without one of these two settings every request answers
+    // the same requirement (open-sse/executors/duckduckgo-web/solverGate.ts).
+    notice: {
+      text:
+        "It needs the browser pool on this server (TROUTEAI_BROWSER_POOL=on). " +
+        "TROUTEAI_DDG_UNSAFE_NODE_SOLVER=1 instead runs duck.ai's challenge script inside the gateway process, at your own risk.",
+    },
     // tools[] is prompt-emulated via webTools.ts (parseToolCallsFromText).
     toolCalling: "emulated",
+    // Transport gate (read by emulatedNoAuthAllowlist.ts): with the browser pool
+    // enabled (TROUTEAI_BROWSER_POOL / WEB_COOKIE_USE_BROWSER) a request runs
+    // through a local Playwright/Cloakbrowser page instead of the HTTP path.
+    browserBacked: true,
   },
-  "felo-web": {
-    id: "felo-web",
-    alias: "felo",
-    name: "Felo",
-    icon: "travel_explore",
-    color: "#5B7FFF",
-    textIcon: "FL",
-    website: "https://felo.ai",
+  "cloudflare-playground": {
+    id: "cloudflare-playground",
+    alias: "cfp",
+    name: "Cloudflare AI Playground",
+    icon: "cloud",
+    color: "#F38020",
+    textIcon: "CF",
+    website: "https://playground.ai.cloudflare.com",
     noAuth: true,
     hasFree: true,
     serviceKinds: ["llm"],
-    freeNote: "Free — anonymous access to Felo's chat/search-agent aggregator. No API key.",
-    authHint: "No credentials required — Felo is a free, no-signup chat/search aggregator.",
+    toolCalling: "emulated",
+    // Transport gate (read by emulatedNoAuthAllowlist.ts): every request opens
+    // the cf_agent WebSocket inside a local Playwright/Chromium page.
+    browserBacked: true,
+    freeNote:
+      "Free — Cloudflare's AI Playground: GLM 5.2, Kimi K2.7 Code, DeepSeek V4 Pro, gpt-oss-120B and 16 more. No account, no API key.",
+    authHint:
+      "No credentials required — anonymous browser sessions over a reverse-engineered cf_agent WebSocket protocol (Playwright transport).",
     notice: {
-      text: "Felo uses a reverse-engineered public endpoint (no official API). No signup or API key needed. Behavior may change without notice if Felo updates its frontend.",
+      text: "Cloudflare AI Playground uses a reverse-engineered anonymous WebSocket protocol (no official API). Requires Playwright with a Chromium browser on first request. Rate limits apply per IP (error 3021).",
     },
-  },
-  theoldllm: {
-    id: "theoldllm",
-    alias: "tllm",
-    name: "The Old LLM (Free)",
-    icon: "auto_awesome",
-    color: "#8B5CF6",
-    textIcon: "TL",
-    website: "https://theoldllm.vercel.app",
-    noAuth: true,
-    hasFree: true,
-    serviceKinds: ["llm"],
-    freeNote:
-      "Free — GPT-5.4, Claude 4.6 Opus/Sonnet/Haiku, + more. No API key — tokens auto-generated via browser.",
-    authHint:
-      "No credentials required. The executor auto-generates access tokens via an embedded Playwright browser instance.",
-  },
-  chipotle: {
-    id: "chipotle",
-    alias: "pepper",
-    name: "Chipotle Pepper AI (Free)",
-    icon: "restaurant",
-    color: "#C41230",
-    textIcon: "🌯",
-    website: "https://amelia.chipotle.com",
-    noAuth: true,
-    hasFree: true,
-    serviceKinds: ["llm"],
-    freeNote:
-      "Free — Chipotle's Pepper AI (IPsoft Amelia). Anonymous sessions, no API key. Rate-limited.",
-    authHint:
-      "No credentials required. Uses Chipotle's public support chatbot via reverse-engineered SockJS/STOMP protocol.",
   },
   "veoaifree-web": {
     id: "veoaifree-web",
@@ -99,25 +86,6 @@ export const NOAUTH_PROVIDERS = {
     serviceKinds: ["video"],
     freeNote: "Free video generation — VEO 3.1, Seedance. 6 requests/hour.",
     authHint: "No auth required. Rate limited to 6 requests/hour per IP.",
-  },
-  mimocode: {
-    id: "mimocode",
-    alias: "mcode",
-    name: "MiMoCode (Free)",
-    icon: "devices",
-    color: "#FF6B35",
-    textIcon: "MC",
-    website: "https://mimo.mi.com",
-    noAuth: true,
-    hasFree: true,
-    serviceKinds: ["llm"],
-    freeNote:
-      "Free — Xiaomi MiMo models via bootstrap JWT auth. No API key required. Supports streaming.",
-    authHint:
-      "No API key required. The executor auto-generates JWT tokens via device fingerprint bootstrap.",
-    notice: {
-      text: "MiMoCode uses Xiaomi's public free AI endpoint with bootstrap-based JWT authentication. No signup needed. Rate limits apply.",
-    },
   },
   auggie: {
     id: "auggie",
@@ -139,6 +107,66 @@ export const NOAUTH_PROVIDERS = {
       text: "Augment (Auggie CLI) requires the `auggie` binary installed and authenticated locally (`auggie login`). TRouteAI spawns it as a subprocess and never sees or stores your Augment credentials.",
     },
   },
+  zcode: {
+    id: "zcode",
+    alias: "zc",
+    name: "ZCode (GLM Coding Plan)",
+    icon: "terminal",
+    color: "#3B82F6",
+    textIcon: "ZC",
+    website: "https://zcode.z.ai",
+    noAuth: true,
+    hasFree: false,
+    serviceKinds: ["llm"],
+    isLocalCli: true,
+    authHint:
+      "No API key stored by TRouteAI. The local ZCode app-server uses the existing builtin:zai-coding-plan login.",
+    notice: {
+      text: "ZCode runs locally through its native app-server. TRouteAI never receives or stores the Z.ai credential.",
+    },
+  },
+  "minimax-code": {
+    id: "minimax-code",
+    alias: "mmcode",
+    name: "MiniMax Code",
+    icon: "terminal",
+    color: "#F97316",
+    textIcon: "MC",
+    website: "https://www.minimax.io",
+    noAuth: true,
+    hasFree: false,
+    serviceKinds: ["llm"],
+    toolCalling: "native",
+    authHint:
+      "No API key stored by TRouteAI. The provider reads the local MiniMax Code profile to authenticate a run. You can also sign in to your MiniMax account from this page (device code) \u2014 the credential is written into that same local profile.",
+    notice: {
+      text: "MiniMax Code talks to the managed MiniMax subscription gateway. The credential lives in your local MiniMax Code profile: TRouteAI reads it to authenticate a run, writes a rotated credential back to it, and the dashboard sign-in writes the account credential into it too. The dashboard connection is the account entry \u2014 the credential a run uses is the one in your local profile.",
+    },
+  },
+  "codex-app-server": {
+    id: "codex-app-server",
+    alias: "cxa",
+    name: "OpenAI Codex (App-Server)",
+    icon: "code",
+    color: "#10A37F",
+    textIcon: "CA",
+    website: "https://developers.openai.com/codex/cli",
+    noAuth: true,
+    hasFree: false,
+    serviceKinds: ["llm"],
+    isLocalCli: true,
+    // No subscriptionRisk / riskNoticeVariant: unlike the `codex` provider (which
+    // replays your ChatGPT/OpenAI session token to the API), this transport drives
+    // the Codex CLI's own `codex app-server` over JSON-RPC/WebSocket. The CLI owns
+    // and self-refreshes its OAuth (~/.codex/auth.json) exactly like an interactive
+    // `codex` session — TRouteAI never replays a token to the API — so the
+    // "official session not authorized for proxy use" caveat does not apply.
+    authHint:
+      "No token stored by TRouteAI. The Codex CLI app-server manages its own ChatGPT sign-in (~/.codex/auth.json, auto-refreshed). Use \u201cSign in with ChatGPT\u201d if the CLI is not yet authenticated.",
+    notice: {
+      text: "OpenAI Codex (App-Server) drives the Codex CLI's local app-server (JSON-RPC over WebSocket). The CLI self-manages its OpenAI OAuth, so TRouteAI never sees or replays your token. Requires the codex CLI reachable at the configured app-server URL; sign in via the CLI or the dashboard \u201cSign in with ChatGPT\u201d action.",
+    },
+  },
   aihorde: {
     id: "aihorde",
     alias: "horde",
@@ -156,8 +184,24 @@ export const NOAUTH_PROVIDERS = {
     freeNote:
       "Crowdsourced inference from volunteer GPUs. Throughput is a shared queue, not a quota: there is no RPM/RPD cap, but waits grow when the network is busy.",
     notice: {
-      text: "AI Horde routes to volunteer-run workers, so responses can take minutes and tool calling is unavailable. Model availability changes as workers come and go.",
+      text: "AI Horde routes to volunteer-run workers, so chat and image jobs can take minutes and tool calling is unavailable. Chat models come from the live oai.aihorde.net catalog. Image models are listed only while Horde reports at least one worker. An optional aihorde.net API key raises queue priority (kudos).",
     },
+  },
+  "bilibili-index-translate": {
+    id: "bilibili-index-translate",
+    alias: "bilibili-index-translate",
+    name: "Bilibili Index-Translate",
+    icon: "translate",
+    color: "#0B76A6",
+    textIcon: "BI",
+    website: "https://index-translate.bilibili.com",
+    noAuth: true,
+    hasFree: true,
+    serviceKinds: ["llm"],
+    passthroughModels: true,
+    freeNote:
+      "Bilibili documents a free public translation API that needs no API key. No usage cap or API terms are published (checked 2026-12-07).",
+    authHint: "No API key is required for the public translation API.",
   },
 };
 
@@ -165,7 +209,7 @@ export const NOAUTH_PROVIDERS = {
 // upstream path runs through TRouteAI's proxy-aware global fetch. Providers
 // with browser, WebSocket, direct dispatcher, media, or local CLI paths stay
 // hidden until those paths can guarantee the configured provider proxy.
-export const NOAUTH_PROVIDER_PROXY_SUPPORTED = new Set(["opencode", "theoldllm"]);
+export const NOAUTH_PROVIDER_PROXY_SUPPORTED = new Set<string>();
 
 export function supportsNoAuthProviderProxy(providerId: string): boolean {
   return NOAUTH_PROVIDER_PROXY_SUPPORTED.has(providerId);

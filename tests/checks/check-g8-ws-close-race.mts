@@ -23,7 +23,7 @@ const MB = 1024 * 1024;
 
 const v1 = createTrouteaiWsBridge({
   baseUrl: `http://127.0.0.1:${PORT}`,
-  fetchImpl: async () => Response.json({ ok: true, path: "/v1/ws" }),
+  fetchImpl: async () => Response.json({ ok: true, originChecked: true, path: "/v1/ws" }),
 });
 const responses = createResponsesWsProxy({
   baseUrl: `http://127.0.0.1:${PORT}`,

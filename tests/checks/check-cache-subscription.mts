@@ -9,6 +9,12 @@
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-cache-subscription.mts
 import { POST as messagesPost } from "../../src/app/api/v1/messages/route.ts";
 import { createProviderConnection } from "../../src/lib/db/providers.ts";
+import { createApiKey } from "../../src/lib/db/apiKeys.ts";
+
+// The /v1 routes check the client's key themselves (an in-process call has no authz proxy
+// in front), so the requests carry a real key of the throwaway database.
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+const CLIENT_KEY = ((await createApiKey("check client", "check-machine")) as { key: string }).key;
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -86,7 +92,7 @@ const headers = {
   "anthropic-version": "2023-06-01",
   "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24",
   "x-claude-code-session-id": SESSION,
-  authorization: "Bearer gateway-client-key",
+  authorization: `Bearer ${CLIENT_KEY}`,
 };
 
 const tools = [

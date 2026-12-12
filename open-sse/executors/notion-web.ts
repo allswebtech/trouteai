@@ -1,10 +1,10 @@
 /**
  * NotionWebExecutor — Notion AI Web Session Provider (Unofficial/Experimental)
  *
- * Notion AI has no public, documented inference API (a feature request for one was declined
- * for that reason). This executor reverse-engineers the same
+ * Notion AI has no public, documented inference API (closed
+ * by the owner for that reason). This executor reverse-engineers the same
  * cookie-authenticated internal endpoint used by open-source bridges
- * (notion2api / Notion2API-go): a `token_v2` session
+ * (notion2api / Notion2API-go, cited): a `token_v2` session
  * cookie posted to `POST /api/v3/runInferenceTranscript`.
  *
  * Live capture (2026-07-19 / 2026-07-20) against a Business workspace confirmed:
@@ -22,14 +22,17 @@
  * chunk — safer than assuming unverified incremental-delta semantics.
  *
  * Auth: Cookie-based (token_v2 [+ optional space_id, notion_browser_id, user_id])
- * Method: Browser-TLS impersonation via tls-client-node (Chrome JA3). Plain
+ * Method: Browser-TLS impersonation via pinned wreq-js (Chrome JA3/JA4). Plain
  * Node/undici fetch is rejected by Notion's edge with in-band
  * `temporarily-unavailable` (HTTP 200, empty assistant text) — curl/Schannel
  * and Chrome work with the same cookie + body. See services/notionTlsClient.ts.
  */
 import { randomUUID } from "node:crypto";
 import { BaseExecutor, type ExecuteInput } from "./base.ts";
-import { makeExecutorErrorResult as makeErrorResult } from "../utils/error.ts";
+import {
+  makeExecutorErrorResult as makeErrorResult,
+  sanitizeErrorMessage,
+} from "../utils/error.ts";
 import {
   BROWSER_HEADERS,
   extractNotionUserIdFromCookie,
@@ -57,10 +60,11 @@ import {
 } from "../services/notionStreamParser.ts";
 import {
   buildNotionTranscript,
-  messagesForNotionTranscript,
   type NotionAgentOptions,
 } from "../services/notionTranscriptBuilder.ts";
-import { tlsFetchNotion, TlsClientUnavailableError } from "../services/notionTlsClient.ts";
+import { tlsFetchNotion } from "../services/notionTlsClient.ts";
+import { chromeUserAgent, newestChromeVersion } from "../utils/browserProfiles.ts";
+import { currentAppliedProxySink } from "../utils/proxyFetch.ts";
 
 // Re-exported for unit tests that destructure `mod.<name>` on this module.
 export {
@@ -83,8 +87,11 @@ export {
 // Both app.notion.com and www.notion.so work; prefer the AI surface host.
 const BASE_URL = "https://app.notion.com";
 const NOTION_URL = `${BASE_URL}/api/v3/runInferenceTranscript`;
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+// Resolved lazily: computing the UA at module scope would throw at import
+// time when the wreq-js runtime is unavailable.
+function notionUserAgent(): string {
+  return chromeUserAgent("Windows NT 10.0; Win64; x64", newestChromeVersion());
+}
 // Match a recent live browser capture (web_providers/notion.txt, 2026-07-20).
 const NOTION_CLIENT_VERSION = "23.13.20260720.1949";
 
@@ -311,6 +318,16 @@ function clientFacingModelId(model: unknown): string {
   return clientFacingModel;
 }
 
+function sanitizeNotionTransportError(error: unknown): string {
+  let candidate = error;
+  try {
+    if (error instanceof Error) candidate = error.message;
+  } catch {
+    // Keep the unknown value for the canonical fail-closed sanitizer.
+  }
+  return sanitizeErrorMessage(candidate).trim() || "unknown error";
+}
+
 /** Resolves workspace + user (cached). Required for createThread payloads. */
 async function resolveExecuteWorkspace(
   cookie: string,
@@ -391,7 +408,7 @@ function buildNotionExecuteHeaders(opts: {
     isCustom && agentPathId ? `${BASE_URL}/agent/${agentPathId}?wfv=chat` : `${BASE_URL}/ai`;
   const reqHeaders: Record<string, string> = {
     "Content-Type": "application/json",
-    "User-Agent": USER_AGENT,
+    "User-Agent": notionUserAgent(),
     Accept: "application/x-ndjson",
     Cookie: opts.cookie,
     Origin: BASE_URL,
@@ -483,7 +500,11 @@ async function sendNotionInferenceRequest(opts: {
   reqBody: Record<string, unknown>;
   reqHeaders: Record<string, string>;
   signal: ExecuteInput["signal"];
-}): Promise<{ rawText?: string; errorResult?: ReturnType<typeof makeErrorResult> }> {
+}): Promise<{
+  rawText?: string;
+  errorResult?: ReturnType<typeof makeErrorResult>;
+  receivedStatus?: number;
+}> {
   const { reqBody, reqHeaders, signal } = opts;
   // Notion's edge rejects Node/undici TLS fingerprints with in-band
   // temporarily-unavailable (HTTP 200, no assistant text). Always use the
@@ -502,42 +523,22 @@ async function sendNotionInferenceRequest(opts: {
     status = tlsRes.status;
     rawText = tlsRes.text ?? "";
   } catch (err) {
-    if (err instanceof TlsClientUnavailableError) {
-      // Fall back to plain fetch only when the native TLS sidecar is missing —
-      // better a degraded path than a hard crash on platforms without the binary.
-      try {
-        const upstream = await fetch(NOTION_URL, {
-          method: "POST",
-          headers: reqHeaders,
-          body: JSON.stringify(reqBody),
-          signal: signal ?? undefined,
-        });
-        status = upstream.status;
-        rawText = await upstream.text().catch(() => "");
-      } catch (fallbackErr) {
-        return {
-          errorResult: makeErrorResult(
-            502,
-            `Notion fetch failed: ${fallbackErr instanceof Error ? fallbackErr.message : "unknown error"}`,
-            reqBody,
-            NOTION_URL
-          ),
-        };
-      }
-    } else {
-      return {
-        errorResult: makeErrorResult(
-          502,
-          `Notion fetch failed: ${err instanceof Error ? err.message : "unknown error"}`,
-          reqBody,
-          NOTION_URL
-        ),
-      };
-    }
+    // Fail closed: plain fetch would bypass the resolved proxy and Notion rejects
+    // undici's fingerprint anyway. A missing native binding is a packaging error,
+    // not permission to leak a direct request.
+    return {
+      errorResult: makeErrorResult(
+        502,
+        `Notion fetch failed: ${sanitizeNotionTransportError(err)}`,
+        reqBody,
+        NOTION_URL
+      ),
+    };
   }
 
   if (status === 401 || status === 403) {
     return {
+      receivedStatus: status,
       errorResult: makeErrorResult(
         status,
         "Notion session expired or invalid — re-paste token_v2 from notion.so",
@@ -549,6 +550,7 @@ async function sendNotionInferenceRequest(opts: {
 
   if (status < 200 || status >= 300) {
     return {
+      receivedStatus: status,
       errorResult: makeErrorResult(
         status || 502,
         `Notion error: ${rawText.slice(0, 500)}`,
@@ -624,7 +626,7 @@ export class NotionWebExecutor extends BaseExecutor {
     const clientThreadId = readClientThreadId(requestBody, inboundHeaders ?? undefined);
     // Namespace the thread cache PER CALLER (hash of the caller's cookie) AND by custom
     // agent, so (a) two users of the same Notion space never share a cached thread
-    // (cross-tenant IDOR) and (b) default AI and agents never share threads.
+    // (cross-tenant IDOR, review) and (b) default AI and agents never share threads.
     const callerScope = hashNotionCallerCookie(cookie);
     const threadSpaceKey = agent.workflowId
       ? `caller:${callerScope}|${spaceId}|wf:${agent.workflowId}`
@@ -641,6 +643,7 @@ export class NotionWebExecutor extends BaseExecutor {
           errorResult: ReturnType<typeof makeErrorResult>;
           retryable: boolean;
           reqBody: Record<string, unknown>;
+          receivedStatus?: number;
         };
 
     // `strictNullChecks: false` narrows a boolean-literal discriminant on the positive
@@ -674,7 +677,7 @@ export class NotionWebExecutor extends BaseExecutor {
         notionThreadMarkCreateAttempted(rootKey, opts.threadId);
       }
 
-      const { rawText, errorResult } = await sendNotionInferenceRequest({
+      const { rawText, errorResult, receivedStatus } = await sendNotionInferenceRequest({
         reqBody,
         reqHeaders,
         signal,
@@ -684,7 +687,7 @@ export class NotionWebExecutor extends BaseExecutor {
         // HTTP-level failure — keep sticky binding so the next turn reuses threadId
         const status = errorResult.response?.status ?? 502;
         const retryable = status === 429 || status === 503 || status >= 500;
-        return { ok: false, errorResult, retryable, reqBody };
+        return { ok: false, errorResult, retryable, reqBody, receivedStatus };
       }
 
       const raw = rawText || "";
@@ -732,6 +735,10 @@ export class NotionWebExecutor extends BaseExecutor {
     }
 
     if (isFailedAttempt(attempt)) {
+      const sink = currentAppliedProxySink();
+      if (sink && attempt.receivedStatus !== undefined && attempt.receivedStatus >= 400) {
+        sink.upstreamStatus = attempt.receivedStatus;
+      }
       return attempt.errorResult;
     }
 

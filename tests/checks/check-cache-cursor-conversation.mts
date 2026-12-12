@@ -113,10 +113,19 @@ check(
   Buffer.from(fallback.body).includes(Buffer.from("given-id"))
 );
 
-const t0 = performance.now();
-for (let i = 0; i < 5000; i++) wireId(turn2, { "user-agent": "x" }, "conn-1");
-const us = ((performance.now() - t0) / 5000) * 1000;
-check("deriving the id stays cheap (under 50 us)", us < 50, `${us.toFixed(1)} us`);
+// Timed in this thread's CPU time (a slow or busy computer does not count), the fastest of five
+// rounds.
+const cpuMs = () => {
+  const used = process.threadCpuUsage();
+  return (used.user + used.system) / 1000;
+};
+let us = Infinity;
+for (let round = 0; round < 5; round++) {
+  const at = cpuMs();
+  for (let i = 0; i < 5000; i++) wireId(turn2, { "user-agent": "x" }, "conn-1");
+  us = Math.min(us, ((cpuMs() - at) / 5000) * 1000);
+}
+check("deriving the id stays cheap (under 50 us of CPU)", us < 50, `${us.toFixed(1)} us`);
 
 process.stdout.write(failed ? `\n${failed} check(s) FAILED\n` : "\nAll checks passed\n");
 process.exit(failed ? 1 : 0);

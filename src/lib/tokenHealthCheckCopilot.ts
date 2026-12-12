@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * GitHub Copilot sub-token refresh helper for the proactive token health check.
  *
@@ -9,8 +8,10 @@
  * seconds). Extracted out of tokenHealthCheck.ts to keep that file small.
  */
 
-import { getProviderConnectionById, updateProviderConnection } from "@/lib/localDb";
+import { getProviderConnectionById, updateProviderConnection } from "@/lib/db/providers";
 import { refreshCopilotToken } from "@trouteai/open-sse/services/tokenRefresh.ts";
+import { getGitHubCopilotRefreshHeaders } from "@trouteai/open-sse/config/providerHeaderProfiles.ts";
+import { runWithProxyContext } from "@trouteai/open-sse/utils/proxyFetch.ts";
 
 type HealthCheckLogger = {
   info: (tag: string, msg: string) => void;
@@ -87,5 +88,46 @@ export async function refreshGithubCopilotSubTokenIfNeeded(params: {
     }
   } catch (copilotErr) {
     logError(`${logPrefix} Error refreshing Copilot sub-token:`, copilotErr?.message || copilotErr);
+  }
+}
+
+/** Upper bound for the healthy-path GitHub /user probe (no timeout = a stuck socket hangs the sweep). */
+export const GITHUB_ACCESS_TOKEN_PROBE_TIMEOUT_MS = 10_000;
+
+/**
+ * When the Copilot sub-token is still healthy, skip rotating it — but still
+ * ask GitHub whether the parent access token is alive. A verified 401 must
+ * demote the connection (`github_access_token_invalid`); other statuses and
+ * network errors stay active.
+ *
+ * The probe replaces the `copilot_internal/v2/token` refresh on this path, so it
+ * keeps that call's egress and wire profile: it runs inside the connection's
+ * proxy context (a proxied account must never leak the host's real IP) and
+ * sends the same Copilot refresh header profile (`token <access token>`).
+ */
+export async function probeGitHubAccessToken(params: {
+  accessToken: string;
+  apiBaseUrl: string;
+  proxyConfig?: unknown;
+  timeoutMs?: number;
+}): Promise<{ status: number } | null> {
+  const base = String(params.apiBaseUrl || "")
+    .trim()
+    .replace(/\/+$/, "");
+  if (!base || !params.accessToken) return null;
+  const timeoutMs = params.timeoutMs ?? GITHUB_ACCESS_TOKEN_PROBE_TIMEOUT_MS;
+  try {
+    const response = await runWithProxyContext(params.proxyConfig ?? null, () =>
+      fetch(`${base}/user`, {
+        method: "GET",
+        headers: getGitHubCopilotRefreshHeaders(`token ${params.accessToken}`),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    );
+    // Only the status matters; release the socket.
+    await response.body?.cancel().catch(() => {});
+    return { status: response.status };
+  } catch {
+    return null;
   }
 }

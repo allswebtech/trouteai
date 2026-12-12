@@ -9,6 +9,10 @@ process.on("warning", () => {});
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
 const write = (line: string) => process.stdout.write(line + "\n");
 
+// The Firefly session id is keyed with the install key, which the server's start makes from
+// API_KEY_SECRET; this check calls the handler directly, without that start.
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+
 const { handleAdobeFireflyImageGeneration } =
   await import("../../open-sse/handlers/imageGeneration/providers/adobeFirefly.ts");
 

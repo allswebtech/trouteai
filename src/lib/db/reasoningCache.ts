@@ -79,6 +79,8 @@ export function setReasoningCache(
   reasoning: string,
   ttlMs: number = DEFAULT_TTL_MS
 ): void {
+  const PLACEHOLDER = "(prior reasoning summary unavailable)";
+  if (!reasoning || reasoning.trim() === PLACEHOLDER) return; // ponytail: never store the internal placeholder
   if (reasoning.length > MAX_ENTRY_BYTES) {
     reasoning = reasoning.slice(0, MAX_ENTRY_BYTES);
   }
@@ -99,24 +101,32 @@ export function setReasoningCache(
  */
 export function getReasoningCache(
   toolCallId: string
-): { reasoning: string; provider: string; model: string; expiresAtMs: number | null } | null {
+): { reasoning: string; provider: string; model: string; expiresAt: string } | null {
   const db = getDbInstance();
   const row = db
     .prepare(
-      `SELECT reasoning, provider, model, ${EXPIRES_AT_EPOCH_SQL} AS expires_epoch FROM reasoning_cache
+      `SELECT reasoning, provider, model, expires_at FROM reasoning_cache
        WHERE tool_call_id = ? AND ${EXPIRES_AT_EPOCH_SQL} > unixepoch('now')`
     )
     .get(toolCallId) as
-    | { reasoning: string; provider: string; model: string; expires_epoch: number | null }
+    | {
+        reasoning: string;
+        provider: string;
+        model: string;
+        expires_at: number | string;
+      }
     | undefined;
-  if (!row) return null;
-  const epoch = Number(row.expires_epoch);
-  return {
-    reasoning: row.reasoning,
-    provider: row.provider,
-    model: row.model,
-    expiresAtMs: Number.isFinite(epoch) ? epoch * 1000 : null,
-  };
+
+  const PLACEHOLDER = "(prior reasoning summary unavailable)";
+  if (row && row.reasoning && row.reasoning.trim() === PLACEHOLDER) return null;
+  return row
+    ? {
+        reasoning: row.reasoning,
+        provider: row.provider,
+        model: row.model,
+        expiresAt: epochSecondsToIso(row.expires_at),
+      }
+    : null;
 }
 
 /**

@@ -29,6 +29,7 @@ process.umask(0o022);
 
 const { createProviderConnection } = await import("../../src/lib/db/providers.ts");
 const { POST: messagesPost } = await import("../../src/app/api/v1/messages/route.ts");
+const { createApiKey } = await import("../../src/lib/db/apiKeys.ts");
 const { backupDbFile } = await import("../../src/lib/db/backup.ts").catch(() => ({
   backupDbFile: null as any,
 }));
@@ -62,10 +63,17 @@ await createProviderConnection({
   apiKey: "sk-ant-api03-fake-perm",
   isActive: true,
 });
+// The route checks the client's key itself (an in-process call has no authz proxy in front).
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+const clientKey = ((await createApiKey("check client", "check-machine")) as { key: string }).key;
 const res = await messagesPost(
   new Request("http://localhost/v1/messages", {
     method: "POST",
-    headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+    headers: {
+      "content-type": "application/json",
+      "anthropic-version": "2023-06-01",
+      authorization: `Bearer ${clientKey}`,
+    },
     body: JSON.stringify({
       model: "anthropic/claude-opus-5-5",
       max_tokens: 8,

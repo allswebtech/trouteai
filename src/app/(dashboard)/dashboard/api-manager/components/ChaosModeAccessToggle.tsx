@@ -1,5 +1,7 @@
 "use client";
 
+import Toggle from "@/shared/components/Toggle";
+
 import { useTranslations } from "next-intl";
 
 /**
@@ -7,7 +9,7 @@ import { useTranslations } from "next-intl";
  * API key's ability to call the Chaos Mode dispatch endpoints
  * (`POST /api/chaos/run`, `POST /api/skills/collect/chaos`) via the
  * `chaosModeEnabled` permission. Extracted out of ApiManagerPageClient.tsx
- * (to keep that file small) following the
+ * (frozen god-file — see config/quality/file-size-baseline.json) following the
  * same pattern as UsageLimitSettings.tsx.
  */
 export function ChaosModeAccessToggle({
@@ -18,7 +20,6 @@ export function ChaosModeAccessToggle({
   onToggle: () => void;
 }) {
   const tChaos = useTranslations("chaosConfig");
-  const tc = useTranslations("common");
 
   return (
     <div className="flex items-start justify-between gap-3 p-3 rounded-lg border border-warning/20 bg-warning/5">
@@ -26,20 +27,13 @@ export function ChaosModeAccessToggle({
         <p className="text-sm font-medium text-text-main">{tChaos("keyPermission")}</p>
         <p className="text-xs text-text-muted">{tChaos("keyPermissionDesc")}</p>
       </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={enabled}
-        onClick={onToggle}
-        className={`inline-flex shrink-0 items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors ${
-          enabled
-            ? "bg-warning/15 text-warning border border-warning/30"
-            : "bg-surface-2 text-text-muted border border-border"
-        }`}
-      >
-        <span className="material-symbols-outlined text-[14px]">blender</span>
-        {tChaos("pageTitle")} - {enabled ? tc("enabled") : tc("disabled")}
-      </button>
+      <Toggle
+        size="sm"
+        className="shrink-0"
+        checked={enabled}
+        onChange={() => onToggle()}
+        ariaLabel={tChaos("keyPermission")}
+      />
     </div>
   );
 }

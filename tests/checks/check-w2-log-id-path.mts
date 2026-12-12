@@ -33,6 +33,7 @@ export function useEffect(fn) {
 export function useImperativeHandle() {}
 export function forwardRef(render) { return { render }; }
 export function useId() { return "id"; }
+export function useSyncExternalStore(subscribe, get) { return get(); }
 export default real;
 `,
   "next/navigation": `
@@ -53,7 +54,7 @@ export function useLocale() { return "en"; }
 };
 const toUrl = (source: string) => "data:text/javascript," + encodeURIComponent(source);
 const fromPage = (parentURL: unknown) =>
-  /\/components\/(RequestTimeline|RequestLoggerV2)\.tsx/.test(String(parentURL || ""));
+  /\/components\/(RequestTimeline|RequestLoggerV2)\.tsx|\/shared\/hooks\//.test(String(parentURL || ""));
 registerHooks({
   resolve(specifier, context, next) {
     if (fromPage(context.parentURL)) {

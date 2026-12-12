@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { STATUS_CODES } from "node:http";
 
+import { getHandshakeOriginHeaders } from "./responses-ws-proxy.mjs";
 import { bridgePeerHeaders } from "./ws-peer-forward.mjs";
 
 export const WS_PUBLIC_PATHS = new Set(["/v1/ws", "/api/v1/ws"]);
@@ -17,6 +18,9 @@ export const WS_ALLOWED_ENDPOINTS = new Set([
 
 const HANDSHAKE_PATH = "/api/v1/ws";
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+// Carries the browser's upgrade headers to the handshake route for its Origin check.
+// Must match WS_HANDSHAKE_ORIGIN_HEADER in src/server/origin/wsOrigin.ts.
+const HANDSHAKE_ORIGIN_HEADER = "x-trouteai-ws-handshake";
 const WS_QUERY_TOKEN_KEYS = ["api_key", "token", "access_token"];
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -28,6 +32,10 @@ export const MAX_WS_MESSAGE_BYTES = 64 * 1024 * 1024;
 // How long a closed session still reads before the socket is destroyed (RFC 6455 7.1.1: the
 // server waits for the client to close the connection after the close frame).
 const CLOSE_GRACE_MS = 5000;
+// The most fragments one message may have (the default of the ws package). Each kept fragment
+// costs a Buffer object, so the byte limit alone does not bound memory for tiny fragments.
+const MAX_WS_FRAGMENTS = 16 * 1024;
+const EMPTY_BUFFER = Buffer.alloc(0);
 
 /** A client error that ends the session with this WebSocket close code (RFC 6455 7.4.1). */
 class WsCloseError extends Error {
@@ -79,6 +87,8 @@ function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
 function decodeClientFrames(buffer) {
   const frames = [];
   let offset = 0;
+  // Bytes the first incomplete frame needs in total, or 0 while its header is incomplete.
+  let nextFrameBytes = 0;
 
   while (buffer.length - offset >= 2) {
     const byte1 = buffer[offset];
@@ -112,7 +122,10 @@ function decodeClientFrames(buffer) {
     }
 
     const totalLength = headerLength + 4 + payloadLength;
-    if (buffer.length - offset < totalLength) break;
+    if (buffer.length - offset < totalLength) {
+      nextFrameBytes = totalLength;
+      break;
+    }
 
     const mask = buffer.subarray(offset + headerLength, offset + headerLength + 4);
     const payload = Buffer.from(buffer.subarray(offset + headerLength + 4, offset + totalLength));
@@ -127,6 +140,7 @@ function decodeClientFrames(buffer) {
   return {
     frames,
     remaining: buffer.subarray(offset),
+    nextFrameBytes,
   };
 }
 
@@ -222,12 +236,25 @@ function getForwardHeaders(requestUrl, requestHeaders) {
     headers.origin = origin;
   }
 
+  // Codex session headers, passed on as the HTTP endpoints receive them.
+  for (const key of [
+    "session-id",
+    "session_id",
+    "x-codex-installation-id",
+    "x-codex-window-id",
+    "x-codex-turn-metadata",
+    "originator",
+    "user-agent",
+  ]) {
+    if (isText(requestHeaders[key])) headers[key] = requestHeaders[key];
+  }
+
   // Each request of the session is judged by the upgrade's real peer too.
   Object.assign(headers, bridgePeerHeaders(requestHeaders));
   return headers;
 }
 
-async function performHandshake(fetchImpl, baseUrl, requestUrl, requestHeaders) {
+async function performHandshake(fetchImpl, baseUrl, requestUrl, requestHeaders, originHeaders) {
   const incomingUrl = new URL(requestUrl, baseUrl);
   const handshakeUrl = new URL(HANDSHAKE_PATH, baseUrl);
 
@@ -244,6 +271,7 @@ async function performHandshake(fetchImpl, baseUrl, requestUrl, requestHeaders) 
       origin: requestHeaders.origin || "",
       // The upgrade's real peer decides the IP list, not this loopback hop (ws-peer-forward.mjs).
       ...bridgePeerHeaders(requestHeaders),
+      [HANDSHAKE_ORIGIN_HEADER]: JSON.stringify(originHeaders),
     },
   });
 
@@ -275,10 +303,16 @@ class WebSocketSession {
     this.requestUrl = options.requestUrl;
     this.sessionId = randomUUID();
     this.closed = false;
-    this.buffer = Buffer.alloc(0);
+    // Unparsed input lives in one buffer that grows by doubling (see appendPending), and a frame
+    // is decoded once it is complete, so a large frame costs linear copying however small the
+    // TCP chunks are.
+    this.pendingBuffer = EMPTY_BUFFER;
+    this.pendingBytes = 0;
+    this.pendingFrameBytes = 0;
     this.fragmentOpcode = null;
     this.fragmentParts = [];
     this.fragmentBytes = 0;
+    this.fragmentCount = 0;
     this.activeRequests = new Map();
     this.lastSeenAt = Date.now();
 
@@ -294,21 +328,23 @@ class WebSocketSession {
 
     this.socket.setNoDelay(true);
     this.socket.on("data", (chunk) => {
-      this.onData(chunk).catch((error) => {
-        if (this.closed) return;
-        // Only fixed texts reach the client, never a raw error message.
-        if (error instanceof WsCloseError) {
-          this.sendProtocolError(error.reason, error.message);
-          this.close(error.closeCode, error.reason);
-          return;
-        }
-        this.sendProtocolError("frame_decode_failed", "WebSocket frame could not be read");
-        this.close(1011, "frame_decode_failed");
-      });
+      this.onData(chunk).catch((error) => this.handleInputError(error));
     });
     this.socket.on("close", () => this.dispose());
     this.socket.on("end", () => this.dispose());
     this.socket.on("error", () => this.dispose());
+  }
+
+  handleInputError(error) {
+    if (this.closed) return;
+    // Only fixed texts reach the client, never a raw error message.
+    if (error instanceof WsCloseError) {
+      this.sendProtocolError(error.reason, error.message);
+      this.close(error.closeCode, error.reason);
+      return;
+    }
+    this.sendProtocolError("frame_decode_failed", "WebSocket frame could not be read");
+    this.close(1011, "frame_decode_failed");
   }
 
   sendFrame(opcode, payload) {
@@ -329,12 +365,51 @@ class WebSocketSession {
     });
   }
 
+  appendPending(chunk) {
+    const needed = this.pendingBytes + chunk.length;
+    if (needed > this.pendingBuffer.length) {
+      // Double the capacity, but not past the frame being assembled (its length was already
+      // checked against MAX_WS_MESSAGE_BYTES) unless this chunk runs past its end. Total copying
+      // stays linear and the buffer is less than twice the bytes received, so a header alone
+      // cannot make the bridge allocate the length it claims.
+      let capacity = Math.max(needed, this.pendingBuffer.length * 2);
+      if (this.pendingFrameBytes > 0) {
+        capacity = Math.max(needed, Math.min(capacity, this.pendingFrameBytes));
+      }
+      const grown = Buffer.allocUnsafe(capacity);
+      this.pendingBuffer.copy(grown, 0, 0, this.pendingBytes);
+      this.pendingBuffer = grown;
+    }
+    chunk.copy(this.pendingBuffer, this.pendingBytes);
+    this.pendingBytes = needed;
+  }
+
   async onData(chunk) {
     if (this.closed) return;
     this.lastSeenAt = Date.now();
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    const parsed = decodeClientFrames(this.buffer);
-    this.buffer = parsed.remaining;
+    let buffer = chunk;
+    if (this.pendingBytes > 0) {
+      this.appendPending(chunk);
+      if (this.pendingBytes < this.pendingFrameBytes) return;
+      buffer = this.pendingBuffer.subarray(0, this.pendingBytes);
+    }
+
+    let parsed;
+    try {
+      parsed = decodeClientFrames(buffer);
+    } catch (error) {
+      // Handled here, not by the caller's rejection handler: chunks that queued up during the
+      // handshake arrive back to back, and that handler would only run after all of them had
+      // been buffered and decoded.
+      this.handleInputError(error);
+      return;
+    }
+    // Copy the incomplete tail so neither the grown buffer nor the socket's chunk is kept. The
+    // tail lies past the frame just completed, so it is never longer than this chunk (or than a
+    // frame header), and the copy keeps the total linear.
+    this.pendingBuffer = parsed.remaining.length > 0 ? Buffer.from(parsed.remaining) : EMPTY_BUFFER;
+    this.pendingBytes = parsed.remaining.length;
+    this.pendingFrameBytes = parsed.nextFrameBytes;
 
     for (const frame of parsed.frames) {
       if (this.closed) return;
@@ -353,13 +428,18 @@ class WebSocketSession {
         if (this.fragmentBytes > MAX_WS_MESSAGE_BYTES) {
           throw new WsCloseError(1009, "message_too_large", "WebSocket message too large");
         }
-        this.fragmentParts.push(frame.payload);
+        this.fragmentCount += 1;
+        if (this.fragmentCount > MAX_WS_FRAGMENTS) {
+          throw new WsCloseError(1009, "message_too_large", "Too many WebSocket message fragments");
+        }
+        if (frame.payload.length > 0) this.fragmentParts.push(frame.payload);
         if (frame.fin) {
-          const payload = Buffer.concat(this.fragmentParts);
+          const payload = Buffer.concat(this.fragmentParts, this.fragmentBytes);
           const opcode = this.fragmentOpcode;
           this.fragmentOpcode = null;
           this.fragmentParts = [];
           this.fragmentBytes = 0;
+          this.fragmentCount = 0;
           await this.handleDataFrame(opcode, payload);
         }
         return;
@@ -369,6 +449,7 @@ class WebSocketSession {
           this.fragmentOpcode = frame.opcode;
           this.fragmentParts = [frame.payload];
           this.fragmentBytes = frame.payload.length;
+          this.fragmentCount = 1;
           return;
         }
         await this.handleDataFrame(frame.opcode, frame.payload);
@@ -597,9 +678,12 @@ class WebSocketSession {
       active.abortController.abort();
     }
     this.activeRequests.clear();
-    this.buffer = Buffer.alloc(0);
+    this.pendingBuffer = EMPTY_BUFFER;
+    this.pendingBytes = 0;
+    this.pendingFrameBytes = 0;
     this.fragmentParts = [];
     this.fragmentBytes = 0;
+    this.fragmentCount = 0;
 
     const reasonBuffer = Buffer.from(reason, "utf8");
     const payload = Buffer.allocUnsafe(2 + reasonBuffer.length);
@@ -666,9 +750,30 @@ export function createTrouteaiWsBridge({
       }
 
       try {
-        const handshake = await performHandshake(fetchImpl, baseUrl, req.url || "/", req.headers);
+        const handshake = await performHandshake(
+          fetchImpl,
+          baseUrl,
+          req.url || "/",
+          req.headers,
+          getHandshakeOriginHeaders(req)
+        );
         if (!handshake.ok) {
           writeHttpError(socket, handshake.status, handshake.bodyText || "{}", handshake.headers);
+          return true;
+        }
+        // Browsers skip CORS for WebSocket, and this bridge returns inference output as frames.
+        // Upgrade only when the route ran its Origin check; any other answer fails closed.
+        if (handshake.bodyJson?.originChecked !== true) {
+          writeHttpError(
+            socket,
+            403,
+            JSON.stringify({
+              error: {
+                message: "WebSocket origin check unavailable",
+                code: "ws_origin_unchecked",
+              },
+            })
+          );
           return true;
         }
 
