@@ -3,8 +3,8 @@
  * POST /api/logs/detail — Enable/disable pipeline capture for unified call log artifacts
  */
 import { NextRequest, NextResponse } from "next/server";
-import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { parseIntegerQueryParam } from "@/lib/api/queryIntegerParam";
+import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import {
   getRequestDetailLogs,
   getRequestDetailLogCount,
@@ -38,14 +38,17 @@ export async function POST(req: NextRequest) {
   const authError = await requireManagementAuth(req);
   if (authError) return authError;
 
-  // A body that is not JSON is the caller's mistake: 400, and nothing changes.
-  let body: { enabled?: unknown } | null;
+  let body: unknown;
   try {
     body = await req.json();
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
-  const enabled = body?.enabled === true || body?.enabled === "1";
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return NextResponse.json({ error: "Request body must be a JSON object" }, { status: 400 });
+  }
+  const { enabled: rawEnabled } = body as { enabled?: unknown };
+  const enabled = rawEnabled === true || rawEnabled === "1";
 
   // updateSettings takes the awaited pre-write snapshot before its write; it covers both writes.
   await updateSettings({ call_log_pipeline_enabled: enabled });

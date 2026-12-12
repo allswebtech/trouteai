@@ -1,6 +1,7 @@
 // A per-model usage window keeps its block after an account-wide window resets
 // (src/domain/quotaCache.ts). Run from the repository root, with a throwaway data folder:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-model-window.mts
+import { randomUUID } from "node:crypto";
 import {
   setQuotaCache,
   isQuotaExhaustedForRequest,
@@ -26,7 +27,7 @@ function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 }
 function account(provider: string, quotas: Record<string, unknown>) {
-  const id = `${provider}-${n}-${Math.random().toString(36).slice(2, 8)}`;
+  const id = `${provider}-${n}-${randomUUID().slice(0, 8)}`;
   setQuotaCache(id, provider, quotas);
   return id;
 }

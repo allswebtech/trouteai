@@ -179,15 +179,19 @@ type Rec = Record<string, any>;
 // ── Command Code ──
 {
   let totalUsage: Rec = {};
-  globalThis.fetch = (async () =>
-    new Response(
-      [
-        `data: ${JSON.stringify({ type: "text-delta", text: "ok" })}`,
-        `data: ${JSON.stringify({ type: "finish", finishReason: "stop", totalUsage })}`,
-        "",
-      ].join("\n"),
-      { status: 200, headers: { "Content-Type": "text/event-stream" } }
-    )) as typeof fetch;
+  // The provider endpoint answers 403 (a plan without it), so the executor goes on to the CLI
+  // endpoint (/alpha/generate), whose usage these cases are about.
+  globalThis.fetch = (async (url: string) =>
+    !String(url).endsWith("/alpha/generate")
+      ? new Response("no plan", { status: 403 })
+      : new Response(
+          [
+            `data: ${JSON.stringify({ type: "text-delta", text: "ok" })}`,
+            `data: ${JSON.stringify({ type: "finish", finishReason: "stop", totalUsage })}`,
+            "",
+          ].join("\n"),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        )) as typeof fetch;
   const executor = new CommandCodeExecutor();
   const run = async (u: Rec) => {
     totalUsage = u;
@@ -212,7 +216,9 @@ type Rec = Record<string, any>;
   check(
     "Command Code: read and write in the details",
     a.prompt_tokens_details?.cached_tokens === 800 &&
-      a.prompt_tokens_details?.cache_creation_input_tokens === 150
+      a.prompt_tokens_details?.cache_creation_tokens === 150 &&
+      a.cache_creation_input_tokens === 150,
+    JSON.stringify(a)
   );
   const exc = extractUsageFromResponse({ usage: a }, "command-code") as Rec;
   check(
@@ -225,12 +231,20 @@ type Rec = Record<string, any>;
   });
   check(
     "Command Code: without inputTokens the parts are summed",
-    b.prompt_tokens === 100 && !("cache_creation_input_tokens" in (b.prompt_tokens_details ?? {}))
+    b.prompt_tokens === 100 &&
+      b.prompt_tokens_details?.cached_tokens === 60 &&
+      !("cache_creation_tokens" in (b.prompt_tokens_details ?? {})) &&
+      !("cache_creation_input_tokens" in b)
   );
   const c = await run({ inputTokens: 12, outputTokens: 3 });
   check(
-    "Command Code: no cache parts, no details",
-    c.prompt_tokens === 12 && !("prompt_tokens_details" in c)
+    "Command Code: no cache parts, no cache figure",
+    c.prompt_tokens === 12 &&
+      (c.prompt_tokens_details?.cached_tokens ?? 0) === 0 &&
+      !("cache_creation_tokens" in (c.prompt_tokens_details ?? {})) &&
+      !("cache_read_input_tokens" in c) &&
+      !("cache_creation_input_tokens" in c),
+    JSON.stringify(c)
   );
   const d = await run({
     inputTokens: 10,

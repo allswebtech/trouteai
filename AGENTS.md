@@ -77,8 +77,9 @@ agents, a plugin marketplace, gamification, evals, webhooks UI, tunnels, a traff
 desktop app, a full terminal UI beyond `bin/trouteai.mjs`, a docs site, cloud sync, an
 in-dashboard updater, sponsor or affiliate content, and telemetry of any kind.
 
-Prompt compression and plugin hooks exist inside the request pipeline but are off by default and
-have no dashboard page. Of the old skills code only the built-in web search and web fetch
+Prompt compression and plugin hooks exist inside the request pipeline and are off by default;
+compression is set up on the dashboard's Compression and Context pages, plugin hooks have no
+page. Of the old skills code only the built-in web search and web fetch
 interception in `src/lib/skills` remains.
 
 ## Code style

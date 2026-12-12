@@ -1,9 +1,17 @@
 "use client";
-import { useState, useEffect } from "react";
+
+import Icon from "@/shared/components/Icon";
+import { useState } from "react";
 import { useTranslations } from "next-intl";
-import { Button, Badge, Input, Modal, Select } from "@/shared/components";
-import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
+import { Button, Badge, Input, Modal, Select, Toggle, Notice } from "@/shared/components";
+import { isValidProviderIconUrl } from "@/shared/validation/iconUrl";
+import { DEFAULT_COMPATIBLE_QUOTA_PATH } from "@/shared/utils/compatibleQuotaCheck";
 import { CC_COMPATIBLE_DEFAULT_CHAT_PATH } from "../../providerDetailConstants";
+import NewApiAggregatorFields from "./NewApiAggregatorFields";
+import CustomJsonFields from "./CustomJsonFields";
+import { CUSTOM_JSON_API_TYPE, createCustomJsonForm, parseCustomJsonForm } from "./customJsonForm";
+import { providerText } from "../../providerPageHelpers";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 interface EditCompatibleNodeModalNode {
   id?: string;
   name?: string;
@@ -13,6 +21,13 @@ interface EditCompatibleNodeModalNode {
   chatPath?: string;
   modelsPath?: string;
   iconUrl?: string;
+  dailyQuotaResetTimezone?: string | null;
+  dailyQuotaResetHour?: number | null;
+  providerSpecificData?: Record<string, unknown>;
+  /** Derived from the node's connections (useProviderConnections). */
+  quotaCheck?: { enabled: boolean; path: string } | null;
+  /** Custom JSON API node config (apiType "custom-json"), as stored by the API. */
+  customJsonConfig?: unknown;
 }
 
 interface EditCompatibleNodeModalProps {
@@ -41,6 +56,14 @@ export default function EditCompatibleNodeModal({
     chatPath: "",
     modelsPath: "",
     iconUrl: "",
+    newApiAggregatorBalance: false,
+    consoleApiKey: "",
+    newApiUserId: "",
+    quotaPerUnit: "",
+    dailyQuotaResetTimezone: "",
+    dailyQuotaResetHour: "",
+    quotaCheckEnabled: false,
+    quotaPath: DEFAULT_COMPATIBLE_QUOTA_PATH,
   });
   const [saving, setSaving] = useState(false);
   const [checkKey, setCheckKey] = useState("");
@@ -52,9 +75,28 @@ export default function EditCompatibleNodeModal({
     method?: string | null;
   }>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [iconUrlError, setIconUrlError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [customJson, setCustomJson] = useState(() => createCustomJsonForm());
 
-  useEffect(() => {
-    if (node) {
+  // Modal-open form initialization from the node being edited — applied as a
+  // render-phase adjustment guarded by the previously initialized node
+  // (react.dev "adjusting state when a prop changes") instead of a
+  // synchronous-setState effect. Closing clears the marker so the next open
+  // re-initializes again.
+  const [initializedFor, setInitializedFor] = useState<{
+    node: EditCompatibleNodeModalNode;
+    isAnthropic?: boolean;
+    isCcCompatible?: boolean;
+  } | null>(null);
+  if (isOpen && node) {
+    if (
+      initializedFor?.node !== node ||
+      initializedFor.isAnthropic !== isAnthropic ||
+      initializedFor.isCcCompatible !== isCcCompatible
+    ) {
+      setInitializedFor({ node, isAnthropic, isCcCompatible });
+      const psd = (node.providerSpecificData || {}) as Record<string, unknown>;
       setFormData({
         name: node.name || "",
         prefix: node.prefix || "",
@@ -69,7 +111,21 @@ export default function EditCompatibleNodeModal({
         chatPath: node.chatPath || (isCcCompatible ? CC_COMPATIBLE_DEFAULT_CHAT_PATH : ""),
         modelsPath: isCcCompatible ? "" : node.modelsPath || "",
         iconUrl: node.iconUrl || "",
+        newApiAggregatorBalance: psd.newApiAggregatorBalance === true,
+        consoleApiKey: typeof psd.consoleApiKey === "string" ? psd.consoleApiKey : "",
+        newApiUserId: typeof psd.newApiUserId === "string" ? psd.newApiUserId : "",
+        quotaPerUnit: typeof psd.quotaPerUnit === "number" ? String(psd.quotaPerUnit) : "",
+        dailyQuotaResetTimezone: node.dailyQuotaResetTimezone || "",
+        dailyQuotaResetHour:
+          node.dailyQuotaResetHour === 0 || node.dailyQuotaResetHour
+            ? String(node.dailyQuotaResetHour)
+            : "",
+        quotaCheckEnabled: node.quotaCheck?.enabled === true,
+        quotaPath: node.quotaCheck?.path || DEFAULT_COMPATIBLE_QUOTA_PATH,
       });
+      setSaveError(null);
+      setIconUrlError(null);
+      setCustomJson(createCustomJsonForm(node.customJsonConfig));
       setShowAdvanced(
         !!(
           node.chatPath ||
@@ -78,7 +134,9 @@ export default function EditCompatibleNodeModal({
         )
       );
     }
-  }, [node, isAnthropic, isCcCompatible]);
+  } else if (initializedFor !== null) {
+    setInitializedFor(null);
+  }
 
   const apiTypeOptions = [
     { value: "chat", label: t("chatCompletions") },
@@ -87,10 +145,24 @@ export default function EditCompatibleNodeModal({
     { value: "audio-transcriptions", label: t("audioTranscriptions") },
     { value: "audio-speech", label: t("audioSpeech") },
     { value: "images-generations", label: t("imagesGenerations") },
+    { value: CUSTOM_JSON_API_TYPE, label: t("customJsonApi") },
   ];
+  const isCustomJson = !isAnthropic && formData.apiType === CUSTOM_JSON_API_TYPE;
 
   const handleSubmit = async () => {
     if (!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim()) return;
+    const iconUrl = formData.iconUrl.trim();
+    if (!isValidProviderIconUrl(iconUrl)) {
+      setIconUrlError(t("iconUrlInvalid"));
+      return;
+    }
+    setIconUrlError(null);
+    setSaveError(null);
+    const customJsonResult = isCustomJson ? parseCustomJsonForm(customJson) : null;
+    if (customJsonResult?.error) {
+      setSaveError(t(customJsonResult.error.key, customJsonResult.error.values));
+      return;
+    }
     setSaving(true);
     try {
       const payload: any = {
@@ -101,16 +173,55 @@ export default function EditCompatibleNodeModal({
         modelsPath: isCcCompatible ? "" : formData.modelsPath,
         iconUrl: formData.iconUrl.trim(),
       };
+      const tz = formData.dailyQuotaResetTimezone.trim();
+      payload.dailyQuotaResetTimezone = tz || null;
+      const hourRaw = formData.dailyQuotaResetHour.trim();
+      payload.dailyQuotaResetHour = hourRaw === "" ? null : Number(hourRaw);
       if (!isAnthropic) {
         payload.apiType = formData.apiType;
       }
+      payload.quotaCheck = {
+        enabled: formData.quotaCheckEnabled,
+        path: formData.quotaPath.trim() || DEFAULT_COMPATIBLE_QUOTA_PATH,
+      };
+      if (customJsonResult?.config) payload.customJson = customJsonResult.config;
+      // Aggregator gateway fields
+      if (formData.newApiAggregatorBalance) {
+        payload.providerSpecificData = {
+          newApiAggregatorBalance: true,
+        };
+        if (formData.consoleApiKey.trim()) {
+          payload.providerSpecificData.consoleApiKey = formData.consoleApiKey.trim();
+        }
+        if (formData.newApiUserId.trim()) {
+          payload.providerSpecificData.newApiUserId = formData.newApiUserId.trim();
+        }
+        const parsedQuotaPerUnit = parseInt(formData.quotaPerUnit, 10);
+        if (Number.isFinite(parsedQuotaPerUnit) && parsedQuotaPerUnit > 0) {
+          payload.providerSpecificData.quotaPerUnit = parsedQuotaPerUnit;
+        }
+      }
       await onSave(payload);
+    } catch (error) {
+      setSaveError(
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : providerText(t, "failedSave", "Failed to save")
+      );
     } finally {
       setSaving(false);
     }
   };
 
   const handleValidate = async () => {
+    const customJsonResult = isCustomJson ? parseCustomJsonForm(customJson) : null;
+    if (customJsonResult?.error) {
+      setValidationResult({
+        valid: false,
+        error: t(customJsonResult.error.key, customJsonResult.error.values),
+      });
+      return;
+    }
     setValidating(true);
     try {
       const res = await fetch("/api/provider-nodes/validate", {
@@ -120,10 +231,12 @@ export default function EditCompatibleNodeModal({
           baseUrl: formData.baseUrl,
           apiKey: checkKey,
           type: isAnthropic ? "anthropic-compatible" : "openai-compatible",
+          apiType: !isAnthropic ? formData.apiType : undefined,
           compatMode: isCcCompatible ? "cc" : undefined,
           chatPath: formData.chatPath || (isCcCompatible ? CC_COMPATIBLE_DEFAULT_CHAT_PATH : ""),
           modelsPath: isCcCompatible ? "" : formData.modelsPath,
           modelId: checkModelId.trim() || undefined,
+          customJson: customJsonResult?.config,
         }),
       });
       const data = await res.json();
@@ -133,7 +246,10 @@ export default function EditCompatibleNodeModal({
         method: data.method ?? null,
       });
     } catch {
-      setValidationResult({ valid: false, error: "Network error" });
+      setValidationResult({
+        valid: false,
+        error: providerText(t, "networkError", "Network error"),
+      });
     } finally {
       setValidating(false);
     }
@@ -153,14 +269,9 @@ export default function EditCompatibleNodeModal({
     >
       <div className="flex flex-col gap-4">
         {isCcCompatible && (
-          <div className="rounded-lg border border-warning/25 bg-warning/10 px-3 py-2 text-sm text-text-muted">
-            <div className="flex items-start gap-2">
-              <span className="material-symbols-outlined mt-0.5 text-[18px] text-warning">
-                warning
-              </span>
-              <p>{t("ccCompatibleValidationHint")}</p>
-            </div>
-          </div>
+          <Notice variant="warning" icon="warning">
+            {t("ccCompatibleValidationHint")}
+          </Notice>
         )}
         <Input
           label={t("nameLabel")}
@@ -208,51 +319,89 @@ export default function EditCompatibleNodeModal({
                 : t("openaiBaseUrlPlaceholder")
           }
           hint={
-            isCcCompatible
-              ? t("ccCompatibleBaseUrlHint")
-              : t("compatibleBaseUrlHint", {
-                  type: isAnthropic ? t("anthropic") : t("openai"),
-                })
+            isCustomJson
+              ? t("customJsonEndpointHint")
+              : isCcCompatible
+                ? t("ccCompatibleBaseUrlHint")
+                : t("compatibleBaseUrlHint", {
+                    type: isAnthropic ? t("anthropic") : t("openai"),
+                  })
           }
         />
+        {isCustomJson && <CustomJsonFields value={customJson} onChange={setCustomJson} t={t} />}
         <Input
           label={t("iconUrlLabel")}
           value={formData.iconUrl}
           onChange={(e) => setFormData({ ...formData, iconUrl: e.target.value })}
           placeholder="https://example.com/logo.png"
-          hint={t("iconUrlHint")}
+          hint={iconUrlError ?? t("iconUrlHint")}
         />
-        <button
-          type="button"
-          className="text-sm text-text-muted hover:text-text-primary flex items-center gap-1"
+        <Toggle
+          label={t("newApiAggregatorToggleLabel")}
+          description={t("newApiAggregatorToggleHint")}
+          checked={formData.newApiAggregatorBalance}
+          onChange={(checked: boolean) =>
+            setFormData({ ...formData, newApiAggregatorBalance: checked })
+          }
+        />
+        <NewApiAggregatorFields
+          enabled={formData.newApiAggregatorBalance}
+          values={{
+            consoleApiKey: formData.consoleApiKey,
+            newApiUserId: formData.newApiUserId,
+            quotaPerUnit: formData.quotaPerUnit,
+          }}
+          onChange={(patch) => setFormData({ ...formData, ...patch })}
+          t={t}
+        />
+        <Toggle
+          label={t("quotaCheck")}
+          description={t("quotaCheckHint")}
+          checked={formData.quotaCheckEnabled}
+          onChange={(checked: boolean) => setFormData({ ...formData, quotaCheckEnabled: checked })}
+        />
+        {formData.quotaCheckEnabled && (
+          <Input
+            label={t("quotaPath")}
+            value={formData.quotaPath}
+            onChange={(e) => setFormData({ ...formData, quotaPath: e.target.value })}
+            placeholder={DEFAULT_COMPATIBLE_QUOTA_PATH}
+            hint={t("quotaPathHint")}
+          />
+        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          className="self-start"
           onClick={() => setShowAdvanced(!showAdvanced)}
           aria-expanded={showAdvanced}
           aria-controls="advanced-settings"
         >
-          <span
+          <Icon
+            name="chevron_right"
+            size={14}
             className={`transition-transform ${showAdvanced ? "rotate-90" : ""}`}
-            aria-hidden="true"
-          >
-            ▶
-          </span>
+          />
           {t("advancedSettings")}
-        </button>
+        </Button>
         {showAdvanced && (
           <div id="advanced-settings" className="flex flex-col gap-3 pl-2 border-l-2 border-border">
-            <Input
-              label={t("chatPathLabel")}
-              value={formData.chatPath}
-              onChange={(e) => setFormData({ ...formData, chatPath: e.target.value })}
-              placeholder={
-                isCcCompatible
-                  ? CC_COMPATIBLE_DEFAULT_CHAT_PATH
-                  : isAnthropic
-                    ? "/messages"
-                    : t("chatPathPlaceholder")
-              }
-              hint={isCcCompatible ? t("ccCompatibleChatPathHint") : t("chatPathHint")}
-            />
-            {!isCcCompatible && (
+            {!isCustomJson && (
+              <Input
+                label={t("chatPathLabel")}
+                value={formData.chatPath}
+                onChange={(e) => setFormData({ ...formData, chatPath: e.target.value })}
+                placeholder={
+                  isCcCompatible
+                    ? CC_COMPATIBLE_DEFAULT_CHAT_PATH
+                    : isAnthropic
+                      ? "/messages"
+                      : t("chatPathPlaceholder")
+                }
+                hint={isCcCompatible ? t("ccCompatibleChatPathHint") : t("chatPathHint")}
+              />
+            )}
+            {!isCcCompatible && !isCustomJson && (
               <Input
                 label={t("modelsPathLabel")}
                 value={formData.modelsPath}
@@ -261,6 +410,22 @@ export default function EditCompatibleNodeModal({
                 hint={t("modelsPathHint")}
               />
             )}
+            <Input
+              label={t("dailyQuotaResetTimezoneLabel")}
+              value={formData.dailyQuotaResetTimezone}
+              onChange={(e) =>
+                setFormData({ ...formData, dailyQuotaResetTimezone: e.target.value })
+              }
+              placeholder="Asia/Shanghai"
+              hint={t("dailyQuotaResetTimezoneHint")}
+            />
+            <Input
+              label={t("dailyQuotaResetHourLabel")}
+              value={formData.dailyQuotaResetHour}
+              onChange={(e) => setFormData({ ...formData, dailyQuotaResetHour: e.target.value })}
+              placeholder="0"
+              hint={t("dailyQuotaResetHourHint")}
+            />
           </div>
         )}
         <div className="flex gap-2">
@@ -274,13 +439,18 @@ export default function EditCompatibleNodeModal({
           <div className="pt-6">
             <Button
               onClick={handleValidate}
-              disabled={!checkKey || validating || !formData.baseUrl.trim()}
+              disabled={
+                (!checkKey && !(isCustomJson && customJson.authType === "none")) ||
+                validating ||
+                !formData.baseUrl.trim()
+              }
               variant="secondary"
             >
-              {validating ? t("checking") : t("check")}
+              {validating ? t("checking") : isCustomJson ? t("customJsonSendTest") : t("check")}
             </Button>
           </div>
         </div>
+        {isCustomJson && <p className="text-xs text-text-muted">{t("customJsonSendTestHint")}</p>}
         <Input
           label={t("testModelIdLabel")}
           value={checkModelId}
@@ -301,6 +471,11 @@ export default function EditCompatibleNodeModal({
               </span>
             )}
           </div>
+        )}
+        {saveError && (
+          <Notice variant="critical" aria-live="assertive">
+            {saveError}
+          </Notice>
         )}
         <div className="flex gap-2">
           <Button

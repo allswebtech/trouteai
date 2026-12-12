@@ -13,7 +13,6 @@
  */
 
 import { getDbInstance } from "../../src/lib/db/core.ts";
-import { reasoningBesideOutputSql } from "../../src/lib/usage/costCalculator.ts";
 import {
   resetWindowIfElapsed,
   getWindowUsage,
@@ -21,7 +20,8 @@ import {
   getTokenLimitsForRequest,
   logTokenLimitReset,
   type TokenLimit,
-} from "@/lib/localDb";
+} from "@/lib/db/tokenLimits";
+import { reasoningBesideOutputSql } from "../../src/lib/usage/costCalculator.ts";
 
 interface CacheEntry {
   windowStart: string;
@@ -43,15 +43,29 @@ const CACHE_TTL_MS = 5_000;
  *
  * Returns the windowed total (>= 0). DB-authoritative point-in-time read.
  */
-export function seedWindowUsageFromHistory(limit: TokenLimit, now = Date.now()): number {
+export function seedWindowUsageFromHistory(
+  limit: TokenLimit,
+  now = Date.now(),
+  recordedBefore?: number
+): number {
   const { periodStartAt } = resetWindowIfElapsed(limit, now);
   const lowerBound = new Date(periodStartAt).toISOString();
+  // Optional exclusive upper bound. recordTokenUsage passes the start of the
+  // request it is recording: that request's own usage_history row (and those of
+  // requests still in flight beside it) is written before the counter increment
+  // runs, so a seed without this bound counts the request twice.
+  const upperBound =
+    typeof recordedBefore === "number" && Number.isFinite(recordedBefore)
+      ? new Date(recordedBefore).toISOString()
+      : null;
+  const upperClause = upperBound ? " AND timestamp < ?" : "";
+  const bounds = upperBound ? [lowerBound, upperBound] : [lowerBound];
   const db = getDbInstance();
 
-  // Canonical billable total = input + output, plus reasoning only for a provider that
-  // reports it beside the output (REASONING_BESIDE_OUTPUT). tokens_cache_read and
-  // tokens_cache_creation are a BREAKDOWN already inside tokens_input (see migration
-  // 012_fix_token_input_cache_tokens.sql) — summing them again would double-count.
+  // Canonical billable total = input + output, plus reasoning for a provider that reports it
+  // beside the output (REASONING_BESIDE_OUTPUT) or a row with more reasoning than output.
+  // tokens_cache_read and tokens_cache_creation are a BREAKDOWN already inside tokens_input
+  // (see migration 012_fix_token_input_cache_tokens.sql) — summing them again would double-count.
   // This must mirror computeBillableTokens() in chatCore/upstreamTimeouts.ts.
   const tokenSum = `COALESCE(SUM(
       COALESCE(tokens_input, 0) + COALESCE(tokens_output, 0)
@@ -63,23 +77,23 @@ export function seedWindowUsageFromHistory(limit: TokenLimit, now = Date.now()):
     row = db
       .prepare(
         `SELECT ${tokenSum} FROM usage_history
-         WHERE api_key_id = ? AND model = ? AND timestamp >= ?`
+         WHERE api_key_id = ? AND model = ? AND timestamp >= ?${upperClause}`
       )
-      .get(limit.apiKeyId, limit.scopeValue, lowerBound);
+      .get(limit.apiKeyId, limit.scopeValue, ...bounds);
   } else if (limit.scopeType === "provider") {
     row = db
       .prepare(
         `SELECT ${tokenSum} FROM usage_history
-         WHERE api_key_id = ? AND provider = ? AND timestamp >= ?`
+         WHERE api_key_id = ? AND provider = ? AND timestamp >= ?${upperClause}`
       )
-      .get(limit.apiKeyId, limit.scopeValue, lowerBound);
+      .get(limit.apiKeyId, limit.scopeValue, ...bounds);
   } else {
     row = db
       .prepare(
         `SELECT ${tokenSum} FROM usage_history
-         WHERE api_key_id = ? AND timestamp >= ?`
+         WHERE api_key_id = ? AND timestamp >= ?${upperClause}`
       )
-      .get(limit.apiKeyId, lowerBound);
+      .get(limit.apiKeyId, ...bounds);
   }
 
   const total = row && typeof row === "object" ? (row as { total?: unknown }).total : 0;
@@ -99,6 +113,7 @@ export function getCurrentWindowUsage(
   now = Date.now(),
   forceFresh = false
 ): number {
+  if (limit.metric === "input" || limit.metric === "output") return getWindowUsage(limit, now);
   const { windowStart } = resetWindowIfElapsed(limit, now);
   const cached = cache.get(limit.id);
 
@@ -171,6 +186,7 @@ export interface TokenLimitBreach {
   limitId: string;
   scopeType: TokenLimit["scopeType"];
   scopeValue: string;
+  metric?: TokenLimit["metric"];
   limitValue: number;
   tokensUsed: number;
   remaining: number;
@@ -207,7 +223,7 @@ export function checkTokenLimits(
   for (const limit of limits) {
     if (limit.enabled === false) continue;
     const limitValue = limit.tokenLimit;
-    if (!Number.isFinite(limitValue) || limitValue <= 0) continue;
+    if (!Number.isFinite(limitValue) || limitValue < 0) continue;
 
     // Authoritative read (bypass the in-memory accelerator).
     const tokensUsed = getCurrentWindowUsage(limit, now, true);
@@ -219,6 +235,7 @@ export function checkTokenLimits(
       limitId: limit.id,
       scopeType: limit.scopeType,
       scopeValue: limit.scopeValue,
+      ...(limit.metric ? { metric: limit.metric } : {}),
       limitValue,
       tokensUsed,
       remaining,
@@ -255,12 +272,16 @@ export function checkTokenLimits(
  * @param provider  resolved upstream provider id
  * @param model     resolved model id
  * @param tokens    billable tokens consumed by this request (no-op if <= 0)
+ * @param requestStartedAt epoch-ms the request started. When given, a cold-window
+ *        seed only counts usage_history rows written before it, so the request's
+ *        own row is not counted on top of `tokens`.
  */
 export function recordTokenUsage(
   apiKeyId: string,
   provider: string,
   model: string,
-  tokens: number
+  tokens: number,
+  requestStartedAt?: number
 ): void {
   if (!apiKeyId) return;
   const delta = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
@@ -284,6 +305,7 @@ export function recordTokenUsage(
         db.immediate(() => {
           for (const limit of limits) {
             if (limit.enabled === false) continue;
+            if (limit.metric === "input" || limit.metric === "output") continue;
 
             const { windowStart } = resetWindowIfElapsed(limit, now);
 
@@ -298,8 +320,8 @@ export function recordTokenUsage(
               const priorRow = db
                 .prepare(
                   `SELECT window_start, tokens_used FROM api_key_token_counters
-                 WHERE limit_id = ? AND window_start < ?
-                 ORDER BY window_start DESC LIMIT 1`
+                   WHERE limit_id = ? AND window_start < ?
+                   ORDER BY window_start DESC LIMIT 1`
                 )
                 .get(limit.id, windowStart) as
                 { window_start?: string; tokens_used?: number } | undefined;
@@ -313,7 +335,7 @@ export function recordTokenUsage(
               // running total reflects prior usage already recorded in this window
               // before applying the new delta. Synchronous (better-sqlite3) — safe
               // inside this transaction. Mirrors getCurrentWindowUsage seed-on-miss.
-              const seeded = seedWindowUsageFromHistory(limit, now);
+              const seeded = seedWindowUsageFromHistory(limit, now, requestStartedAt);
               if (seeded > 0) {
                 incrementWindowTokens(limit.id, windowStart, seeded);
               }

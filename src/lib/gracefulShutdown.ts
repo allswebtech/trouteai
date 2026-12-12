@@ -12,6 +12,8 @@
  * @module lib/gracefulShutdown
  */
 
+import { setTimeout as delay } from "node:timers/promises";
+
 import { markServerStopping } from "@/lib/serverLifecycle";
 
 /**
@@ -140,27 +142,93 @@ async function waitForDrain(): Promise<void> {
 }
 
 /**
+ * Give provider-connection follow-ups (started by a request) until `deadline` to settle.
+ * Best effort: a failure here (the module does not load, a follow-up throws) never stops the
+ * shutdown from closing the listeners and exiting.
+ */
+async function waitForConnectionFollowUpsBefore(deadline: number): Promise<void> {
+  try {
+    const { getPendingConnectionFollowUpCount, waitForConnectionFollowUps } =
+      await import("@/lib/providers/connectionFollowUps");
+    const pending = getPendingConnectionFollowUpCount();
+    if (pending === 0) return;
+    console.log(`[Shutdown] Waiting for ${pending} connection follow-up(s)...`);
+    if (await waitForConnectionFollowUps(Math.max(0, deadline - Date.now()))) {
+      console.log("[Shutdown] Connection follow-ups settled.");
+    } else {
+      console.warn(
+        `[Shutdown] Timeout with ${getPendingConnectionFollowUpCount()} connection follow-up(s) still running. Continuing.`
+      );
+    }
+  } catch (err) {
+    console.warn("[Shutdown] Connection follow-ups not awaited:", (err as Error)?.message);
+  }
+}
+
+/**
+ * Stop the webhook delivery worker and give the delivery it is sending until `deadline`.
+ * Undelivered events stay queued for the next start. Best effort, like the follow-ups above.
+ */
+async function stopWebhookDeliveriesBefore(deadline: number): Promise<void> {
+  try {
+    const { stopWebhookDeliveryWorker } = await import("@/lib/webhooks/webhookQueue");
+    await Promise.race([
+      stopWebhookDeliveryWorker(),
+      delay(Math.max(0, deadline - Date.now()), undefined, { ref: false }),
+    ]);
+  } catch {
+    console.warn("[Shutdown] Webhook delivery worker could not finish");
+  }
+}
+
+/**
  * Perform cleanup: close DB connections, flush logs.
  */
 async function cleanup(): Promise<void> {
   try {
-    const [{ closeDbInstance }, { flushSpendBatchWriter }, { closeLogRotation }] =
-      await Promise.all([
-        import("@/lib/db/core"),
-        import("@/lib/spend/batchWriter"),
-        import("@/lib/logRotation"),
-      ]);
+    const [
+      { shutdownDbInstance },
+      { flushSpendBatchWriter },
+      { closeLogRotation },
+      { closeSharedLoggerResource },
+      { closeCallLogSaves },
+    ] = await Promise.all([
+      import("@/lib/db/core"),
+      import("@/lib/spend/batchWriter"),
+      import("@/lib/logRotation"),
+      import("@/shared/utils/loggerResource"),
+      import("@/lib/usage/callLogs"),
+    ]);
     const flushResult = await flushSpendBatchWriter();
     if (flushResult.flushedEntries > 0) {
       console.log(
         `[Shutdown] Spend batch writer flushed ${flushResult.flushedEntries} pending entry(ies).`
       );
     }
-    if (closeDbInstance()) {
-      console.log("[Shutdown] SQLite database checkpointed and closed.");
+    await closeCallLogSaves();
+    try {
+      const { flushPayloadTraffic } = await import("@/lib/db/proxyTraffic");
+      flushPayloadTraffic();
+    } catch {
+      /* proxy traffic metering never blocks shutdown; it reports its own persistence gaps */
     }
+    try {
+      if (await shutdownDbInstance()) {
+        console.log("[Shutdown] SQLite database checkpointed and closed.");
+      }
+    } catch (error) {
+      console.error("[Shutdown] Database cleanup failed:", (error as Error).message);
+    }
+    try {
+      const { stopChatGptWebCodexRuntime } =
+        await import("@trouteai/open-sse/executors/chatgpt-web-codex/runtime.ts");
+      await stopChatGptWebCodexRuntime();
+    } catch {
+      /* feature unused */
+    }
+    await closeSharedLoggerResource();
     closeLogRotation();
-    console.log("[Shutdown] Log rotation timer stopped.");
+    console.log("[Shutdown] Logger transport and log rotation stopped.");
   } catch (err) {
     console.error("[Shutdown] Error during cleanup:", (err as Error).message);
   }
@@ -194,7 +262,12 @@ export function initGracefulShutdown(): void {
     // supervisor or a load balancer sees the stop instead of a refused connection. The
     // listeners close when the drain is over (or its time is up).
     const handles = globalThis.__trouteaiServerHandles;
-    await waitForDrain();
+    const deadline = Date.now() + SHUTDOWN_TIMEOUT_MS;
+    await Promise.all([
+      waitForDrain(),
+      waitForConnectionFollowUpsBefore(deadline),
+      stopWebhookDeliveriesBefore(deadline),
+    ]);
     // server.close() resolves only when the last connection ends; the cut below ends them.
     void handles?.closeServer?.().catch((err) => {
       console.error("[Shutdown] Error closing HTTP server:", (err as Error).message);
@@ -220,7 +293,9 @@ export function initGracefulShutdown(): void {
     await cleanup();
 
     console.log("[Shutdown] Bye.");
-    process.exit(exitCode());
+    // One macrotask later: on Windows an exit in the same tick as the last clean-up step can
+    // abort while libuv still closes handles.
+    setTimeout(() => process.exit(exitCode()), 0);
   };
 
   process.on("SIGTERM", () => shutdown("SIGTERM"));

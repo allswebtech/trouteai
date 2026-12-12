@@ -1,5 +1,6 @@
 // GET /api/providers/[id]/models for a GitHub Enterprise Copilot account asks <copilotApiUrl>/models
-// with the Copilot bearer token. copilotApiUrl is not typed by the owner: it comes from the answer
+// with the account's GitHub token as bearer (the stored Copilot token only when the account has
+// none). copilotApiUrl is not typed by the owner: it comes from the answer
 // of the GHE token endpoint (endpoints.api). Like every other model list of the gateway, this request
 // must refuse a cloud-metadata or link-local address, while a public host and an enterprise host on
 // the LAN keep working. In-process, no network: fetch is replaced after the imports and every
@@ -32,13 +33,14 @@ globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
   );
 }) as typeof fetch;
 
+const accessTokenOf = (name: string) => "made-up-" + "ghe-access-" + name;
 const make = async (name: string, copilotApiUrl: string) => {
   const row = (await createProviderConnection({
     provider: "ghe-copilot",
     authType: "oauth",
     name,
     email: `${name}@example.invalid`,
-    accessToken: "made-up-" + "ghe-access-" + name,
+    accessToken: accessTokenOf(name),
     expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
     isActive: true,
     providerSpecificData: {
@@ -92,14 +94,22 @@ check(
   seen.map((s) => s.url).join(", ")
 );
 
-// A public host keeps working, with the token as before.
+// A public host keeps working, with the account's token.
 seen.length = 0;
 id = await make("shop-public", "https://203.0.113.7/");
 r = await ask(id);
 check(
-  "a public Copilot API host is asked with the Copilot token",
-  seen.some((s) => s.url === "https://203.0.113.7/models" && s.auth === `Bearer ${TOKEN}`),
-  seen.map((s) => s.url).join(", ")
+  "a public Copilot API host is asked with the account's token",
+  seen.some(
+    (s) =>
+      s.url === "https://203.0.113.7/models" && s.auth === `Bearer ${accessTokenOf("shop-public")}`
+  ),
+  seen
+    .map(
+      (s) =>
+        `${s.url} ${s.auth === `Bearer ${TOKEN}` ? "copilot-token" : s.auth ? "other" : "none"}`
+    )
+    .join(", ")
 );
 check(
   "its live model list comes back",

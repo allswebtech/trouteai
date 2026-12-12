@@ -58,9 +58,10 @@ function getMachineIdRaw(): string {
   }
 
   // Strategy 2: macOS — ioreg IOPlatformUUID
+  // Skip when DISABLE_IOREG_STRATEGY=1 so tests can reach Strategy 4/5 on darwin.
   try {
-    if (runtimePlatform() !== "darwin") {
-      throw new Error("Not macOS");
+    if (runtimePlatform() !== "darwin" || process.env.DISABLE_IOREG_STRATEGY === "1") {
+      throw new Error("Not macOS or ioreg disabled");
     }
     const output = execSync("ioreg -rd1 -c IOPlatformExpertDevice", {
       encoding: "utf8",
@@ -175,7 +176,29 @@ export async function getConsistentMachineId(salt = null) {
     return hashedMachineId.substring(0, 16);
   } catch (error) {
     console.log("Error getting machine ID:", error);
-    // Fall back to a random ID if the machine id cannot be read
+    // Fallback to random ID if node-machine-id fails
     return getRandomMachineFallbackId();
   }
+}
+
+/**
+ * Get raw machine ID without hashing (for debugging purposes)
+ * @returns {Promise<string>} Raw machine ID
+ */
+export async function getRawMachineId() {
+  try {
+    return getMachineIdRaw();
+  } catch (error) {
+    console.log("Error getting raw machine ID:", error);
+    // Fallback to random ID if node-machine-id fails
+    return getRandomMachineFallbackId();
+  }
+}
+
+/**
+ * Check if we're running in browser or server environment
+ * @returns {boolean} True if in browser, false if in server
+ */
+export function isBrowser() {
+  return typeof window !== "undefined";
 }

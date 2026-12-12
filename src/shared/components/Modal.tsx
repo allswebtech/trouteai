@@ -1,37 +1,64 @@
 "use client";
 
-import { useEffect, useRef, useId, useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslations } from "next-intl";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  type AlertDialogTone,
+} from "@trouteai/ui-kit/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  type DialogSize,
+} from "@trouteai/ui-kit/dialog";
 import { cn } from "@/shared/utils/cn";
-import Button, { type ButtonVariant } from "./Button";
+import type { ButtonVariant } from "./Button";
 
-// Preset for content-heavy modals: caps height on the OUTERMOST dialog
+// preset for content-heavy modals: caps height on the OUTERMOST dialog
 // wrapper only (single scroll owner) and keeps the inner body plain (no
 // independent max-h/overflow), avoiding a double height cap that clips content.
 export const TALL_MODAL_PROPS = {
-  className: "",
-  bodyClassName: "px-4 pb-6 pt-1.5 sm:px-6",
+  className: "max-h-[90vh] overflow-y-auto",
+  bodyClassName: "p-6",
 };
 
-// The open sheets in the order they opened; the last one is on top.
-const openSheets: object[] = [];
+type ModalSize = "sm" | "md" | "lg" | "xl" | "full";
 
 interface ModalProps {
   isOpen: boolean;
   onClose: () => void;
   title?: React.ReactNode;
-  /** One muted line under the title. */
-  sub?: React.ReactNode;
   children?: React.ReactNode;
-  /** The actions row (sticky at the bottom): Cancel first, the act last. */
   footer?: React.ReactNode;
-  size?: "sm" | "md" | "lg" | "xl" | "full";
-  /** Kept so old calls compile; a press on the backdrop only nudges the sheet. */
+  /**
+   * Width cap, from the kit Dialog: `sm` 30rem (confirmations, short forms), `md` 36rem (the
+   * default), `lg` 48rem, `xl` 64rem, and `full`, which fills the viewport minus the dialog
+   * margin in width and in height whatever its content (editors, wide tables). On a phone every
+   * size is the viewport width minus the margin.
+   */
+  size?: ModalSize;
   closeOnOverlay?: boolean;
   showCloseButton?: boolean;
+  /** Applied to the outermost dialog element (`role="dialog"`), so `TALL_MODAL_PROPS` lands there. */
   className?: string;
   bodyClassName?: string;
   compactHeader?: boolean;
+  /**
+   * Accepted for API compatibility. Only a CSS length (`"640px"`, `"calc(…)"`) is applied
+   * as an inline max-width; size names (`"lg"`, `"max-w-lg"`) stay inert as they always were.
+   * It is also the way to narrow an `md` dialog: the kit rule for that size sits outside the
+   * CSS layers, so a `max-w-*` class in `className` does not override it.
+   */
   maxWidth?: string;
 }
 
@@ -47,200 +74,190 @@ interface ConfirmModalProps {
   loading?: boolean;
 }
 
+// The kit Toaster is portaled to body, outside the dialog: Radix would treat a click on a
+// toast (its close button, its action) as an outside interaction and dismiss the dialog.
+const TOASTER_SELECTOR = '[data-slot="toaster"]';
+const isFromToaster = (event: Event) =>
+  event.target instanceof Element && event.target.closest(TOASTER_SELECTOR) !== null;
+
+// The adapter's size names are the kit Dialog sizes: the width caps live in the kit CSS
+// (`.ci-dialog[data-size]`), so the adapter adds no width class of its own. The kit keeps the
+// `calc(100vw - 3rem)` width at every size, i.e. the viewport minus the mobile gutter.
+const KIT_SIZES: Record<ModalSize, DialogSize> = {
+  sm: "default",
+  md: "wide",
+  lg: "lg",
+  xl: "xl",
+  full: "full",
+};
+
+/** Root box: unpadded; a column for `full`, else a cap above the body's so only the body scrolls. */
+function rootClass(isFull: boolean, closeInCompactHeader: boolean) {
+  return cn(
+    "p-0",
+    isFull ? "flex flex-col" : "max-h-[calc(100vh-3rem)]",
+    // The kit close button sits 1rem from the top, for the regular header: pull it into the
+    // short one. It is the only <button> that is a direct child of the dialog (a class selector
+    // would need its `__` escaped: Tailwind reads `_` as a space in a variant).
+    closeInCompactHeader && "[&>button]:top-0.5 [&>button]:end-2"
+  );
+}
+
+/**
+ * Header row. With the close button it keeps room for it: the kit positions the button over the
+ * header's end corner (also when there is no visible title, so the header keeps its height).
+ */
+function headerClass(compactHeader: boolean, showCloseButton: boolean) {
+  if (compactHeader) {
+    return cn("flex items-center gap-3 px-4 py-2.5", showCloseButton && "min-h-10 pe-12");
+  }
+  return cn("flex items-center gap-3 px-6 pt-6", showCloseButton && "min-h-13 pe-14");
+}
+
+/** Body: the scroll owner by default; in `full` it also takes the height the dialog has left. */
+function bodyClass(isFull: boolean, bodyClassName: string | undefined) {
+  if (bodyClassName === undefined) {
+    return isFull
+      ? "p-6 flex-1 min-h-0 overflow-y-auto"
+      : "p-6 max-h-[calc(80vh-140px)] overflow-y-auto";
+  }
+  return isFull ? cn("flex-1", bodyClassName) : bodyClassName;
+}
+
+// A menu item leaves the DOM as soon as its menu closes, so it cannot take focus back. The kit
+// DropdownMenu (Radix) labels its content with the trigger's id: climb to the trigger that
+// opened the menu (and past submenu triggers, which unmount with their parent menu).
+function menuTriggerFor(element: HTMLElement): HTMLElement {
+  let target = element;
+  for (let depth = 0; depth < 5; depth += 1) {
+    const menu = target.closest<HTMLElement>('[role="menu"][aria-labelledby]');
+    const trigger = menu && document.getElementById(menu.getAttribute("aria-labelledby") ?? "");
+    if (!trigger || trigger === target) break;
+    target = trigger;
+  }
+  return target;
+}
+
+// The element focused right now, unless it is <body> (nothing to return to).
+function currentFocus(): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || active === document.body) return null;
+  return menuTriggerFor(active);
+}
+
+// Initial focus, the focus trap, Escape, body scroll lock and the aria-labelledby
+// wiring are Radix's (via the kit Dialog). Focus restoration is ours:
+// Radix's modal content restores focus to its own DialogTrigger, which a controlled
+// `isOpen` never uses, so we remember the opener and put focus back on it when the dialog
+// closes (nothing happens if it left the DOM). The opener is captured while rendering the
+// open transition, before the commit: a field with `autoFocus` takes focus during the commit,
+// and Radix's FocusScope then skips onOpenAutoFocus (focus is already inside), so capturing
+// there alone lost the opener and dropped focus on <body> (F1 checkpoint, "Create API Key").
 export default function Modal({
   isOpen,
   onClose,
   title,
-  sub,
   children,
   footer,
   size = "md",
+  closeOnOverlay = true,
   showCloseButton = true,
   className,
   bodyClassName,
   compactHeader = false,
+  maxWidth,
 }: ModalProps) {
   const t = useTranslations("common");
-  const titleId = useId();
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const [nudge, setNudge] = useState(false);
   const openerRef = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  useEffect(() => {
-    onCloseRef.current = onClose;
-  });
-
-  // Under 640 px the sheet comes up from the bottom; from 640 px it is centred.
-  const sizes = {
-    sm: "sm:max-w-[400px]",
-    md: "sm:max-w-[480px]",
-    lg: "sm:max-w-[640px]",
-    xl: "sm:max-w-[760px]",
-    full: "sm:max-w-[920px] max-sm:h-dvh max-sm:max-h-dvh max-sm:rounded-none",
-  };
-
-  // Lock body scroll and tell the phone bar to hide while a sheet is open.
-  useEffect(() => {
-    if (!isOpen) return;
-    const body = document.body;
-    const count = Number(body.dataset.sheets || "0") + 1;
-    body.dataset.sheets = String(count);
-    body.classList.add("sheet-open");
-    body.style.overflow = "hidden";
-    return () => {
-      const left = Math.max(0, Number(body.dataset.sheets || "1") - 1);
-      body.dataset.sheets = String(left);
-      if (left === 0) {
-        body.classList.remove("sheet-open");
-        body.style.overflow = "";
-      }
-    };
-  }, [isOpen]);
-
-  // Escape closes; focus goes to the first field, else Cancel; it returns to the opener.
-  useEffect(() => {
-    if (!isOpen) return;
-    openerRef.current = document.activeElement as HTMLElement | null;
-    // Only the sheet on top closes: a picker opened over a form must not close the form too.
-    const token = {};
-    openSheets.push(token);
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && openSheets[openSheets.length - 1] === token) onCloseRef.current();
-    };
-    document.addEventListener("keydown", handleEscape);
-    const timer = setTimeout(() => {
-      const dialog = dialogRef.current;
-      if (!dialog) return;
-      const field = dialog.querySelector<HTMLElement>(
-        '[data-modal-body] input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([disabled]), [data-modal-body] select:not([disabled]), [data-modal-body] textarea:not([disabled])'
-      );
-      const first =
-        field ||
-        dialog.querySelector<HTMLElement>("[data-modal-actions] button:not([disabled])") ||
-        dialog.querySelector<HTMLElement>("button, [href], [tabindex]:not([tabindex='-1'])");
-      if (!dialog.contains(document.activeElement)) first?.focus();
-    }, 50);
-    return () => {
-      const at = openSheets.indexOf(token);
-      if (at !== -1) openSheets.splice(at, 1);
-      document.removeEventListener("keydown", handleEscape);
-      clearTimeout(timer);
-      const opener = openerRef.current;
-      if (opener?.isConnected) setTimeout(() => opener.focus(), 0);
-    };
-  }, [isOpen]);
-
-  // Focus trap
-  useEffect(() => {
-    if (!isOpen || !dialogRef.current) return;
-    const dialog = dialogRef.current;
-    const focusableSelector =
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-    const handleTab = (e: KeyboardEvent) => {
-      if (e.key !== "Tab") return;
-      const focusable = [...dialog.querySelectorAll<HTMLElement>(focusableSelector)];
-      if (focusable.length === 0) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    dialog.addEventListener("keydown", handleTab);
-    return () => dialog.removeEventListener("keydown", handleTab);
-  }, [isOpen]);
-
-  if (!isOpen) return null;
-
-  // A press on the backdrop does not close the sheet: it only nudges it.
-  const onBackdrop = () => {
-    setNudge(true);
-    setTimeout(() => setNudge(false), 240);
-  };
+  // "Adjust state while rendering" (react.dev): runs before the commit that mounts the content.
+  const [wasOpen, setWasOpen] = useState(isOpen);
+  const [renderOpener, setRenderOpener] = useState<HTMLElement | null>(() =>
+    isOpen ? currentFocus() : null
+  );
+  // Kept (not cleared) on close: the closing render still feeds onCloseAutoFocus.
+  if (isOpen !== wasOpen) {
+    setWasOpen(isOpen);
+    if (isOpen) setRenderOpener(currentFocus());
+  }
+  const inlineMaxWidth = maxWidth && /\d/.test(maxWidth) ? maxWidth : undefined;
+  const isFull = size === "full";
+  // Resolved only when a string title is missing, so a locale catalog that has not
+  // received `common.dialogTitleFallback` yet is never asked for it needlessly.
+  const fallbackTitle = () => t("dialogTitleFallback");
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
-      <div
-        className="anim-fade-in absolute inset-0 bg-[var(--overlay)] backdrop-blur-[4px]"
-        onClick={onBackdrop}
-        aria-hidden="true"
-      />
-
-      <div
-        ref={dialogRef}
-        role="dialog"
+    <Dialog
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent
+        size={KIT_SIZES[size]}
+        // The kit close button (top end corner, last in the tab order), with a translated name.
+        showCloseButton={showCloseButton}
+        closeLabel={t("close")}
         aria-modal="true"
-        aria-labelledby={title ? titleId : undefined}
-        className={cn(
-          "relative flex w-full max-h-[88dvh] flex-col bg-surface shadow-[var(--shadow-2)]",
-          "max-sm:anim-sheet-up max-sm:rounded-t-[20px] sm:anim-rise-in sm:rounded-modal",
-          nudge && "anim-nudge",
-          sizes[size],
-          className
-        )}
+        // No generated description: repeating the title as one made screen readers announce
+        // it twice. An explicit undefined is Radix's documented opt-out of the warning.
+        aria-describedby={undefined}
+        // Box model: the root keeps the kit's `calc(100vw - 3rem)` width (mobile
+        // gutter, so no `w-full`) and does not pad (`p-0`) — header, body and footer pad
+        // themselves as the legacy Modal did. Its cap sits above the default body cap, so the
+        // body is the only scroll owner; `TALL_MODAL_PROPS` swaps in `max-h-[90vh]` (twMerge)
+        // and a plain body, making the root the single scroll owner.
+        // `full` is different: the kit gives it a fixed height and its own cap, so the root is
+        // a column and the body takes what the header and the footer leave.
+        className={cn(rootClass(isFull, compactHeader && showCloseButton), className)}
+        style={inlineMaxWidth ? { maxWidth: inlineMaxWidth } : undefined}
+        onOpenAutoFocus={() => {
+          openerRef.current = renderOpener ?? currentFocus();
+        }}
+        onCloseAutoFocus={(e) => {
+          e.preventDefault();
+          const opener = openerRef.current ?? renderOpener;
+          openerRef.current = null;
+          if (opener?.isConnected) opener.focus();
+        }}
+        onPointerDownOutside={(e) => {
+          if (!closeOnOverlay || isFromToaster(e)) e.preventDefault();
+        }}
+        onInteractOutside={(e) => {
+          if (!closeOnOverlay || isFromToaster(e)) e.preventDefault();
+        }}
       >
-        <div className="mx-auto mt-2 h-1 w-10 shrink-0 rounded-sm bg-border-strong sm:hidden" aria-hidden="true" />
-        {(title || showCloseButton) && (
-          <div
-            className={cn(
-              "flex items-start justify-between gap-3",
-              compactHeader ? "px-4 pt-3 pb-2" : "px-4 pt-3 pb-2 sm:px-6 sm:pt-5"
-            )}
-          >
-            <div className="min-w-0">
-              {title && (
-                <h2
-                  id={titleId}
-                  className="truncate text-base font-bold text-text-main min-w-0"
-                >
-                  {title}
-                </h2>
-              )}
-              {sub && <p className="mt-0.5 text-[13px] text-text-muted">{sub}</p>}
-            </div>
-            {showCloseButton && (
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label={t("close")}
-                className="easy-iconbtn shrink-0"
-              >
-                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                  close
-                </span>
-              </button>
-            )}
-          </div>
-        )}
-
-        <div
-          data-modal-body
+        <DialogHeader
           className={cn(
-            "min-h-0 flex-1 overflow-y-auto text-sm",
-            bodyClassName ?? "px-4 pb-6 pt-1.5 sm:px-6"
+            headerClass(compactHeader, showCloseButton),
+            // No visible title and no close button: keep the (sr-only) title for the
+            // accessible name without reserving header space.
+            !title && !showCloseButton && "ci-sr-only"
           )}
         >
+          <DialogTitle
+            className={cn("truncate min-w-0", !title && "ci-sr-only", compactHeader && "text-sm")}
+          >
+            {title || fallbackTitle()}
+          </DialogTitle>
+        </DialogHeader>
+        <div data-slot="modal-body" className={bodyClass(isFull, bodyClassName)}>
           {children}
         </div>
-
-        {footer && (
-          <div
-            data-modal-actions
-            className="flex flex-wrap items-center gap-2 border-t border-border bg-surface px-4 pt-3 pb-[calc(12px+env(safe-area-inset-bottom))] sm:justify-end sm:px-6 sm:rounded-b-modal max-sm:[&>button]:min-h-12! max-sm:[&>button]:flex-1"
-          >
-            {footer}
-          </div>
-        )}
-      </div>
-    </div>
+        {footer && <DialogFooter className="mt-0 px-6 pb-6">{footer}</DialogFooter>}
+      </DialogContent>
+    </Dialog>
   );
 }
 
-// Confirm Modal helper
+// The legacy variant vocabulary, read as the kit's confirmation tones.
+const CONFIRM_TONES: Partial<Record<ButtonVariant, AlertDialogTone>> = {
+  danger: "destructive",
+  warning: "warning",
+};
+
+// The kit AlertDialog: role="alertdialog", focus starts on Cancel, an outside click does nothing
+// and there is no close button. Focus goes back to the opener through the kit, not `Modal`.
 export function ConfirmModal({
   isOpen,
   onClose,
@@ -253,28 +270,39 @@ export function ConfirmModal({
   loading = false,
 }: ConfirmModalProps) {
   const t = useTranslations("common");
-  const resolvedTitle = title ?? t("confirmTitle");
-  const resolvedConfirmText = confirmText ?? t("confirmAction");
-  const resolvedCancelText = cancelText ?? t("cancel");
+  const [confirming, setConfirming] = useState(false);
+  const busy = loading || confirming;
+
+  const handleConfirm = (event: React.MouseEvent<HTMLButtonElement>) => {
+    // The kit action closes after onClick. Callers close through `isOpen`, and some keep the
+    // dialog open on purpose when the work fails.
+    event.preventDefault();
+    const result = onConfirm();
+    if (!(result instanceof Promise)) return;
+    setConfirming(true);
+    void result.finally(() => setConfirming(false));
+  };
 
   return (
-    <Modal
-      isOpen={isOpen}
-      onClose={onClose}
-      title={resolvedTitle}
-      size="sm"
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={loading}>
-            {resolvedCancelText}
-          </Button>
-          <Button variant={variant} onClick={onConfirm} loading={loading}>
-            {resolvedConfirmText}
-          </Button>
-        </>
-      }
+    <AlertDialog
+      tone={CONFIRM_TONES[variant] ?? "default"}
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
     >
-      <p className="text-sm text-text-muted">{message}</p>
-    </Modal>
+      <AlertDialogContent className="max-w-sm">
+        <AlertDialogHeader>
+          <AlertDialogTitle>{title ?? t("confirmTitle")}</AlertDialogTitle>
+          <AlertDialogDescription>{message}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>{cancelText ?? t("cancel")}</AlertDialogCancel>
+          <AlertDialogAction loading={busy} onClick={handleConfirm}>
+            {confirmText ?? t("confirmAction")}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }

@@ -1,12 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
+export const dynamic = "force-dynamic";
 import { clearMemoryCache, getMemoryCacheStats } from "@/lib/semanticCache";
-import { isAuthenticated } from "@/shared/utils/apiAuth";
+import { isAuthenticated, isCacheScopedKey } from "@/shared/utils/apiAuth";
+import { CACHE_READ_SCOPE, CACHE_WRITE_SCOPE } from "@/shared/constants/managementScopes";
 import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error.ts";
 
 // The in-memory semantic cache: the cache requests are answered from. (The prompt cache LRU this
 // route reported before is never written by a request, so it always showed 0 hits and size 0.)
 export async function GET(req: NextRequest) {
-  if (!(await isAuthenticated(req))) {
+  if (!(await isAuthenticated(req)) && !(await isCacheScopedKey(req, CACHE_READ_SCOPE))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -18,7 +20,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
-  if (!(await isAuthenticated(req))) {
+  if (!(await isAuthenticated(req)) && !(await isCacheScopedKey(req, CACHE_WRITE_SCOPE))) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 

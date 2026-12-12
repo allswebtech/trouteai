@@ -86,10 +86,14 @@ check("a refused save ends in the error state", refused.includes("error"), refus
 check("an accepted save ends in the saved state", saved.includes("saved"), saved.join(","));
 check("a save that cannot reach the server ends in the error state", broken.includes("error"));
 
-// The line under the switch, as written in the page.
-const sub = /title=\{t\("globalSystemPrompt"\)\}\s*sub=\{([^\n]*)\}\n/.exec(source)?.[1] ?? "";
-const line = (status: string) =>
-  sub ? vm.runInNewContext(`(${sub})`, { status, t: (key: string) => `[${key}]` }) : undefined;
+// The words beside the switch, as written in the page: each `{status === "<state>" && (...)}`
+// block and the message it shows.
+const shownFor = new Map<string, string>();
+for (const m of source.matchAll(/\{status === "(\w+)" && \(([\s\S]*?)\n\s*\)\}/g)) {
+  const key = /\bt\("(\w+)"\)/.exec(m[2])?.[1];
+  if (key && !shownFor.has(m[1])) shownFor.set(m[1], `[${key}]`);
+}
+const line = (status: string) => shownFor.get(status);
 check("the switch says saved after a save", line("saved") === "[saved]", String(line("saved")));
 check(
   "the switch says the save failed after a refused save",

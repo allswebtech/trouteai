@@ -93,9 +93,10 @@ export const DEFAULT_OBFUSCATE_WORDS = [
   // Open WebUI additions
   "openwebui",
   "open-webui",
-  // Hermes additions
-  "hermes-agent",
-  "hermes",
+  // Do not add "hermes" / "hermes-agent" here. is handled by
+  // HERMES_PARAGRAPH_ANCHORS + HERMES_IDENTITY_PREFIXES (system-prompt
+  // drops only). ZWJ on the short substring "hermes" rewrites user
+  // messages and hostnames.
 ];
 
 /**
@@ -338,14 +339,13 @@ function applyObfuscateWords(body: RequestBody, op: ObfuscateWordsOp): void {
       if (typeof content === "string") {
         msg.content = obfuscateWithList(content, words);
       } else if (Array.isArray(content)) {
-        // The service checks a signature over a turn that carries thinking; changing a text
-        // block next to it gives "Invalid signature in thinking block" on the next request, so
-        // such a turn is left exactly as it is.
+        // A signed Anthropic thinking turn covers its text siblings too. Leave
+        // the entire turn byte-for-byte intact so its signature remains valid.
         const blocks = content as Array<Record<string, unknown>>;
-        const hasThinking = blocks.some(
+        const hasSignedThinking = blocks.some(
           (block) => block?.type === "thinking" || block?.type === "redacted_thinking"
         );
-        if (!hasThinking) {
+        if (!hasSignedThinking) {
           for (const block of blocks) {
             if (typeof block?.text === "string") {
               block.text = obfuscateWithList(block.text, words);
@@ -466,6 +466,44 @@ export function applySystemTransformPipeline(
   return applyTransformPipeline(body, providerConfig.pipeline, options);
 }
 
+/**
+ * Providers whose executor already runs the transforms pipeline on its own wire
+ * body: native `claude` (executors/base.ts) and the Claude-Code bridge
+ * (services/claudeCodeCompatible.ts) + every `anthropic-compatible-cc-*`
+ * provider sharing that config. The generic chatCore entry point must skip
+ * them so their configured ops never run twice for a single request.
+ */
+export function isSystemTransformsHandledDownstream(providerId: string): boolean {
+  if (!providerId) return false;
+  return (
+    providerId === PROVIDER_CLAUDE ||
+    providerId === PROVIDER_CC_BRIDGE ||
+    providerId.startsWith(`${PROVIDER_CC_BRIDGE}-`)
+  );
+}
+
+/**
+ * Generic per-provider entry point for providers whose executor does NOT apply
+ * the pipeline itself — the "any other provider key" case the module docstring
+ * covers (e.g. `kiro`, `antigravity`). No-op unless that exact provider key has
+ * an enabled pipeline in `systemTransforms.providers`.
+ *
+ * Claude-native and the Claude-Code bridge are intentionally skipped: their own
+ * wire paths already apply the same config downstream.
+ */
+export function applyProviderSystemTransforms(
+  providerId: string,
+  body: RequestBody,
+  config?: SystemTransformsConfig
+): ApplyPipelineResult {
+  if (isSystemTransformsHandledDownstream(providerId)) {
+    return { body, appliedOpKinds: [] };
+  }
+  return config === undefined
+    ? applySystemTransformPipeline(providerId, body)
+    : applySystemTransformPipeline(providerId, body, config);
+}
+
 function resolveProviderConfig(
   providerId: string,
   config: SystemTransformsConfig
@@ -490,7 +528,7 @@ function resolveProviderConfig(
 // applyRuntimeSettings → setSystemTransformsConfig) and the app-route / open-sse
 // executors (per-request reads in base.ts / claudeCodeCompatible.ts). A module-local
 // `let` is duplicated per graph, so a Settings-UI override applied at boot never
-// reaches the request path (the #5312-class module-graph bug; the protective
+// reaches the request path (the module-graph bug; the protective
 // compiled default still runs, but operator customizations were silently dropped).
 // Mirrors systemPrompt.ts and thinkingBudget.ts.
 const GLOBAL_KEY = "__trouteai_systemTransforms_config__";

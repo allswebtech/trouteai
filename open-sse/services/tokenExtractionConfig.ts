@@ -6,7 +6,7 @@
  *   2. Detect successful login (URL change + token presence)
  *   3. Extract session cookies / tokens from the browser context
  *
- * Used by InAppLoginService and
+ * Used by InAppLoginService (Electron BrowserWindow path) and
  * the Playwright-based login flow (dashboard API).
  */
 
@@ -104,16 +104,6 @@ const RAW_CONFIGS: TokenExtractionConfig[] = [
     "Log in to your Claude account at claude.ai. After login, the session cookie will be extracted automatically."
   ),
 
-  // ── ChatGPT Web ───────────────────────────────────────────
-  config(
-    "chatgpt-web",
-    "ChatGPT Web",
-    "https://chatgpt.com/auth/login",
-    "https://chatgpt.com",
-    [{ type: "cookie", name: "__Secure-next-auth.session-token", domain: ".chatgpt.com" }],
-    "Log in to ChatGPT. The __Secure-next-auth.session-token cookie will be extracted after login."
-  ),
-
   // ── Gemini Web ────────────────────────────────────────────
   config(
     "gemini-web",
@@ -163,26 +153,24 @@ const RAW_CONFIGS: TokenExtractionConfig[] = [
     { cookieDomain: ".deepseek.com" }
   ),
 
-  // ── Qwen Web ──────────────────────────────────────────────
-  // The v2 API sits behind Alibaba's "baxia" WAF, which needs the full browser
-  // cookie jar (cna + ssxmod_itna/itna2 + token), not just the bearer token.
-  // Capture the WAF cookies alongside the localStorage token.
+  // ── Volcano Engine Ark Console ───────────────────────────
   config(
-    "qwen-web",
-    "Qwen Web (Tongyi)",
-    "https://chat.qwen.ai/",
-    "https://chat.qwen.ai",
+    "volcengine-console",
+    "Volcano Engine Ark Console",
+    "https://console.volcengine.com/ark/region:cn-beijing/subscription/coding-plan",
+    "https://console.volcengine.com",
     [
-      { type: "localStorage", key: "token" },
-      { type: "cookie", name: "token", domain: ".chat.qwen.ai" },
-      { type: "cookie", name: "cna", domain: ".chat.qwen.ai" },
-      { type: "cookie", name: "ssxmod_itna", domain: ".chat.qwen.ai" },
-      { type: "cookie", name: "ssxmod_itna2", domain: ".chat.qwen.ai" },
-      { type: "cookie", name: "XSRF_TOKEN", domain: ".chat.qwen.ai" },
+      { type: "cookie", name: "digest", domain: ".volcengine.com" },
+      { type: "cookie", name: "AccountID", domain: ".volcengine.com" },
+      { type: "cookie", name: "csrfToken", domain: ".volcengine.com" },
+      { type: "cookie", name: "userInfo", domain: ".volcengine.com" },
     ],
-    "Log in to Qwen at chat.qwen.ai using your Alibaba account. The session token and the " +
-      "Alibaba WAF cookies (cna, ssxmod_itna) will be extracted — all are required by the v2 API.",
-    { cookieDomain: ".chat.qwen.ai" }
+    "Log in to the Volcano Engine Ark console. The console session is used to discover Agent/Coding Plan API keys and live quota usage.",
+    {
+      cookieDomain: ".volcengine.com",
+      successUrlPattern: /console\.volcengine\.com\/ark/i,
+      pollingConfig: { timeout: 300_000, minLoginTime: 3000 },
+    }
   ),
 
   // ── Kimi Web ──────────────────────────────────────────────
@@ -230,9 +218,8 @@ const RAW_CONFIGS: TokenExtractionConfig[] = [
     "Microsoft Copilot",
     "https://copilot.microsoft.com/",
     "https://copilot.microsoft.com",
-    [{ type: "cookie", name: "RPSCAuth", domain: ".microsoft.com" }],
-    "Log in with your Microsoft account at copilot.microsoft.com. The session auth cookie will be extracted.",
-    { cookieDomain: ".microsoft.com" }
+    [{ type: "header", name: "Authorization" }],
+    "Log in with your Microsoft account at copilot.microsoft.com. The bearer access token will be extracted from an authenticated request."
   ),
 
   // ── DuckDuckGo Web ────────────────────────────────────────
@@ -381,12 +368,11 @@ const RAW_CONFIGS: TokenExtractionConfig[] = [
   // ── Z.ai Web ────────────────────────────────────────
   config(
     "zai-web",
-    "Z.ai Web (Free)",
+    "Z.ai Web",
     "https://chat.z.ai/",
     "https://chat.z.ai",
-    [{ type: "cookie", name: "token", domain: ".z.ai" }],
-    "Log in to Z.ai at chat.z.ai. The session token will be extracted.",
-    { cookieDomain: ".z.ai" }
+    [{ type: "localStorage", key: "token" }],
+    'Log in to Z.ai at chat.z.ai. TRouteAI extracts the Local Storage value named "token"; chat CAPTCHA is handled by the browser transport.'
   ),
 ];
 
@@ -408,5 +394,54 @@ export function listExtractionConfigs(): TokenExtractionConfig[] {
   return [...RAW_CONFIGS];
 }
 
-/** The shared config map — used by LoginManager and InAppLoginService */
+/** The shared config map — used by InAppLoginService */
 export const TOKEN_EXTRACTION_CONFIGS = CONFIG_MAP;
+
+// ─── Storage-token validators ───────────────────────────────────────────────
+
+/**
+ * Shortest DeepSeek `userToken` accepted at login harvest. Real tokens are far
+ * longer; if DeepSeek ever shortens them below this, login would never complete,
+ * so keep the threshold in this one place.
+ */
+const DEEPSEEK_USER_TOKEN_MIN_LENGTH = 20;
+
+/**
+ * Before login, chat.deepseek.com writes an anonymous `{"value":null,"__version":"0"}`
+ * placeholder to `localStorage.userToken`. Accept only a JSON wrapper whose `value`
+ * is a long-enough string, or a long-enough raw (non-JSON-object) token.
+ */
+export function isValidDeepSeekUserToken(value: unknown): boolean {
+  if (typeof value !== "string" || value.length === 0) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return value.length >= DEEPSEEK_USER_TOKEN_MIN_LENGTH;
+  }
+  if (parsed === null) return false;
+  if (typeof parsed === "object") {
+    const inner = (parsed as { value?: unknown }).value;
+    return typeof inner === "string" && inner.length >= DEEPSEEK_USER_TOKEN_MIN_LENGTH;
+  }
+  return value.length >= DEEPSEEK_USER_TOKEN_MIN_LENGTH;
+}
+
+/** Opt-in validators per provider → localStorage/sessionStorage key. */
+const STORAGE_TOKEN_VALIDATORS: Record<string, Record<string, (value: unknown) => boolean>> = {
+  "deepseek-web": { userToken: isValidDeepSeekUserToken },
+};
+
+/**
+ * Whether a localStorage/sessionStorage value read during login may be stored as
+ * a credential. Without a registered validator any non-empty string is accepted.
+ */
+export function isAcceptableStorageToken(
+  providerId: string,
+  key: string,
+  value: unknown
+): value is string {
+  if (typeof value !== "string" || value.length === 0) return false;
+  const validate = STORAGE_TOKEN_VALIDATORS[providerId]?.[key];
+  return validate ? validate(value) : true;
+}

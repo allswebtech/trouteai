@@ -1,5 +1,5 @@
 /**
- * chatCore non-SSE JSON → SSE conversion (chatCore god-file
+ * chatCore non-SSE JSON → SSE conversion (Quality Gate v2 / Fase 9 — chatCore god-file
  * decomposition).
  *
  * Extracted from handleChatCore's streaming entry: some "reasoning" openai-compatible
@@ -13,9 +13,16 @@
  * existing readiness/error path still runs unchanged). Behaviour is byte-identical to the previous
  * inline block.
  */
+import { inheritEmptyTurnPolicy } from "../../utils/emptyTurnPolicy.ts";
+import { HTTP_STATUS } from "../../config/constants.ts";
+import { buildErrorBody } from "../../utils/error.ts";
 import { withBodyTimeout as defaultWithBodyTimeout } from "../../utils/stream.ts";
 import { synthesizeOpenAiSseFromJson as defaultSynthesize } from "../../utils/jsonToSse.ts";
-import { MAX_NONSTREAMING_RESPONSE_BYTES, readBoundedText } from "./nonStreamingResponseBody.ts";
+import { prependBufferedChunks, type StreamReadinessResult } from "../../utils/streamReadiness.ts";
+import {
+  NonStreamingResponseTooLargeError,
+  readResponseTextWithinCap,
+} from "../../utils/responseBodyCap.ts";
 
 type LoggerLike = { debug?: (...args: unknown[]) => void } | null | undefined;
 
@@ -28,36 +35,6 @@ const DEFAULT_DEPS: JsonBodyToSseDeps = {
   withBodyTimeout: defaultWithBodyTimeout,
   synthesizeOpenAiSseFromJson: defaultSynthesize,
 };
-
-function prependBufferedChunks(
-  chunks: Uint8Array[],
-  reader: ReadableStreamDefaultReader<Uint8Array>
-): ReadableStream<Uint8Array> {
-  let index = 0;
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (index < chunks.length) {
-        controller.enqueue(chunks[index++]);
-        return;
-      }
-      try {
-        const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
-        } else {
-          controller.enqueue(value);
-        }
-      } catch (error) {
-        controller.error(error);
-      }
-    },
-    async cancel(reason) {
-      try {
-        await reader.cancel(reason);
-      } catch {}
-    },
-  });
-}
 
 function classifyBodyPrefix(text: string): "sse" | "non-sse" | "unknown" {
   const trimmed = text.replace(/^\uFEFF/, "").trimStart();
@@ -89,33 +66,46 @@ async function sniffJsonBodyForSse(
   let sniffed = "";
   let sniffedBytes = 0;
   const maxSniffBytes = 4096;
-  while (sniffedBytes < maxSniffBytes) {
-    const chunk = await deps.withBodyTimeout<ReadableStreamReadResult<Uint8Array>>(reader.read());
-    if (chunk.done || !chunk.value) break;
-    bufferedChunks.push(chunk.value);
-    sniffedBytes += chunk.value.byteLength;
-    sniffed += decoder.decode(chunk.value, { stream: true });
+  // The two success paths below hand this still-open reader to
+  // prependBufferedChunks(), so the reader must NOT be cancelled on the happy
+  // path. Any other unwind (notably a withBodyTimeout rejection on a stalled
+  // upstream) would otherwise abandon the body with no cancellation, pinning
+  // the connection for the lifetime of the socket.
+  let handedOff = false;
+  try {
+    while (sniffedBytes < maxSniffBytes) {
+      const chunk = await deps.withBodyTimeout<ReadableStreamReadResult<Uint8Array>>(reader.read());
+      if (chunk.done || !chunk.value) break;
+      bufferedChunks.push(chunk.value);
+      sniffedBytes += chunk.value.byteLength;
+      sniffed += decoder.decode(chunk.value, { stream: true });
 
-    if (classifyBodyPrefix(sniffed) === "sse") {
-      const rebuiltHeaders = new Headers(providerResponse.headers);
-      rebuiltHeaders.delete("content-length");
-      rebuiltHeaders.set("content-type", "text/event-stream");
-      ctx.log?.debug?.(
-        "STREAM",
-        `Upstream returned SSE bytes with application/json content-type — preserving streaming body (${ctx.provider}/${ctx.model})`
-      );
-      return {
-        sseResponse: new Response(prependBufferedChunks(bufferedChunks, reader), {
-          status: providerResponse.status,
-          statusText: providerResponse.statusText,
-          headers: rebuiltHeaders,
-        }),
-        jsonBody: new Response(null),
-      };
+      if (classifyBodyPrefix(sniffed) === "sse") {
+        const rebuiltHeaders = new Headers(providerResponse.headers);
+        rebuiltHeaders.delete("content-length");
+        rebuiltHeaders.set("content-type", "text/event-stream");
+        ctx.log?.debug?.(
+          "STREAM",
+          `Upstream returned SSE bytes with application/json content-type — preserving streaming body (${ctx.provider}/${ctx.model})`
+        );
+        handedOff = true;
+        return {
+          sseResponse: new Response(prependBufferedChunks(bufferedChunks, reader), {
+            status: providerResponse.status,
+            statusText: providerResponse.statusText,
+            headers: rebuiltHeaders,
+          }),
+          jsonBody: new Response(null),
+        };
+      }
     }
-  }
 
-  return { jsonBody: new Response(prependBufferedChunks(bufferedChunks, reader)) };
+    handedOff = true;
+    return { jsonBody: new Response(prependBufferedChunks(bufferedChunks, reader)) };
+  } finally {
+    // Cancellation is best-effort: the body may already be errored or closed.
+    if (!handedOff) void reader.cancel().catch(() => {});
+  }
 }
 
 export async function maybeConvertJsonBodyToSse(
@@ -134,15 +124,9 @@ export async function maybeConvertJsonBodyToSse(
   }
 
   const { sseResponse, jsonBody } = await sniffJsonBodyForSse(providerResponse, ctx, deps);
-  if (sseResponse) return sseResponse;
+  if (sseResponse) return inheritEmptyTurnPolicy(providerResponse, sseResponse);
 
-  // The whole body is held before it is converted, so it has the non-streaming byte cap: a
-  // chunked body declares no size.
-  const jsonText = await deps.withBodyTimeout<string>(
-    jsonBody.body
-      ? readBoundedText(jsonBody.body, MAX_NONSTREAMING_RESPONSE_BYTES)
-      : jsonBody.text()
-  );
+  const jsonText = await deps.withBodyTimeout<string>(readResponseTextWithinCap(jsonBody));
   const synthesizedSse = deps.synthesizeOpenAiSseFromJson(jsonText);
   const rebuiltHeaders = new Headers(providerResponse.headers);
   rebuiltHeaders.delete("content-length");
@@ -152,17 +136,68 @@ export async function maybeConvertJsonBodyToSse(
       `Upstream returned application/json on a streaming request — converting to SSE (${ctx.provider}/${ctx.model})`
     );
     rebuiltHeaders.set("content-type", "text/event-stream");
-    return new Response(synthesizedSse, {
-      status: providerResponse.status,
-      statusText: providerResponse.statusText,
-      headers: rebuiltHeaders,
-    });
+    return inheritEmptyTurnPolicy(
+      providerResponse,
+      new Response(synthesizedSse, {
+        status: providerResponse.status,
+        statusText: providerResponse.statusText,
+        headers: rebuiltHeaders,
+      })
+    );
   }
   // Not a convertible chat-completion JSON — rebuild the consumed body so the existing
   // readiness/error path still runs unchanged.
-  return new Response(jsonText, {
-    status: providerResponse.status,
-    statusText: providerResponse.statusText,
-    headers: rebuiltHeaders,
-  });
+  return inheritEmptyTurnPolicy(
+    providerResponse,
+    new Response(jsonText, {
+      status: providerResponse.status,
+      statusText: providerResponse.statusText,
+      headers: rebuiltHeaders,
+    })
+  );
+}
+
+const RESPONSE_TOO_LARGE_CODE = "upstream_response_too_large";
+
+function overCapReadiness(
+  error: NonStreamingResponseTooLargeError
+): Extract<StreamReadinessResult, { ok: false }> {
+  const status = HTTP_STATUS.BAD_GATEWAY;
+  const type = "upstream_error";
+  return {
+    ok: false,
+    reason: error.message,
+    classificationReason: error.message,
+    code: RESPONSE_TOO_LARGE_CODE,
+    type,
+    upstreamFailure: true,
+    response: new Response(
+      JSON.stringify(
+        buildErrorBody(status, error.message, undefined, { code: RESPONSE_TOO_LARGE_CODE, type })
+      ),
+      { status, headers: { "Content-Type": "application/json" } }
+    ),
+  };
+}
+
+/**
+ * {@link maybeConvertJsonBodyToSse} for the streaming call sites. `handleChatCore` reports
+ * upstream failures by resolving, so an over-cap body must not throw past the pending-request,
+ * call-log and account-fallback handling: it ends as the same 502 as the non-streaming path.
+ * `overCap` feeds the readiness-failure branch; the non-ok `response` is a failed retry.
+ */
+export async function convertJsonBodyWithinCap(
+  providerResponse: Response,
+  ctx: Parameters<typeof maybeConvertJsonBodyToSse>[1]
+): Promise<{
+  response: Response;
+  overCap: Extract<StreamReadinessResult, { ok: false }> | null;
+}> {
+  try {
+    return { response: await maybeConvertJsonBodyToSse(providerResponse, ctx), overCap: null };
+  } catch (error) {
+    if (!(error instanceof NonStreamingResponseTooLargeError)) throw error;
+    const overCap = overCapReadiness(error);
+    return { response: overCap.response, overCap };
+  }
 }

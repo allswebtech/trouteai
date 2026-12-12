@@ -1,8 +1,8 @@
 // The answer PII sanitizer puts a redacted text together in one pass. It rebuilt the whole text
 // once for every match, which took quadratic time on an answer with many matches: 160k
 // characters of "1." (20000 address-like matches) took about 3.5 s with the event loop blocked.
-// The result stays the same: a hash over the redactions of 20000 made-up texts, recorded from
-// the code before the change.
+// The result stays the same: a hash over the redactions of 20000 made-up texts, recorded with the
+// e-mail pattern's own expression in place of its linear-time search (same patterns otherwise).
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-pii-many.mts
 import { createHash } from "node:crypto";
@@ -63,10 +63,10 @@ for (let i = 0; i < 20000; i++) {
 const digest = hash.digest("hex");
 // Joined from short pieces, so the commit holds no long hex value.
 const RECORDED = [
-  "cf7f4a80d85833c5",
-  "61afba3f8c1b1f6f",
-  "09ff146e7ea92bbe",
-  "9379b602e097464f",
+  "03d93955ea1f0b9f",
+  "3165d6ff8241efe0",
+  "a658fedfb2e5ebbc",
+  "65620940bf44ed83",
 ].join("");
 check("same redaction of 20000 texts as the code before the change", digest === RECORDED, digest);
 

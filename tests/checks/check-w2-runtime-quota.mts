@@ -21,12 +21,22 @@ const check = (name: string, ok: boolean, detail = "") => {
 };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// The health route gives its full view (lockouts, quota, secrets) only to a signed-in caller, even
+// with sign-in off: its requests carry a dashboard session made with a throwaway secret.
+process.env.JWT_SECRET = "made-up-" + crypto.randomUUID();
 const { updateSettings } = await import("../../src/lib/db/settings.ts");
 const { registerMonitorFetcher, startQuotaMonitor, stopQuotaMonitor } =
   await import("../../open-sse/services/quotaMonitor.ts");
 const healthRoute = await import("../../src/app/api/monitoring/health/route.ts");
 const providersRoute = await import("../../src/app/api/providers/route.ts");
+const clientRoute = await import("../../src/app/api/providers/client/route.ts");
 await updateSettings({ requireLogin: false });
+const { signDashboardSession } = await import("../../src/server/auth/dashboardSession.ts");
+const healthCookie = `auth_token=${await signDashboardSession()}`;
+const healthGet = () =>
+  healthRoute.GET(
+    new Request("http://localhost/api/monitoring/health", { headers: { cookie: healthCookie } })
+  );
 
 // The page's code: the helpers above the component and its fetchAll callback (plain TypeScript),
 // and the quota panel inside the component (TSX).
@@ -74,7 +84,7 @@ export function makeFetchAll(env) {
 );
 const { renderQuotaPanel } = await loadModule(
   "runtime-quota-panel.mjs",
-  `export function renderQuotaPanel(h, Fragment, health, t, QuotaGroup) {
+  `export function renderQuotaPanel(h, Fragment, health, t, QuotaGroup, Icon, nodeMap) {
   return <>${source.slice(panelStart, panelEnd)}</>;
 }`,
   "tsx"
@@ -82,7 +92,8 @@ const { renderQuotaPanel } = await loadModule(
 
 // The page's fetch, answered by the real routes.
 globalThis.fetch = (async (input: string) => {
-  if (input === "/api/monitoring/health") return healthRoute.GET();
+  if (input === "/api/monitoring/health") return healthGet();
+  if (input === "/api/providers/client") return clientRoute.GET();
   if (input === "/api/providers")
     return providersRoute.GET(new Request(`http://localhost${input}`));
   throw new Error(`unexpected fetch ${input}`);
@@ -118,8 +129,9 @@ startQuotaMonitor("session-1", "alpha-cloud", "alpha", {
 globalThis.setTimeout = realSetTimeout;
 await wait(200);
 
-// The health route keeps its answer for one second.
-await wait(1100);
+// The health route keeps its answer for 30 seconds and then rebuilds it in the background. The
+// check drops that cache before the poll, so the poll sees the monitor's state as it is now.
+healthRoute.__test_resetMonitoringHealthPayloadCache();
 await fetchAll();
 const monitors = health?.quotaMonitor?.monitors ?? [];
 check(
@@ -149,8 +161,13 @@ check(
 const QuotaGroup = ({ label, items }: { label: string; items: Array<{ accountId?: string }> }) =>
   createElement("section", null, `${label}: ${items.map((m) => m.accountId).join(",")}`);
 const t = (key: string) => key;
+// The page's icon component: its name only, so the panel's text stays readable. The page's map
+// of compatible-provider nodes is empty here (no such node).
+const Icon = ({ name }: { name: string }) => createElement("i", null, name);
 const html = renderToStaticMarkup(
-  createElement(() => renderQuotaPanel(createElement, Fragment, health, t, QuotaGroup))
+  createElement(() =>
+    renderQuotaPanel(createElement, Fragment, health, t, QuotaGroup, Icon, new Map())
+  )
 );
 check(
   "the quota panel lists the account under WARNING",

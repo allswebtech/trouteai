@@ -4,18 +4,29 @@ import {
   getAntigravityFetchAvailableModelsUrls,
 } from "@trouteai/open-sse/config/antigravityUpstream.ts";
 import {
+  CODEBUDDY_CN_USER_AGENT,
+  CODEBUDDY_INTL_USER_AGENT,
   GITHUB_COPILOT_API_VERSION,
   GITHUB_COPILOT_CHAT_PLUGIN_VERSION,
   GITHUB_COPILOT_CHAT_USER_AGENT,
   GITHUB_COPILOT_EDITOR_VERSION,
 } from "@trouteai/open-sse/config/providerHeaderProfiles.ts";
+// userAgent / editorVersion on GITHUB_CONFIG are captured-pin snapshots for
+// lockstep tests. Request construction must call getGitHubCopilotChatUserAgent()
+// see providers/github.ts and providers/ghe-copilot.ts.
 import {
   GROK_BUILD_DEVICE_CODE_URL,
   GROK_BUILD_OAUTH_ISSUER,
   GROK_BUILD_OAUTH_SCOPES,
   GROK_BUILD_TOKEN_URL,
 } from "@trouteai/open-sse/config/grokBuild.ts";
+import {
+  MINIMAX_CODE_AUDIENCE,
+  MINIMAX_CODE_SCOPE,
+  resolveMinimaxCodeAccountBase,
+} from "@trouteai/open-sse/config/minimaxCode.ts";
 import { resolvePublicCred } from "@trouteai/open-sse/utils/publicCreds.ts";
+import { CURSOR_AGENT_CLI_VERSION } from "@trouteai/open-sse/utils/cursorAgentCliVersionPin.ts";
 import { buildGitLabOAuthEndpoints, GITLAB_DUO_DEFAULT_BASE_URL } from "../gitlab";
 
 /**
@@ -99,18 +110,57 @@ export const QODER_CONFIG = {
   },
 };
 
+export const QWENWORK_CONFIG = {
+  clientId: resolvePublicCred("qwenwork_id", "QWENWORK_OAUTH_CLIENT_ID"),
+  redirectUri: "qwenwork-cn://",
+};
+
+export const QWENWORK_ENTERPRISE_CONFIG = { ...QWENWORK_CONFIG, redirectUri: null };
+
 // CodeBuddy CN (Tencent — copilot.tencent.com) OAuth Configuration
 // (Custom Device-Auth Flow: POST stateUrl → open authUrl → GET pollUrl?state=).
 // No client_id/secret — the upstream CLI ships none.
+export { CODEBUDDY_CN_USER_AGENT };
+
 export const CODEBUDDY_CN_CONFIG = {
   baseUrl: "https://copilot.tencent.com",
   stateUrl: "https://copilot.tencent.com/v2/plugin/auth/state",
   tokenUrl: "https://copilot.tencent.com/v2/plugin/auth/token",
   refreshUrl: "https://copilot.tencent.com/v2/plugin/auth/token/refresh",
-  userAgent: "CLI/2.63.2 CodeBuddy/2.63.2",
+  userAgent: CODEBUDDY_CN_USER_AGENT,
   platform: "CLI",
+  domain: "copilot.tencent.com",
   pollInterval: 5000,
 };
+
+// Freebuff (freebuff.com — Codebuff free tier) Login Configuration
+// (Custom fingerprint flow, same as `freebuff login`: POST codeUrl → open loginUrl →
+// GET statusUrl?fingerprintId&fingerprintHash&expiresAt until { user.authToken }).
+// No client_id/secret — the upstream CLI ships none. The auth token is a long-lived
+// session token with no refresh grant; an expired token requires a fresh login.
+export const FREEBUFF_CONFIG = {
+  baseUrl: "https://freebuff.com",
+  codeUrl: "https://freebuff.com/api/auth/cli/code",
+  statusUrl: "https://freebuff.com/api/auth/cli/status",
+  pollInterval: 5000,
+  loginTimeoutSec: 300,
+};
+
+// CodeBuddy International (codebuddy.ai) OAuth Configuration
+export const CODEBUDDY_INTL_CONFIG = {
+  baseUrl: "https://www.codebuddy.ai",
+  stateUrl: "https://www.codebuddy.ai/v2/plugin/auth/state",
+  tokenUrl: "https://www.codebuddy.ai/v2/plugin/auth/token",
+  refreshUrl: "https://www.codebuddy.ai/v2/plugin/auth/token/refresh",
+  userAgent: CODEBUDDY_INTL_USER_AGENT,
+  platform: "ide",
+  domain: "www.codebuddy.ai",
+  pollInterval: 5000,
+};
+
+// WorkBuddy config lives with its device-flow module so this god-file only
+// re-exports. Do not alias CODEBUDDY_CN_CONFIG — different host and account.
+export { WORKBUDDY_CONFIG } from "../providers/workbuddy";
 
 // Grok Build (xAI) OAuth Configuration (Device Code + import-token fallback)
 // Public client_id resolved through resolvePublicCred so it is never a literal.
@@ -122,7 +172,7 @@ export const GROK_CLI_CONFIG = {
   scope: GROK_BUILD_OAUTH_SCOPES.join(" "),
 };
 
-// Grok Build (xAI) OAuth Configuration (Browser PKCE Flow)
+// Grok Build (xAI) OAuth Configuration (Browser PKCE Flow — added)
 // Same auth.x.ai authorize/token endpoints and public client_id as XAI_OAUTH_CONFIG,
 // but scoped to the Grok Build (cli-chat-proxy.grok.com) entitlement and kept as a
 // separate config so grok-cli's own baseUrl/model registry stay untouched.
@@ -152,6 +202,69 @@ export const XAI_OAUTH_CONFIG = {
   callbackHost: "127.0.0.1",
 };
 
+// Openference OAuth Configuration (Authorization Code Flow with PKCE)
+export const OPENFERENCE_CONFIG = {
+  clientId: resolvePublicCred("openference_id"),
+  authorizeUrl: "https://openference.com/app/oauth/authorize",
+  tokenUrl: "https://openference.com/oauth/token",
+  userinfoUrl: "https://openference.com/oauth/userinfo",
+  scope: "openid profile email model:invoke offline_access",
+  codeChallengeMethod: "S256",
+  loopbackPort: 56123,
+  callbackPath: "/callback",
+  callbackHost: "127.0.0.1",
+};
+
+// RenderHour OAuth Configuration (Authorization Code Flow with PKCE, public client).
+// A RenderHour subscription pays in plan credits; renderhour.com accepts a loopback
+// redirect on any port (RFC 8252 §7.3). No scopes: the token acts for the account.
+export const RENDERHOUR_CONFIG = {
+  clientId: resolvePublicCred("renderhour_id"),
+  authorizeUrl: "https://renderhour.com/oauth/authorize",
+  tokenUrl: "https://renderhour.com/api/oauth/token",
+  userinfoUrl: "https://renderhour.com/api/oauth/userinfo",
+  codeChallengeMethod: "S256",
+};
+
+// Muse Code (Meta) OAuth — RFC 8628 device grant + subscription key mint.
+// Public CLI client id (Muse Code CLI); PKCE is not used on this grant.
+export const MUSE_CODE_CONFIG = {
+  clientId: resolvePublicCred("muse_id", "MUSE_CODE_OAUTH_CLIENT_ID"),
+  deviceCodeUrl: "https://auth.meta.com/oidc/device/authorization/",
+  tokenUrl: "https://auth.meta.com/oidc/device/token/",
+  mintUrl: "https://api.meta.ai/muse-code/key",
+};
+
+// MiniMax Code OAuth Configuration (Device Code Flow, RFC 8628 + S256-PKCE).
+//
+// The account host follows the region of the local MiniMax Code profile — the
+// same region the CLI and the gateway use — so a credential the dashboard
+// writes is refreshed by the host the CLI talks to.
+//
+// The public client id comes from resolvePublicCred() (never a literal): it is
+// the client the MiniMax Code CLI itself registers with.
+const MINIMAX_CODE_ACCOUNT_BASE = resolveMinimaxCodeAccountBase(process.env.MINIMAX_CODE_REGION);
+
+export interface MinimaxCodeOAuthConfig {
+  clientId: string;
+  scope: string;
+  audience: string;
+  accountBase: string;
+  deviceCodeUrl: string;
+  tokenUrl: string;
+  /** Test seam: the account call uses the global fetch when this is unset. */
+  fetchImpl?: typeof fetch;
+}
+
+export const MINIMAX_CODE_CONFIG: MinimaxCodeOAuthConfig = {
+  clientId: resolvePublicCred("minimax_id"),
+  scope: MINIMAX_CODE_SCOPE,
+  audience: MINIMAX_CODE_AUDIENCE,
+  accountBase: MINIMAX_CODE_ACCOUNT_BASE,
+  deviceCodeUrl: `${MINIMAX_CODE_ACCOUNT_BASE}/oauth2/device/code`,
+  tokenUrl: `${MINIMAX_CODE_ACCOUNT_BASE}/oauth2/token`,
+};
+
 // Kimi Coding OAuth Configuration (Device Code Flow)
 export const KIMI_CODING_CONFIG = {
   clientId: resolvePublicCred("kimi_id", "KIMI_CODING_OAUTH_CLIENT_ID"),
@@ -164,6 +277,14 @@ export const KILOCODE_CONFIG = {
   apiBaseUrl: "https://api.kilo.ai",
   initiateUrl: "https://api.kilo.ai/api/device-auth/codes",
   pollUrlBase: "https://api.kilo.ai/api/device-auth/codes",
+};
+
+// MegaBrain OAuth Configuration (Kilo's device auth flow: MegaBrain's gateway is built on
+// Kilo's, so the endpoints and responses are the same as KILOCODE_CONFIG's).
+export const MEGABRAIN_CONFIG = {
+  apiBaseUrl: "https://api.getmegabrain.com",
+  initiateUrl: "https://api.getmegabrain.com/api/device-auth/codes",
+  pollUrlBase: "https://api.getmegabrain.com/api/device-auth/codes",
 };
 
 // Cline OAuth Configuration (Local Callback Flow via app.cline.bot)
@@ -184,9 +305,9 @@ export const ANTIGRAVITY_CONFIG = {
   authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
   tokenUrl: "https://oauth2.googleapis.com/token",
   userInfoUrl: "https://www.googleapis.com/oauth2/v1/userinfo",
-  // No "openid" scope — the working flow requests only the Cloud Code /
+  // No "openid" scope — the working upstream flow requests only the Cloud Code /
   // userinfo scopes below. "openid" (with PKCE) routed Google into the hanging
-  // `firstparty/nativeapp` consent. exactly (antigravity login fix).
+  // `firstparty/nativeapp` consent. Match upstream exactly (antigravity login fix).
   scopes: [
     "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/userinfo.email",
@@ -342,7 +463,7 @@ export const KIRO_CONFIG = {
   // `socialClientId` is a public CLI identifier — Kiro's device endpoint accepts
   // any non-empty string and behaves like a User-Agent rather than a secret.
   // The env override exists so operators on locked-down builds can pin a
-  // custom value if AWS ever starts enforcing this field.
+  // custom value if AWS ever starts enforcing this field (Hard Rule spirit).
   socialClientId: process.env.KIRO_OAUTH_CLIENT_ID || "kiro-cli",
   socialDeviceAuthorizeUrl:
     "https://prod.us-east-1.auth.desktop.kiro.dev/oauth/device/authorization",
@@ -351,20 +472,26 @@ export const KIRO_CONFIG = {
   authMethods: ["builder-id", "idc", "google", "github", "import"],
 };
 
-// Cursor OAuth Configuration (Import Token from Cursor IDE)
+// Cursor OAuth Configuration (deep-control PKCE + optional IDE import)
 // Cursor stores credentials in SQLite database: state.vscdb
-// Keys: cursorAuth/accessToken, storage.serviceMachineId
+// Keys: cursorAuth/accessToken, cursorAuth/refreshToken, storage.serviceMachineId
+// Deep-control PKCE + refresh aligned with OpenCodex (lidge-jun/opencodex src/oauth/cursor.ts).
+// clientVersion pin lives in open-sse/utils/cursorAgentCliVersionPin.ts — single source of truth.
 export const CURSOR_CONFIG = {
   // API endpoints
   apiEndpoint: "https://api2.cursor.sh",
   chatEndpoint: "/aiserver.v1.ChatService/StreamUnifiedChatWithTools",
-  modelsEndpoint: "/aiserver.v1.AiService/GetDefaultModelNudgeData",
+  modelsEndpoint: "/aiserver.v1.AiService/AvailableModels",
+  // Standalone deep-control login (no IDE/CLI required)
+  loginUrl: "https://cursor.com/loginDeepControl",
+  pollUrl: "https://api2.cursor.sh/auth/poll",
+  refreshUrl: "https://api2.cursor.sh/auth/exchange_user_api_key",
   // Additional endpoints
   api3Endpoint: "https://api3.cursor.sh", // Telemetry
   agentEndpoint: "https://agent.api5.cursor.sh", // Privacy mode
   agentNonPrivacyEndpoint: "https://agentn.api5.cursor.sh", // Non-privacy mode
-  // Client metadata
-  clientVersion: "3.2.14",
+  // Client metadata — pin from cursorAgentCliVersion (not a second hardcoded string)
+  clientVersion: CURSOR_AGENT_CLI_VERSION,
   clientType: "ide",
   // Token storage locations (for user reference)
   tokenStoragePaths: {
@@ -375,6 +502,7 @@ export const CURSOR_CONFIG = {
   // Database keys
   dbKeys: {
     accessToken: "cursorAuth/accessToken",
+    refreshToken: "cursorAuth/refreshToken",
     machineId: "storage.serviceMachineId",
   },
 };
@@ -414,56 +542,23 @@ export const TRAE_CONFIG = {
     "Authorize via trae.ai in the popup, or sign in to solo.trae.ai and paste the Cloud-IDE-JWT from the Authorization header (~14-day lifetime).",
 };
 
-// Windsurf / Devin CLI Configuration
-//
-// 2026-05-29 (Phase 1 hotfix):
-//   The browser PKCE flow targeting https://app.devin.ai/editor/signin returned
-//   404 post-rebrand. PKCE-only fields (`authorizeUrl`, `codeChallengeMethod`,
-//   `callbackPort`, `callbackPath`, `apiServerUrl`, `exchangePath`) are kept
-//   below for archival reference but are NO LONGER consumed by any code path —
-//   the provider exports flowType="import_token" only.
-//
-//   Phase 2 will reintroduce browser login via Firebase OAuth + RegisterUser
-//   (ported from fendoushaonian/WindSurf-gRPC-API).
-//
-// Active fields:
-//   - inferenceUrl       → used by WindsurfExecutor (open-sse/executors/windsurf.ts)
-//   - showAuthTokenUrl   → reference URL; the real token only renders when the
-//                          IDE "Windsurf: Provide Auth Token" command opens it
-//                          with an IDE-supplied ?state= param (see field below)
-//   - firebaseApiKey     → reserved for Phase 2
-//   - ideName            → sent in extension headers
-export const WINDSURF_CONFIG = {
-  // RETIRED 2026-05-29 — endpoint returns 404 post-rebrand. Phase 2 will replace.
-  authorizeUrl: "https://app.devin.ai/editor/signin",
-  // RETIRED 2026-05-29 — PKCE flow disabled, see header comment.
-  codeChallengeMethod: "S256" as const,
-  // RETIRED 2026-05-29 — no callback server is started for windsurf/devin-cli.
-  callbackPort: 0,
-  // RETIRED 2026-05-29 — no callback path is registered for windsurf/devin-cli.
-  callbackPath: "/auth/callback",
-  // RETIRED 2026-05-29 — exchange endpoint no longer reached because PKCE is disabled.
+// Devin Desktop / Devin CLI import-token configuration.
+// Public product identity is Devin. The upstream transport still identifies
+// the IDE as `windsurf`; authentication itself is import-only.
+export const DEVIN_DESKTOP_CONFIG = {
   apiServerUrl: "https://server.codeium.com",
-  // RETIRED 2026-05-29 — see apiServerUrl.
-  exchangePath: "/exa.seat_management_pb.SeatManagementService/ExchangePKCEAuthorizationCode",
-  // ── Active fields (still consumed by runtime) ─────────────────────────────
-  // Inference server URL (gRPC-web requests go here)
-  inferenceUrl: "https://server.self-serve.windsurf.com",
-  // Primary login path: the user runs the "Windsurf: Provide Auth Token" command
-  // inside the Windsurf/VS Code IDE (or clicks the Jupyter "Get Windsurf
-  // Authentication Token" button), which opens this URL WITH an IDE-supplied
-  // `?state=<xyz>` param and renders the token. Opening this bare URL directly
-  // only shows a "Redirecting" page with no token.
-  showAuthTokenUrl: "https://windsurf.com/show-auth-token",
-  // Token refresh via Firebase Secure Token Service (reserved for Phase 2).
-  // Default is the public Firebase Web client identifier embedded in the
-  // Windsurf/Devin CLI binary; users may override via WINDSURF_FIREBASE_API_KEY.
-  firebaseApiKey: resolvePublicCred("windsurf_fb", "WINDSURF_FIREBASE_API_KEY"),
-  firebaseTokenUrl: "https://securetoken.googleapis.com/v1/token",
-  // IDE identity sent with every gRPC request
+  inferenceUrl: "https://inference.codeium.com",
   ideName: "windsurf",
-  ideVersion: "3.14.0",
-  extensionVersion: "3.14.0",
+  defaultVersion: "3.6.27",
+  // Browser sign-in reuses the Devin CLI login: PKCE (S256) on app.devin.ai, then a JSON
+  // {code, code_verifier} exchange on api.devin.ai that returns a session token. The CLI
+  // registers this exact loopback redirect, so the port is fixed.
+  authorizeUrl: "https://app.devin.ai/auth/cli/continue",
+  tokenUrl: "https://api.devin.ai/auth/cli/token",
+  codeChallengeMethod: "S256",
+  callbackPort: 59653,
+  callbackPath: "/callback",
+  callbackHost: "127.0.0.1",
 };
 
 // Zed IDE credential import — no standard OAuth flow.
@@ -486,7 +581,7 @@ export const ZED_CONFIG = {
 // the browser to a local "native app" callback
 // (http://127.0.0.1:<port>/?user_id=...&access_token=...). TRouteAI decrypts
 // the token with the matching private key — see open-sse/shared/zedAuth.ts.
-// No client_id/secret/Firebase key is embedded here (the resolvePublicCred() rule does not
+// No client_id/secret/Firebase key is embedded here (Hard Rule does not
 // apply — there is no upstream secret to embed).
 export const ZED_HOSTED_CONFIG = {
   webBaseUrl: "https://zed.dev",
@@ -509,6 +604,8 @@ export const PROVIDERS = {
   CODEX: "codex",
   GEMINI: "gemini",
   QODER: "qoder",
+  QWENWORK: "qwenwork",
+  QWENWORK_ENTERPRISE: "qwenwork-enterprise",
   ANTIGRAVITY: "antigravity",
   AGY: "agy",
   KIMI_CODING: "kimi-coding",
@@ -520,14 +617,23 @@ export const PROVIDERS = {
   AMAZON_Q: "amazon-q",
   CURSOR: "cursor",
   KILOCODE: "kilocode",
+  MEGABRAIN: "megabrain",
   CLINE: "cline",
   CLINEPASS: "clinepass",
-  WINDSURF: "windsurf",
+  DEVIN_DESKTOP: "devin-desktop",
   DEVIN_CLI: "devin-cli",
   TRAE: "trae",
   CODEBUDDY_CN: "codebuddy-cn",
+  FREEBUFF: "freebuff",
+  CODEBUDDY_INTL: "codebuddy-intl",
+  WORKBUDDY: "workbuddy",
   GROK_CLI: "grok-cli",
   XAI_OAUTH: "xai-oauth",
+  OPENFERENCE: "openference",
+  RENDERHOUR: "renderhour",
   ZED: "zed",
   ZED_HOSTED: "zed-hosted",
+  MUSE_CODE: "muse-code",
+  MINIMAX_CODE: "minimax-code",
+  COPILOT_M365_WEB: "copilot-m365-web",
 };

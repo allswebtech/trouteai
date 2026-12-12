@@ -3,6 +3,16 @@
 // byte-identical to the original inline defs.
 import { randomUUID } from "node:crypto";
 import { getRegistryEntry } from "@trouteai/open-sse/config/providerRegistry.ts";
+import { buildCommandCodeCliHeaders } from "@trouteai/open-sse/executors/commandCode.ts";
+import {
+  COMMAND_CODE_ZDR_HEADER,
+  applyCommandCodeZdrHeader,
+  isCommandCodeZdrEnabled,
+} from "@trouteai/open-sse/executors/commandCode/zdr.ts";
+import {
+  detectReasoningControl,
+  getReasoningControlEndpointFingerprint,
+} from "@trouteai/open-sse/utils/reasoningControl.ts";
 import {
   discoverBedrockNativeModels,
   isBedrockNativeApiError,
@@ -14,7 +24,7 @@ import {
   resolveChatUrl,
   trimTrailingSlashes,
 } from "./urlHelpers";
-import { applyCustomUserAgent, buildBearerHeaders } from "./headers";
+import { applyCustomUserAgent, buildBearerHeaders, mergeConnectionCustomHeaders } from "./headers";
 import { toValidationErrorResult, validationRead, validationWrite } from "./transport";
 import { validateDirectChatProvider } from "./directChatProbe";
 import { extractCozeValidationError } from "./cozeError";
@@ -73,7 +83,7 @@ export async function validateOpenAILikeProvider({
   try {
     // Guard against a non-string modelsUrl reaching .trim()/.startsWith() — a malformed
     // providerSpecificData / registry value would otherwise throw a TypeError mid-validation
-    // ("trim is not a function" / "startsWith is not a function").
+    // ("trim is not a function" / "startsWith is not a function"). class.
     const customModelsUrl = (typeof modelsUrl === "string" ? modelsUrl.trim() : "") || "";
     const endpointUrl = customModelsUrl
       ? customModelsUrl.startsWith("http")
@@ -168,7 +178,11 @@ export async function validateOpenAILikeProvider({
     }
 
     if (chatRes.status === 404 || chatRes.status === 405) {
-      return { valid: false, error: "Provider validation endpoint not supported" };
+      return {
+        valid: false,
+        error: "Provider validation endpoint not supported",
+        unsupported: true,
+      };
     }
 
     if (chatRes.status >= 500) {
@@ -197,53 +211,81 @@ export async function validateOpenAILikeProvider({
 export async function validateCommandCodeProvider({ apiKey, providerSpecificData = {} }: any) {
   const entry = getRegistryEntry("command-code");
   const baseUrl = normalizeBaseUrl(entry?.baseUrl || "https://api.commandcode.ai");
-  const chatPath = entry?.chatPath || "/alpha/generate";
+  const chatPath = entry?.chatPath || "/provider/v1/chat/completions";
   const url = `${baseUrl}${chatPath.startsWith("/") ? chatPath : `/${chatPath}`}`;
   const validationModelId =
     providerSpecificData?.validationModelId ||
     entry?.models?.find((model) => model.id === "deepseek/deepseek-v4-flash")?.id ||
     "deepseek/deepseek-v4-flash";
-  const { COMMAND_CODE_VERSION } = await import("@trouteai/open-sse/executors/commandCode.ts");
 
-  return validateDirectChatProvider({
+  const result = await validateDirectChatProvider({
     url,
     providerSpecificData,
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
-      "x-command-code-version": COMMAND_CODE_VERSION,
-      "x-cli-environment": "external",
-      "x-project-slug": "pi-cc",
-      "x-taste-learning": "false",
-      "x-co-flag": "false",
-      "x-session-id": randomUUID(),
+      Accept: "text/event-stream",
+      ...(isCommandCodeZdrEnabled(providerSpecificData) ? { [COMMAND_CODE_ZDR_HEADER]: "1" } : {}),
     },
     body: {
-      config: {
-        workingDir: "/workspace",
-        date: new Date().toISOString().slice(0, 10),
-        environment: "external",
-        structure: [],
-        isGitRepo: false,
-        currentBranch: "",
-        mainBranch: "",
-        gitStatus: "",
-        recentCommits: [],
-      },
-      memory: "",
-      taste: "",
-      skills: "",
-      permissionMode: "standard",
-      params: {
-        model: validationModelId,
-        messages: [{ role: "user", content: "test" }],
-        tools: [],
-        system: "",
-        max_tokens: 1,
-        stream: true,
-      },
+      model: validationModelId,
+      messages: [{ role: "user", content: "test" }],
+      stream: true,
+      max_tokens: 1,
     },
   });
+
+  if (result.valid) {
+    return result;
+  }
+
+  // Fallback: Accounts on the Go plan receive 403 on /provider/v1/chat/completions
+  // because API access is restricted to Provider tier. Fallback to probing /alpha/generate.
+  try {
+    const alphaUrl = `${baseUrl}/alpha/generate`;
+    const alphaHeaders = buildCommandCodeCliHeaders(apiKey, randomUUID());
+    applyCustomUserAgent(alphaHeaders, providerSpecificData);
+    applyCommandCodeZdrHeader(alphaHeaders, providerSpecificData);
+
+    const alphaBody = {
+      config: { environment: "external" },
+      permissionMode: "standard",
+      skills: "",
+      params: {
+        model: validationModelId,
+        stream: true,
+        max_tokens: 1,
+        messages: [{ role: "user", content: "test" }],
+      },
+    };
+
+    const alphaRes = await validationWrite(alphaUrl, {
+      method: "POST",
+      headers: alphaHeaders,
+      body: JSON.stringify(alphaBody),
+    });
+
+    if (alphaRes.ok) {
+      return { valid: true, error: null, method: "command_code_alpha" };
+    }
+
+    if (alphaRes.status === 401 || alphaRes.status === 403) {
+      return { valid: false, error: "Invalid API key" };
+    }
+
+    // 400 (e.g. insufficient credits), 422, 429 indicates key is authentic and recognized
+    if (alphaRes.status === 400 || alphaRes.status === 422 || alphaRes.status === 429) {
+      return { valid: true, error: null, method: "command_code_alpha" };
+    }
+
+    if (alphaRes.status >= 500) {
+      return { valid: false, error: `Provider unavailable (${alphaRes.status})` };
+    }
+  } catch (error: any) {
+    return toValidationErrorResult(error);
+  }
+
+  return result;
 }
 
 // HuggingFace fine-grained Inference-Provider tokens are valid even when
@@ -380,7 +422,75 @@ export async function validateGeminiLikeProvider({
 
 // ── Specialty providers (non-standard APIs) ──
 
-export async function validateOpenAICompatibleProvider({ apiKey, providerSpecificData = {} }: any) {
+const REASONING_CONTROL_MODELS_MAX_BYTES = 2 * 1024 * 1024;
+const REASONING_CONTROL_BODY_TIMEOUT_MS = 5_000;
+const REASONING_CONTROL_BODY_TIMEOUT = Symbol("reasoning-control-body-timeout");
+
+async function readModelsPayloadForReasoningControl(
+  response: Response,
+  timeoutMs = REASONING_CONTROL_BODY_TIMEOUT_MS
+): Promise<unknown | null> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > REASONING_CONTROL_MODELS_MAX_BYTES) {
+    void response.body?.cancel().catch(() => {});
+    return null;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  let abandonReader = false;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<typeof REASONING_CONTROL_BODY_TIMEOUT>((resolve) => {
+    timeoutId = setTimeout(() => resolve(REASONING_CONTROL_BODY_TIMEOUT), Math.max(1, timeoutMs));
+  });
+  try {
+    while (true) {
+      const next = await Promise.race([reader.read(), deadline]);
+      if (next === REASONING_CONTROL_BODY_TIMEOUT) {
+        abandonReader = true;
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      const { done, value } = next;
+      if (done) break;
+      if (!value) continue;
+      bytes += value.byteLength;
+      if (bytes > REASONING_CONTROL_MODELS_MAX_BYTES) {
+        abandonReader = true;
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (!abandonReader) reader.releaseLock();
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+// Probes send the connection's custom headers like the chat path.
+function buildProbeHeaders(apiKey: string, providerSpecificData: unknown) {
+  return mergeConnectionCustomHeaders(
+    buildBearerHeaders(apiKey, providerSpecificData),
+    providerSpecificData
+  );
+}
+
+export async function validateOpenAICompatibleProvider({
+  apiKey,
+  providerSpecificData = {},
+  reasoningControlDetectionTimeoutMs,
+}: any) {
   const baseUrl = normalizeBaseUrl(providerSpecificData.baseUrl);
   if (!baseUrl) {
     return { valid: false, error: "No base URL configured for OpenAI compatible provider" };
@@ -396,13 +506,30 @@ export async function validateOpenAICompatibleProvider({ apiKey, providerSpecifi
   try {
     const modelsRes = await validationRead(`${baseUrl}/models`, {
       method: "GET",
-      headers: buildBearerHeaders(apiKey, providerSpecificData),
+      headers: buildProbeHeaders(apiKey, providerSpecificData),
     });
 
     modelsReachable = true;
 
     if (modelsRes.ok) {
-      return { valid: true, error: null, method: "models_endpoint" };
+      let modelsPayload: unknown | null = null;
+      try {
+        modelsPayload = await readModelsPayloadForReasoningControl(
+          modelsRes,
+          reasoningControlDetectionTimeoutMs
+        );
+      } catch {
+        // Detection is advisory. A 200 /models response already proves the connection;
+        // a broken or abruptly closed body must not trigger a second, billable chat probe.
+      }
+      return {
+        valid: true,
+        error: null,
+        method: "models_endpoint",
+        detectedReasoningControl: detectReasoningControl(modelsPayload, providerSpecificData),
+        reasoningControlEndpointFingerprint:
+          getReasoningControlEndpointFingerprint(providerSpecificData),
+      };
     }
 
     if (modelsRes.status === 401 || modelsRes.status === 403) {
@@ -410,19 +537,25 @@ export async function validateOpenAICompatibleProvider({ apiKey, providerSpecifi
     }
 
     // Endpoint responded and auth seems valid, but quota is exhausted/rate-limited.
-    if (modelsRes.status === 429) {
+    // A 402 here is a catalog/upstream quota signal, not proof the credential is
+    // dead — openai-compatible gateways multiplex many models behind one key.
+    if (modelsRes.status === 429 || modelsRes.status === 402) {
       return {
         valid: true,
         error: null,
         method: "models_endpoint",
-        warning: "Rate limited, but credentials are valid",
+        statusCode: modelsRes.status,
+        warning:
+          modelsRes.status === 402
+            ? "A catalog/upstream quota 402 is not a connection-wide credential failure"
+            : "Rate limited, but credentials are valid",
       };
     }
   } catch {
     // /models fetch failed (network error, etc.) — fall through to chat test
   }
 
-  // If /models cannot be used and no custom model was provided, return a
+  // T25: if /models cannot be used and no custom model was provided, return a
   // clear actionable message instead of a generic connection error.
   if (!validationModelId) {
     return {
@@ -437,16 +570,24 @@ export async function validateOpenAICompatibleProvider({ apiKey, providerSpecifi
   const chatSuffix = apiType === "responses" ? "/responses" : "/chat/completions";
   const chatUrl = `${baseUrl}${chatSuffix}`;
   const testModelId = validationModelId;
+  const testBody =
+    apiType === "responses"
+      ? {
+          model: testModelId,
+          input: [{ role: "user", content: "test" }],
+          max_output_tokens: 1,
+        }
+      : {
+          model: testModelId,
+          messages: [{ role: "user", content: "test" }],
+          max_tokens: 1,
+        };
 
   try {
     const chatRes = await validationWrite(chatUrl, {
       method: "POST",
-      headers: buildBearerHeaders(apiKey, providerSpecificData),
-      body: JSON.stringify({
-        model: testModelId,
-        messages: [{ role: "user", content: "test" }],
-        max_tokens: 1,
-      }),
+      headers: buildProbeHeaders(apiKey, providerSpecificData),
+      body: JSON.stringify(testBody),
     });
 
     if (chatRes.ok) {
@@ -466,6 +607,18 @@ export async function validateOpenAICompatibleProvider({ apiKey, providerSpecifi
       };
     }
 
+    // Representative-model 402: this one upstream is out of credit. The key
+    // still authenticated — do not fail the whole openai-compatible connection.
+    if (chatRes.status === 402) {
+      return {
+        valid: true,
+        error: null,
+        method: "chat_completions",
+        statusCode: 402,
+        warning: `Model ${testModelId} returned 402 (per-model quota); credentials remain valid`,
+      };
+    }
+
     // If /models was reachable but returned non-auth error, and chat succeeds
     // auth-wise, this still confirms credentials are valid.
     if (chatRes.status === 400) {
@@ -477,7 +630,7 @@ export async function validateOpenAICompatibleProvider({ apiKey, providerSpecifi
       };
     }
 
-    // A 404 on the chat probe commonly means the requested model id
+    // a 404 on the chat probe commonly means the requested model id
     // does not exist at this provider (OpenAI-compatible `model_not_found`,
     // e.g. Featherless/OpenRouter-style `vendor/model` typos). Credentials
     // are still valid (the endpoint responded), but silently passing this
@@ -528,7 +681,7 @@ export async function validateOpenAICompatibleProvider({ apiKey, providerSpecifi
   try {
     const pingRes = await validationRead(baseUrl, {
       method: "GET",
-      headers: buildBearerHeaders(apiKey, providerSpecificData),
+      headers: buildProbeHeaders(apiKey, providerSpecificData),
     });
 
     // If the server responds at all (even with an error page), it's reachable

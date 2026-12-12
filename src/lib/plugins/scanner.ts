@@ -1,7 +1,8 @@
 /**
  * Plugin scanner — discovers plugins from the filesystem.
  *
- * Scans ~/.trouteai/plugins/ for subdirectories containing plugin.json manifests.
+ * Scans the plugin directory (`TROUTEAI_PLUGINS_DIR`, else ~/.trouteai/plugins/) for
+ * subdirectories containing plugin.json manifests.
  * Returns validated manifests with directory paths.
  *
  * @module plugins/scanner
@@ -22,11 +23,35 @@ export interface DiscoveredPlugin {
 }
 
 /**
- * Get the default plugin directory: ~/.trouteai/plugins/
+ * Resolve the plugin scan directory, in order:
+ *
+ *  1. `TROUTEAI_PLUGINS_DIR` — explicit override, used verbatim. Point it at the
+ *     bind-mounted directory in Docker/K8s so discovery stops depending on `HOME`.
+ *  2. `<HOME|USERPROFILE>/.trouteai/plugins` — the historical default.
+ *  3. `/tmp/.trouteai/plugins` — last-resort fallback for a process with no home
+ *     (an image that never exports `HOME`).
+ *
+ * A blank or whitespace-only override counts as unset, so an empty `- TROUTEAI_PLUGINS_DIR=`
+ * in a compose file cannot send the scanner to a nameless path.
+ *
+ * This is also the root `PluginManager` installs into, so an override moves discovery
+ * and installation together.
+ *
+ * Called once per process, by the `PluginManager` singleton constructor — hence the
+ * startup log line: a misconfigured deployment says which input won instead of silently
+ * scanning the wrong directory.
  */
 export function getDefaultPluginDir(): string {
-  const home = process.env.HOME || process.env.USERPROFILE || "/tmp";
-  return join(home, ".trouteai", "plugins");
+  const override = process.env.TROUTEAI_PLUGINS_DIR?.trim();
+  if (override) {
+    log.info("scanner.dir_resolved", { dir: override, source: "TROUTEAI_PLUGINS_DIR" });
+    return override;
+  }
+
+  const home = process.env.HOME || process.env.USERPROFILE;
+  const dir = join(home || "/tmp", ".trouteai", "plugins");
+  log.info("scanner.dir_resolved", { dir, source: home ? "home" : "no-home-fallback" });
+  return dir;
 }
 
 /**

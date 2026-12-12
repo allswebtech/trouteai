@@ -1,5 +1,10 @@
 "use client";
 
+import Textarea from "@/shared/components/Textarea";
+import Button from "@/shared/components/Button";
+import Icon from "@/shared/components/Icon";
+import Notice from "@/shared/components/Notice";
+
 // src/app/(dashboard)/dashboard/playground/components/tabs/BuildTab.tsx
 
 import { useRef, useState } from "react";
@@ -37,7 +42,7 @@ interface ToolResultDraft {
 }
 
 /**
- * BuildTab — tools / function calling UI + structured output.
+ * BuildTab — tools / function calling UI + structured output (D9).
  *
  * Runs /v1/chat/completions with:
  * - tools[] if any are defined
@@ -232,7 +237,7 @@ export default function BuildTab({ configState }: BuildTabProps) {
           <div
             className={`max-w-[80%] rounded-xl px-3 py-2 text-sm ${
               msg.role === "user"
-                ? "bg-primary text-on-primary"
+                ? "bg-primary text-accent-foreground"
                 : msg.role === "tool"
                   ? "bg-warning/10 border border-warning/30 text-text-main"
                   : "bg-bg-alt border border-border text-text-main"
@@ -253,22 +258,19 @@ export default function BuildTab({ configState }: BuildTabProps) {
           {toolCalls.map((tc) => {
             const draft = toolResultDrafts.find((d) => d.toolCallId === tc.id);
             return (
-              <div
-                key={tc.id}
-                className="border border-warning/30 rounded-control p-3 bg-warning/5"
-              >
+              <div key={tc.id} className="border border-warning/40 rounded-lg p-3 bg-warning/5">
                 <div className="flex items-center gap-2 mb-2">
-                  <span className="material-symbols-outlined text-[14px] text-warning">
-                    function
-                  </span>
+                  <Icon name="function" size={14} className="text-warning" />
                   <code className="text-xs font-mono text-text-main">{tc.function.name}</code>
                 </div>
-                <pre className="text-[11px] font-mono text-text-muted bg-bg-alt rounded p-2 overflow-x-auto mb-2 whitespace-pre-wrap break-all">
+                <pre className="text-xs font-mono text-text-muted bg-bg-alt rounded p-2 overflow-x-auto mb-2 whitespace-pre-wrap break-all">
                   {tc.function.arguments}
                 </pre>
                 <div className="flex flex-col gap-2">
-                  <label className="text-xs text-text-muted">Tool result</label>
-                  <textarea
+                  <span className="ci-eyebrow" data-size="3xs" aria-hidden="true">
+                    Tool result
+                  </span>
+                  <Textarea
                     value={draft?.draft ?? ""}
                     onChange={(e) =>
                       setToolResultDrafts((prev) =>
@@ -279,14 +281,17 @@ export default function BuildTab({ configState }: BuildTabProps) {
                     }
                     rows={3}
                     placeholder={t("enterToolResult")}
-                    className="text-xs font-mono bg-bg-alt border border-border rounded px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary text-text-main resize-y"
+                    aria-label={t("enterToolResult")}
+                    mono
+                    className="resize-y"
                   />
-                  <button
+                  <Button
+                    size="sm"
                     onClick={() => void sendToolResult(tc.id)}
-                    className="text-xs px-2.5 py-1 rounded bg-primary text-on-primary hover:bg-primary-hover transition-colors self-start"
+                    className="self-start"
                   >
                     Send tool result
-                  </button>
+                  </Button>
                 </div>
               </div>
             );
@@ -296,17 +301,12 @@ export default function BuildTab({ configState }: BuildTabProps) {
 
       {/* Structured output validation */}
       {validationResult != null && (
-        <div
-          className={`text-xs rounded-lg px-3 py-2 border ${
-            validationResult.valid
-              ? "border-success/30 bg-success/5 text-success"
-              : "border-destructive/40 bg-destructive/5 text-destructive"
-          }`}
+        <Notice
+          variant={validationResult.valid ? "success" : "critical"}
+          icon={validationResult.valid ? "check_circle" : "error"}
         >
-          {validationResult.valid
-            ? "✅ Valid JSON schema response"
-            : `❌ ${validationResult.error}`}
-        </div>
+          {validationResult.valid ? "Valid JSON schema response" : validationResult.error}
+        </Notice>
       )}
     </div>
   );

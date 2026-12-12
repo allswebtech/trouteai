@@ -9,8 +9,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getCombos } from "@/lib/db/combos";
 import { getProviderConnections } from "@/lib/db/providers";
-import { resolveNestedComboTargets } from "@trouteai/open-sse/services/combo.ts";
+import { resolveNestedComboTargets } from "@trouteai/open-sse/services/combo/comboStructure.ts";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
+import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/error";
 
 interface SimulateRequest {
   /** Combo ID to simulate */
@@ -159,19 +160,72 @@ export async function POST(request: Request) {
         errors.push(`Combo "${body.comboId}" not found.`);
         return NextResponse.json({ error: "Combo not found" }, { status: 404 });
       }
-      // Saved combos keep their steps in `models`; resolve them the way the combo test does.
-      const targets =
-        combo.targets !== undefined
-          ? typeof combo.targets === "string"
-            ? JSON.parse(combo.targets)
-            : combo.targets
-          : resolveNestedComboTargets(combo, combos).map((target) => ({
-              provider: target.provider,
-              model: target.modelStr.startsWith(`${target.provider}/`)
-                ? target.modelStr.slice(target.provider.length + 1)
-                : target.modelStr,
-              weight: target.weight,
-            }));
+      const persistedSteps = Array.isArray(combo.models) ? combo.models : [];
+      let unsupportedStepCount = 0;
+      const targets = persistedSteps.flatMap((step: any) => {
+        if (
+          typeof step === "string" ||
+          ((step.kind === undefined || step.kind === "model") && typeof step.model === "string")
+        ) {
+          const value = typeof step === "string" ? step : step.model;
+          const separator = value.indexOf("/");
+          const parsedProvider = separator === -1 ? undefined : value.slice(0, separator);
+          const parsedModel = separator === -1 ? value : value.slice(separator + 1);
+
+          return [
+            {
+              provider:
+                typeof step === "string"
+                  ? parsedProvider || "unknown"
+                  : step.providerId || step.provider || parsedProvider || "unknown",
+              model: parsedModel,
+              weight: typeof step === "string" ? undefined : step.weight,
+            },
+          ];
+        }
+
+        // A nested combo expands to its targets the way a request would reach them (the same
+        // resolver as the runtime and the combo test); a cycle or a missing combo adds none.
+        if (step?.kind === "combo-ref") {
+          const nested = combos.find((c) => c.name === step.comboName);
+          const expanded = nested
+            ? resolveNestedComboTargets(nested, combos, new Set([combo.name]))
+            : [];
+          if (expanded.length === 0) {
+            warnings.push(
+              `Step references combo "${String(step.comboName)}", which gives no targets (missing, empty or a cycle).`
+            );
+          }
+          return expanded.map((target) => ({
+            provider: target.provider,
+            model: target.modelStr.startsWith(`${target.provider}/`)
+              ? target.modelStr.slice(target.provider.length + 1)
+              : target.modelStr,
+            weight: target.weight,
+          }));
+        }
+        // Provider-wildcard steps expand at runtime only: shown unresolved, with a warning.
+        if (step?.kind === "provider-wildcard") {
+          warnings.push(
+            `Step "${String(step.providerId)}/${String(step.modelPattern)}" is a provider wildcard — expanded at runtime, shown here unresolved.`
+          );
+          return [
+            {
+              provider: String(step.providerId ?? "unknown"),
+              model: String(step.modelPattern ?? "*"),
+              weight: typeof step.weight === "number" ? step.weight : undefined,
+            },
+          ];
+        }
+
+        unsupportedStepCount += 1;
+        return [];
+      });
+      if (unsupportedStepCount > 0) {
+        warnings.push(
+          `Skipped ${unsupportedStepCount} unsupported persisted combo ${unsupportedStepCount === 1 ? "step" : "steps"}.`
+        );
+      }
       comboInfo = { name: combo.name, strategy: combo.strategy || "priority", targets };
     } else if (body.combo) {
       comboInfo = body.combo;
@@ -245,7 +299,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json(response, { status: 200 });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
+    const message = sanitizeErrorMessage(error instanceof Error ? error.message : "Unknown error");
     return NextResponse.json({ error: `Simulation error: ${message}` }, { status: 500 });
   }
 }

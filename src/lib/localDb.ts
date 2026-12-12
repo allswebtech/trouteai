@@ -331,7 +331,6 @@ export * from "./db/quotaResetEvents";
 export type { QuotaSnapshotRow, ProviderUtilizationPoint } from "@/shared/types/utilization";
 
 export {
-  getUpstreamProxyConfigs,
   getUpstreamProxyConfig,
   upsertUpstreamProxyConfig,
   updateUpstreamProxyConfig,
@@ -380,16 +379,9 @@ export type { ReasoningCacheEntry, ReasoningCacheStats } from "./db/reasoningCac
 export {
   // 1proxy Integration
   listOneproxyProxies,
-  getOneproxyStats,
-  upsertOneproxyProxy,
-  getOneproxyProxyById,
-  deleteOneproxyProxy,
-  clearAllOneproxyProxies,
-  getOneproxyProxyForRotation,
-  markOneproxyProxyFailed,
 } from "./db/oneproxy";
 
-export type { OneproxyProxyRecord, OneproxyStats } from "./db/oneproxy";
+export type { OneproxyProxyRecord } from "./db/oneproxy";
 
 export {
   getSessionAccountAffinity,
@@ -399,7 +391,6 @@ export {
   evictSessionAccountAffinityForConnection,
   cleanupStaleSessionAccountAffinities,
   startSessionAccountAffinityCleanup,
-  stopSessionAccountAffinityCleanupForTests,
 } from "./db/sessionAccountAffinity";
 
 export * from "./db/featureFlags";
@@ -497,7 +488,7 @@ export {
   listAllocationsForApiKey,
 } from "./db/quotaPools";
 // Quota per-(key, model) caps
-export { getModelCap, listModelCaps, setModelCap, deleteModelCap } from "./db/quotaModelCaps";
+export { getModelCap, listModelCapsForApiKey, setModelCap } from "./db/quotaModelCaps";
 
 export {
   // Quota Groups
@@ -607,13 +598,10 @@ export {
   getDailyUsage,
   getDailyCostRows,
   getHeatmapRows,
-  getModelUsageRows,
-  getProviderCostRows,
   getProviderUsageRows,
   getAccountCostRows,
   getAccountUsageRows,
   getApiKeyUsageRows,
-  getServiceTierUsageRows,
   getApiKeyMetadataRows,
   getWeeklyPatternRows,
   getPresetCostModelRows,
@@ -629,13 +617,10 @@ export type {
   DailyUsageRow,
   DailyCostRow,
   HeatmapRow,
-  ModelUsageRow,
-  ProviderCostRow,
   ProviderUsageRow,
   AccountCostRow,
   AccountUsageRow,
   ApiKeyUsageRow,
-  ServiceTierUsageRow,
   ApiKeyMetadataRow,
   WeeklyPatternRow,
   PresetCostModelRow,

@@ -6,6 +6,10 @@ const OPENAI_FINISH_REASONS = new Set([
   "function_call",
 ]);
 
+export function isIncompleteFinishReason(reason: unknown): boolean {
+  return reason === "length" || reason === "content_filter";
+}
+
 const SAFETY_FINISH_REASONS = new Set([
   "safety",
   "recitation",
@@ -14,6 +18,8 @@ const SAFETY_FINISH_REASONS = new Set([
   "content_filtered",
   "policy_violation",
   "malformed_response",
+  "spii",
+  "image_safety",
 ]);
 
 // Gemini/Antigravity finish reasons that mean the model ABORTED the turn before
@@ -39,6 +45,39 @@ const ABORT_FINISH_REASONS = new Set([
 export function isAbortFinishReason(value: unknown): boolean {
   if (typeof value !== "string") return false;
   return ABORT_FINISH_REASONS.has(value.toLowerCase());
+}
+
+// Valid Anthropic Messages API `stop_reason` values.
+const CLAUDE_STOP_REASONS = new Set([
+  "end_turn",
+  "max_tokens",
+  "stop_sequence",
+  "tool_use",
+  "pause_turn",
+  "refusal",
+]);
+
+const OPENAI_TO_CLAUDE_STOP_REASONS: Record<string, string> = {
+  stop: "end_turn",
+  length: "max_tokens",
+  tool_calls: "tool_use",
+  // A safety block (Gemini SAFETY/RECITATION/BLOCKLIST/PROHIBITED_CONTENT are
+  // normalized to content_filter upstream) is a refusal, not a completed turn.
+  content_filter: "refusal",
+};
+
+// Single source of truth for OpenAI finish_reason → Claude stop_reason, shared
+// by the streaming (openai-to-claude.ts) and non-streaming (responseTranslator.ts)
+// translators so the two paths cannot drift apart again.
+export function openAIFinishReasonToClaudeStopReason(reason: unknown): string {
+  if (typeof reason !== "string" || !reason) return "end_turn";
+  const mapped = OPENAI_TO_CLAUDE_STOP_REASONS[reason];
+  if (mapped) return mapped;
+  if (CLAUDE_STOP_REASONS.has(reason)) return reason;
+  // Gemini/Antigravity abort reasons (MALFORMED_FUNCTION_CALL, …) must not
+  // present as a clean completion (sub-bug #2): surface them as
+  // "tool_use". Genuinely unknown reasons still fall back to "end_turn".
+  return isAbortFinishReason(reason) ? "tool_use" : "end_turn";
 }
 
 // Subset of ABORT_FINISH_REASONS that specifically means "the model attempted a
@@ -76,11 +115,15 @@ const CLAUDE_TO_OPENAI_FINISH_REASONS = new Map([
 
 export function normalizeOpenAICompatibleFinishReason(value: unknown): unknown {
   if (typeof value !== "string") return value;
+  if (!value.trim()) return null;
 
   const normalized = value.toLowerCase();
   if (OPENAI_FINISH_REASONS.has(normalized)) return normalized;
   if (normalized === "max_tokens") return "length";
   if (SAFETY_FINISH_REASONS.has(normalized)) return "content_filter";
+  // Cross-vendor synonyms for a state OpenAI already has a name for. Checked
+  // before the raw fallthrough so an Anthropic-format stop reason can never land
+  // on an OpenAI-shaped stream as an unrecognized value.
   const claudeEquivalent = CLAUDE_TO_OPENAI_FINISH_REASONS.get(normalized);
   if (claudeEquivalent) return claudeEquivalent;
 

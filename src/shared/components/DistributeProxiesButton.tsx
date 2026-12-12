@@ -2,6 +2,11 @@
 
 import { useState, useCallback, useRef, useEffect } from "react";
 import { useTranslations } from "next-intl";
+import { cn } from "@/shared/utils/cn";
+import Button from "./Button";
+import Icon from "./Icon";
+import { Spinner } from "./Loading";
+import { ConfirmModal } from "./Modal";
 
 type ButtonState = "idle" | "distributing" | "complete";
 
@@ -19,11 +24,12 @@ interface DistributeProxiesButtonProps {
 export default function DistributeProxiesButton({
   onDistribute,
   disabled = false,
-  label,
+  label = "Distribute Proxies",
   size = "md",
 }: DistributeProxiesButtonProps) {
-  const t = useTranslations("providers");
   const [state, setState] = useState<ButtonState>("idle");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const t = useTranslations("sharedComponents.distributeProxies");
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -34,6 +40,7 @@ export default function DistributeProxiesButton({
 
   const handleClick = useCallback(async () => {
     if (disabled || state === "distributing") return;
+    setConfirmOpen(false);
     setState("distributing");
     try {
       await onDistribute();
@@ -46,40 +53,51 @@ export default function DistributeProxiesButton({
 
   const isDisabled = disabled || state === "distributing";
 
-  const sizeClasses =
-    size === "sm"
-      ? "min-h-[var(--tap)] px-2.5 text-[11px]"
-      : "min-h-[var(--tap)] px-3.5 text-xs";
+  const sizeClasses = size === "sm" ? "h-7 px-2 py-1 text-2xs" : "px-3 py-1.5 text-xs";
 
   const stateClasses =
     state === "distributing"
       ? "bg-primary/20 border-primary/40 text-primary animate-pulse"
       : state === "complete"
-        ? "bg-green-500/15 border-green-500/40 text-green-500"
-        : "bg-surface border-border-strong text-text-main hover:bg-surface-2";
+        ? "bg-success/15 border-success/40 text-success"
+        : "text-text-muted hover:text-text-main hover:border-primary/40";
 
-  const icon = state === "distributing" ? "sync" : state === "complete" ? "check" : "swap_horiz";
+  const icon = state === "complete" ? "check" : "swap_horiz";
   const displayLabel =
     state === "distributing"
       ? t("distributing")
       : state === "complete"
-        ? t("distributeDone")
-        : (label ?? t("distributeProxies"));
+        ? t("complete")
+        : label || t("defaultLabel");
 
   return (
-    <button
-      onClick={handleClick}
-      disabled={isDisabled}
-      className={`inline-flex items-center gap-1.5 font-semibold border transition-colors rounded-control ${sizeClasses} ${stateClasses}`}
-      title={displayLabel}
-      aria-label={displayLabel}
-    >
-      <span
-        className={`material-symbols-outlined text-[14px] ${state === "distributing" ? "animate-spin" : ""}`}
+    <>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() => setConfirmOpen(true)}
+        disabled={isDisabled}
+        className={cn("gap-1.5", sizeClasses, stateClasses)}
+        title={displayLabel}
+        aria-label={displayLabel}
       >
-        {icon}
-      </span>
-      {displayLabel}
-    </button>
+        {state === "distributing" ? (
+          <Spinner decorative size="xs" />
+        ) : (
+          <Icon name={icon} size={14} />
+        )}
+        {displayLabel}
+      </Button>
+      <ConfirmModal
+        isOpen={confirmOpen}
+        onClose={() => setConfirmOpen(false)}
+        onConfirm={handleClick}
+        title={displayLabel}
+        message={t("confirmMessage")}
+        confirmText={t("confirmDistribute")}
+        cancelText={t("cancel")}
+        variant="primary"
+      />
+    </>
   );
 }

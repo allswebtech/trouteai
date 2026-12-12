@@ -1,7 +1,8 @@
 // DELETE /v1/batches/delete-completed with an API key. The route removed the completed batches
 // (and their files) of every key, so one client could wipe the batches and outputs of another.
-// A key may remove only what it may remove one by one (its own batches and those of no key);
-// the dashboard keeps removing them all. In-process, no server.
+// A key may remove only what it may remove one by one: its own batches (a batch of no key is
+// nobody's to remove but the dashboard's); the dashboard keeps removing them all. In-process,
+// no server.
 //
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-batch-delete-scope.mts
 import { randomUUID } from "node:crypto";
@@ -64,13 +65,13 @@ let res = await callDelete({ authorization: `Bearer ${alpha.key}` });
 check("a key may call it", res.status === 200, String(res.status));
 check("its own completed batch is removed", getBatch(alphaDone.batch) === null);
 check("its own batch file is removed", getFile(alphaDone.file) === null);
-check("a completed batch of no key is removed, as one by one", getBatch(noKeyDone.batch) === null);
+check("a completed batch of no key stays, as one by one", getBatch(noKeyDone.batch) !== null);
 check("a completed batch of another key stays", getBatch(betaDone.batch) !== null);
 check("the file of another key stays", getFile(betaDone.file) !== null);
 check("a running batch of another key stays", getBatch(betaRunning.batch) !== null);
 check(
   "the answer counts only what this key removed",
-  res.body.deletedBatches === 2 && res.body.deletedFiles === 2,
+  res.body.deletedBatches === 1 && res.body.deletedFiles === 1,
   JSON.stringify(res.body)
 );
 
@@ -78,12 +79,12 @@ res = await callDelete({ cookie: `auth_token=${await signDashboardSession()}` })
 check("the dashboard may call it", res.status === 200, String(res.status));
 check(
   "the dashboard removes the completed batches of every key",
-  getBatch(betaDone.batch) === null
+  getBatch(betaDone.batch) === null && getBatch(noKeyDone.batch) === null
 );
 check("the dashboard leaves running batches", getBatch(betaRunning.batch) !== null);
 check(
   "the dashboard answer is unchanged in shape",
-  res.body.deleted === true && res.body.deletedBatches === 1 && res.body.deletedFiles === 1,
+  res.body.deleted === true && res.body.deletedBatches === 2 && res.body.deletedFiles === 2,
   JSON.stringify(res.body)
 );
 

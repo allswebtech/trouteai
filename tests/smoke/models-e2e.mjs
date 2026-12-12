@@ -127,8 +127,8 @@ async function account(provider, name) {
   });
   return r.json?.connection?.id;
 }
-const nodes = { fa: await node("fa"), fb: await node("fb"), fc: await node("fc") };
-nodes.fd = await node("fd");
+const nodes = { fa: await node("fka"), fb: await node("fkb"), fc: await node("fkc") };
+nodes.fd = await node("fkd");
 check("create four fake providers", Object.values(nodes).every(Boolean));
 const accA = await account(nodes.fa, "acc-a"); // usable
 const accB = await account(nodes.fb, "acc-b"); // switched off
@@ -170,13 +170,13 @@ async function combo(name, models) {
 }
 const step = (prefix, extra = {}) => ({ kind: "model", model: `${prefix}/${MODEL}`, ...extra });
 const comboStatuses = [
-  await combo("ok-combo", [step("fa")]),
-  await combo("off-combo", [step("fa", { enabled: false })]),
-  await combo("dead-combo", [step("fb"), step("fc")]),
-  await combo("mixed-combo", [step("fb"), step("fa")]),
-  await combo("hidden-combo", [{ kind: "model", model: "fa/claude-hidden-mock" }]),
-  await combo("pinned-combo", [step("fa", { connectionId: accB })]),
-  await combo("limited-combo", [step("fd")]),
+  await combo("ok-combo", [step("fka")]),
+  await combo("off-combo", [step("fka", { enabled: false })]),
+  await combo("dead-combo", [step("fkb"), step("fkc")]),
+  await combo("mixed-combo", [step("fkb"), step("fka")]),
+  await combo("hidden-combo", [{ kind: "model", model: "fka/claude-hidden-mock" }]),
+  await combo("pinned-combo", [step("fka", { connectionId: accB })]),
+  await combo("limited-combo", [step("fkd")]),
 ];
 check(
   "create combos",
@@ -197,7 +197,7 @@ const noAuthSource = fs.readFileSync(
 );
 const noAuthIds = [...noAuthSource.matchAll(/^ {4}id: "([^"]+)"/gm)].map((m) => m[1]);
 const first = await listModels(key);
-const ours = new Set(["combo", "fa", "fb", "fc", "fd"]);
+const ours = new Set(["combo", "fka", "fkb", "fkc", "fkd"]);
 const foreign = [
   ...new Set([...noAuthIds, ...first.rows.map((m) => m.owned_by).filter((o) => !ours.has(o))]),
 ];
@@ -217,15 +217,15 @@ check(
   list.rows.every((m) => ours.has(m.owned_by)),
   [...new Set(list.rows.map((m) => m.owned_by))].join(",")
 );
-const present = ["ok-combo", "mixed-combo", "limited-combo", `fa/${MODEL}`, `fd/${MODEL}`];
+const present = ["ok-combo", "mixed-combo", "limited-combo", `fka/${MODEL}`, `fkd/${MODEL}`];
 const absent = [
   "off-combo",
   "dead-combo",
   "hidden-combo",
   "pinned-combo",
-  `fb/${MODEL}`,
-  `fc/${MODEL}`,
-  "fa/claude-hidden-mock",
+  `fkb/${MODEL}`,
+  `fkc/${MODEL}`,
+  "fka/claude-hidden-mock",
 ];
 check(
   "names that can be served are listed",
@@ -262,7 +262,7 @@ for (const m of list.rows) {
   if (missing.length) rowGaps.push(`${m.id}: ${missing.join(",")}`);
 }
 check("every row has its limits and capabilities", rowGaps.length === 0, rowGaps.join("; "));
-const fa = list.rows.find((m) => m.id === `fa/${MODEL}`);
+const fa = list.rows.find((m) => m.id === `fka/${MODEL}`);
 check(
   "a model row carries the limits set for it",
   fa?.context_length === 200000 &&
@@ -273,7 +273,7 @@ check(
 
 // Every listed chat name is called. A name whose only account is at its usage limit stays
 // listed and answers a limit, never "not found".
-const limitedOnly = (id) => id === "limited-combo" || id.startsWith("fd/");
+const limitedOnly = (id) => id === "limited-combo" || id.startsWith("fkd/");
 const chatRows = list.rows.filter((m) => !m.type || m.type === "chat");
 const failures = [];
 for (const m of chatRows) {
@@ -303,9 +303,9 @@ check(
   "an API key sees only names its own accounts can serve",
   scopeA.status === 200 &&
     listA.has("ok-combo") &&
-    listA.has(`fa/${MODEL}`) &&
+    listA.has(`fka/${MODEL}`) &&
     !listA.has("limited-combo") &&
-    !listA.has(`fd/${MODEL}`),
+    !listA.has(`fkd/${MODEL}`),
   `status ${scopeA.status}; ${[...listA].join(" ")}`
 );
 

@@ -1,30 +1,38 @@
 "use client";
 
 import { useTranslations } from "next-intl";
+import { PageHeader } from "@trouteai/ui-kit/page-header";
 import RoutingStrategyCard from "../components/RoutingStrategyCard";
+import QuotaPreflightCard from "../components/QuotaPreflightCard";
 import RoutingTab from "../components/RoutingTab";
 import ModelRoutingSection from "@/shared/components/ModelRoutingSection";
 import ComboDefaultsTab from "../components/ComboDefaultsTab";
 import FallbackChainsEditor from "../components/FallbackChainsEditor";
 import ModelAliasesUnified from "../components/ModelAliasesUnified";
 import BackgroundDegradationTab from "../components/BackgroundDegradationTab";
-import ReasoningRoutingRules from "@/shared/components/ReasoningRoutingRules";
-import { Fold } from "@/shared/components/easy";
+import RoutingEntryLink from "@/shared/components/routing/RoutingEntryLink";
+import CatalogVisibilityCard from "../components/CatalogVisibilityCard";
 
 export default function SettingsRoutingPage() {
   const t = useTranslations("settings");
+  const tSidebar = useTranslations("sidebar");
   return (
-    <div className="flex flex-col gap-0">
+    <div className="space-y-6">
+      <PageHeader
+        compact
+        title={tSidebar("globalRouting")}
+        description={t("routingSettingsIntro")}
+      />
       <RoutingStrategyCard />
+      <QuotaPreflightCard />
       <ComboDefaultsTab />
-      <FallbackChainsEditor />
+      <CatalogVisibilityCard />
+      <RoutingEntryLink />
       <ModelAliasesUnified />
-      <Fold title={t("advanced")} count={4} keepMounted>
-        <RoutingTab />
-        <ModelRoutingSection />
-        <BackgroundDegradationTab />
-        <ReasoningRoutingRules />
-      </Fold>
+      <FallbackChainsEditor />
+      <ModelRoutingSection />
+      <RoutingTab />
+      <BackgroundDegradationTab />
     </div>
   );
 }

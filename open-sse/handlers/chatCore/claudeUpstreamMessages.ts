@@ -12,14 +12,15 @@
  */
 
 import type { ClaudeContentBlock, ClaudeMessage } from "./claudeMessageTypes.ts";
-import { extractSystemRoleMessages, relocateHoistedCacheBoundary } from "./claudeSystemRole.ts";
+import { liftSystemRoleMessages, relocateHoistedCacheBoundary } from "./claudeSystemRole.ts";
+import type { SystemRoleRoute } from "./claudeSystemRole.ts";
 import { splitMisplacedToolResults } from "../../translator/helpers/claudeHelper.ts";
 
 type LoggerLike = { debug?: (...args: unknown[]) => void } | null | undefined;
 
 /**
- * Carries a replaced block's `cache_control` onto the text block that replaces it, so turning a
- * marked file or tool_result block into text keeps the client's (or a lifted) breakpoint.
+ * Carries a replaced block's `cache_control` onto its substitute. Rewriting a marked block into a
+ * plain text block would otherwise drop the breakpoint the client (or the hoist) put there.
  */
 function withCacheControl(
   replacement: ClaudeContentBlock,
@@ -32,18 +33,19 @@ function withCacheControl(
 export function extractSystemMessagesToBody(payload: Record<string, unknown>) {
   if (!Array.isArray(payload.messages)) return;
   const messages = payload.messages as ClaudeMessage[];
-  const systemMessages = messages.filter((m) => {
-    const role = String(m.role || "").toLowerCase();
-    return role === "system" || role === "developer";
-  });
+  const isSystemRole = (role: unknown): boolean => {
+    const normalized = String(role || "").toLowerCase();
+    return normalized === "system" || normalized === "developer";
+  };
+  const systemMessages = messages.filter((m) => isSystemRole(m.role));
   if (systemMessages.length === 0) return;
   const extraBlocks: ClaudeContentBlock[] = [];
-  // In order, so a lifted cache marker can move onto the messages before it that stay.
-  const staying: ClaudeMessage[] = [];
+  // Same in-order walk as extractSystemRoleMessages: re-anchoring a hoisted `cache_control`
+  // needs the messages that precede it and stay behind.
+  const preceding: ClaudeMessage[] = [];
   for (const sm of messages) {
-    const role = String(sm.role || "").toLowerCase();
-    if (role !== "system" && role !== "developer") {
-      staying.push(sm);
+    if (!isSystemRole(sm.role)) {
+      preceding.push(sm);
       continue;
     }
     if (typeof sm.content === "string" && sm.content.length > 0) {
@@ -51,10 +53,11 @@ export function extractSystemMessagesToBody(payload: Record<string, unknown>) {
     } else if (Array.isArray(sm.content)) {
       for (const block of sm.content as ClaudeContentBlock[]) {
         if (block?.type === "text" && typeof block.text === "string" && block.text.length > 0) {
-          // Pushed by reference; only a block whose marker moves or goes is copied.
+          // Blocks are pushed by reference here (the sibling implementation spreads them), so
+          // only a block whose marker actually moves is copied.
           if (
             block.cache_control != null &&
-            relocateHoistedCacheBoundary(block.cache_control, staying) !== "kept"
+            relocateHoistedCacheBoundary(block.cache_control, preceding) !== "kept"
           ) {
             const withoutMarker: ClaudeContentBlock = { ...block };
             delete withoutMarker.cache_control;
@@ -76,32 +79,34 @@ export function extractSystemMessagesToBody(payload: Record<string, unknown>) {
       payload.system = extraBlocks;
     }
   }
-  payload.messages = staying;
+  // The messages that stay, with a moved cache marker on a copy (the client's body, which a
+  // combo may send again to its next step, is never changed).
+  payload.messages = preceding;
+}
+
+function isFirstPartyAnthropic(provider: string | null | undefined): boolean {
+  return provider === "claude" || provider === "anthropic";
+}
+
+function isNonEmptyTextOrOther(block: ClaudeContentBlock): boolean {
+  return block.type !== "text" || (typeof block.text === "string" && block.text.length > 0);
 }
 
 export function normalizeClaudeUpstreamMessages(
   payload: Record<string, unknown>,
-  options?: { preserveToolResultBlocks?: boolean; keepMidConversationSystem?: boolean },
-  _log?: LoggerLike
+  options?: { preserveToolResultBlocks?: boolean } & SystemRoleRoute,
+  log?: LoggerLike
 ) {
   const preserveToolResultBlocks = options?.preserveToolResultBlocks === true;
   if (!Array.isArray(payload.messages)) return;
-  let messages = payload.messages as ClaudeMessage[];
 
-  // Extract system/developer role messages into top-level system parameter.
-  extractSystemRoleMessages(payload, {
-    keepMidConversation: options?.keepMidConversationSystem === true,
-  });
-  messages = payload.messages as ClaudeMessage[];
+  // Lift system/developer role messages into the top-level system parameter.
+  liftSystemRoleMessages(payload, options);
+  const messages = payload.messages as ClaudeMessage[];
 
   // Anthropic rejects empty text blocks in native Messages payloads.
   for (const msg of messages) {
-    if (Array.isArray(msg.content)) {
-      msg.content = msg.content.filter(
-        (block: ClaudeContentBlock) =>
-          block.type !== "text" || (typeof block.text === "string" && block.text.length > 0)
-      );
-    }
+    if (Array.isArray(msg.content)) msg.content = msg.content.filter(isNonEmptyTextOrOther);
   }
 
   // Normalize unsupported content types without reintroducing the Claude -> OpenAI round-trip.
@@ -165,9 +170,14 @@ export function normalizeClaudeUpstreamMessages(
         return [];
       }
 
-      // Every other block (search_result, container_upload, a type added to the Messages API
-      // later) goes as the client sent it: the service judges its own API.
-      return [block];
+      // Anthropic's own API speaks the full Messages format: unknown block types
+      // (search_result, container_upload, future additions) are the upstream's call,
+      // not ours to delete — the model would answer without the documents and
+      // nothing would report the loss. Other Claude-format backends (for example
+      // DeepSeek's Anthropic-compatible route) reject them, so they keep the drop.
+      if (preserveToolResultBlocks && isFirstPartyAnthropic(options?.provider)) return [block];
+      log?.debug?.("CONTENT", `Dropped unsupported content part type="${block.type}"`);
+      return [];
     });
   }
 

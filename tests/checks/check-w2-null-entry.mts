@@ -79,8 +79,9 @@ refused("OpenAI to Claude: a null system part is a typed 400", OPENAI, CLAUDE,
   { messages: [{ role: "system", content: [null] }, user("hi")] }, "a message's content holds a null entry");
 refused("OpenAI to Claude: a null tool is a typed 400", OPENAI, CLAUDE,
   { messages: [user("hi")], tools: [null] }, "tools holds a null entry");
-refused("OpenAI to Claude: an image_url part without an object is a typed 400", OPENAI, CLAUDE,
-  { messages: [user([{ type: "image_url", image_url: "https://example.com/a.png" }])] }, "image_url");
+// A plain URL string is an image (check-translator-req-restores); a value that is neither is refused.
+refused("OpenAI to Claude: an image_url part that is neither an object nor a URL is a typed 400", OPENAI, CLAUDE,
+  { messages: [user([{ type: "image_url", image_url: 5 }])] }, "image_url");
 refused("OpenAI to Claude: an image_url part without a url is a typed 400", OPENAI, CLAUDE,
   { messages: [user([{ type: "image_url" }])] }, "image_url");
 const okClaude = translated("OpenAI to Claude: a data url image is still translated", OPENAI, CLAUDE, {

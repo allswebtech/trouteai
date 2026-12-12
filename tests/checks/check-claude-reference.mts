@@ -14,6 +14,12 @@ process.env.RATE_LIMIT_AUTO_ENABLE = "false";
 const { POST: messagesPost } = await import("../../src/app/api/v1/messages/route.ts");
 const { POST: countPost } = await import("../../src/app/api/v1/messages/count_tokens/route.ts");
 const { createProviderConnection } = await import("../../src/lib/db/providers.ts");
+const { createApiKey } = await import("../../src/lib/db/apiKeys.ts");
+
+// The /v1 routes check the client's key themselves (an in-process call has no authz proxy
+// in front), so the requests carry a real key of the throwaway database.
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+const CLIENT_KEY = ((await createApiKey("check client", "check-machine")) as { key: string }).key;
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -74,7 +80,11 @@ await createProviderConnection({
   isActive: true,
 });
 
-const CLAUDE_CODE = { "user-agent": "claude-cli/2.1.319 (external, cli)", "x-app": "cli" };
+const CLAUDE_CODE = {
+  authorization: `Bearer ${CLIENT_KEY}`,
+  "user-agent": "claude-cli/2.1.319 (external, cli)",
+  "x-app": "cli",
+};
 const USER = [{ role: "user", content: [{ type: "text", text: "Fix the failing test." }] }];
 const PROVIDERS = ["anthropic", "claude"] as const;
 

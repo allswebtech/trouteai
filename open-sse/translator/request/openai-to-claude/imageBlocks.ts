@@ -46,6 +46,28 @@ export function urlToClaudeImageBlock(url: string): ClaudeImageBlock | null {
   return { type: "image", source: { type: "url", url: trimmed } };
 }
 
+/**
+ * True for the image parts that are not Claude's yet: an OpenAI `image_url` part, or an AI SDK
+ * `{type: "image", image: "<url>"}` part. A Claude image block (`{type: "image", source}`) is not one.
+ */
+function isOpenAiImagePart(part: Record<string, unknown>): boolean {
+  if (part.type === "image_url") return true;
+  return part.type === "image" && part.source === undefined && typeof part.image === "string";
+}
+
+/**
+ * One OpenAI or AI SDK image part as a Claude image block. null when the part is not such an
+ * image part (keep it as it is), or when it has no usable URL.
+ */
+export function openAiImagePartToClaudeBlock(
+  part: Record<string, unknown>
+): ClaudeImageBlock | null {
+  if (!isOpenAiImagePart(part)) return null;
+  return urlToClaudeImageBlock(
+    part.type === "image_url" ? extractOpenAiImageUrl(part.image_url) : String(part.image)
+  );
+}
+
 // A cache marker on the replaced part stays on the image (the caller hoists it onto the
 // tool_result, the only place the service accepts it).
 function withCacheControl(image: ClaudeImageBlock, part: Record<string, unknown>) {
@@ -69,15 +91,9 @@ export function normalizeToolResultImages(content: unknown): unknown {
       continue;
     }
     const rec = block as Record<string, unknown>;
-    if (rec.type === "image_url") {
+    if (isOpenAiImagePart(rec)) {
       changed = true;
-      const image = urlToClaudeImageBlock(extractOpenAiImageUrl(rec.image_url));
-      if (image) out.push(withCacheControl(image, rec));
-      continue;
-    }
-    if (rec.type === "image" && rec.source === undefined && typeof rec.image === "string") {
-      changed = true;
-      const image = urlToClaudeImageBlock(rec.image);
+      const image = openAiImagePartToClaudeBlock(rec);
       if (image) out.push(withCacheControl(image, rec));
       continue;
     }

@@ -1,19 +1,24 @@
+import { getSettings } from "@/lib/db/settings";
+import { parseAndValidatePublicUrl } from "@/shared/network/outboundUrlGuard";
+import { isProviderBlockedByIdOrAlias } from "@/shared/utils/noAuthProviders";
 import { getProviderCredentials } from "@/sse/services/auth";
-import { recordCost } from "@/domain/costRules";
+import { searchKeyLockModel } from "@trouteai/open-sse/handlers/search/borrowedKeyLock.ts";
+import { isCredentialDiagnosticSentinel } from "@/sse/services/credentialSentinel";
+import { isModelLocked } from "@trouteai/open-sse/services/accountFallback.ts";
+import { orderAutoSearchFallbacks } from "@/lib/search/codexSearchAutoFallback";
+import { recordSearchUsageCost } from "@trouteai/open-sse/handlers/search/reportedCost.ts";
 import * as defaultLog from "@/sse/utils/logger";
-import {
-  parseAndValidateNonMetadataUrl,
-  parseAndValidatePublicUrl,
-} from "@/shared/network/outboundUrlGuard";
-import { getProviderValidationGuard } from "@/shared/network/outboundUrlGuardPolicy";
 import {
   getAllSearchProviders,
   getSearchProvider,
+  resolveSearchProvider,
   selectProvider,
   supportsSearchType,
-  SEARCH_CREDENTIAL_FALLBACKS,
+  getSearchCredentialFallbacks,
   SEARCH_PROVIDERS,
   type SearchProviderConfig,
+  autoSearchCandidates,
+  admitsAutoCandidate,
 } from "@trouteai/open-sse/config/searchRegistry.ts";
 import { handleSearch, type SearchResponse } from "@trouteai/open-sse/handlers/search.ts";
 import {
@@ -29,7 +34,7 @@ export interface ExecuteWebSearchInput {
   provider?: string;
   max_results?: number;
   limit?: number;
-  search_type?: "web" | "news";
+  search_type?: "web" | "news" | "x";
   offset?: number;
   country?: string;
   language?: string;
@@ -66,37 +71,58 @@ export class WebSearchExecutionError extends Error {
 }
 
 async function resolveSearchCredentials(providerId: string) {
-  // Probe lookups: a missing provider here is normal, so log it at debug only.
-  const quiet = { quietMissing: true };
-  const creds = await getProviderCredentials(providerId, null, null, null, quiet).catch(() => null);
-  if (creds) return creds;
-  const fallbackId = SEARCH_CREDENTIAL_FALLBACKS[providerId];
-  if (fallbackId)
-    return getProviderCredentials(fallbackId, null, null, null, quiet).catch(() => null);
+  // Probe lookups: a missing provider here is normal, so it is logged at debug only.
+  const creds = await getProviderCredentials(providerId, null, null, null, {
+    serviceKind: "webSearch",
+    quietMissing: true,
+  }).catch(() => null);
+  if (creds && !isCredentialDiagnosticSentinel(creds)) {
+    if (
+      providerId === "codex-search" &&
+      "connectionId" in creds &&
+      typeof creds.connectionId === "string" &&
+      isModelLocked(providerId, creds.connectionId, "web_search")
+    )
+      return null;
+    return creds;
+  }
+  for (const fallbackId of getSearchCredentialFallbacks(providerId)) {
+    const fallback = await getProviderCredentials(
+      fallbackId,
+      null,
+      null,
+      searchKeyLockModel(providerId),
+      { serviceKind: "webSearch", quietMissing: true }
+    ).catch(() => null);
+    if (fallback && !isCredentialDiagnosticSentinel(fallback)) {
+      if (
+        providerId === "codex-search" &&
+        "connectionId" in fallback &&
+        typeof fallback.connectionId === "string" &&
+        isModelLocked(providerId, fallback.connectionId, "web_search")
+      )
+        return null;
+      return fallback;
+    }
+  }
   return null;
 }
 
-// A caller's base URL stands in for a provider address typed in the dashboard, so it gets the
-// same check: local addresses by default, never a cloud metadata or link-local one.
-function assertCallerBaseUrlAllowed(value: string) {
-  const guard = getProviderValidationGuard();
-  if (guard === "none") return;
+// /v1/search callers are not operators: a caller's base URL may only name a public address. A
+// search engine on this computer or the LAN is set on the stored connection instead.
+function assertCallerBaseUrlPublic(value: string) {
   try {
-    if (guard === "block-metadata") parseAndValidateNonMetadataUrl(value);
-    else parseAndValidatePublicUrl(value);
+    parseAndValidatePublicUrl(value);
   } catch {
     throw new WebSearchExecutionError("provider_options.baseUrl is not an allowed address", 400);
   }
 }
 
-// The search address comes from the stored connection (or, for a no-key provider without one,
-// from the checked caller URL set into its credentials). A caller's baseUrl must never point a
-// stored connection, and its key, at another address.
-function withoutBaseUrl(options?: Record<string, unknown>) {
-  if (!options || !("baseUrl" in options)) return options;
-  const rest = { ...options };
-  delete rest.baseUrl;
-  return rest;
+/** The blockedProviders policy /v1/search applies to everything auto-select may pick. */
+async function loadAutoSelectPolicy() {
+  const settings = await getSettings().catch(() => null);
+  return (provider: SearchProviderConfig) =>
+    !isProviderBlockedByIdOrAlias(provider.id, settings?.blockedProviders);
 }
 
 function buildDomainFilter(filters?: {
@@ -138,7 +164,12 @@ function assertValidSearchInput(input: ExecuteWebSearchInput) {
   if (input.query.trim().length > 500) {
     throw new WebSearchExecutionError("Query must be 500 characters or fewer", 400);
   }
-  if (input.search_type && input.search_type !== "web" && input.search_type !== "news") {
+  if (
+    input.search_type &&
+    input.search_type !== "web" &&
+    input.search_type !== "news" &&
+    input.search_type !== "x"
+  ) {
     throw new WebSearchExecutionError(`Unsupported search_type: ${String(input.search_type)}`, 400);
   }
 }
@@ -149,10 +180,18 @@ export async function executeWebSearch(
   assertValidSearchInput(input);
 
   const log = input.log || defaultLog;
+  if (input.provider === "x_search") input.provider = "x-search";
+  if (input.provider === "xquik" || input.provider === "xquik_search") {
+    input.provider = "xquik-search";
+  }
+  if (input.provider === "anysearch" || input.provider === "anysearch_search") {
+    input.provider = "anysearch-search";
+  }
+  if (input.provider === "x-search" || input.provider === "xquik-search") input.search_type = "x";
   const searchType = input.search_type || "web";
 
   if (input.provider) {
-    const explicitProvider = getSearchProvider(input.provider);
+    const explicitProvider = resolveSearchProvider(input.provider);
     if (!explicitProvider) {
       throw new WebSearchExecutionError(`Unknown search provider: ${input.provider}`, 400);
     }
@@ -188,36 +227,56 @@ export async function executeWebSearch(
       typeof input.provider_options?.baseUrl === "string" &&
       input.provider_options.baseUrl.trim().length > 0
     ) {
-      const callerBaseUrl = input.provider_options.baseUrl.trim();
-      assertCallerBaseUrlAllowed(callerBaseUrl);
-      credentials = {
-        providerSpecificData: { baseUrl: callerBaseUrl },
-      };
+      // The caller URL stays caller input (public hosts only), not operator config: refused here
+      // with 400 before any request; the handler checks every hop and DNS answer again.
+      assertCallerBaseUrlPublic(input.provider_options.baseUrl.trim());
+      credentials = {};
     }
     if (!credentials) {
       throw new WebSearchExecutionError(
         providerConfig.authType === "none"
-          ? `Search provider ${providerConfig.id} is not configured. Set its base URL in the dashboard or pass provider_options.baseUrl.`
+          ? `Search provider ${providerConfig.id} is not configured. Set its base URL in the dashboard, or pass a public provider_options.baseUrl.`
           : `No credentials configured for search provider: ${providerConfig.id}. Add an API key for "${providerConfig.id}" in the dashboard.`,
         400
       );
     }
   } else {
-    credentials = await resolveSearchCredentials(providerConfig.id);
+    // Auto-select: prefer the cheapest admitted provider that actually has
+    // credentials. Fallback-only free providers are a last resort, so a
+    // configured paid provider is never skipped just because a cheaper
+    // no-credentials provider appears first in the cost sort.
+    const isAllowed = await loadAutoSelectPolicy();
+    const candidateProviders = autoSearchCandidates(searchType).filter(isAllowed);
+
+    for (const candidate of candidateProviders) {
+      const candidateCredentials = await resolveSearchCredentials(candidate.id);
+      if (admitsAutoCandidate(candidate, candidateCredentials)) {
+        providerConfig = candidate;
+        credentials = candidateCredentials;
+        break;
+      }
+    }
 
     if (!credentials) {
-      const sortedIds = Object.values(SEARCH_PROVIDERS)
-        .filter((provider) => supportsSearchType(provider, searchType))
-        .sort((a, b) => a.costPerQuery - b.costPerQuery)
-        .map((provider) => provider.id);
+      // Last resort: fallback-only providers so out-of-the-box search
+      // still works when no credentialed provider is configured.
+      // Codex's subscription fallback is only included when opted in.
+      const fallbackProviders = orderAutoSearchFallbacks(
+        Object.values(SEARCH_PROVIDERS)
+          .filter((provider) => provider.fallbackOnly && supportsSearchType(provider, searchType))
+          .filter(isAllowed),
+        (a, b) => a.costPerQuery - b.costPerQuery
+      );
 
-      for (const providerId of sortedIds) {
-        if (providerId === providerConfig.id) continue;
-        const altConfig = getSearchProvider(providerId);
-        const altCreds = await resolveSearchCredentials(providerId);
-        if (altConfig && altCreds) {
-          providerConfig = altConfig;
-          credentials = altCreds;
+      for (const fallbackProvider of fallbackProviders) {
+        providerConfig = fallbackProvider;
+        if (fallbackProvider.id === "duckduckgo-free") {
+          credentials = {};
+          break;
+        }
+        const fallbackCredentials = await resolveSearchCredentials(fallbackProvider.id);
+        if (fallbackCredentials) {
+          credentials = fallbackCredentials;
           break;
         }
       }
@@ -232,17 +291,18 @@ export async function executeWebSearch(
       );
     }
 
-    const otherIds = Object.values(SEARCH_PROVIDERS)
-      .filter((provider) => supportsSearchType(provider, searchType))
-      .sort((a, b) => a.costPerQuery - b.costPerQuery)
+    // Alternates come from the same unblocked candidates. The other fallback-only
+    // providers are reserved for last-resort primary selection.
+    const otherIds = candidateProviders
       .map((provider) => provider.id)
-      .filter((providerId) => providerId !== providerConfig.id);
+      .filter((providerId) => providerId !== providerConfig!.id);
 
     for (const providerId of otherIds) {
-      const creds = await resolveSearchCredentials(providerId);
-      if (creds) {
+      const altConfig = getSearchProvider(providerId);
+      const altCreds = await resolveSearchCredentials(providerId);
+      if (altConfig && admitsAutoCandidate(altConfig, altCreds)) {
         alternateProviderId = providerId;
-        alternateCredentials = creds;
+        alternateCredentials = altCreds;
         break;
       }
     }
@@ -277,11 +337,13 @@ export async function executeWebSearch(
       domainFilter: buildDomainFilter(input.filters),
       contentOptions: input.content,
       strictFilters: input.strict_filters,
-      providerOptions: withoutBaseUrl(input.provider_options),
+      providerOptions: input.provider_options,
       credentials,
       alternateProvider: alternateProviderId,
       alternateCredentials,
       log,
+      connectionId: credentials?.connectionId || undefined,
+      apiKeyId: input.apiKeyId || undefined,
     });
 
     if (!result.success || !result.data) {
@@ -291,11 +353,15 @@ export async function executeWebSearch(
     return result.data;
   });
 
-  if (!cached && input.apiKeyId && input.apiKeyId !== "local" && data.usage?.search_cost_usd > 0) {
+  if (!cached) {
     try {
-      recordCost(input.apiKeyId, data.usage.search_cost_usd);
-    } catch (error: any) {
-      log.warn("SEARCH", `Cost recording failed: ${error?.message || String(error)}`);
+      const apiKeyId = input.apiKeyId === "local" ? null : input.apiKeyId;
+      recordSearchUsageCost(apiKeyId, data.provider, data.usage);
+    } catch (error: unknown) {
+      log.warn(
+        "SEARCH",
+        `Cost recording failed: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   }
 

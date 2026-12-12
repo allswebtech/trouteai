@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Stat, StatGrid } from "@/shared/components/easy";
+import Button from "@/shared/components/Button";
+import Icon from "@/shared/components/Icon";
+import Card from "@/shared/components/Card";
 
 type TelemetryPayload = {
   count?: number;
@@ -84,7 +86,7 @@ function Sparkline({
     .filter((value) => Number.isFinite(value));
 
   if (values.length < 2) {
-    return <div className="h-10 rounded-control bg-surface-2" />;
+    return <div className="h-10 rounded-lg bg-sidebar/50" />;
   }
 
   const min = Math.min(...values);
@@ -106,7 +108,7 @@ function Sparkline({
         strokeWidth="2"
         vectorEffect="non-scaling-stroke"
         points={points}
-        className="text-primary"
+        className="text-chart-1"
       />
     </svg>
   );
@@ -115,18 +117,19 @@ function Sparkline({
 function getIndicatorTone(value: number, warning: number, critical: number, inverse = false) {
   const healthy = inverse ? value >= warning : value <= warning;
   const criticalHit = inverse ? value < critical : value >= critical;
-  // Only a warning/critical value gets a color; a healthy value stays neutral.
-  if (criticalHit) return "text-error";
-  if (!healthy) return "text-warning";
-  return "text-text-main";
+  if (criticalHit) return "bg-error/10 text-error";
+  if (!healthy) return "bg-warning/10 text-warning";
+  return "bg-success/10 text-success";
 }
 
-export default function TelemetryCard({ refreshKey = 0 }: { refreshKey?: number }) {
+export default function TelemetryCard() {
   const t = useTranslations("telemetry");
   const [telemetry, setTelemetry] = useState<TelemetryPayload | null>(null);
   const [health, setHealth] = useState<HealthPayload | null>(null);
   const [samples, setSamples] = useState<TelemetrySample[]>([]);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
   const loadTelemetry = useCallback(async () => {
     try {
@@ -150,6 +153,7 @@ export default function TelemetryCard({ refreshKey = 0 }: { refreshKey?: number 
       if (nextTelemetry) setTelemetry(nextTelemetry);
       if (nextHealth) setHealth(nextHealth);
       setError(null);
+      setLastUpdated(new Date());
 
       const memoryBytes =
         nextTelemetry?.memoryUsage?.rss || nextHealth?.system?.memoryUsage?.rss || 0;
@@ -168,14 +172,18 @@ export default function TelemetryCard({ refreshKey = 0 }: { refreshKey?: number 
       ]);
     } catch (err) {
       setError(err instanceof Error ? err.message : t("loadFailed"));
+    } finally {
+      setLoading(false);
     }
   }, [t]);
 
   useEffect(() => {
-    void loadTelemetry();
+    void (async () => {
+      await loadTelemetry();
+    })();
     const interval = setInterval(() => void loadTelemetry(), REFRESH_MS);
     return () => clearInterval(interval);
-  }, [loadTelemetry, refreshKey]);
+  }, [loadTelemetry]);
 
   const values = useMemo(() => {
     const totalRequests = telemetry?.totalRequests ?? telemetry?.count ?? 0;
@@ -209,13 +217,13 @@ export default function TelemetryCard({ refreshKey = 0 }: { refreshKey?: number 
       label: t("uptime"),
       value: formatDuration(values.uptime),
       icon: "timer",
-      tone: "text-text-main",
+      tone: "bg-info/10 text-info",
     },
     {
       label: t("totalRequests"),
       value: values.totalRequests.toLocaleString(),
       icon: "receipt_long",
-      tone: "text-text-main",
+      tone: "bg-primary/10 text-primary",
     },
     {
       label: t("avgLatency"),
@@ -233,53 +241,90 @@ export default function TelemetryCard({ refreshKey = 0 }: { refreshKey?: number 
       label: t("activeConnections"),
       value: values.activeConnections.toLocaleString(),
       icon: "hub",
-      tone: "text-text-main",
+      tone: "bg-info/10 text-info",
     },
     {
       label: t("memoryUsage"),
       value: formatBytes(values.memoryUsage.rss ?? values.memoryUsage.heapUsed ?? 0),
       icon: "memory",
-      tone: "text-text-main",
+      tone: "bg-chart-3/10 text-chart-3",
     },
   ];
 
   return (
-    <div>
-      <p className="mb-3 text-[12.5px] leading-snug text-text-muted">{t("description")}</p>
+    <Card className="p-5">
+      <div className="mb-5 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+        <div>
+          <h2 className="ci-heading flex items-center gap-2" data-size="lg">
+            <Icon name="monitoring" size={20} className="text-primary" />
+            {t("title")}
+          </h2>
+          <p className="mt-1 text-sm text-text-muted">{t("description")}</p>
+          {lastUpdated && (
+            <p className="mt-2 text-xs text-text-muted">
+              {t("updatedAt", { time: lastUpdated.toLocaleTimeString() })}
+            </p>
+          )}
+        </div>
+        <Button
+          variant="outline"
+          onClick={() => void loadTelemetry()}
+          disabled={loading}
+          title={t("refresh")}
+          className="gap-2"
+        >
+          <Icon name="refresh" size={16} className={loading ? "animate-spin" : undefined} />
+          {t("refresh")}
+        </Button>
+      </div>
 
       {error && (
-        <div className="mb-3 rounded-control border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning">
+        <div className="mb-4 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning">
           {t("partialData", { error })}
         </div>
       )}
 
-      <StatGrid wideCols={3}>
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {metricCards.map((metric) => (
-          <Stat
-            key={metric.label}
-            icon={metric.icon}
-            label={metric.label}
-            value={metric.value}
-            tone={metric.tone === "text-error" ? "err" : metric.tone === "text-warning" ? "warn" : "neutral"}
-          />
-        ))}
-      </StatGrid>
-
-      <div className="mt-2.5 grid gap-2.5 wide:grid-cols-3">
-        {[
-          { label: t("latencyTrend"), end: `${formatMs(values.p95Latency)} p95`, field: "latencyMs" as const },
-          { label: t("throughputTrend"), end: values.totalRequests.toLocaleString(), field: "throughput" as const },
-          { label: t("memoryTrend"), end: formatBytes(values.memoryUsage.heapUsed ?? 0), field: "memoryBytes" as const },
-        ].map((trend) => (
-          <div key={trend.field} className="rounded-card bg-surface px-3.5 py-3 shadow-[var(--shadow-1)]">
-            <div className="mb-1 flex items-center justify-between gap-2 text-xs text-text-muted">
-              <span>{trend.label}</span>
-              <span className="tabular-nums">{trend.end}</span>
+          <Card.Section key={metric.label}>
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="ci-eyebrow" data-weight="medium">
+                  {metric.label}
+                </p>
+                <p className="mt-1 text-xl font-semibold text-text-main">{metric.value}</p>
+              </div>
+              <span className={`rounded-lg p-2 ${metric.tone}`}>
+                <Icon name={metric.icon} size={20} />
+              </span>
             </div>
-            <Sparkline samples={samples} field={trend.field} />
-          </div>
+          </Card.Section>
         ))}
       </div>
-    </div>
+
+      <div className="mt-5 grid gap-4 lg:grid-cols-3">
+        <Card.Section>
+          <div className="mb-2 flex items-center justify-between text-xs text-text-muted">
+            <span>{t("latencyTrend")}</span>
+            <span>{formatMs(values.p95Latency)} p95</span>
+          </div>
+          <Sparkline samples={samples} field="latencyMs" />
+        </Card.Section>
+        <Card.Section>
+          <div className="mb-2 flex items-center justify-between text-xs text-text-muted">
+            <span>{t("throughputTrend")}</span>
+            <span>{values.totalRequests.toLocaleString()}</span>
+          </div>
+          <Sparkline samples={samples} field="throughput" />
+        </Card.Section>
+        <Card.Section>
+          <div className="mb-2 flex items-center justify-between text-xs text-text-muted">
+            <span>{t("memoryTrend")}</span>
+            <span>{formatBytes(values.memoryUsage.heapUsed ?? 0)}</span>
+          </div>
+          <Sparkline samples={samples} field="memoryBytes" />
+        </Card.Section>
+      </div>
+    </Card>
   );
 }

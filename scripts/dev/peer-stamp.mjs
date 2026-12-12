@@ -50,6 +50,18 @@ export const CLIENT_IP_HEADER = "x-trouteai-client-ip";
  */
 export const PEER_LOCALITY_HEADER = "x-trouteai-peer-locality";
 
+/**
+ * The other verdicts the pipeline sets for route handlers and the dashboard layout
+ * (AUTHZ_HEADER_TRUSTED_PEER_IP, AUTHZ_HEADER_TRUSTED_CLIENT_IP and
+ * AUTHZ_HEADER_DASHBOARD_LOCAL_ACCESS in src/server/authz/headers.ts). The pipeline strips
+ * client copies on its paths; these servers strip them on every path.
+ */
+export const PIPELINE_VERDICT_HEADERS = Object.freeze([
+  "x-trouteai-trusted-peer-ip",
+  "x-trouteai-trusted-client-ip",
+  "x-trouteai-dashboard-local-access",
+]);
+
 /** Generate (once) and return the per-process stamp token, persisting it in env
  *  so the middleware running in the same process reads the identical value. */
 export function ensurePeerStampToken() {
@@ -57,7 +69,7 @@ export function ensurePeerStampToken() {
   return process.env.TROUTEAI_PEER_STAMP_TOKEN;
 }
 
-/** Strip any client-supplied PEER_IP_HEADER + VIA_PROXY_HEADER and stamp the
+/** Strip every client-supplied stamp and verdict header and stamp the
  *  real TCP peer IP plus a token-protected via-proxy marker. Never throws — a
  *  stamping failure must not block a request (it degrades to "locality
  *  unknown" → fail closed in the middleware). */
@@ -69,6 +81,7 @@ export function stampPeerIp(req) {
     delete req.headers[VIA_PROXY_HEADER];
     delete req.headers[CLIENT_IP_HEADER];
     delete req.headers[PEER_LOCALITY_HEADER];
+    for (const name of PIPELINE_VERDICT_HEADERS) delete req.headers[name];
     const ip = req.socket && req.socket.remoteAddress;
     if (ip) {
       const token = ensurePeerStampToken();

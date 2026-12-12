@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Input } from "@/shared/components";
-import { Rows, GroupHead, SwitchRow, FieldBlock } from "@/shared/components/easy";
+import { Card, NumberInput, Toggle } from "@/shared/components";
+import { fieldNumber, fieldText } from "./numberFieldText";
+import Icon from "@/shared/components/Icon";
 import { useTranslations } from "next-intl";
+import IconChip from "@/shared/components/IconChip";
 
 type RoutingSettings = {
   fallbackStrategy?: string;
@@ -51,26 +53,30 @@ function useRoutingStrategySettings() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch("/api/settings", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      setSettings({
-        fallbackStrategy: data?.fallbackStrategy || "fill-first",
-        stickyRoundRobinLimit: data?.stickyRoundRobinLimit ?? 3,
-        comboStrategy: data?.comboStrategy || "fallback",
-        comboStickyRoundRobinLimit: data?.comboStickyRoundRobinLimit ?? 1,
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    load().catch(console.error);
-  }, [load]);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch("/api/settings", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (cancelled) return;
+        setSettings({
+          fallbackStrategy: data?.fallbackStrategy || "fill-first",
+          stickyRoundRobinLimit: data?.stickyRoundRobinLimit ?? 3,
+          comboStrategy: data?.comboStrategy || "fallback",
+          comboStickyRoundRobinLimit: data?.comboStickyRoundRobinLimit ?? 1,
+        });
+      } catch (e) {
+        console.error(e);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const run = useCallback(async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -94,84 +100,60 @@ type SectionProps = {
   run: (fn: () => Promise<void>) => Promise<void>;
 };
 
-function NumberField({
-  title,
-  sub,
-  min,
-  max,
-  disabled,
-  value,
-  onChange,
-  onBlur,
-}: {
-  title: string;
-  sub: string;
-  min: number;
-  max: number;
-  disabled: boolean;
-  value: number | string;
-  onChange: (v: string) => void;
-  onBlur: () => void;
-}) {
-  return (
-    <FieldBlock title={title} sub={sub}>
-      <Input
-        type="number"
-        min={min}
-        max={max}
-        disabled={disabled}
-        className="w-28"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        onBlur={onBlur}
-      />
-    </FieldBlock>
-  );
-}
-
 function AccountRoundRobinSection({ t, busy, settings, setSettings, run }: SectionProps) {
   const accountRoundRobin = settings.fallbackStrategy === "round-robin";
   return (
     <>
-      <SwitchRow
-        title={t("accountRoundRobin")}
-        sub={t("accountRoundRobinDesc")}
-        checked={accountRoundRobin}
-        disabled={busy}
-        onChange={() =>
-          run(async () => {
-            const next = accountRoundRobin ? "fill-first" : "round-robin";
-            const updated = await patchSettings({ fallbackStrategy: next });
-            setSettings((prev) => ({
-              ...prev,
-              fallbackStrategy: updated.fallbackStrategy || next,
-            }));
-          })
-        }
-      />
-      {accountRoundRobin && (
-        <NumberField
-          title={t("stickyLimit")}
-          sub={t("stickyLimitDesc")}
-          min={1}
-          max={10}
+      <div className="flex items-start sm:items-center justify-between gap-4">
+        <div className="flex-1 min-w-0">
+          <p className="font-medium text-sm sm:text-base">{t("accountRoundRobin")}</p>
+          <p className="text-xs sm:text-sm text-text-muted">{t("accountRoundRobinDesc")}</p>
+        </div>
+        <Toggle
+          checked={accountRoundRobin}
+          ariaLabel={t("accountRoundRobin")}
           disabled={busy}
-          value={settings.stickyRoundRobinLimit ?? 3}
-          onChange={(v) => setSettings((prev) => ({ ...prev, stickyRoundRobinLimit: v }))}
-          onBlur={() =>
+          onChange={() =>
             run(async () => {
-              const limit = Math.min(
-                10,
-                Math.max(1, parseInt(String(settings.stickyRoundRobinLimit), 10) || 3)
-              );
-              const updated = await patchSettings({ stickyRoundRobinLimit: limit });
+              const next = accountRoundRobin ? "fill-first" : "round-robin";
+              const updated = await patchSettings({ fallbackStrategy: next });
               setSettings((prev) => ({
                 ...prev,
-                stickyRoundRobinLimit: updated.stickyRoundRobinLimit ?? limit,
+                fallbackStrategy: updated.fallbackStrategy || next,
               }));
             })
           }
         />
+      </div>
+
+      {accountRoundRobin && (
+        <div className="flex items-start sm:items-center justify-between gap-4 pt-2 border-t border-border/50">
+          <div className="flex-1 min-w-0">
+            <p className="font-medium text-sm sm:text-base">{t("stickyLimit")}</p>
+            <p className="text-xs sm:text-sm text-text-muted">{t("stickyLimitDesc")}</p>
+          </div>
+          <NumberInput
+            aria-label={t("stickyLimit")}
+            min={1}
+            max={1000}
+            disabled={busy}
+            className="w-16 sm:w-20 text-center shrink-0"
+            value={fieldNumber(settings.stickyRoundRobinLimit ?? 3)}
+            onValueChange={(value) =>
+              setSettings((prev) => ({ ...prev, stickyRoundRobinLimit: fieldText(value) }))
+            }
+            onValueCommit={(value) =>
+              run(async () => {
+                const limit = Math.min(1000, Math.max(1, value || 3));
+                const updated = await patchSettings({ stickyRoundRobinLimit: limit });
+                setSettings((prev) => ({
+                  ...prev,
+                  stickyRoundRobinLimit: updated.stickyRoundRobinLimit ?? limit,
+                }));
+              })
+            }
+          />
+        </div>
       )}
     </>
   );
@@ -181,44 +163,55 @@ function ComboRoundRobinSection({ t, busy, settings, setSettings, run }: Section
   const comboRoundRobin = settings.comboStrategy === "round-robin";
   return (
     <>
-      <SwitchRow
-        title={t("comboRoundRobin")}
-        sub={t("comboRoundRobinDesc")}
-        checked={comboRoundRobin}
-        disabled={busy}
-        onChange={() =>
-          run(async () => {
-            const next = comboRoundRobin ? "fallback" : "round-robin";
-            const defaultComboStrategy = next === "round-robin" ? "round-robin" : "priority";
-            await patchComboDefaultsStrategy(defaultComboStrategy);
-            const updated = await patchSettings({ comboStrategy: next });
-            setSettings((prev) => ({ ...prev, comboStrategy: updated.comboStrategy || next }));
-          })
-        }
-      />
-      {comboRoundRobin && (
-        <NumberField
-          title={t("comboStickyLimit")}
-          sub={t("comboStickyLimitDesc")}
-          min={1}
-          max={100}
+      <div className="flex items-start sm:items-center justify-between gap-4 pt-4 border-t border-border/50">
+        <div className="flex-1 min-w-0">
+          <p className="font-medium text-sm sm:text-base">{t("comboRoundRobin")}</p>
+          <p className="text-xs sm:text-sm text-text-muted">{t("comboRoundRobinDesc")}</p>
+        </div>
+        <Toggle
+          checked={comboRoundRobin}
+          ariaLabel={t("comboRoundRobin")}
           disabled={busy}
-          value={settings.comboStickyRoundRobinLimit ?? 1}
-          onChange={(v) => setSettings((prev) => ({ ...prev, comboStickyRoundRobinLimit: v }))}
-          onBlur={() =>
+          onChange={() =>
             run(async () => {
-              const limit = Math.min(
-                100,
-                Math.max(1, parseInt(String(settings.comboStickyRoundRobinLimit), 10) || 1)
-              );
-              const updated = await patchSettings({ comboStickyRoundRobinLimit: limit });
-              setSettings((prev) => ({
-                ...prev,
-                comboStickyRoundRobinLimit: updated.comboStickyRoundRobinLimit ?? limit,
-              }));
+              const next = comboRoundRobin ? "fallback" : "round-robin";
+              const defaultComboStrategy = next === "round-robin" ? "round-robin" : "priority";
+              await patchComboDefaultsStrategy(defaultComboStrategy);
+              const updated = await patchSettings({ comboStrategy: next });
+              setSettings((prev) => ({ ...prev, comboStrategy: updated.comboStrategy || next }));
             })
           }
         />
+      </div>
+
+      {comboRoundRobin && (
+        <div className="flex items-center justify-between pt-2 border-t border-border/50">
+          <div>
+            <p className="font-medium">{t("comboStickyLimit")}</p>
+            <p className="text-sm text-text-muted">{t("comboStickyLimitDesc")}</p>
+          </div>
+          <NumberInput
+            aria-label={t("comboStickyLimit")}
+            min={1}
+            max={1000}
+            disabled={busy}
+            className="w-20 text-center"
+            value={fieldNumber(settings.comboStickyRoundRobinLimit ?? 1)}
+            onValueChange={(value) =>
+              setSettings((prev) => ({ ...prev, comboStickyRoundRobinLimit: fieldText(value) }))
+            }
+            onValueCommit={(value) =>
+              run(async () => {
+                const limit = Math.min(1000, Math.max(1, value || 1));
+                const updated = await patchSettings({ comboStickyRoundRobinLimit: limit });
+                setSettings((prev) => ({
+                  ...prev,
+                  comboStickyRoundRobinLimit: updated.comboStickyRoundRobinLimit ?? limit,
+                }));
+              })
+            }
+          />
+        </div>
       )}
     </>
   );
@@ -238,7 +231,7 @@ function RoutingSummaryFooter({
   comboStickyDisplay: number;
 }) {
   return (
-    <p data-easy="row" className="px-4 py-3 text-[12.5px] italic leading-snug text-text-muted">
+    <p className="text-xs text-text-muted italic pt-2 border-t border-border/50">
       {accountRoundRobin
         ? t("routingStrategyAccountSummary", { limit: accountStickyDisplay })
         : t("routingStrategyFillFirstSummary")}
@@ -250,8 +243,7 @@ function RoutingSummaryFooter({
 }
 
 /**
- * Style Routing Strategy card (Profile → Routing Strategy parity).
- * Settings → Routing, first card on the page.
+ * Routing Strategy card: Settings → Routing, first card on the page.
  */
 export default function RoutingStrategyCard() {
   const t = useTranslations("settings");
@@ -264,39 +256,44 @@ export default function RoutingStrategyCard() {
   const comboStickyDisplay = numericLimit(settings.comboStickyRoundRobinLimit, 1);
 
   return (
-    <section>
-      <GroupHead title={t("routingStrategyTitle")} />
-      <Rows>
-        {loading ? (
-          <p data-easy="row" className="px-4 py-3 text-[12.5px] text-text-muted">
-            {tc("loading")}
-          </p>
-        ) : (
-          <>
-            <AccountRoundRobinSection
-              t={t}
-              busy={busy}
-              settings={settings}
-              setSettings={setSettings}
-              run={run}
-            />
-            <ComboRoundRobinSection
-              t={t}
-              busy={busy}
-              settings={settings}
-              setSettings={setSettings}
-              run={run}
-            />
-            <RoutingSummaryFooter
-              t={t}
-              accountRoundRobin={accountRoundRobin}
-              comboRoundRobin={comboRoundRobin}
-              accountStickyDisplay={accountStickyDisplay}
-              comboStickyDisplay={comboStickyDisplay}
-            />
-          </>
-        )}
-      </Rows>
-    </section>
+    <Card>
+      <div className="flex items-center gap-3 mb-4">
+        <IconChip className="shrink-0">
+          <Icon name="route" size={20} />
+        </IconChip>
+        <div>
+          <h3 className="text-base sm:text-lg">{t("routingStrategyTitle")}</h3>
+          <p className="text-xs text-text-muted">{t("routingStrategySubtitle")}</p>
+        </div>
+      </div>
+
+      {loading ? (
+        <p className="text-sm text-text-muted">{tc("loading")}</p>
+      ) : (
+        <div className="flex flex-col gap-4">
+          <AccountRoundRobinSection
+            t={t}
+            busy={busy}
+            settings={settings}
+            setSettings={setSettings}
+            run={run}
+          />
+          <ComboRoundRobinSection
+            t={t}
+            busy={busy}
+            settings={settings}
+            setSettings={setSettings}
+            run={run}
+          />
+          <RoutingSummaryFooter
+            t={t}
+            accountRoundRobin={accountRoundRobin}
+            comboRoundRobin={comboRoundRobin}
+            accountStickyDisplay={accountStickyDisplay}
+            comboStickyDisplay={comboStickyDisplay}
+          />
+        </div>
+      )}
+    </Card>
   );
 }

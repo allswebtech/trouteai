@@ -29,15 +29,36 @@ export function buildFormParams(entries: Record<string, unknown>): URLSearchPara
  * Deliberately EXCLUDES transient codes (server_error, temporarily_unavailable,
  * slow_down) so we never deactivate an account over a recoverable blip.
  */
+const TERMINAL_REFRESH_GRANT_ERROR_CODES = new Set([
+  "refresh_token_reused",
+  "refresh_token_expired",
+  "refresh_token_invalidated",
+  "token_revoked",
+  "invalid_token",
+  "expired_token",
+]);
+
 const UNRECOVERABLE_OAUTH_ERROR_CODES = new Set([
   "invalid_grant",
   "invalid_request",
-  "refresh_token_reused",
-  "invalid_token",
-  "expired_token",
-  "unauthorized_client",
+  ...TERMINAL_REFRESH_GRANT_ERROR_CODES,
   "access_denied",
 ]);
+
+function canonicalOAuthErrorCode(code: string): string {
+  return TERMINAL_REFRESH_GRANT_ERROR_CODES.has(code) ? "invalid_grant" : code;
+}
+
+/**
+ * Matches a known unrecoverable code EMBEDDED in a human-readable message, on
+ * word boundaries (`_` counts as a word char, so `xinvalid_grant` never hits).
+ * Alternation is safe against overlap because every candidate is delimited on
+ * both sides. Built once — the code set is a module constant.
+ */
+const EMBEDDED_OAUTH_ERROR_CODE_RE = new RegExp(
+  `(?<![0-9a-z_])(${Array.from(UNRECOVERABLE_OAUTH_ERROR_CODES).join("|")})(?![0-9a-z_])`,
+  "i"
+);
 
 /**
  * Extract a canonical OAuth error code from a refresh-endpoint error body of
@@ -49,10 +70,26 @@ const UNRECOVERABLE_OAUTH_ERROR_CODES = new Set([
  * so the others returned `null` → the HealthCheck refresh loop (root cause of
  * the 1352× claude/aa5dd5cf invalidation storm).
  *
- * Returns the matched code (only if it is in UNRECOVERABLE_OAUTH_ERROR_CODES)
- * or null. Never matches loosely — a known code is accepted only when it is a
- * bare code string or the value of an `"error"`/`"error_code"` field, so a 502
- * HTML page or a `server_error` body never becomes a false positive.
+ * Some providers do not return the code bare at all, but as the tail of a
+ * sentence: Cline answers a dead refresh_token with
+ * `{"error":"failed to refresh token: invalid_grant"}`. That is neither an
+ * exact code nor a `"error":"<code>"` field pair, so it used to return `null`
+ * and a permanently dead token was classified as a TRANSIENT failure — the
+ * unrecoverable branch in `tokenHealthCheck` (its `credentialsChangedSinceSweep`
+ * race guard, the "please re-authenticate" message, and the dead-token clear for
+ * rotating providers) never ran, so the token was retried forever and every
+ * request routed to that connection 401'd with no actionable signal.
+ *
+ * Returns the matched code, normalized to `invalid_grant` for terminal refresh
+ * grants so every provider caller uses the existing unrecoverable sentinel.
+ * Returns null for transient errors and client configuration errors. Matching
+ * stays conservative: a known code is accepted only as a bare code string, as
+ * the value of an `"error"`/`"error_code"` field, or as a
+ * word-delimited token inside such a value — so a `server_error` body or a 502
+ * HTML page still classifies as null. The deliberate trade-off is that a
+ * message which merely MENTIONS a dead-token code is treated as unrecoverable;
+ * that fails safe, because the alternative is an unbounded retry loop that
+ * burns a rotating provider's refresh tokens.
  */
 export function extractOAuthErrorCode(raw: unknown, depth = 0): string | null {
   if (raw == null || depth > 6) return null;
@@ -60,7 +97,7 @@ export function extractOAuthErrorCode(raw: unknown, depth = 0): string | null {
   if (typeof raw === "string") {
     const s = raw.trim();
     if (!s) return null;
-    if (UNRECOVERABLE_OAUTH_ERROR_CODES.has(s)) return s;
+    if (UNRECOVERABLE_OAUTH_ERROR_CODES.has(s)) return canonicalOAuthErrorCode(s);
     // The string may itself be JSON (a double-encoded body, or the raw text).
     if (s[0] === "{" || s[0] === "[" || s[0] === '"') {
       try {
@@ -73,7 +110,13 @@ export function extractOAuthErrorCode(raw: unknown, depth = 0): string | null {
     // Safety net: a known code appearing as the value of an "error"/"error_code"
     // field inside otherwise-unparsed text. Scoped to avoid false positives.
     const m = s.match(/"error(?:_code)?"\s*:\s*"([a-z_]+)"/i);
-    if (m && UNRECOVERABLE_OAUTH_ERROR_CODES.has(m[1])) return m[1];
+    if (m && UNRECOVERABLE_OAUTH_ERROR_CODES.has(m[1])) {
+      return canonicalOAuthErrorCode(m[1]);
+    }
+    // Last resort: the code carried inside a message rather than returned bare
+    // (Cline: "failed to refresh token: invalid_grant").
+    const embedded = s.match(EMBEDDED_OAUTH_ERROR_CODE_RE);
+    if (embedded) return canonicalOAuthErrorCode(embedded[1].toLowerCase());
     return null;
   }
 
@@ -110,6 +153,13 @@ export async function readRefreshErrorBody(
 }
 
 /**
+ * Shared, frozen sentinel an executor returns when a connection has nothing to
+ * refresh (API-key auth, no refresh token). Compared by identity, so it must
+ * never be mutated or cloned.
+ */
+export const NO_REFRESH_NEEDED = Object.freeze({ error: "no_refresh_needed" as const });
+
+/**
  * Check if a refresh result indicates an unrecoverable error
  * (e.g. the refresh token was already consumed and cannot be reused).
  * Callers should stop retrying and request re-authentication.
@@ -119,8 +169,29 @@ export function isUnrecoverableRefreshError(result) {
     result &&
     typeof result === "object" &&
     (result.error === "unrecoverable_refresh_error" ||
-      result.error === "refresh_token_reused" ||
+      TERMINAL_REFRESH_GRANT_ERROR_CODES.has(result.error) ||
       result.error === "invalid_request" ||
-      result.error === "invalid_grant")
+      result.error === "invalid_grant" ||
+      result.error === "no_refresh_needed")
   );
+}
+
+// What Kiro's sign-in services (its own, AWS IAM Identity Center and Builder ID, an organisation's
+// sign-in) answer for a refresh token that is dead: the account needs a new sign-in. An
+// organisation's sign-in that refuses the client (invalid_client) needs one too.
+const KIRO_DEAD_REFRESH_TOKEN_CODES = new Set([
+  "InvalidGrantException",
+  "ExpiredTokenException",
+  "invalid_grant",
+  "invalid_client",
+]);
+
+/**
+ * Kiro or Amazon Q (same sign-in) refused the refresh token itself as dead. Their connection test
+ * checks only the token's expiry, so an account left on after this goes back into rotation.
+ */
+export function isKiroDeadRefreshToken(provider: unknown, result: unknown): boolean {
+  if (provider !== "kiro" && provider !== "amazon-q") return false;
+  const code = (result as { code?: unknown } | null)?.code;
+  return typeof code === "string" && KIRO_DEAD_REFRESH_TOKEN_CODES.has(code);
 }

@@ -13,6 +13,10 @@ const check = (name: string, ok: boolean, detail = "") => {
   write(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 };
 
+// The routes only list or serve stored files to a signed-in dashboard or the owning key, even with
+// sign-in off: the requests carry a dashboard session made with a throwaway secret.
+process.env.JWT_SECRET = "made-up-" + crypto.randomUUID();
+
 // Any loopback call of a background job goes to a port that was free a moment ago, never 20017.
 {
   const net = await import("node:net");
@@ -28,6 +32,7 @@ const files = await import("../../src/app/api/files/route.ts");
 const batches = await import("../../src/app/api/batches/route.ts");
 const { createFile } = await import("../../src/lib/db/files.ts");
 const { updateSettings } = await import("../../src/lib/db/settings.ts");
+const { signDashboardSession } = await import("../../src/server/auth/dashboardSession.ts");
 
 const fetched: string[] = [];
 globalThis.fetch = (async (url: unknown) => {
@@ -36,6 +41,7 @@ globalThis.fetch = (async (url: unknown) => {
 }) as typeof fetch;
 
 await updateSettings({ requireLogin: false });
+const headers = { cookie: `auth_token=${await signDashboardSession()}` };
 
 for (const name of ["shop-a.jsonl", "shop-b.jsonl", "shop-c.jsonl"]) {
   createFile({
@@ -49,7 +55,7 @@ for (const name of ["shop-a.jsonl", "shop-b.jsonl", "shop-c.jsonl"]) {
 
 const list = async (mod: typeof files | typeof batches, path: string) => {
   try {
-    const res = await mod.GET(new Request(`http://localhost${path}`));
+    const res = await mod.GET(new Request(`http://localhost${path}`, { headers }));
     const text = await res.text();
     let json: any = null;
     try {

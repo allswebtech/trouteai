@@ -48,10 +48,10 @@ export function buildGeminiThoughtSignatureKey(namespace: unknown, toolCallId: u
 }
 
 /**
- * The model family that made (or will read) a thought signature. Each backend takes only its own
- * signatures: a Claude signature replayed to Gemini, or the other way round, is refused with
- * 400 "Corrupted thought signature", and Antigravity serves both families on one connection.
- * Unknown models give null and keep the key they had.
+ * Model family that produced (or will consume) a thought signature. Each backend only
+ * accepts its own signatures: a Claude signature replayed to Gemini (or the reverse)
+ * is rejected with 400 "Corrupted thought signature" (Antigravity serves both
+ * families on one connection). Unknown models return null and keep the legacy key.
  */
 export function getThoughtSignatureModelFamily(model: unknown): "claude" | "gemini" | null {
   if (typeof model !== "string" || model.length === 0) return null;
@@ -62,9 +62,8 @@ export function getThoughtSignatureModelFamily(model: unknown): "claude" | "gemi
 }
 
 /**
- * The signature namespace (the connection id) scoped by model family, so a lookup from the other
- * family misses instead of replaying a foreign signature. The store and the lookup must both use
- * it. An empty namespace or an unknown family keeps the namespace unchanged.
+ * Scope a signature namespace (connection id) by model family, so a lookup from a
+ * different family is a cache miss instead of replaying a foreign signature.
  */
 export function scopeGeminiThoughtSignatureNamespace<T extends string | null | undefined>(
   namespace: T,
@@ -187,7 +186,7 @@ export function getGeminiThoughtSignature(toolCallId: unknown) {
   pruneExpired();
   const entry = signatures.get(toolCallId);
   if (entry) {
-    // Recency bump: eviction drops the first key, so a signature still in use moves last.
+    // Recency bump: eviction drops the first key, so a signature still in use must move last.
     signatures.delete(toolCallId);
     signatures.set(toolCallId, entry);
     return entry.signature;

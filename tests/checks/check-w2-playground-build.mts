@@ -17,6 +17,7 @@ const check = (name: string, ok: boolean, detail = "") => {
 
 const DIR = "../../src/app/(dashboard)/dashboard/playground/components";
 const { default: BuildTab } = await import(`${DIR}/tabs/BuildTab.tsx`);
+const { default: Textarea } = await import("../../src/shared/components/Textarea.tsx");
 
 const call = {
   id: "call_shop_1",
@@ -49,11 +50,11 @@ tree()[0].props.setPrompt("What is the weather in shop?");
 tree()[0].props.onRun();
 await settle();
 
-const box = tree().find((e) => e.type === "textarea");
+const box = tree().find((e) => e.type === Textarea);
 check("the tool call asks for a result", !!box, `${bodies.length} request(s)`);
 box?.props.onChange({ target: { value: "sunny" } });
 tree()
-  .find((e) => e.type === "button" && textOf(e).includes("Send tool result"))
+  .find((e) => typeof e.props.onClick === "function" && textOf(e).includes("Send tool result"))
   ?.props.onClick();
 await settle();
 

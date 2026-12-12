@@ -2,8 +2,36 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Card, EmptyState } from "@/shared/components";
-import { ScrollX } from "@/shared/components/easy";
+import { Alert } from "@trouteai/ui-kit/alert";
+import { DataTableFooter, DataTableShell } from "@trouteai/ui-kit/data-table-shell";
+import { PageHeader } from "@trouteai/ui-kit/page-header";
+import {
+  Pagination,
+  PaginationContent,
+  PaginationItem,
+  PaginationNext,
+  PaginationPrevious,
+} from "@trouteai/ui-kit/pagination";
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@trouteai/ui-kit/sheet";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
+import { Badge, Button, EmptyState, Input, Select } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import { usePagerLabels } from "@/shared/components/Pager";
+import AuditTableSkeletonRows from "./AuditTableSkeletonRows";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 type AuditEntry = {
@@ -76,7 +104,6 @@ function formatLocalDate(value: string) {
 
 export default function ComplianceTab() {
   const t = useTranslations("compliance");
-  const tc = useTranslations("common");
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -88,9 +115,6 @@ export default function ComplianceTab() {
   const [offset, setOffset] = useState(0);
   const [totalCount, setTotalCount] = useState(0);
   const [selectedEntry, setSelectedEntry] = useState<AuditEntry | null>(null);
-  // Pure UI: actor and date range live behind one "Filters" toggle.
-  const [showMoreFilters, setShowMoreFilters] = useState(false);
-  const hiddenFilterCount = [actor, from, to].filter(Boolean).length;
 
   const fetchEntries = useCallback(async () => {
     setLoading(true);
@@ -122,7 +146,9 @@ export default function ComplianceTab() {
   }, [actor, eventType, from, offset, t, to]);
 
   useEffect(() => {
-    void fetchEntries();
+    void (async () => {
+      await fetchEntries();
+    })();
   }, [fetchEntries]);
 
   const visibleEntries = useMemo(() => {
@@ -139,6 +165,7 @@ export default function ComplianceTab() {
   }, [entries]);
 
   const canGoNext = offset + PAGE_SIZE < totalCount;
+  const pagerLabels = usePagerLabels();
 
   const resetFilters = () => {
     setEventType("");
@@ -162,124 +189,105 @@ export default function ComplianceTab() {
     URL.revokeObjectURL(url);
   };
 
-  const severityClass = (value: Severity) => {
-    if (value === "critical") return "border-error/30 bg-error/10 text-error";
-    if (value === "warning") return "border-warning/30 bg-warning/10 text-warning";
-    return "border-border bg-surface-2 text-text-muted";
+  const severityTone = (value: Severity) => {
+    if (value === "critical") return "error" as const;
+    if (value === "warning") return "warning" as const;
+    return "info" as const;
   };
+
+  // Offset paging: the kit Previous / Next pieces, without a page list.
+  const pageButtons = (
+    <Pagination aria-label={pagerLabels.navigation}>
+      <PaginationContent>
+        <PaginationItem>
+          <PaginationPrevious
+            asChild
+            label={pagerLabels.previousPage}
+            disabled={offset === 0 || loading}
+          >
+            {/* kit-exception: the kit pagination link styles its own child; asChild needs a bare button. */}
+            <button onClick={() => setOffset((current) => Math.max(0, current - PAGE_SIZE))}>
+              <span>{pagerLabels.previous}</span>
+            </button>
+          </PaginationPrevious>
+        </PaginationItem>
+        <PaginationItem>
+          <PaginationNext asChild label={pagerLabels.nextPage} disabled={!canGoNext || loading}>
+            {/* kit-exception: the kit pagination link styles its own child; asChild needs a bare button. */}
+            <button onClick={() => setOffset((current) => current + PAGE_SIZE)}>
+              <span>{pagerLabels.next}</span>
+            </button>
+          </PaginationNext>
+        </PaginationItem>
+      </PaginationContent>
+    </Pagination>
+  );
 
   return (
     <div className="space-y-5">
-      <Card className="p-5">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-          <div>
-            <p className="text-sm text-text-muted">{t("description")}</p>
-            <p className="mt-2 text-xs text-text-muted">
-              {t("showing", { count: visibleEntries.length, total: totalCount })}
-            </p>
-          </div>
+      <PageHeader
+        compact
+        title={t("title")}
+        description={t("description")}
+        actions={
           <div className="flex flex-wrap gap-2">
-            <button
-              onClick={() => void fetchEntries()}
+            <Button
+              variant="outline"
+              icon="refresh"
               disabled={loading}
-              className="inline-flex items-center gap-2 rounded-control border border-border bg-surface px-3 py-2 text-sm font-medium text-text-main transition-colors hover:bg-surface-2 disabled:opacity-40"
+              onClick={() => void fetchEntries()}
             >
-              <span
-                className={`material-symbols-outlined text-[16px] ${loading ? "animate-spin" : ""}`}
-              >
-                refresh
-              </span>
               {t("refresh")}
-            </button>
-            <button
+            </Button>
+            <Button
+              variant="outline"
+              icon="download"
               onClick={exportVisibleEntries}
               disabled={visibleEntries.length === 0}
-              className="inline-flex items-center gap-2 rounded-control bg-primary px-3 py-2 text-sm font-medium text-on-primary transition-colors hover:bg-primary-hover disabled:opacity-40"
             >
-              <span className="material-symbols-outlined text-[16px]">download</span>
               {t("export")}
-            </button>
+            </Button>
           </div>
-        </div>
-      </Card>
+        }
+      />
 
-      <Card className="p-4">
-        <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-          <label className="space-y-1">
-            <span className="text-xs font-medium text-text-muted">{t("eventType")}</span>
-            <input
-              list="compliance-event-types"
-              value={eventType}
-              onChange={(event) => {
-                setOffset(0);
-                setEventType(event.target.value);
-              }}
-              placeholder={t("eventTypePlaceholder")}
-              className="w-full rounded-control border border-border bg-surface px-3 py-2 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/40"
-            />
-            <datalist id="compliance-event-types">
-              {eventTypes.map((type) => (
-                <option key={type} value={type} />
-              ))}
-            </datalist>
-          </label>
-          <label className="space-y-1">
-            <span className="text-xs font-medium text-text-muted">{t("severity")}</span>
-            <select
-              value={severity}
-              onChange={(event) => {
-                setOffset(0);
-                setSeverity(event.target.value as "all" | Severity);
-              }}
-              className="w-full rounded-control border border-border bg-surface px-3 py-2 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/40"
-            >
-              <option value="all">{t("allSeverities")}</option>
-              <option value="info">{t("info")}</option>
-              <option value="warning">{t("warning")}</option>
-              <option value="critical">{t("critical")}</option>
-            </select>
-          </label>
-          <div className="flex items-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowMoreFilters((v) => !v)}
-              aria-expanded={showMoreFilters}
-              aria-controls={showMoreFilters ? "compliance-more-filters" : undefined}
-              className={`inline-flex items-center gap-1.5 rounded-control border px-3 py-2 text-sm font-medium transition-colors ${
-                showMoreFilters || hiddenFilterCount > 0
-                  ? "border-primary/30 bg-primary/10 text-primary-text"
-                  : "border-border bg-surface text-text-main hover:bg-surface-2"
-              }`}
-            >
-              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                tune
-              </span>
-              {tc("filters")}
-              {hiddenFilterCount > 0 && (
-                <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1.5 text-[11px] font-semibold text-on-primary tabular-nums">
-                  {hiddenFilterCount}
-                </span>
-              )}
-              <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                {showMoreFilters ? "expand_less" : "expand_more"}
-              </span>
-            </button>
-            <button
-              onClick={resetFilters}
-              className="whitespace-nowrap rounded-control border border-border bg-surface px-3 py-2 text-sm font-medium text-text-main transition-colors hover:bg-surface-2"
-            >
-              {t("clearFilters")}
-            </button>
-          </div>
-        </div>
-        {showMoreFilters && (
-          <div
-            id="compliance-more-filters"
-            className="mt-3 grid gap-3 border-t border-border pt-3 md:grid-cols-3"
-          >
-            <label className="space-y-1">
-              <span className="text-xs font-medium text-text-muted">{t("actor")}</span>
-              <input
+      {error && (
+        <Alert
+          variant="critical"
+          icon={<Icon name="error" size={16} />}
+          dismissLabel={t("dismissError")}
+          onDismiss={() => setError(null)}
+          description={error}
+        />
+      )}
+
+      <DataTableShell
+        filterAlignment="end"
+        resultCount={totalCount}
+        resultLabel={() => t("showing", { count: visibleEntries.length, total: totalCount })}
+        filters={
+          <>
+            <div>
+              <Input
+                label={t("eventType")}
+                list="compliance-event-types"
+                value={eventType}
+                onChange={(event) => {
+                  setOffset(0);
+                  setEventType(event.target.value);
+                }}
+                placeholder={t("eventTypePlaceholder")}
+                className="w-full sm:w-48"
+              />
+              <datalist id="compliance-event-types">
+                {eventTypes.map((type) => (
+                  <option key={type} value={type} />
+                ))}
+              </datalist>
+            </div>
+            <div>
+              <Input
+                label={t("actor")}
                 list="compliance-actors"
                 value={actor}
                 onChange={(event) => {
@@ -287,202 +295,156 @@ export default function ComplianceTab() {
                   setActor(event.target.value);
                 }}
                 placeholder={t("actorPlaceholder")}
-                className="w-full rounded-control border border-border bg-surface px-3 py-2 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/40"
+                className="w-full sm:w-44"
               />
               <datalist id="compliance-actors">
                 {actors.map((a) => (
                   <option key={a} value={a} />
                 ))}
               </datalist>
-            </label>
-            <label className="space-y-1">
-              <span className="text-xs font-medium text-text-muted">{t("from")}</span>
-              <input
-                type="datetime-local"
-                value={from}
-                onChange={(event) => {
-                  setOffset(0);
-                  setFrom(event.target.value);
-                }}
-                className="w-full rounded-control border border-border bg-surface px-3 py-2 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/40"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-xs font-medium text-text-muted">{t("to")}</span>
-              <input
-                type="datetime-local"
-                value={to}
-                onChange={(event) => {
-                  setOffset(0);
-                  setTo(event.target.value);
-                }}
-                className="w-full rounded-control border border-border bg-surface px-3 py-2 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/40"
-              />
-            </label>
-          </div>
-        )}
-      </Card>
-
-      {error && (
-        <div className="rounded-control border border-error/30 bg-error/10 px-4 py-3 text-sm text-error">
-          {error}
-        </div>
-      )}
-
-      <Card className="overflow-hidden p-0">
-        {loading ? (
-          <div className="p-8 text-center text-sm text-text-muted">{t("loading")}</div>
-        ) : visibleEntries.length === 0 ? (
+            </div>
+            <Select
+              label={t("severity")}
+              value={severity}
+              onChange={(event) => {
+                setOffset(0);
+                setSeverity(event.target.value as "all" | Severity);
+              }}
+              className="w-full sm:w-40"
+            >
+              <option value="all">{t("allSeverities")}</option>
+              <option value="info">{t("info")}</option>
+              <option value="warning">{t("warning")}</option>
+              <option value="critical">{t("critical")}</option>
+            </Select>
+            <Input
+              type="datetime-local"
+              label={t("from")}
+              value={from}
+              onChange={(event) => {
+                setOffset(0);
+                setFrom(event.target.value);
+              }}
+              className="w-full sm:w-52"
+            />
+            <Input
+              type="datetime-local"
+              label={t("to")}
+              value={to}
+              onChange={(event) => {
+                setOffset(0);
+                setTo(event.target.value);
+              }}
+              className="w-full sm:w-52"
+            />
+            <Button variant="ghost" onClick={resetFilters}>
+              {t("clearFilters")}
+            </Button>
+          </>
+        }
+        pagination={<DataTableFooter pagination={pageButtons} />}
+      >
+        {!loading && visibleEntries.length === 0 ? (
           <EmptyState icon="policy" title={t("noEvents")} />
         ) : (
-          <>
-            <div className="sm:hidden [&>*+*]:border-t [&>*+*]:border-border" data-easy="loglist">
-              {visibleEntries.map((entry) => {
-                const entrySeverity = getSeverity(entry);
-                const detail = [
-                  entry.ip_address || entry.ip,
-                  entry.actor || t("system"),
-                  entry.target || entry.resourceType,
-                  entry.status,
-                ]
-                  .filter(Boolean)
-                  .join(" · ");
-                return (
-                  <div key={entry.id} data-easy="row" className="px-4 py-3">
-                    <div className="flex items-start gap-2">
-                      <span className="min-w-0 flex-1 break-words text-[13.5px] font-[550] text-text-main">
-                        {t.has(`eventTypes.${entry.action}`)
-                          ? t(`eventTypes.${entry.action}`)
-                          : entry.action}
-                      </span>
-                      <span
-                        className={`inline-flex shrink-0 rounded-full border px-2 py-0.5 text-xs font-medium ${severityClass(entrySeverity)}`}
-                      >
-                        {t(entrySeverity)}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 font-mono text-[11.5px] text-text-muted">
-                      {formatLocalDate(entry.timestamp)}
-                    </p>
-                    <p className="mt-0.5 break-words text-[12.5px] text-text-muted">{detail}</p>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedEntry(entry)}
-                      className="mt-2 min-h-11 cursor-pointer rounded-control border border-border-strong bg-surface px-3.5 text-xs font-semibold text-text-main hover:bg-surface-2"
-                    >
-                      {t("viewDetails")}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-            <ScrollX className="hidden sm:block">
-              <table className="w-full min-w-[1040px] text-left text-sm">
-                <thead className="border-b border-border bg-surface-2/50 text-xs text-text-muted">
-                  <tr>
-                    <th className="px-4 py-3 font-medium">{t("timestamp")}</th>
-                    <th className="px-4 py-3 font-medium">{t("eventType")}</th>
-                    <th className="px-4 py-3 font-medium">{t("severity")}</th>
-                    <th className="px-4 py-3 font-medium">{t("sourceIp")}</th>
-                    <th className="px-4 py-3 font-medium">{t("userOrKey")}</th>
-                    <th className="px-4 py-3 font-medium">{t("action")}</th>
-                    <th className="px-4 py-3 font-medium">{t("result")}</th>
-                    <th className="px-4 py-3 text-right font-medium">{t("details")}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {visibleEntries.map((entry) => {
-                    const entrySeverity = getSeverity(entry);
-                    return (
-                      <tr key={entry.id} className="transition-colors hover:bg-surface-2/50">
-                        <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-text-muted">
-                          {formatLocalDate(entry.timestamp)}
-                        </td>
-                        <td className="px-4 py-3">
-                          <span className="inline-block rounded-control border border-border bg-surface-2 px-2 py-1 text-xs font-medium text-text-main">
-                            {t.has(`eventTypes.${entry.action}`)
-                              ? t(`eventTypes.${entry.action}`)
-                              : entry.action}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3">
-                          <span
-                            className={`inline-flex rounded-full border px-2 py-1 text-xs font-medium ${severityClass(entrySeverity)}`}
-                          >
-                            {t(entrySeverity)}
-                          </span>
-                        </td>
-                        <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-text-muted">
-                          {entry.ip_address || entry.ip || t("notAvailable")}
-                        </td>
-                        <td className="px-4 py-3 text-text-main">{entry.actor || t("system")}</td>
-                        <td
-                          className="max-w-[220px] truncate px-4 py-3 text-text-muted"
-                          title={entry.target || entry.resourceType || undefined}
-                        >
-                          {entry.target || entry.resourceType || t("notAvailable")}
-                        </td>
-                        <td className="px-4 py-3 text-text-muted">
-                          {entry.status || t("notAvailable")}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          <button
-                            onClick={() => setSelectedEntry(entry)}
-                            className="whitespace-nowrap rounded-control border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-main transition-colors hover:bg-surface-2"
-                          >
-                            {t("viewDetails")}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </ScrollX>
-          </>
+          <Table
+            aria-busy={loading}
+            scrollbarLabel={t("title")}
+            scrollLabel={t("title")}
+            className="min-w-[1040px]"
+          >
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t("timestamp")}</TableHead>
+                <TableHead>{t("eventType")}</TableHead>
+                <TableHead>{t("severity")}</TableHead>
+                <TableHead>{t("sourceIp")}</TableHead>
+                <TableHead>{t("userOrKey")}</TableHead>
+                <TableHead>{t("action")}</TableHead>
+                <TableHead>{t("result")}</TableHead>
+                <TableHead align="end">{t("details")}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {loading ? (
+                <AuditTableSkeletonRows columns={8} />
+              ) : (
+                visibleEntries.map((entry) => {
+                  const entrySeverity = getSeverity(entry);
+                  return (
+                    <TableRow key={entry.id}>
+                      <TableCell className="font-mono text-text-muted">
+                        {formatLocalDate(entry.timestamp)}
+                      </TableCell>
+                      <TableCell>
+                        <Badge size="sm" className="font-mono">
+                          {t.has(`eventTypes.${entry.action}`)
+                            ? t(`eventTypes.${entry.action}`)
+                            : entry.action}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <Badge size="sm" variant={severityTone(entrySeverity)}>
+                          {t(entrySeverity)}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-text-muted">
+                        {entry.ip_address || entry.ip || t("notAvailable")}
+                      </TableCell>
+                      <TableCell className="text-text-main">{entry.actor || t("system")}</TableCell>
+                      <TableCell className="max-w-[220px] truncate text-text-muted">
+                        {entry.target || entry.resourceType || t("notAvailable")}
+                      </TableCell>
+                      <TableCell className="text-text-muted">
+                        {entry.status || t("notAvailable")}
+                      </TableCell>
+                      <TableCell align="end">
+                        <Button variant="outline" size="sm" onClick={() => setSelectedEntry(entry)}>
+                          {t("viewDetails")}
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
+              )}
+            </TableBody>
+          </Table>
         )}
-      </Card>
+      </DataTableShell>
 
-      <div className="flex items-center justify-end gap-2">
-        <button
-          onClick={() => setOffset((current) => Math.max(0, current - PAGE_SIZE))}
-          disabled={offset === 0 || loading}
-          className="rounded-control border border-border bg-surface px-3 py-2 text-sm font-medium text-text-main transition-colors hover:bg-surface-2 disabled:opacity-40"
-        >
-          {t("previous")}
-        </button>
-        <button
-          onClick={() => setOffset((current) => current + PAGE_SIZE)}
-          disabled={!canGoNext || loading}
-          className="rounded-control border border-border bg-surface px-3 py-2 text-sm font-medium text-text-main transition-colors hover:bg-surface-2 disabled:opacity-40"
-        >
-          {t("next")}
-        </button>
-      </div>
-
-      {selectedEntry && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <button
-            aria-label={t("closeDetails")}
-            className="absolute inset-0 bg-black/30 backdrop-blur-sm"
-            onClick={() => setSelectedEntry(null)}
-          />
-          <div className="relative w-full max-w-3xl rounded-card border border-border bg-surface shadow-2xl">
-            <div className="flex items-center justify-between border-b border-border p-4">
-              <h3 className="text-sm font-semibold text-text-main">{t("details")}</h3>
-              <button
-                onClick={() => setSelectedEntry(null)}
-                className="rounded-control p-2 text-text-muted hover:bg-surface-2 hover:text-text-main"
-              >
-                <span className="material-symbols-outlined text-[20px]">close</span>
-              </button>
+      <Sheet
+        open={selectedEntry !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedEntry(null);
+        }}
+      >
+        {/* showClose={false}: the kit close button hard-codes an English label. */}
+        <SheetContent side="right" showClose={false} className="w-full sm:max-w-2xl">
+          <SheetHeader className="flex flex-row items-center justify-between gap-3">
+            <div className="min-w-0">
+              <SheetTitle>{t("details")}</SheetTitle>
+              <SheetDescription>
+                {selectedEntry
+                  ? `${selectedEntry.action} · ${formatLocalDate(selectedEntry.timestamp)}`
+                  : ""}
+              </SheetDescription>
             </div>
-            <pre className="max-h-[70vh] overflow-auto p-4 text-xs text-text-main">
-              {formatJson(selectedEntry)}
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("closeDetails")}
+              onClick={() => setSelectedEntry(null)}
+            >
+              <Icon name="close" size={18} />
+            </Button>
+          </SheetHeader>
+          <SheetBody>
+            <pre className="overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-bg-subtle p-4 font-mono text-xs text-text-main">
+              {selectedEntry ? formatJson(selectedEntry) : ""}
             </pre>
-          </div>
-        </div>
-      )}
+          </SheetBody>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

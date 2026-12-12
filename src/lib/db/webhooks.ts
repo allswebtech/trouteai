@@ -185,7 +185,10 @@ export function recordWebhookDelivery(id: string, status: number, success: boole
   }
 }
 
-export function disableWebhooksWithHighFailures(threshold = 10): number {
+/** Consecutive failures after which a webhook is disabled. */
+export const WEBHOOK_FAILURE_THRESHOLD = 10;
+
+export function disableWebhooksWithHighFailures(threshold = WEBHOOK_FAILURE_THRESHOLD): number {
   const db = getDbInstance();
   const result = db
     .prepare(`UPDATE webhooks SET enabled = 0 WHERE failure_count >= ? AND enabled = 1`)

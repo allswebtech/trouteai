@@ -9,6 +9,7 @@ import { Buffer } from "node:buffer";
  */
 
 import type { AudioProvider } from "../config/audioRegistry.ts";
+import { applyOpenRouterRouting } from "../services/openRouterRouting.ts";
 import { buildAuthHeaders } from "../config/registryUtils.ts";
 import { errorResponse } from "../utils/error.ts";
 import { upstreamErrorResponse } from "./audioTranscription.ts";
@@ -21,6 +22,10 @@ import { upstreamErrorResponse } from "./audioTranscription.ts";
 export function resolveOpenRouterAudioFormat(file: Blob & { name?: unknown }): string {
   const fileName = typeof file.name === "string" ? file.name.toLowerCase() : "";
   const extension = fileName.includes(".") ? fileName.split(".").pop() || "" : "";
+  // `.opus` is Ogg-encapsulated Opus (RFC 7845). Without this it matched
+  // neither the extension list nor the MIME map below and fell through to the
+  // "wav" default, so Opus bytes were announced to the upstream as WAV.
+  if (extension === "opus") return "ogg";
   if (["wav", "mp3", "flac", "m4a", "ogg", "webm", "aac"].includes(extension)) {
     return extension;
   }
@@ -33,6 +38,7 @@ export function resolveOpenRouterAudioFormat(file: Blob & { name?: unknown }): s
     "audio/x-flac": "flac",
     "audio/mp4": "m4a",
     "audio/ogg": "ogg",
+    "audio/opus": "ogg",
     "audio/webm": "webm",
     "audio/aac": "aac",
   };
@@ -83,11 +89,21 @@ export async function handleOpenRouterTranscription(
   if (granularities.length > 0) {
     body.timestamp_granularities = granularities.map(String);
   }
+  const preferences = formData.get("provider");
+  if (preferences !== null) {
+    try {
+      body.provider = JSON.parse(String(preferences));
+    } catch {
+      return errorResponse(400, "Invalid OpenRouter provider preferences");
+    }
+  }
+  const routing = await applyOpenRouterRouting(body, "audio");
+  if ("error" in routing) return errorResponse(routing.status, routing.error);
   try {
     const res = await fetch(provider.baseUrl, {
       method: "POST",
       headers: { ...buildAuthHeaders(provider, token), "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify(routing.body),
     });
     if (!res.ok) return upstreamErrorResponse(res, await res.text());
     return new Response(await res.text(), {

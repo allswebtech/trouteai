@@ -587,13 +587,19 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
     null,
     "gemini"
   ) as Json;
-  const cfr = fromClaude.contents
-    .flatMap((c: Json) => c.parts)
-    .find((p: Json) => p.functionResponse)?.functionResponse;
+  // The tool_use has no thought signature, so its result is replayed as context text (Gemini 3
+  // refuses an unsigned functionCall): the JSON-looking result is in it as written.
+  const contextText = (payload: Json) =>
+    payload.contents
+      .flatMap((c: Json) => c.parts)
+      .map((p: Json) => p.text)
+      .find((t: unknown) => typeof t === "string" && t.startsWith("<previous_tool_result_context"));
+  const cText = contextText(fromClaude);
   check(
     "Claude -> Gemini: a JSON-looking tool result goes as the string",
-    cfr?.response?.result === JSON_RESULT,
-    json(cfr?.response)
+    cText ===
+      `<previous_tool_result_context source="fetch">\n${JSON_RESULT}\n</previous_tool_result_context>`,
+    json(cText)
   );
   const noContent = translateRequest(
     "claude",
@@ -612,13 +618,11 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
     null,
     "gemini"
   ) as Json;
-  const nfr = noContent.contents
-    .flatMap((c: Json) => c.parts)
-    .find((p: Json) => p.functionResponse)?.functionResponse;
+  const nText = contextText(noContent);
   check(
     "Claude -> Gemini: a result without content still answers with an empty result",
-    nfr?.response?.result === "",
-    json(nfr?.response)
+    nText === `<previous_tool_result_context source="f">\n\n</previous_tool_result_context>`,
+    json(nText)
   );
 }
 
@@ -963,8 +967,9 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
     replay(plainBody(), scopeB)?.reasoning_content === NON_ANTHROPIC_THINKING_PLACEHOLDER
   );
 
-  // Responses target: the OpenAI pivot's transcript is reported for the write side. The Chat ->
-  // Responses step drops reasoning_content, so nothing is replayed (or counted) on that pass.
+  // Responses target: the OpenAI pivot's transcript is reported for the write side, and the
+  // reasoning replayed on the pivot reaches the Responses body as a reasoning item, so that one
+  // replay is counted (a count with nothing sent upstream would overstate the cache).
   let reported: Json = null;
   const statsBefore = reasoningCache.getReasoningCacheServiceStats();
   const responses = translateRequest(
@@ -994,9 +999,18 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
     Array.isArray(responses.input) && responses.messages === undefined
   );
   const statsAfter = reasoningCache.getReasoningCacheServiceStats();
+  const sentReasoning = (responses.input ?? []).filter((item: Json) => item?.type === "reasoning");
   check(
-    "Responses target: no replay is counted for reasoning the upstream never gets",
-    statsAfter.replays === statsBefore.replays && statsAfter.hits === statsBefore.hits,
+    "Responses target: the replayed reasoning reaches the Responses body before its answer",
+    sentReasoning.length === 1 &&
+      json(sentReasoning[0].content) ===
+        json([{ type: "reasoning_text", text: "adding two and two" }]) &&
+      responses.input.indexOf(sentReasoning[0]) === 1,
+    json(responses.input)
+  );
+  check(
+    "Responses target: that replay is counted once",
+    statsAfter.replays === statsBefore.replays + 1 && statsAfter.hits === statsBefore.hits + 1,
     `${statsBefore.replays}->${statsAfter.replays}, hits ${statsBefore.hits}->${statsAfter.hits}`
   );
   let claudeReported: Json = null;
@@ -1303,14 +1317,9 @@ const res = (id: string, content: Json, extra: Json = {}) => ({
   signatures.clearGeminiThoughtSignatures?.();
   const { translateNonStreamingResponse } =
     await import("../../open-sse/handlers/responseTranslator.ts");
-  translateNonStreamingResponse(
-    answer,
-    "gemini",
-    "openai",
-    null,
-    null,
-    signatures.scopeGeminiThoughtSignatureNamespace(conn, model)
-  );
+  translateNonStreamingResponse(answer, "gemini", "openai", null, null, undefined, undefined, {
+    signatureNamespace: signatures.scopeGeminiThoughtSignatureNamespace(conn, model),
+  });
   const foundNonStream = callOf(next(conn));
   check(
     "Gemini non-streamed: the signature the answer stored is found by the next request",

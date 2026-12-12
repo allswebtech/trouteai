@@ -95,9 +95,11 @@ check("Claude passthrough: the tool_use keeps its name", JSON.stringify(okUse.me
 refused("Claude to Gemini: a tool_use name that is a number is a typed 400", CLAUDE, GEMINI, "gemini", afterToolUse(5), USE_WORDS);
 refused("Claude to Gemini: a tool_use without a name is a typed 400", CLAUDE, GEMINI, "gemini", afterToolUse(undefined), USE_WORDS);
 const okGemini = translated("Claude to Gemini: a named tool_use is still translated", CLAUDE, GEMINI, "gemini", afterToolUse("f"));
-check("Claude to Gemini: the call and its result keep the name",
-  JSON.stringify(okGemini.contents ?? []).includes('"functionCall":{"id":"toolu_1","name":"f"') &&
-    JSON.stringify(okGemini.contents ?? []).includes('"functionResponse":{"id":"toolu_1","name":"f"'),
+// A tool_use with no thought signature is replayed as context text (Gemini 3 refuses an
+// unsigned functionCall with a 400): the result keeps the call's name as its source.
+check("Claude to Gemini: an unsigned call's result keeps the name",
+  JSON.stringify(okGemini.contents ?? []).includes('<previous_tool_result_context source=\\"f\\">') &&
+    !JSON.stringify(okGemini.contents ?? []).includes('"functionCall"'),
   JSON.stringify(okGemini.contents ?? []).slice(0, 200));
 
 process.stdout.write(failed ? `${failed} failed\n` : "all passed\n");

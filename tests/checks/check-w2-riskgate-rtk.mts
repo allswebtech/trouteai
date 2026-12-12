@@ -81,9 +81,23 @@ const pemKey = [
 ].join("\n");
 const words = (n: number) => Array.from({ length: n }, (_, i) => `word${i % 7}`).join(" ");
 
+// Lite keeps the tool results of the current turn whole and cuts older ones: the result is
+// followed by a later turn here.
+const pastToolBody = (output: string) => {
+  const body = toolBody(output) as { messages: unknown[] };
+  return {
+    ...body,
+    messages: [
+      ...body.messages,
+      { role: "assistant", content: "The tests ran." },
+      { role: "user", content: "Go on." },
+    ],
+  };
+};
+
 {
   const late = `${words(500)}\n${pemKey}\nend`;
-  const r = applyCompression(toolBody(late), "lite", { config: config(true) });
+  const r = applyCompression(pastToolBody(late), "lite", { config: config(true) });
   check(
     "gate on, lite: a key past the tool-result cut reaches the model",
     toolText(r).includes(pemKey),
@@ -93,7 +107,7 @@ const words = (n: number) => Array.from({ length: n }, (_, i) => `word${i % 7}`)
 
 {
   const early = `${pemKey}\n${words(500)}`;
-  const r = applyCompression(toolBody(early), "lite", { config: config(true) });
+  const r = applyCompression(pastToolBody(early), "lite", { config: config(true) });
   check("gate on, lite: a key inside the kept part is kept", toolText(r).includes(pemKey));
   check("gate on, lite: the long result is still cut", r.compressed === true && toolText(r).length < early.length);
 }

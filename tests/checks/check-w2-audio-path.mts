@@ -27,7 +27,8 @@ globalThis.fetch = (async (input: string | URL | Request) => {
   });
 }) as typeof fetch;
 
-// Where a request would really go: fetch parses the string the same way.
+// Where a request would really go: fetch parses the string the same way. The model path is
+// checked under the provider's own base address, wherever HuggingFace serves it from.
 const pathOf = (url: string) => new URL(url).pathname;
 
 const eleven = getSpeechProvider("elevenlabs");
@@ -109,7 +110,7 @@ try {
     "a HuggingFace speech model with one slash still works",
     res.status === 200 &&
       sent.length === 1 &&
-      pathOf(sent[0]) === "/models/canopylabs/orpheus-3b-0.1-ft",
+      pathOf(sent[0]) === `${pathOf(hfTts.baseUrl)}/canopylabs/orpheus-3b-0.1-ft`,
     sent.join(",")
   );
   sent = [];
@@ -118,7 +119,7 @@ try {
     "a HuggingFace transcription model with one slash still works",
     res.status === 200 &&
       sent.length === 1 &&
-      pathOf(sent[0]) === "/models/openai/whisper-large-v3",
+      pathOf(sent[0]) === `${pathOf(hfAsr.baseUrl)}/openai/whisper-large-v3`,
     sent.join(",")
   );
 } finally {

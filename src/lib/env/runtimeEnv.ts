@@ -1,4 +1,5 @@
 import { z } from "zod";
+import * as passive from "@trouteai/open-sse/services/tokenRefresh/passiveCodex.ts";
 
 import { validateSecrets } from "@/shared/utils/secretsValidator";
 
@@ -73,7 +74,7 @@ export const webRuntimeEnvSchema = z.object({
 
 export type WebRuntimeEnv = z.infer<typeof webRuntimeEnvSchema>;
 
-function formatZodPath(path: Array<string | number>): string {
+function formatZodPath(path: ReadonlyArray<PropertyKey>): string {
   return path.length > 0 ? String(path[0]) : "env";
 }
 
@@ -91,6 +92,8 @@ export function validateWebRuntimeEnv(
   const schemaValidation = webRuntimeEnvSchema.safeParse(env);
   const errors = [...secretValidation.errors];
   const warnings = [...secretValidation.warnings];
+  const passiveError = passive.passiveProvidersError(env[passive.PASSIVE_REFRESH_ENV]);
+  if (passiveError) errors.push({ name: passive.PASSIVE_REFRESH_ENV, issue: passiveError });
 
   if (!schemaValidation.success) {
     errors.push(...getSchemaIssues(schemaValidation.error));

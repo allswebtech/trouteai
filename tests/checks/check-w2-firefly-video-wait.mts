@@ -14,6 +14,10 @@ const check = (name: string, ok: boolean, detail = "") => {
   write(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 };
 
+// The Firefly session spaces live submits 12 s apart; each case here submits one job, and that
+// gap would push the second case past its window. The poll bound under test is not touched.
+process.env.ADOBE_FIREFLY_MIN_SUBMIT_GAP_MS = "0";
+
 const { handleAdobeFireflyVideoGeneration } =
   await import("../../open-sse/handlers/videoGeneration/adobeFireflyHandler.ts");
 

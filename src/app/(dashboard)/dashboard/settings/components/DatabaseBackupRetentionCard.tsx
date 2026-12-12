@@ -2,8 +2,8 @@
 
 import type { Dispatch, SetStateAction } from "react";
 import { useTranslations } from "next-intl";
-import { Button } from "@/shared/components";
-import { Rows, GroupHead, FieldBlock, StatePill } from "@/shared/components/easy";
+import { Badge, Button, Card, NumberInput } from "@/shared/components";
+import Notice from "@/shared/components/Notice";
 
 export type BackupCleanupOptions = {
   keepLatest: number;
@@ -43,21 +43,13 @@ function StatusAlert({ status }: { status: BackupRetentionStatus }) {
 
   const isSuccess = status.type === "success";
   return (
-    <div
-      className={`mt-3 p-3 rounded-lg text-sm ${
-        isSuccess
-          ? "bg-success/10 text-success border border-success/20"
-          : "bg-error/10 text-error border border-error/20"
-      }`}
-      role="alert"
+    <Notice
+      variant={isSuccess ? "success" : "critical"}
+      icon={isSuccess ? "check_circle" : "error"}
+      className="mt-3"
     >
-      <div className="flex items-center gap-2">
-        <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-          {isSuccess ? "check_circle" : "error"}
-        </span>
-        {status.message}
-      </div>
-    </div>
+      {status.message}
+    </Notice>
   );
 }
 
@@ -77,91 +69,81 @@ export default function DatabaseBackupRetentionCard({
 }: DatabaseBackupRetentionCardProps) {
   const t = useTranslations("settings");
 
-  const number = (
-    label: string,
-    min: number,
-    max: number,
-    value: number,
-    onChange: (n: number) => void
-  ) => (
-    <FieldBlock title={label}>
-      <input
-        type="number"
-        aria-label={label}
-        min={min}
-        max={max}
-        value={value}
-        onChange={(e) => {
-          setBackupRetentionStatus({ type: "", message: "" });
-          onChange(Number.parseInt(e.target.value || String(min), 10));
-        }}
-        className="min-h-[var(--tap)] w-32 rounded-control border border-border-strong bg-surface px-3 text-[16px] text-text-main focus:border-primary focus:outline-none sm:text-sm"
-      />
-    </FieldBlock>
-  );
-
   return (
-    <section className={className === "mb-4" ? undefined : className}>
-      <GroupHead title={title} />
-      <Rows>
-        <div data-easy="row" className="px-4 py-3">
-          <p className="text-[12.5px] leading-snug text-text-muted">
+    <Card.Section className={className}>
+      <div className="flex items-start justify-between gap-3 flex-wrap mb-3">
+        <div>
+          <p className="text-sm font-medium text-text-main">{title}</p>
+          <p className="text-xs text-text-muted">
             {t("storageBackupRetentionDescription")} <code>db_backups</code>.{" "}
             {t("storageBackupRetentionHelp")}
           </p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <StatePill kind="off">
-              {t("storageBackupCount", { count: storageHealth.backupCount || 0 })}
-            </StatePill>
-            <StatePill kind="off">
-              {t("storageBackupMaximum", { count: storageHealth.backupRetention.maxFiles })}
-            </StatePill>
-            <StatePill kind="off">
-              {storageHealth.backupRetention.days > 0
-                ? t("storageBackupAgeRetention", { count: storageHealth.backupRetention.days })
-                : t("storageBackupAgeRetentionOff")}
-            </StatePill>
-          </div>
         </div>
-        {number(t("storageBackupKeepLatest"), 1, 200, backupCleanupOptions.keepLatest, (parsed) =>
-          setBackupCleanupOptions((prev) => ({
-            ...prev,
-            // The route refuses a value above the field's maximum, so both ends are clamped.
-            keepLatest: Number.isFinite(parsed) ? Math.min(200, Math.max(1, parsed)) : 1,
-          }))
-        )}
-        {number(
-          t("storageBackupDeleteOlderThan"),
-          0,
-          3650,
-          backupCleanupOptions.retentionDays,
-          (parsed) =>
+        <div className="flex items-center gap-2">
+          <Badge variant="default" size="sm">
+            {t("storageBackupCount", { count: storageHealth.backupCount || 0 })}
+          </Badge>
+          <Badge variant="default" size="sm">
+            {t("storageBackupMaximum", { count: storageHealth.backupRetention.maxFiles })}
+          </Badge>
+          <Badge variant="default" size="sm">
+            {storageHealth.backupRetention.days > 0
+              ? t("storageBackupAgeRetention", { count: storageHealth.backupRetention.days })
+              : t("storageBackupAgeRetentionOff")}
+          </Badge>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-end gap-3">
+        <NumberInput
+          label={t("storageBackupKeepLatest")}
+          min={1}
+          max={200}
+          value={backupCleanupOptions.keepLatest}
+          onValueChange={(value) => {
+            setBackupRetentionStatus({ type: "", message: "" });
+            // The route refuses more than the field's maximum: keep a typed value inside it.
             setBackupCleanupOptions((prev) => ({
               ...prev,
-              retentionDays: Number.isFinite(parsed) ? Math.min(3650, Math.max(0, parsed)) : 0,
-            }))
-        )}
-        <div data-easy="row" className="flex flex-wrap gap-2 px-4 py-3">
-          <Button
-            variant="outline"
-            icon="save"
-            onClick={onSaveRetention}
-            loading={saveBackupRetentionLoading}
-          >
-            {t("storageBackupSaveRetention")}
-          </Button>
-          <Button
-            variant="outline"
-            icon="auto_delete"
-            onClick={onCleanupBackups}
-            loading={cleanupBackupsLoading}
-          >
-            {t("storageBackupCleanOld")}
-          </Button>
-        </div>
-      </Rows>
+              keepLatest: Math.min(200, Math.max(1, value ?? 1)),
+            }));
+          }}
+          className="w-32 shrink-0"
+        />
+        <NumberInput
+          label={t("storageBackupDeleteOlderThan")}
+          min={0}
+          max={3650}
+          value={backupCleanupOptions.retentionDays}
+          onValueChange={(value) => {
+            setBackupRetentionStatus({ type: "", message: "" });
+            setBackupCleanupOptions((prev) => ({
+              ...prev,
+              retentionDays: Math.min(3650, Math.max(0, value ?? 0)),
+            }));
+          }}
+          className="w-32 shrink-0"
+        />
+        <Button
+          icon="save"
+          variant="outline"
+          size="sm"
+          onClick={onSaveRetention}
+          loading={saveBackupRetentionLoading}
+        >
+          {t("storageBackupSaveRetention")}
+        </Button>
+        <Button
+          icon="auto_delete"
+          variant="outline"
+          size="sm"
+          onClick={onCleanupBackups}
+          loading={cleanupBackupsLoading}
+        >
+          {t("storageBackupCleanOld")}
+        </Button>
+      </div>
       <StatusAlert status={backupRetentionStatus} />
       <StatusAlert status={cleanupBackupsStatus} />
-    </section>
+    </Card.Section>
   );
 }

@@ -1,21 +1,29 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
-import { Button, Badge, ConfirmModal, Input } from "@/shared/components";
-import { importSuccessMessage, restoreSuccessMessage, storageNoticeType } from "./storageNotices";
-import {
-  SwitchRow,
-  Rows,
-  GroupHead,
-  FieldBlock,
-  Fold,
-  StatePill,
-  Stat,
-  StatGrid,
-} from "@/shared/components/easy";
-import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
+import { useState, useEffect, useCallback } from "react";
 import { useLocale, useTranslations } from "next-intl";
+import {
+  Card,
+  Button,
+  Badge,
+  Checkbox,
+  ConfirmModal,
+  FileTrigger,
+  Input,
+  NumberInput,
+  Select,
+} from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import { Spinner } from "@/shared/components/Loading";
 import DatabaseBackupRetentionCard from "./DatabaseBackupRetentionCard";
+import ProviderTransferPanel from "./ProviderTransferPanel";
+import {
+  fetchDatabaseSettingsData,
+  isAuthRequiredResponse,
+  AuthRequiredBanner,
+} from "./systemStorageAuth";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
+import { importSuccessMessage, restoreSuccessMessage, storageNoticeType } from "./storageNotices";
 
 // Whitelist mirrored from src/lib/db/cleanup.ts::RESET_USAGE_HISTORY_PERIODS.
 const RESET_USAGE_PERIOD_VALUES = [
@@ -30,40 +38,15 @@ const RESET_USAGE_PERIOD_VALUES = [
   "all",
 ] as const;
 
-const INPUT_CLASS =
-  "min-h-[var(--tap)] w-full rounded-control border border-border-strong bg-surface px-3 text-[16px] text-text-main focus:border-primary focus:outline-none sm:text-sm";
-const SELECT_CLASS = INPUT_CLASS;
-
-/** One act of this page: the plain name and one plain line, the button at the end (below the
-    text on a narrow phone). */
-function DataActionRow({
-  title,
-  sub,
-  label,
-  busy,
-  danger,
-  onClick,
-}: {
-  title: string;
-  sub?: string;
-  label: string;
-  busy?: boolean;
-  danger?: boolean;
-  onClick: () => void | Promise<void>;
-}) {
-  return (
-    <div data-easy="row" className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
-      <span className="min-w-0 flex-1 basis-44">
-        <span className="block text-[13.5px] font-[550] text-text-main">{title}</span>
-        {sub ? (
-          <span className="mt-0.5 block text-[12.5px] leading-snug text-text-muted">{sub}</span>
-        ) : null}
-      </span>
-      <Button variant={danger ? "danger" : "outline"} size="sm" loading={busy} onClick={onClick}>
-        {label}
-      </Button>
-    </div>
-  );
+async function fetchStorageHealthData() {
+  try {
+    const res = await fetch("/api/storage/health");
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (err) {
+    console.error("Failed to fetch storage health:", err);
+    return null;
+  }
 }
 
 export default function SystemStorageTab() {
@@ -79,11 +62,10 @@ export default function SystemStorageTab() {
   const [importLoading, setImportLoading] = useState(false);
   const [importStatus, setImportStatus] = useState({ type: "", message: "" });
   const [confirmImport, setConfirmImport] = useState(false);
-  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
-  // Backup with its key: the passphrase it is sealed with, typed here and never stored.
   const [keyBackupOpen, setKeyBackupOpen] = useState(false);
   const [keyBackupPass, setKeyBackupPass] = useState("");
   const [importPass, setImportPass] = useState("");
+  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
   const [clearCacheLoading, setClearCacheLoading] = useState(false);
   const [clearCacheStatus, setClearCacheStatus] = useState({ type: "", message: "" });
   const [purgeLogsLoading, setPurgeLogsLoading] = useState(false);
@@ -107,8 +89,6 @@ export default function SystemStorageTab() {
   const [resetUsagePeriod, setResetUsagePeriod] = useState("all");
   const [resetUsageLoading, setResetUsageLoading] = useState(false);
   const [resetUsageStatus, setResetUsageStatus] = useState({ type: "", message: "" });
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const jsonInputRef = useRef<HTMLInputElement>(null);
   const locale = useLocale();
   const t = useTranslations("settings");
   const tc = useTranslations("common");
@@ -138,9 +118,8 @@ export default function SystemStorageTab() {
 
   // Database settings state (tasks 23-26)
   const [dbSettings, setDbSettings] = useState<any>(null);
-  // The last saved copy: what the Save buttons compare with and Cancel goes back to.
-  const [dbSettingsBase, setDbSettingsBase] = useState<any>(null);
   const [dbSettingsLoading, setDbSettingsLoading] = useState(true);
+  const [dbSettingsAuthRequired, setDbSettingsAuthRequired] = useState(false);
   const [dbSettingsSaving, setDbSettingsSaving] = useState(false);
   const [dbStatsRefreshing, setDbStatsRefreshing] = useState(false);
 
@@ -157,35 +136,28 @@ export default function SystemStorageTab() {
     }
   };
 
+  const applyStorageHealth = useCallback((data) => {
+    if (!data) return;
+    setStorageHealth((prev) => ({ ...prev, ...data }));
+    setBackupCleanupOptions({
+      keepLatest: data.backupRetention?.maxFiles || 20,
+      retentionDays: data.backupRetention?.days || 0,
+    });
+  }, []);
+
   const loadStorageHealth = async () => {
-    try {
-      const res = await fetch("/api/storage/health");
-      if (!res.ok) return;
-      const data = await res.json();
-      setStorageHealth((prev) => ({ ...prev, ...data }));
-      setBackupCleanupOptions({
-        keepLatest: data.backupRetention?.maxFiles || 20,
-        retentionDays: data.backupRetention?.days || 0,
-      });
-    } catch (err) {
-      console.error("Failed to fetch storage health:", err);
-    }
+    applyStorageHealth(await fetchStorageHealthData());
   };
+
+  const applyDatabaseSettings = useCallback((result: { data: any; authRequired: boolean }) => {
+    if (result.data) setDbSettings(result.data);
+    setDbSettingsAuthRequired(result.authRequired);
+    setDbSettingsLoading(false);
+  }, []);
 
   const loadDatabaseSettings = async () => {
     setDbSettingsLoading(true);
-    try {
-      const res = await fetch("/api/settings/database");
-      if (res.ok) {
-        const data = await res.json();
-        setDbSettings(data);
-        setDbSettingsBase(data);
-      }
-    } catch (err) {
-      console.error("Failed to load database settings:", err);
-    } finally {
-      setDbSettingsLoading(false);
-    }
+    applyDatabaseSettings(await fetchDatabaseSettingsData());
   };
 
   const saveDatabaseSettings = async () => {
@@ -291,12 +263,12 @@ export default function SystemStorageTab() {
       if (res.ok) {
         setClearCacheStatus({
           type: "success",
-          message: t("cacheCleared") || "Cache cleared successfully",
+          message: t("cacheCleared"),
         });
       } else {
         setClearCacheStatus({
           type: "error",
-          message: extractApiErrorMessage(data, t("clearCacheFailed") || "Failed to clear cache"),
+          message: extractApiErrorMessage(data, t("clearCacheFailed")),
         });
       }
     } catch {
@@ -321,7 +293,7 @@ export default function SystemStorageTab() {
       } else {
         setPurgeLogsStatus({
           type: "error",
-          message: extractApiErrorMessage(data, t("purgeLogsFailed") || "Failed to purge logs"),
+          message: extractApiErrorMessage(data, t("purgeLogsFailed")),
         });
       }
     } catch {
@@ -536,9 +508,19 @@ export default function SystemStorageTab() {
   };
 
   useEffect(() => {
-    loadStorageHealth();
-    loadDatabaseSettings();
-  }, []);
+    let cancelled = false;
+    void (async () => {
+      const data = await fetchStorageHealthData();
+      if (!cancelled) applyStorageHealth(data);
+    })();
+    void (async () => {
+      const data = await fetchDatabaseSettingsData();
+      if (!cancelled) applyDatabaseSettings(data);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyStorageHealth, applyDatabaseSettings]);
 
   /** Triggers a browser file download from an existing Blob. */
   const triggerDownload = (blob: Blob, filename: string) => {
@@ -588,21 +570,9 @@ export default function SystemStorageTab() {
     }
   };
 
-  const handleImportJsonClick = () => {
-    jsonInputRef.current?.click();
-  };
-
-  const handleJsonSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.name.endsWith(".json")) {
-      setImportStatus({
-        type: "error",
-        message: t("invalidJsonFileType"),
-      });
-      return;
-    }
-
+  // The kit file trigger filters by extension: a `.json` file lands here, anything else in the
+  // rejection handler next to it.
+  const handleJsonSelected = ([file]: File[]) => {
     // Auto import JSON
     const reader = new FileReader();
     reader.onload = async (e) => {
@@ -621,17 +591,18 @@ export default function SystemStorageTab() {
           });
           await loadStorageHealth();
           if (backupsExpanded) await loadBackups();
+        } else if (isAuthRequiredResponse(res.status, data)) {
+          setImportStatus({ type: "error", message: t("jsonImportAuthRequired") });
         } else {
           setImportStatus({
             type: "error",
             message: extractApiErrorMessage(data, t("jsonImportFailed")),
           });
         }
-      } catch (err) {
+      } catch {
         setImportStatus({ type: "error", message: t("jsonImportError") });
       } finally {
         setImportLoading(false);
-        if (jsonInputRef.current) jsonInputRef.current.value = "";
       }
     };
     reader.readAsText(file);
@@ -656,23 +627,9 @@ export default function SystemStorageTab() {
     }
   };
 
-  const handleImportClick = () => {
-    fileInputRef.current?.click();
-  };
-
-  const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.name.endsWith(".sqlite") && !file.name.endsWith(".trbk")) {
-      setImportStatus({
-        type: "error",
-        message: t("invalidFileType"),
-      });
-      return;
-    }
+  const handleFileSelected = ([file]: File[]) => {
     setPendingImportFile(file);
     setConfirmImport(true);
-    if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
   const handleImportConfirm = async () => {
@@ -724,6 +681,7 @@ export default function SystemStorageTab() {
     setImportPass("");
   };
 
+  // The database and the key that opens its accounts, sealed with the typed passphrase.
   const handleKeyBackup = async () => {
     setExportLoading(true);
     try {
@@ -781,6 +739,7 @@ export default function SystemStorageTab() {
     if (!status.message) return null;
     const isInfo = status.type === "info";
     const isSuccess = status.type === "success";
+    // An import or restore that worked but left accounts unreadable, or did not use the kept key.
     const isWarning = status.type === "warning";
     const className =
       "p-3 rounded-lg text-sm " +
@@ -789,15 +748,16 @@ export default function SystemStorageTab() {
         : isWarning
           ? "bg-warning-soft text-warning-text border border-warning/30"
           : isInfo
-            ? "bg-primary/10 text-primary-text border border-primary/20"
+            ? "bg-info/10 text-info border border-info/20"
             : "bg-error/10 text-error border border-error/20");
 
     return (
       <div key={index} className={className} role="alert">
         <div className="flex items-center gap-2">
-          <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-            {isSuccess ? "check_circle" : isWarning ? "warning" : isInfo ? "info" : "error"}
-          </span>
+          <Icon
+            name={isSuccess ? "check_circle" : isWarning ? "warning" : isInfo ? "info" : "error"}
+            size={16}
+          />
           {status.message}
         </div>
       </div>
@@ -808,67 +768,69 @@ export default function SystemStorageTab() {
     if (dbSettingsLoading || !dbSettings?.stats) return null;
 
     return (
-      <section className="mb-4">
-        <div className="flex items-end justify-between gap-3">
-          <GroupHead title={t("storageDatabaseStatistics")} />
+      <Card.Section className="mb-4">
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <h4 className="ci-heading flex items-center gap-2" data-size="sm">
+            <Icon name="analytics" size={18} />
+            {t("storageDatabaseStatistics")}
+          </h4>
           <Button
+            icon="refresh"
             variant="outline"
+            size="sm"
             onClick={refreshDatabaseStats}
             loading={dbStatsRefreshing}
-            icon="refresh"
           >
             {t("refresh")}
           </Button>
         </div>
-        <StatGrid wideCols={3}>
-          <Stat
-            label={t("storageDatabaseSize")}
-            value={<>{formatBytes(dbSettings.stats.databaseSizeBytes)}</>}
-          />
-          <Stat
-            label={t("storagePageCount")}
-            value={<>{dbSettings.stats.pageCount.toLocaleString()}</>}
-          />
-          <Stat
-            label={t("storageFreelistCount")}
-            value={<>{dbSettings.stats.freelistCount.toLocaleString()}</>}
-          />
-          <Stat
-            label={t("storageLastVacuum")}
-            value={
-              <>
-                {dbSettings.stats.lastVacuumAt
-                  ? new Date(dbSettings.stats.lastVacuumAt).toLocaleString(locale)
-                  : t("never")}
-              </>
-            }
-          />
-          <Stat
-            label={t("storageLastOptimization")}
-            value={
-              <>
-                {dbSettings.stats.lastOptimizationAt
-                  ? new Date(dbSettings.stats.lastOptimizationAt).toLocaleString(locale)
-                  : t("never")}
-              </>
-            }
-          />
-          <Stat
-            label={t("storageIntegrityCheck")}
-            value={
-              <>
-                {dbSettings.stats.integrityCheck === "ok" ? (
-                  <span className="text-success">{t("storageIntegrityOk")}</span>
-                ) : dbSettings.stats.integrityCheck === "error" ? (
-                  <span className="text-error">{t("storageIntegrityError")}</span>
-                ) : (
-                  t("storageIntegrityNotChecked")
-                )}
-              </>
-            }
-          />
-        </StatGrid>
-      </section>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="p-3 rounded-lg bg-bg-subtle">
+            <p className="text-xs text-text-muted mb-1">{t("storageDatabaseSize")}</p>
+            <p className="text-sm font-semibold">
+              {formatBytes(dbSettings.stats.databaseSizeBytes)}
+            </p>
+          </div>
+          <div className="p-3 rounded-lg bg-bg-subtle">
+            <p className="text-xs text-text-muted mb-1">{t("storagePageCount")}</p>
+            <p className="text-sm font-semibold">{dbSettings.stats.pageCount.toLocaleString()}</p>
+          </div>
+          <div className="p-3 rounded-lg bg-bg-subtle">
+            <p className="text-xs text-text-muted mb-1">{t("storageFreelistCount")}</p>
+            <p className="text-sm font-semibold">
+              {dbSettings.stats.freelistCount.toLocaleString()}
+            </p>
+          </div>
+          <div className="p-3 rounded-lg bg-bg-subtle">
+            <p className="text-xs text-text-muted mb-1">{t("storageLastVacuum")}</p>
+            <p className="text-sm font-semibold">
+              {dbSettings.stats.lastVacuumAt
+                ? new Date(dbSettings.stats.lastVacuumAt).toLocaleString(locale)
+                : t("never")}
+            </p>
+          </div>
+          <div className="p-3 rounded-lg bg-bg-subtle">
+            <p className="text-xs text-text-muted mb-1">{t("storageLastOptimization")}</p>
+            <p className="text-sm font-semibold">
+              {dbSettings.stats.lastOptimizationAt
+                ? new Date(dbSettings.stats.lastOptimizationAt).toLocaleString(locale)
+                : t("never")}
+            </p>
+          </div>
+          <div className="p-3 rounded-lg bg-bg-subtle">
+            <p className="text-xs text-text-muted mb-1">{t("storageIntegrityCheck")}</p>
+            <p className="text-sm font-semibold">
+              {dbSettings.stats.integrityCheck === "ok" ? (
+                <span className="text-success">{t("storageIntegrityOk")}</span>
+              ) : dbSettings.stats.integrityCheck === "error" ? (
+                <span className="text-error">{t("storageIntegrityError")}</span>
+              ) : (
+                t("storageIntegrityNotChecked")
+              )}
+            </p>
+          </div>
+        </div>
+      </Card.Section>
     );
   };
 
@@ -876,120 +838,94 @@ export default function SystemStorageTab() {
     if (!backupsExpanded) return null;
 
     return (
-      <section>
+      <div className="flex flex-col gap-2 mt-3">
         {backupsLoading ? (
-          <Rows>
-            <div
-              data-easy="row"
-              className="flex items-center justify-center gap-2 px-4 py-6 text-sm text-text-muted"
-            >
-              <span
-                className="material-symbols-outlined animate-spin text-[20px]"
-                aria-hidden="true"
-              >
-                progress_activity
-              </span>
-              {t("loadingBackups")}
-            </div>
-          </Rows>
+          <div role="status" className="flex items-center justify-center py-6 text-text-muted">
+            <Spinner decorative size="sm" className="mr-2" />
+            {t("loadingBackups")}
+          </div>
         ) : backups.length === 0 ? (
-          <Rows>
-            <div data-easy="row" className="px-4 py-6 text-center text-sm text-text-muted">
-              <span
-                className="material-symbols-outlined mb-2 block text-[32px] opacity-40"
-                aria-hidden="true"
-              >
-                folder_off
-              </span>
-              {t("noBackupsYet")}
-            </div>
-          </Rows>
+          <div className="text-center py-6 text-text-muted text-sm">
+            <Icon name="folder_off" size={32} className="mb-2 block opacity-40" />
+            {t("noBackupsYet")}
+          </div>
         ) : (
           <>
-            <div className="mb-2 flex items-center justify-between gap-3">
+            <div className="flex items-center justify-between mb-1">
               <span className="text-xs text-text-muted">
-                {t("backupsAvailable", { count: backups.length })}
+                {t("backupsAvailable", {
+                  count: backups.length,
+                  size: formatBytes(
+                    backups.reduce((total, backup) => total + (Number(backup.size) || 0), 0)
+                  ),
+                })}
               </span>
-              <button
-                type="button"
-                onClick={loadBackups}
-                className="inline-flex min-h-[var(--tap)] items-center gap-1 rounded-control px-2 text-xs font-semibold text-primary-text hover:underline"
-              >
-                <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
-                  refresh
-                </span>
+              <Button variant="ghost" size="sm" icon="refresh" onClick={loadBackups}>
                 {t("refresh")}
-              </button>
+              </Button>
             </div>
-            <Rows>
-              {backups.map((backup) => (
-                <div
-                  key={backup.id}
-                  data-easy="row"
-                  className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3"
-                >
-                  <div className="min-w-0 flex-1 basis-48">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <span className="text-[13.5px] font-[550] text-text-main">
-                        {new Date(backup.createdAt).toLocaleString(locale)}
-                      </span>
-                      <StatePill
-                        kind={
-                          backup.reason === "pre-restore"
-                            ? "warn"
-                            : backup.reason === "manual"
-                              ? "ok"
-                              : "off"
-                        }
-                      >
-                        {formatBackupReason(backup.reason)}
-                      </StatePill>
-                    </div>
-                    <p className="mt-0.5 text-[12.5px] text-text-muted">
-                      {t("connectionsCount", { count: backup.connectionCount })} •{" "}
-                      {formatBytes(backup.size)}
-                    </p>
+            {backups.map((backup) => (
+              <div
+                key={backup.id}
+                className="flex items-center justify-between p-3 rounded-lg bg-bg-subtle border border-border/50 hover:border-border transition-colors"
+              >
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 mb-1">
+                    <Icon name="description" size={16} className="text-warning" />
+                    <span className="text-sm font-medium truncate">
+                      {new Date(backup.createdAt).toLocaleString(locale)}
+                    </span>
+                    <Badge
+                      variant={
+                        backup.reason === "pre-restore"
+                          ? "warning"
+                          : backup.reason === "manual"
+                            ? "success"
+                            : "default"
+                      }
+                      size="sm"
+                    >
+                      {formatBackupReason(backup.reason)}
+                    </Badge>
                   </div>
-                  <div className="flex items-center gap-2">
-                    {confirmRestoreId === backup.id ? (
-                      <>
-                        <span className="text-xs font-medium text-warning-text">
-                          {t("confirm")}
-                        </span>
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          onClick={() => handleRestore(backup.id)}
-                          loading={restoringId === backup.id}
-                          className="!bg-warning hover:!bg-warning"
-                        >
-                          {t("yes")}
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => setConfirmRestoreId(null)}
-                        >
-                          {t("no")}
-                        </Button>
-                      </>
-                    ) : (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        icon="restore"
-                        onClick={() => setConfirmRestoreId(backup.id)}
-                      >
-                        {t("restore")}
-                      </Button>
-                    )}
+                  <div className="flex items-center gap-3 text-xs text-text-muted ml-6">
+                    <span>{t("connectionsCount", { count: backup.connectionCount })}</span>
+                    <span>•</span>
+                    <span>{formatBytes(backup.size)}</span>
                   </div>
                 </div>
-              ))}
-            </Rows>
+                <div className="flex items-center gap-2 ml-3">
+                  {confirmRestoreId === backup.id ? (
+                    <>
+                      <span className="text-xs text-warning font-medium">{t("confirm")}</span>
+                      <Button
+                        variant="warning"
+                        size="sm"
+                        onClick={() => handleRestore(backup.id)}
+                        loading={restoringId === backup.id}
+                      >
+                        {t("yes")}
+                      </Button>
+                      <Button variant="outline" size="sm" onClick={() => setConfirmRestoreId(null)}>
+                        {t("no")}
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      icon="restore"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setConfirmRestoreId(backup.id)}
+                    >
+                      {t("restore")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
           </>
         )}
-      </section>
+      </div>
     );
   };
 
@@ -1000,303 +936,354 @@ export default function SystemStorageTab() {
       ["quotaSnapshots", t("retentionQuotaSnapshots"), 7],
       ["compressionAnalytics", t("retentionCompressionAnalytics"), 30],
       ["callLogs", t("retentionCallLogs"), 30],
+      ["conversationTurnNodes", t("retentionConversationTurnNodes"), 30],
       ["usageHistory", t("retentionUsageHistory"), 30],
       ["memoryEntries", t("retentionMemoryEntries"), 30],
     ];
 
     return (
-      <>
-        <section>
-          <GroupHead title={t("storageRetentionCleanup")} />
-          <Rows>
-            <div data-easy="row" className="px-4 py-3">
-              <p className="text-[12.5px] leading-snug text-text-muted">
-                {t("storageRetentionCleanupDesc")}
-              </p>
-              <div className="mt-2 flex flex-wrap gap-2">
-                <StatePill kind="off">
-                  {t("retentionCallDays", { count: storageHealth.retentionDays.call })}
-                </StatePill>
-                <StatePill kind="off">
-                  {t("retentionAppDays", { count: storageHealth.retentionDays.app })}
-                </StatePill>
-                <StatePill kind="off">
-                  {t("retentionRows", {
-                    count: (storageHealth.tableMaxRows?.callLogs ?? 100000).toLocaleString(),
-                  })}
-                </StatePill>
-              </div>
-            </div>
-            {retentionFields.map(([key, label, fallback]) => (
-              <FieldBlock key={String(key)} title={label}>
-                <input
-                  type="number"
-                  aria-label={String(label)}
-                  min="1"
-                  max="365"
-                  value={dbSettings.retention[key]}
-                  onChange={(e) =>
-                    setDbSettings({
-                      ...dbSettings,
-                      retention: {
-                        ...dbSettings.retention,
-                        [key]: parseInt(e.target.value) || fallback,
-                      },
-                    })
-                  }
-                  className="min-h-[var(--tap)] w-32 rounded-control border border-border-strong bg-surface px-3 text-[16px] text-text-main focus:border-primary focus:outline-none sm:text-sm"
-                />
-              </FieldBlock>
-            ))}
-            <div data-easy="row" className="px-4 py-3">
-              <Button variant="primary" onClick={saveDatabaseSettings} loading={dbSettingsSaving}>
-                {t("saveRetentionSettings")}
-              </Button>
-            </div>
-          </Rows>
-        </section>
-        <DatabaseBackupRetentionCard
-          title={t("storageDatabaseBackups")}
-          className="mb-0"
-          storageHealth={storageHealth}
-          backupCleanupOptions={backupCleanupOptions}
-          setBackupCleanupOptions={setBackupCleanupOptions}
-          saveBackupRetentionLoading={saveBackupRetentionLoading}
-          backupRetentionStatus={backupRetentionStatus}
-          setBackupRetentionStatus={setBackupRetentionStatus}
-          cleanupBackupsLoading={cleanupBackupsLoading}
-          cleanupBackupsStatus={cleanupBackupsStatus}
-          onSaveRetention={handleSaveBackupRetention}
-          onCleanupBackups={handleCleanupBackups}
-        />
-      </>
-    );
-  };
-
-  const groupDirty = (group: "optimization" | "aggregation") =>
-    Boolean(
-      dbSettings &&
-      dbSettingsBase &&
-      JSON.stringify(dbSettings[group]) !== JSON.stringify(dbSettingsBase[group])
-    );
-
-  const renderGroupSave = (group: "optimization" | "aggregation", label: string) => {
-    const dirty = groupDirty(group);
-    return (
-      <div data-easy="row" className="flex flex-wrap items-center justify-end gap-2 px-4 py-3">
-        {dirty && (
+      <Card.Section className="mt-6">
+        <div className="flex items-start justify-between gap-3 flex-wrap mb-3">
+          <div>
+            <h4 className="ci-heading flex items-center gap-2" data-size="sm">
+              <Icon name="schedule" size={18} />
+              {t("storageRetentionCleanup")}
+            </h4>
+            <p className="mt-1 text-xs text-text-muted">{t("storageRetentionCleanupDesc")}</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Badge variant="default" size="sm">
+              {t("retentionCallDays", { count: storageHealth.retentionDays.call })}
+            </Badge>
+            <Badge variant="default" size="sm">
+              {t("retentionAppDays", { count: storageHealth.retentionDays.app })}
+            </Badge>
+            <Badge variant="default" size="sm">
+              {t("retentionRows", {
+                count: (storageHealth.tableMaxRows?.callLogs ?? 100000).toLocaleString(),
+              })}
+            </Badge>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {retentionFields.map(([key, label, fallback]) => (
+            <NumberInput
+              key={String(key)}
+              label={label}
+              min={1}
+              max={365}
+              value={dbSettings.retention[key]}
+              onValueChange={(value) =>
+                setDbSettings({
+                  ...dbSettings,
+                  retention: {
+                    ...dbSettings.retention,
+                    [key]: value || fallback,
+                  },
+                })
+              }
+            />
+          ))}
+        </div>
+        <div className="mt-4 max-w-sm">
+          <NumberInput
+            label={t("mediaStoreMaxMb")}
+            min={1}
+            value={dbSettings.retention.mediaStoreMaxMb}
+            hint={t("mediaStoreMaxMbHint")}
+            onValueChange={(value) =>
+              setDbSettings({
+                ...dbSettings,
+                retention: {
+                  ...dbSettings.retention,
+                  mediaStoreMaxMb: value || 2048,
+                },
+              })
+            }
+          />
+        </div>
+        <div className="mt-3">
           <Button
-            variant="secondary"
-            onClick={() => setDbSettings({ ...dbSettings, [group]: dbSettingsBase[group] })}
-            disabled={dbSettingsSaving}
+            variant="primary"
+            size="sm"
+            onClick={saveDatabaseSettings}
+            loading={dbSettingsSaving}
           >
-            {tc("cancel")}
+            {t("saveRetentionSettings")}
           </Button>
-        )}
-        <Button
-          variant="primary"
-          icon="save"
-          onClick={saveDatabaseSettings}
-          loading={dbSettingsSaving}
-          disabled={!dirty}
-        >
-          {label}
-        </Button>
-      </div>
+        </div>
+        <div className="mt-5 border-t border-border/50 pt-4">
+          <DatabaseBackupRetentionCard
+            title={t("storageDatabaseBackups")}
+            className="mb-0"
+            storageHealth={storageHealth}
+            backupCleanupOptions={backupCleanupOptions}
+            setBackupCleanupOptions={setBackupCleanupOptions}
+            saveBackupRetentionLoading={saveBackupRetentionLoading}
+            backupRetentionStatus={backupRetentionStatus}
+            setBackupRetentionStatus={setBackupRetentionStatus}
+            cleanupBackupsLoading={cleanupBackupsLoading}
+            cleanupBackupsStatus={cleanupBackupsStatus}
+            onSaveRetention={handleSaveBackupRetention}
+            onCleanupBackups={handleCleanupBackups}
+          />
+        </div>
+      </Card.Section>
     );
   };
 
   const renderOptimizationSettings = () => {
     if (dbSettingsLoading || !dbSettings) return null;
 
-    const setOptimization = (patch: Record<string, unknown>) =>
-      setDbSettings({
-        ...dbSettings,
-        optimization: { ...dbSettings.optimization, ...patch },
-      });
-
     return (
-      <section>
-        <GroupHead title={t("storageOptimizationSettings")} />
-        <Rows>
-          <FieldBlock title={t("storageAutoVacuumMode")} sub={t("storageAutoVacuumModeDesc")}>
-            <select
-              aria-label={t("storageAutoVacuumMode")}
+      <Card.Section className="mt-6">
+        <h4 className="ci-heading mb-3 flex items-center gap-2" data-size="sm">
+          <Icon name="tune" size={18} />
+          {t("storageOptimizationSettings")}
+        </h4>
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Select
+              label={t("storageAutoVacuumMode")}
               value={dbSettings.optimization.autoVacuumMode}
               onChange={(e) =>
-                setOptimization({
-                  autoVacuumMode: e.target.value as "NONE" | "FULL" | "INCREMENTAL",
+                setDbSettings({
+                  ...dbSettings,
+                  optimization: {
+                    ...dbSettings.optimization,
+                    autoVacuumMode: e.target.value as "NONE" | "FULL" | "INCREMENTAL",
+                  },
                 })
               }
-              className={SELECT_CLASS}
-            >
-              <option value="NONE">{t("storageJournalModeNone")}</option>
-              <option value="FULL">{t("storageJournalModeFull")}</option>
-              <option value="INCREMENTAL">{t("storageJournalModeIncremental")}</option>
-            </select>
-          </FieldBlock>
-          <FieldBlock title={t("storageScheduledVacuum")} sub={t("storageScheduledVacuumDesc")}>
-            <select
-              aria-label={t("storageScheduledVacuum")}
+              options={[
+                { value: "NONE", label: t("storageJournalModeNone") },
+                { value: "FULL", label: t("storageJournalModeFull") },
+                { value: "INCREMENTAL", label: t("storageJournalModeIncremental") },
+              ]}
+            />
+            <Select
+              label={t("storageScheduledVacuum")}
               value={dbSettings.optimization.scheduledVacuum}
               onChange={(e) =>
-                setOptimization({
-                  scheduledVacuum: e.target.value as "never" | "daily" | "weekly" | "monthly",
+                setDbSettings({
+                  ...dbSettings,
+                  optimization: {
+                    ...dbSettings.optimization,
+                    scheduledVacuum: e.target.value as "never" | "daily" | "weekly" | "monthly",
+                  },
                 })
               }
-              className={SELECT_CLASS}
-            >
-              <option value="never">{t("storageVacuumNever")}</option>
-              <option value="daily">{t("storageVacuumDaily")}</option>
-              <option value="weekly">{t("storageVacuumWeekly")}</option>
-              <option value="monthly">{t("storageVacuumMonthly")}</option>
-            </select>
-          </FieldBlock>
-          <FieldBlock title={t("storageVacuumHour")} sub={t("storageVacuumHourDesc")}>
-            <input
-              type="number"
-              aria-label={t("storageVacuumHour")}
-              min="0"
-              max="23"
-              value={dbSettings.optimization.vacuumHour}
-              onChange={(e) => {
-                // 0 is midnight, a real hour; only an empty field falls back to 2.
-                const hour = parseInt(e.target.value);
-                setOptimization({ vacuumHour: Number.isNaN(hour) ? 2 : hour });
-              }}
-              className={INPUT_CLASS}
+              options={[
+                { value: "never", label: t("storageVacuumNever") },
+                { value: "daily", label: t("storageVacuumDaily") },
+                { value: "weekly", label: t("storageVacuumWeekly") },
+                { value: "monthly", label: t("storageVacuumMonthly") },
+              ]}
             />
-          </FieldBlock>
-          <SwitchRow
-            title={t("storageOptimizeOnStartup")}
-            sub={t("storageOptimizeOnStartupDesc")}
+            <NumberInput
+              label={t("storageVacuumHour")}
+              min={0}
+              max={23}
+              value={dbSettings.optimization.vacuumHour}
+              onValueChange={(value) =>
+                setDbSettings({
+                  ...dbSettings,
+                  optimization: {
+                    ...dbSettings.optimization,
+                    // 0 is midnight, a real hour; only an empty field falls back to 2.
+                    vacuumHour: value ?? 2,
+                  },
+                })
+              }
+            />
+            <NumberInput
+              label={t("storagePageSize")}
+              min={512}
+              max={65536}
+              step={512}
+              value={dbSettings.optimization.pageSize}
+              onValueChange={(value) =>
+                setDbSettings({
+                  ...dbSettings,
+                  optimization: {
+                    ...dbSettings.optimization,
+                    pageSize: value || 4096,
+                  },
+                })
+              }
+            />
+            <NumberInput
+              label={t("storageCacheSizeKb")}
+              min={1}
+              step={1024}
+              value={dbSettings.optimization.cacheSize}
+              onValueChange={(value) =>
+                setDbSettings({
+                  ...dbSettings,
+                  optimization: {
+                    ...dbSettings.optimization,
+                    cacheSize: value || 16384,
+                  },
+                })
+              }
+            />
+          </div>
+          <Checkbox
+            id="optimize-on-startup"
+            label={t("storageOptimizeOnStartup")}
             checked={dbSettings.optimization.optimizeOnStartup}
-            onChange={(v) => setOptimization({ optimizeOnStartup: v })}
+            onChange={(e) =>
+              setDbSettings({
+                ...dbSettings,
+                optimization: {
+                  ...dbSettings.optimization,
+                  optimizeOnStartup: e.target.checked,
+                },
+              })
+            }
           />
-        </Rows>
-        <Fold title={t("storageDeveloperDetails")} flush>
-          <Rows flat>
-            <FieldBlock title={t("storagePageSize")} sub={t("storagePageSizeDesc")}>
-              <input
-                type="number"
-                aria-label={t("storagePageSize")}
-                min="512"
-                max="65536"
-                step="512"
-                value={dbSettings.optimization.pageSize}
-                onChange={(e) => setOptimization({ pageSize: parseInt(e.target.value) || 4096 })}
-                className={INPUT_CLASS}
-              />
-            </FieldBlock>
-            <FieldBlock title={t("storageCacheSizeKb")} sub={t("storageCacheSizeDesc")}>
-              <input
-                type="number"
-                aria-label={t("storageCacheSizeKb")}
-                min="1"
-                step="1024"
-                value={dbSettings.optimization.cacheSize}
-                onChange={(e) => setOptimization({ cacheSize: parseInt(e.target.value) || 16384 })}
-                className={INPUT_CLASS}
-              />
-            </FieldBlock>
-          </Rows>
-        </Fold>
-        <div className="mt-2.5">
-          <Rows>{renderGroupSave("optimization", t("storageSaveOptimization"))}</Rows>
         </div>
-      </section>
+        <div className="mt-3">
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={saveDatabaseSettings}
+            loading={dbSettingsSaving}
+          >
+            {t("storageSaveOptimization")}
+          </Button>
+        </div>
+      </Card.Section>
     );
   };
 
   const renderCompressionAggregationSettings = () => {
     if (dbSettingsLoading || !dbSettings) return null;
 
-    const setAggregation = (patch: Record<string, unknown>) =>
-      setDbSettings({
-        ...dbSettings,
-        aggregation: { ...dbSettings.aggregation, ...patch },
-      });
-
     return (
-      <section>
-        <GroupHead title={t("storageCompressionAggregation")} />
-        <Rows>
-          <SwitchRow
-            title={t("storageEnableAggregation")}
-            sub={t("storageEnableAggregationDesc")}
+      <Card.Section className="mt-6">
+        <h4 className="ci-heading mb-3 flex items-center gap-2" data-size="sm">
+          <Icon name="compress" size={18} />
+          {t("storageCompressionAggregation")}
+        </h4>
+        <div className="space-y-4">
+          <Checkbox
+            id="aggregation-enabled"
+            label={t("storageEnableAggregation")}
             checked={dbSettings.aggregation.enabled}
-            onChange={(v) => setAggregation({ enabled: v })}
+            onChange={(e) =>
+              setDbSettings({
+                ...dbSettings,
+                aggregation: { ...dbSettings.aggregation, enabled: e.target.checked },
+              })
+            }
           />
-          <FieldBlock title={t("storageRawDataRetention")} sub={t("storageRawDataRetentionDesc")}>
-            <input
-              type="number"
-              aria-label={t("storageRawDataRetention")}
-              min="1"
-              max="365"
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <NumberInput
+              label={t("storageRawDataRetention")}
+              min={1}
+              max={365}
               value={dbSettings.aggregation.rawDataRetentionDays}
-              onChange={(e) =>
-                setAggregation({ rawDataRetentionDays: parseInt(e.target.value) || 30 })
+              onValueChange={(value) =>
+                setDbSettings({
+                  ...dbSettings,
+                  aggregation: {
+                    ...dbSettings.aggregation,
+                    rawDataRetentionDays: value || 30,
+                  },
+                })
               }
-              className={INPUT_CLASS}
             />
-          </FieldBlock>
-          <FieldBlock title={t("storageGranularity")} sub={t("storageGranularityDesc")}>
-            <select
-              aria-label={t("storageGranularity")}
+            <Select
+              label={t("storageGranularity")}
               value={dbSettings.aggregation.granularity}
               onChange={(e) =>
-                setAggregation({ granularity: e.target.value as "hourly" | "daily" | "weekly" })
+                setDbSettings({
+                  ...dbSettings,
+                  aggregation: {
+                    ...dbSettings.aggregation,
+                    granularity: e.target.value as "hourly" | "daily" | "weekly",
+                  },
+                })
               }
-              className={SELECT_CLASS}
-            >
-              <option value="hourly">{t("storageHourly")}</option>
-              <option value="daily">{t("storageDaily")}</option>
-              <option value="weekly">{t("storageWeekly")}</option>
-            </select>
-          </FieldBlock>
-          {renderGroupSave("aggregation", t("storageSaveAggregation"))}
-        </Rows>
-      </section>
+              options={[
+                { value: "hourly", label: t("storageHourly") },
+                { value: "daily", label: t("storageDaily") },
+                { value: "weekly", label: t("storageWeekly") },
+              ]}
+            />
+          </div>
+        </div>
+        <div className="mt-3">
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={saveDatabaseSettings}
+            loading={dbSettingsSaving}
+          >
+            {t("storageSaveAggregation")}
+          </Button>
+        </div>
+      </Card.Section>
     );
   };
 
   return (
-    <div className="flex flex-col">
-      <div className="mb-3 flex items-center gap-3">
-        <div className="flex-1">
-          <p className="text-[12.5px] text-text-muted">{t("allDataLocal")}</p>
-        </div>
-        <Badge variant="success" size="sm">
+    <Card>
+      {/* Phones: icon, title and badge share the first row and the description gets the
+          full card width below them. From sm: the icon and badge span both rows. */}
+      <div className="mb-4 grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 sm:gap-y-0">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-control bg-bg-subtle text-text-muted sm:row-span-2">
+          <Icon name="database" size={20} />
+        </span>
+        <h3 className="ci-heading" data-size="lg">
+          {t("systemStorage")}
+        </h3>
+        <Badge variant="success" size="sm" className="col-start-3 row-start-1 sm:row-span-2">
           {storageHealth.driver || "json"}
         </Badge>
-      </div>
-
-      <div className="grid grid-cols-1 gap-3 mb-4">
-        <div className="rounded-card bg-surface p-4 shadow-[var(--shadow-1)]">
-          <p className="text-xs font-medium text-text-muted mb-1">{t("databasePath")}</p>
-          <p className="text-sm font-mono text-text-main break-all">
-            {storageHealth.dbPath || "~/.trouteai/storage.sqlite"}
+        <div className="col-span-3 sm:col-span-1 sm:col-start-2">
+          <p className="text-xs text-text-muted">{t("allDataLocal")}</p>
+          <p className="text-xs text-text-muted mt-1">
+            Database backups are stored on this server in the db_backups folder under its data
+            directory.
           </p>
         </div>
       </div>
 
+      <div className="grid grid-cols-1 gap-3 mb-4">
+        <Card.Section>
+          <p className="ci-eyebrow mb-1" data-size="2xs">
+            {t("databasePath")}
+          </p>
+          <p className="text-sm font-mono text-text-main break-all">
+            {storageHealth.dbPath || "~/.trouteai/storage.sqlite"}
+          </p>
+        </Card.Section>
+      </div>
+
+      {dbSettingsAuthRequired && !dbSettingsLoading && <AuthRequiredBanner t={t} />}
       {renderDatabaseStatistics()}
 
-      <section>
-        <GroupHead title={t("export")} />
-        <Rows>
-          <DataActionRow
-            title={t("exportDatabase")}
-            sub={t("storageExportDatabaseDesc")}
-            label={t("storageButtonDownload")}
-            busy={exportLoading}
+      <div className="pt-3 border-t border-border/50 mb-4">
+        <div className="flex items-center gap-2 mb-3">
+          <Icon name="file_export" size={18} className="text-success" />
+          <p className="font-medium">{t("export")}</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            icon="download"
+            variant="outline"
+            size="sm"
             onClick={handleExport}
-          />
-          <DataActionRow
-            title={t("exportAll")}
-            sub={t("storageExportAllDesc")}
-            label={t("storageButtonDownload")}
-            busy={exportLoading}
+            loading={exportLoading}
+          >
+            {t("exportDatabase")}
+          </Button>
+          <Button
+            icon="folder_zip"
+            variant="outline"
+            size="sm"
             onClick={async () => {
               setExportLoading(true);
               try {
@@ -1314,87 +1301,86 @@ export default function SystemStorageTab() {
                 setExportLoading(false);
               }
             }}
-          />
-          <DataActionRow
-            title={t("backupWithKey")}
-            sub={t("storageBackupWithKeyDesc")}
-            label={t("storageButtonDownload")}
-            busy={exportLoading}
-            onClick={() => setKeyBackupOpen((v) => !v)}
-          />
-          {keyBackupOpen && (
-            <div data-easy="row" className="flex flex-wrap items-end gap-3 px-4 py-3">
-              <div className="min-w-0 flex-1 basis-60">
-                <Input
-                  type="password"
-                  label={t("backupPassphrase")}
-                  hint={t("backupPassphraseHint")}
-                  autoComplete="new-password"
-                  value={keyBackupPass}
-                  onChange={(e) => setKeyBackupPass(e.target.value)}
-                  minLength={12}
-                />
-              </div>
-              <Button
-                variant="primary"
-                size="sm"
-                loading={exportLoading}
-                disabled={keyBackupPass.length < 12}
-                onClick={handleKeyBackup}
-              >
-                {t("storageButtonDownload")}
-              </Button>
-            </div>
-          )}
-          <DataActionRow
-            title={t("exportJson")}
-            sub={t("storageExportJsonDesc")}
-            label={t("storageButtonDownload")}
-            busy={exportLoading}
+            loading={exportLoading}
+          >
+            {t("exportAll")}
+          </Button>
+          <Button
+            icon="key"
+            variant="outline"
+            size="sm"
+            onClick={() => setKeyBackupOpen((open) => !open)}
+            loading={exportLoading}
+            aria-expanded={keyBackupOpen}
+          >
+            {t("backupWithKey")}
+          </Button>
+          <FileTrigger
+            accept=".sqlite,.trbk"
+            onFilesChange={handleFileSelected}
+            onFilesRejected={() =>
+              setImportStatus({ type: "error", message: t("invalidFileType") })
+            }
+          >
+            <Button icon="upload" variant="outline" size="sm" loading={importLoading}>
+              {t("importDatabase")}
+            </Button>
+          </FileTrigger>
+          <Button
+            icon="data_object"
+            variant="outline"
+            size="sm"
             onClick={handleExportJson}
-          />
-          <DataActionRow
-            title={t("importDatabase")}
-            sub={t("storageImportDatabaseDesc")}
-            label={t("storageButtonChoose")}
-            busy={importLoading}
-            onClick={handleImportClick}
-          />
-          <DataActionRow
-            title={t("importJson")}
-            sub={t("storageImportJsonDesc")}
-            label={t("storageButtonChoose")}
-            busy={importLoading}
-            onClick={handleImportJsonClick}
-          />
-        </Rows>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".sqlite,.trbk"
-          className="hidden"
-          onChange={handleFileSelected}
-        />
-        <input
-          ref={jsonInputRef}
-          type="file"
-          accept=".json"
-          className="hidden"
-          onChange={handleJsonSelected}
-        />
+            loading={exportLoading}
+          >
+            {t("exportJson")}
+          </Button>
+          <FileTrigger
+            accept=".json"
+            onFilesChange={handleJsonSelected}
+            onFilesRejected={() =>
+              setImportStatus({ type: "error", message: t("invalidJsonFileType") })
+            }
+          >
+            <Button icon="data_object" variant="outline" size="sm" loading={importLoading}>
+              {t("importJson")}
+            </Button>
+          </FileTrigger>
+          <ProviderTransferPanel />
+        </div>
+
+        {keyBackupOpen && (
+          <div className="mt-3 flex flex-wrap items-end gap-3">
+            <div className="min-w-0 flex-1 basis-60">
+              <Input
+                type="password"
+                label={t("backupPassphrase")}
+                hint={t("backupPassphraseHint")}
+                autoComplete="new-password"
+                value={keyBackupPass}
+                onChange={(e) => setKeyBackupPass(e.target.value)}
+                minLength={12}
+              />
+            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={exportLoading}
+              disabled={keyBackupPass.length < 12}
+              onClick={handleKeyBackup}
+            >
+              {t("storageButtonDownload")}
+            </Button>
+          </div>
+        )}
 
         {confirmImport && pendingImportFile && (
-          <div className="mt-3 rounded-card border border-warning/30 bg-warning-soft p-4">
+          <div className="p-4 rounded-lg mt-3 bg-warning/10 border border-warning/30">
             <div className="flex items-start gap-3">
-              <span
-                className="material-symbols-outlined mt-0.5 text-[20px] text-warning-text"
-                aria-hidden="true"
-              >
-                warning
-              </span>
-              <div className="min-w-0 flex-1">
-                <p className="mb-1 text-sm font-medium text-warning-text">{t("confirmDbImport")}</p>
-                <p className="mb-2 break-words text-xs text-text-muted">
+              <Icon name="warning" size={20} className="text-warning mt-0.5" />
+              <div className="flex-1">
+                <p className="text-sm font-medium text-warning mb-1">{t("confirmDbImport")}</p>
+                <p className="text-xs text-text-muted mb-2">
                   {t("confirmDbImportDesc", { file: pendingImportFile.name })}
                 </p>
                 {pendingImportFile.name.endsWith(".trbk") && (
@@ -1408,13 +1394,8 @@ export default function SystemStorageTab() {
                     />
                   </div>
                 )}
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={handleImportConfirm}
-                    className="!bg-warning hover:!bg-warning"
-                  >
+                <div className="flex items-center gap-2">
+                  <Button variant="warning" size="sm" onClick={handleImportConfirm}>
                     {t("yesImport")}
                   </Button>
                   <Button variant="outline" size="sm" onClick={handleImportCancel}>
@@ -1427,83 +1408,99 @@ export default function SystemStorageTab() {
         )}
 
         {importStatus.message && <div className="mt-3">{renderStatusAlert(importStatus, 0)}</div>}
-      </section>
+      </div>
 
-      <section>
-        <GroupHead title={t("maintenance") || "Maintenance"} />
-        <Rows>
-          <DataActionRow
-            title={t("clearCache") || "Clear Cache"}
-            sub={t("storageClearCacheDesc")}
-            label={t("storageButtonRun")}
-            busy={clearCacheLoading}
-            onClick={handleClearCache}
-          />
-          <DataActionRow
-            title={t("purgeExpiredLogs") || "Purge Expired Logs"}
-            sub={t("storagePurgeExpiredLogsDesc")}
-            label={t("storageButtonRun")}
-            busy={purgeLogsLoading}
-            onClick={handlePurgeExpiredLogs}
-          />
-          <DataActionRow
-            title={t("manualVacuum")}
-            sub={t("storageManualVacuumDesc")}
-            label={t("storageButtonRun")}
-            busy={manualVacuumLoading}
-            onClick={handleManualVacuum}
-          />
-          <DataActionRow
-            title={t("purgeQuotaSnapshots")}
-            sub={t("storagePurgeQuotaSnapshotsDesc")}
-            label={t("storageButtonRun")}
-            busy={purgeQuotaSnapshotsLoading}
-            onClick={handlePurgeQuotaSnapshots}
-          />
-          <DataActionRow
-            title={t("purgeCallLogs")}
-            sub={t("storagePurgeCallLogsDesc")}
-            label={t("storageButtonRun")}
-            busy={purgeCallLogsLoading}
-            onClick={handlePurgeCallLogs}
-          />
-          <DataActionRow
-            title={t("purgeDetailedLogs")}
-            sub={t("storagePurgeDetailedLogsDesc")}
-            label={t("storageButtonRun")}
-            busy={purgeDetailedLogsLoading}
-            onClick={handlePurgeDetailedLogs}
-          />
-          <DataActionRow
-            title={t("resetUsageData") || "Reset Usage Data"}
-            sub={t("storageResetUsageDesc")}
-            label={t("reset") || "Reset"}
-            busy={resetUsageLoading}
-            danger
-            onClick={openResetUsageModal}
-          />
-        </Rows>
-        <div className="mt-3 flex flex-col gap-2">
-          {[
-            clearCacheStatus,
-            purgeLogsStatus,
-            manualVacuumStatus,
-            purgeQuotaSnapshotsStatus,
-            purgeCallLogsStatus,
-            purgeDetailedLogsStatus,
-            resetUsageStatus,
-          ].map(renderStatusAlert)}
+      <div className="pt-3 border-t border-border/50 mb-4">
+        <div className="flex items-center gap-2 mb-3">
+          <Icon name="build" size={18} className="text-info" />
+          <p className="font-medium">{t("maintenance")}</p>
         </div>
-      </section>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            icon="delete_sweep"
+            variant="outline"
+            size="sm"
+            loading={clearCacheLoading}
+            onClick={handleClearCache}
+          >
+            {t("clearCache")}
+          </Button>
+          <Button
+            icon="auto_delete"
+            variant="outline"
+            size="sm"
+            loading={purgeLogsLoading}
+            onClick={handlePurgeExpiredLogs}
+          >
+            {t("purgeExpiredLogs")}
+          </Button>
+          <Button
+            icon="cleaning_services"
+            variant="outline"
+            size="sm"
+            loading={manualVacuumLoading}
+            onClick={handleManualVacuum}
+          >
+            {t("manualVacuum")}
+          </Button>
+          <Button
+            icon="delete_forever"
+            variant="outline"
+            size="sm"
+            loading={purgeQuotaSnapshotsLoading}
+            onClick={handlePurgeQuotaSnapshots}
+          >
+            {t("purgeQuotaSnapshots")}
+          </Button>
+          <Button
+            icon="delete_forever"
+            variant="outline"
+            size="sm"
+            loading={purgeCallLogsLoading}
+            onClick={handlePurgeCallLogs}
+          >
+            {t("purgeCallLogs")}
+          </Button>
+          <Button
+            icon="delete_forever"
+            variant="outline"
+            size="sm"
+            loading={purgeDetailedLogsLoading}
+            onClick={handlePurgeDetailedLogs}
+          >
+            {t("purgeDetailedLogs")}
+          </Button>
+          <Button
+            icon="restart_alt"
+            variant="danger"
+            size="sm"
+            loading={resetUsageLoading}
+            onClick={openResetUsageModal}
+          >
+            {t("resetUsageData")}
+          </Button>
+        </div>
+        <div className="mt-4 border-t border-border/50 pt-3">
+          <div className="flex flex-col gap-2">
+            {[
+              clearCacheStatus,
+              purgeLogsStatus,
+              manualVacuumStatus,
+              purgeQuotaSnapshotsStatus,
+              purgeCallLogsStatus,
+              purgeDetailedLogsStatus,
+              resetUsageStatus,
+            ].map(renderStatusAlert)}
+          </div>
+        </div>
+      </div>
 
-      <section>
-        <GroupHead title={t("lastBackup")} />
-        <Rows>
-          <div data-easy="row" className="flex min-h-12 items-center gap-3 px-4 py-2.5">
-            <span className="material-symbols-outlined text-[20px] text-warning" aria-hidden="true">
-              schedule
-            </span>
-            <p className="min-w-0 flex-1 text-[13px] text-text-main">
+      <Card.Section className="flex items-center justify-between mb-4">
+        <div className="flex items-center gap-2">
+          <Icon name="schedule" size={16} className="text-warning" />
+          <div>
+            <p className="text-sm font-medium">{t("lastBackup")}</p>
+            <p className="text-xs text-text-muted">
               {storageHealth.lastBackupAt
                 ? new Date(storageHealth.lastBackupAt).toLocaleString(locale) +
                   " (" +
@@ -1512,27 +1509,29 @@ export default function SystemStorageTab() {
                 : t("noBackupYet")}
             </p>
           </div>
-          <div data-easy="row" className="flex flex-wrap gap-2 px-4 py-3">
-            <Button
-              variant="outline"
-              icon="backup"
-              onClick={handleManualBackup}
-              loading={manualBackupLoading}
-            >
-              {t("backupNow")}
-            </Button>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setBackupsExpanded(!backupsExpanded);
-                if (!backupsExpanded && backups.length === 0) loadBackups();
-              }}
-            >
-              {backupsExpanded ? t("hide") : t("viewBackups")}
-            </Button>
-          </div>
-        </Rows>
-      </section>
+        </div>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            icon="backup"
+            variant="outline"
+            size="sm"
+            onClick={handleManualBackup}
+            loading={manualBackupLoading}
+          >
+            {t("backupNow")}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setBackupsExpanded(!backupsExpanded);
+              if (!backupsExpanded && backups.length === 0) loadBackups();
+            }}
+          >
+            {backupsExpanded ? t("hide") : t("viewBackups")}
+          </Button>
+        </div>
+      </Card.Section>
 
       {manualBackupStatus.message && (
         <div className="mb-4">{renderStatusAlert(manualBackupStatus, 0)}</div>
@@ -1548,30 +1547,28 @@ export default function SystemStorageTab() {
         isOpen={resetUsageModalOpen}
         onClose={() => !resetUsageLoading && setResetUsageModalOpen(false)}
         onConfirm={handleResetUsageHistory}
-        title={t("resetUsageData") || "Reset Usage Data"}
+        title={t("resetUsageData")}
         message={
           <div className="space-y-3">
             <p className="text-text-muted">
               {t("resetUsageDataDesc") ||
                 "Select how far back you want to delete usage, request logs, and analytics data. Provider configuration, connections, API keys, combos, and settings are preserved. This action cannot be undone."}
             </p>
-            <select
+            <Select
+              aria-label={t("resetUsageData")}
               value={resetUsagePeriod}
               onChange={(e) => setResetUsagePeriod(e.target.value)}
-              className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-error/40"
-            >
-              {RESET_USAGE_PERIOD_VALUES.map((value) => (
-                <option key={value} value={value}>
-                  {t(`resetUsagePeriod_${value}`) || value}
-                </option>
-              ))}
-            </select>
+              options={RESET_USAGE_PERIOD_VALUES.map((value) => ({
+                value,
+                label: t(`resetUsagePeriod_${value}`) || value,
+              }))}
+            />
           </div>
         }
-        confirmText={resetUsageLoading ? t("resetting") || "Resetting..." : t("reset") || "Reset"}
+        confirmText={resetUsageLoading ? t("resetting") : t("reset")}
         variant="danger"
         loading={resetUsageLoading}
       />
-    </div>
+    </Card>
   );
 }

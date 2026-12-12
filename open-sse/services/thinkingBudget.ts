@@ -1,14 +1,23 @@
 /**
  * Thinking Budget Control — Phase 2
  *
- * Provides proxy-level control over AI thinking/reasoning budgets.
- * Modes: auto, passthrough, custom, adaptive
+ * Proxy-level control of **client thinking/reasoning request fields**
+ * (`reasoning`, `reasoning_effort`, Claude `thinking`, Gemini thinking_config).
+ *
+ * Modes (see Dashboard → Settings → AI → Thinking Budget):
+ * - passthrough: leave client fields unchanged (required for Codex visible thinking)
+ * - auto: STRIP all thinking/reasoning fields before upstream (not “auto-show thinking”)
+ * - custom: force a fixed token budget on every request
+ * - adaptive: preserve explicit effort; otherwise scale budget by request complexity
+ *
+ * Independent of compression, prompt cache, combo routing, and API-key token limits.
+ * Does **not** decrypt OpenAI/Codex `encrypted_content` reasoning blobs.
  */
 
 // Thinking budget modes
 export const ThinkingMode = {
-  AUTO: "auto", // Let provider decide (remove client's budget)
-  PASSTHROUGH: "passthrough", // No changes (current behavior)
+  AUTO: "auto", // Strip all client thinking/reasoning fields (provider invents defaults)
+  PASSTHROUGH: "passthrough", // No changes — client fully controls thinking
   CUSTOM: "custom", // Set fixed budget
   ADAPTIVE: "adaptive", // Scale based on request complexity
 };
@@ -24,9 +33,15 @@ type ThinkingBudgetConfig = {
 import {
   capThinkingBudget,
   getDefaultThinkingBudget,
+  getNativeGeminiThinkingSpec,
   getResolvedModelCapabilities,
   supportsReasoning,
+  type GeminiThinkingLevel,
 } from "@/lib/modelCapabilities";
+import {
+  jsonLengthStrippingBase64DataUris,
+  rawLengthStrippingBase64DataUris,
+} from "../utils/jsonSize.ts";
 
 // Effort → budget token mapping
 export const EFFORT_BUDGETS: Record<string, number> = {
@@ -48,6 +63,267 @@ export const THINKING_LEVEL_MAP: Record<string, number> = {
   max: 131072, // max = full Claude budget (sub2api: xhigh)
   xhigh: 131072, // Explicit xhigh alias
 };
+
+export type Gemini38ThinkingLevel = "low" | "medium" | "high";
+
+/**
+ * Gemini 3.8 Flash and every major version >= 4 (Gemini 4 Argon, future 5/6/10) speak
+ * thinkingLevel; major versions <= 3 only know the numeric thinkingBudget. Provider
+ * prefixes (vertex/, zed-hosted/) are fine; gemma-4-* is not a gemini- id, so it never matches.
+ */
+export function isGeminiThinkingLevelModel(model: string): boolean {
+  return /(?:^|[\/])gemini-(?:3\.8|[4-9]|[1-9]\d+)(?:$|[-.])/i.test(model);
+}
+
+/** Gemini major version >= 4 — these reject the numeric thinkingBudget off-switch. */
+export function isGemini4PlusModel(model: string): boolean {
+  return /(?:^|[\/])gemini-(?:[4-9]|[1-9]\d+)(?:$|[-.])/i.test(model);
+}
+
+/** @deprecated Pre-rename name of {@link isGeminiThinkingLevelModel}; kept for existing tests. */
+export const isGemini38Model = isGeminiThinkingLevelModel;
+
+export function gemini38ThinkingLevelFromBudget(
+  model: string,
+  budget: number
+): Gemini38ThinkingLevel {
+  const resolved = getResolvedModelCapabilities(model);
+  const cap = resolved.thinkingBudgetCap ?? 24576;
+  const medium = resolved.defaultThinkingBudget || 8192;
+  if (budget <= 0) {
+    throw new RangeError(
+      "gemini38ThinkingLevelFromBudget: budget must be > 0; use gemini38ThinkingConfig for the off-switch"
+    );
+  }
+  if (budget >= cap) return "high";
+  if (budget <= 1024) return "low";
+  if (budget <= medium) return "medium";
+  return "high";
+}
+
+function clientDeclinedThoughts(body: Record<string, unknown>): boolean {
+  return body.includeThoughts === false || body.include_thoughts === false;
+}
+
+/**
+ * Gemini 3.8 honors thinkingLevel, not a 3.7 numeric thinkingBudget.
+ * Gemini 4+ rejects the numeric budget off-switch, so there it becomes thinkingLevel "low";
+ * versions <= 3 keep { thinkingBudget: 0, includeThoughts: false }.
+ * includeThoughts defaults to true, like every other Gemini thinking path:
+ * without it the upstream sends nothing while the model thinks, so a long think
+ * looks like a stalled stream and hits the response-start deadline. The flag only
+ * returns thought summaries; thinking tokens are spent either way. A client can
+ * still opt out with includeThoughts / include_thoughts: false.
+ */
+export function gemini38ThinkingConfig(
+  model: string,
+  budget: number,
+  body: Record<string, unknown>
+):
+  | { thinkingLevel: Gemini38ThinkingLevel; includeThoughts?: boolean }
+  | { thinkingBudget: number; includeThoughts: boolean } {
+  if (budget <= 0) {
+    if (isGemini4PlusModel(model)) {
+      return { thinkingLevel: "low" };
+    }
+    return { thinkingBudget: 0, includeThoughts: false };
+  }
+  const thinkingConfig: {
+    thinkingLevel: Gemini38ThinkingLevel;
+    includeThoughts?: boolean;
+  } = {
+    thinkingLevel: gemini38ThinkingLevelFromBudget(model, budget),
+  };
+  if (!clientDeclinedThoughts(body)) {
+    thinkingConfig.includeThoughts = true;
+  }
+  return thinkingConfig;
+}
+
+type NativeGeminiThinking = { thinkingLevel: GeminiThinkingLevel; includeThoughts: boolean };
+type NativeGeminiThinkingConfig = Omit<NativeGeminiThinking, "includeThoughts"> &
+  Partial<Pick<NativeGeminiThinking, "includeThoughts">>;
+
+function nativeGeminiThinkingConfig(
+  model: string,
+  body: JsonRecord,
+  config: NativeGeminiThinking | null
+): NativeGeminiThinkingConfig | null {
+  // Preserve the legacy Gemini 4 tier translator's opt-out: omit the summary flag
+  // when a client declines it, while effort "none" explicitly sets it to false.
+  return config?.includeThoughts && isGemini4PlusModel(model) && clientDeclinedThoughts(body)
+    ? { thinkingLevel: config.thinkingLevel }
+    : config;
+}
+
+const NATIVE_GEMINI_EFFORT_LEVELS: ReadonlyMap<string, GeminiThinkingLevel> = new Map<
+  string,
+  GeminiThinkingLevel
+>([
+  ["none", "minimal"],
+  ["minimal", "minimal"],
+  ["low", "low"],
+  ["medium", "medium"],
+  ["high", "high"],
+  ["xhigh", "xhigh"],
+  ["max", "xhigh"],
+  ["auto", "high"],
+]);
+
+function nativeGeminiLevels(model: string): readonly GeminiThinkingLevel[] {
+  return getNativeGeminiThinkingSpec(model).levels;
+}
+
+function nativeGeminiEffort(
+  rawEffort: unknown,
+  supported: readonly GeminiThinkingLevel[]
+): NativeGeminiThinking | null {
+  if (typeof rawEffort !== "string") return null;
+  const effort = rawEffort.trim().toLowerCase();
+  let thinkingLevel = NATIVE_GEMINI_EFFORT_LEVELS.get(effort);
+  // Models without `minimal` (e.g. Gemini 4 Hydrogen) take their lowest level, so an
+  // explicit opt-out never falls through to a higher configured default.
+  if (thinkingLevel === "minimal" && !supported.includes("minimal") && supported.includes("low")) {
+    thinkingLevel = "low";
+  }
+  if (thinkingLevel === "xhigh" && !supported.includes("xhigh") && supported.includes("high")) {
+    thinkingLevel = "high";
+  }
+  if (!thinkingLevel || !supported.includes(thinkingLevel)) return null;
+  return { thinkingLevel, includeThoughts: effort !== "none" };
+}
+
+function nativeGeminiBudget(
+  rawBudget: unknown,
+  supported: readonly GeminiThinkingLevel[]
+): NativeGeminiThinking | null {
+  if (typeof rawBudget !== "number" || !Number.isFinite(rawBudget)) return null;
+  const thinkingLevel: GeminiThinkingLevel =
+    rawBudget <= 0
+      ? supported.includes("minimal")
+        ? "minimal"
+        : "low"
+      : rawBudget <= 1024
+        ? "low"
+        : rawBudget <= 8192
+          ? "medium"
+          : rawBudget > 24576 && supported.includes("xhigh")
+            ? "xhigh"
+            : "high";
+  if (!supported.includes(thinkingLevel)) return null;
+  return { thinkingLevel, includeThoughts: rawBudget > 0 };
+}
+
+function nativeGeminiDefault(
+  supported: readonly GeminiThinkingLevel[],
+  configured: GeminiThinkingLevel | undefined
+): NativeGeminiThinking | null {
+  return configured && supported.includes(configured)
+    ? { thinkingLevel: configured, includeThoughts: true }
+    : null;
+}
+
+// Same lookup order as extractExplicitThinkingLevel in openai-to-gemini.ts.
+function explicitNativeGeminiLevel(
+  body: JsonRecord,
+  supported: readonly GeminiThinkingLevel[]
+): GeminiThinkingLevel | null {
+  const generationConfig = toRecord(body.generationConfig);
+  const candidates = [
+    toRecord(generationConfig.thinkingConfig).thinkingLevel,
+    toRecord(generationConfig.thinking_config).thinkingLevel,
+    body.thinkingLevel,
+    body.thinking_level,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const level = candidate.trim().toLowerCase() as GeminiThinkingLevel;
+    if (supported.includes(level)) return level;
+  }
+  return null;
+}
+
+function nativeGeminiRequestControls(
+  model: string,
+  body: JsonRecord,
+  supported: readonly GeminiThinkingLevel[],
+  defaultLevel: GeminiThinkingLevel | undefined
+): NativeGeminiThinking | null {
+  const thinking = toRecord(body.thinking);
+  // Same order as the budget path: an enabled budget beats effort. A routing rule that
+  // sets the budget emits this shape, so client effort cannot override it.
+  const enabledBudget =
+    thinking.type === "enabled" ? nativeGeminiBudget(thinking.budget_tokens, supported) : null;
+  if (enabledBudget) return enabledBudget;
+
+  const fromEffort = nativeGeminiEffort(
+    body.reasoning_effort ??
+      toRecord(body.reasoning).effort ??
+      (isGemini4PlusModel(model) ? toRecord(body.output_config).effort : undefined),
+    supported
+  );
+  if (fromEffort) return fromEffort;
+
+  if (body.thinking === false || thinking.type === "disabled") {
+    const thinkingLevel = supported.includes("minimal") ? "minimal" : supported[0];
+    return thinkingLevel ? { thinkingLevel, includeThoughts: false } : null;
+  }
+
+  const fromBudget = nativeGeminiBudget(thinking.budget_tokens ?? thinking.budgetTokens, supported);
+  return fromBudget ?? nativeGeminiDefault(supported, defaultLevel);
+}
+
+/**
+ * thinkingConfig for an OpenAI-format request to a model that declares
+ * geminiThinkingLevels, or null for every other model. An explicit level wins over
+ * translated effort, budgets and the model default.
+ */
+export function resolveNativeGeminiThinking(
+  model: string,
+  body: JsonRecord
+): NativeGeminiThinkingConfig | null {
+  const { levels: supported, defaultLevel } = getNativeGeminiThinkingSpec(model);
+  if (supported.length === 0) return null;
+  const explicit = explicitNativeGeminiLevel(body, supported);
+  return nativeGeminiThinkingConfig(
+    model,
+    body,
+    explicit
+      ? { thinkingLevel: explicit, includeThoughts: true }
+      : nativeGeminiRequestControls(model, body, supported, defaultLevel)
+  );
+}
+
+/**
+ * Claude-format counterpart of resolveNativeGeminiThinking. Keeps that path's contract:
+ * budget_tokens beats output_config.effort, and budget 0 stays the dynamic-thinking
+ * sentinel. With no control, only a fixed-tier id supplies a default level.
+ */
+export function resolveClaudeNativeGeminiThinking(
+  model: string,
+  body: JsonRecord
+): NativeGeminiThinkingConfig | null {
+  const { levels: supported, fixedTier } = getNativeGeminiThinkingSpec(model);
+  if (supported.length === 0) return null;
+  const explicit = explicitNativeGeminiLevel(body, supported);
+  const resolve = (): NativeGeminiThinking | null => {
+    if (explicit) return { thinkingLevel: explicit, includeThoughts: true };
+    const thinking = toRecord(body.thinking);
+    if (thinking.type === "enabled" && typeof thinking.budget_tokens === "number") {
+      return thinking.budget_tokens > 0
+        ? nativeGeminiBudget(thinking.budget_tokens, supported)
+        : null;
+    }
+    const fromEffort = nativeGeminiEffort(toRecord(body.output_config).effort, supported);
+    if (fromEffort && (fromEffort.includeThoughts || isGemini4PlusModel(model))) return fromEffort;
+    if (fixedTier && (body.thinking === false || thinking.type === "disabled")) {
+      const thinkingLevel = supported.includes("minimal") ? "minimal" : supported[0];
+      return thinkingLevel ? { thinkingLevel, includeThoughts: false } : null;
+    }
+    return nativeGeminiDefault(supported, fixedTier);
+  };
+  return nativeGeminiThinkingConfig(model, body, resolve());
+}
 
 // Default config (passthrough = backward compatible)
 export const DEFAULT_THINKING_CONFIG = {
@@ -198,6 +474,31 @@ export function ensureThinkingConfig(body: unknown) {
 }
 
 /**
+ * The operator decides when the thinking mode overrides the client, or when a routing rule
+ * forces the effort or rewrites the budget. The rule runs after this step and does not
+ * clear every level spelling, so a level left in place would outrank it in the translator.
+ */
+function operatorOverridesThinking(body: JsonRecord, cfg: Partial<ThinkingBudgetConfig>): boolean {
+  if (cfg.mode !== ThinkingMode.PASSTHROUGH && cfg.mode !== ThinkingMode.ADAPTIVE) return true;
+  const rule = toRecord(body._trouteaiReasoningRule);
+  return (
+    rule.effortMode === "force" || rule.budgetAction === "set" || rule.budgetAction === "remove"
+  );
+}
+
+/** A level the Gemini target accepts stays a level unless the operator overrides it. */
+function normalizeUnlessNativeGeminiLevel(
+  body: JsonRecord,
+  cfg: Partial<ThinkingBudgetConfig>,
+  model: string | undefined
+) {
+  if (model && !operatorOverridesThinking(body, cfg)) {
+    if (explicitNativeGeminiLevel(body, nativeGeminiLevels(model))) return body;
+  }
+  return normalizeThinkingLevel(body);
+}
+
+/**
  * Apply thinking budget control to a request body.
  * Called before format-specific translation.
  *
@@ -205,11 +506,13 @@ export function ensureThinkingConfig(body: unknown) {
  *
  * @param {object} body - Request body (supported formats)
  * @param {object} [config] - Override config (defaults to stored config)
+ * @param {string} [nativeGeminiModel] - Model id when the target reads a native Gemini level
  * @returns {object} Modified body
  */
 export function applyThinkingBudget(
   body: unknown,
-  config: Partial<ThinkingBudgetConfig> | null = null
+  config: Partial<ThinkingBudgetConfig> | null = null,
+  nativeGeminiModel?: string
 ) {
   const cfg = config || getConfig();
   if (!body || typeof body !== "object") return body;
@@ -223,7 +526,7 @@ export function applyThinkingBudget(
   }
 
   // Pre-processing: convert string thinkingLevel to numeric budget
-  let processed = normalizeThinkingLevel(body);
+  let processed = normalizeUnlessNativeGeminiLevel(bodyRecord, cfg, nativeGeminiModel);
 
   // Pre-processing: auto-inject thinking config for -thinking suffix models
   processed = ensureThinkingConfig(processed);
@@ -247,7 +550,9 @@ export function applyThinkingBudget(
 }
 
 /**
- * AUTO mode: strip all thinking configuration, let provider decide
+ * AUTO mode: strip all thinking/reasoning configuration from the request body.
+ * Upstream then runs without client-requested effort/summary — this can hide
+ * thinking panels in Codex/Desktop and is the opposite of “show thinking”.
  */
 function stripThinkingConfig(body: unknown) {
   const result: JsonRecord = { ...toRecord(body) };
@@ -325,18 +630,14 @@ function setCustomBudget(body: unknown, budget: number) {
   return result;
 }
 
-/**
- * Whether the client chose an effort itself (OpenAI reasoning_effort, Responses reasoning.effort,
- * Claude output_config.effort, or a known thinking level): adaptive mode then leaves it as sent
- * instead of replacing it with its own scaled budget. Read on the body as the client sent it,
- * before normalizeThinkingLevel turns a level into a budget, with the normalizer's precedence (a
- * level shadowed by another alias is not the chosen one). What a provider accepts is still
- * checked at the executor.
- */
+// Inspect original carriers before normalizeThinkingLevel converts discrete levels
+// into numeric budgets. Provider capability validation remains at the executor.
 function hasExplicitReasoningEffort(body: unknown): boolean {
   const record = toRecord(body);
+  // An empty string chooses nothing: the request keeps the adaptive budget.
   const isChoice = (value: unknown) => typeof value === "string" && value.length > 0;
   const generationConfig = toRecord(record.generationConfig);
+  // Match the normalizer's precedence: a shadowed alias is not the chosen level.
   const levels = [
     record.thinkingLevel || record.thinking_level,
     toRecord(generationConfig.thinkingConfig).thinkingLevel ||
@@ -352,9 +653,7 @@ function hasExplicitReasoningEffort(body: unknown): boolean {
   );
 }
 
-/**
- * ADAPTIVE mode without an effort chosen by the client: scale the budget by request complexity.
- */
+/** ADAPTIVE mode without explicit effort: scale budget by request complexity. */
 function applyAdaptiveBudget(body: unknown, cfg: Partial<ThinkingBudgetConfig>) {
   const bodyRecord = toRecord(body);
   const messages = Array.isArray(bodyRecord.messages)
@@ -366,7 +665,8 @@ function applyAdaptiveBudget(body: unknown, cfg: Partial<ThinkingBudgetConfig>) 
   const tools = Array.isArray(bodyRecord.tools) ? bodyRecord.tools : [];
   const toolCount = tools.length;
 
-  // Get last user message length
+  // Get last user message length. Strip base64 data URIs so an inline image in the prompt
+  // doesn't inflate lastMsgLength and silently bump the complexity multiplier.
   let lastMsgLength = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
@@ -374,8 +674,8 @@ function applyAdaptiveBudget(body: unknown, cfg: Partial<ThinkingBudgetConfig>) 
     if (msgRecord.role === "user") {
       lastMsgLength =
         typeof msgRecord.content === "string"
-          ? msgRecord.content.length
-          : JSON.stringify(msgRecord.content || "").length;
+          ? rawLengthStrippingBase64DataUris(msgRecord.content)
+          : jsonLengthStrippingBase64DataUris(msgRecord.content || "");
       break;
     }
   }
@@ -393,13 +693,14 @@ function applyAdaptiveBudget(body: unknown, cfg: Partial<ThinkingBudgetConfig>) 
   const scaledBudget = Math.ceil(baseBudget * multiplier);
   const budget = capThinkingBudget(getStringField(bodyRecord, "model"), scaledBudget);
 
-  // The effort table gives high, xhigh and max the same number, and setCustomBudget reads any
-  // budget at that ceiling back as xhigh. Adaptive only scales a budget: when the multiplier did
-  // not raise it, the configured effort stays, so a "high" is not turned into an "xhigh" the
-  // upstream refuses. The value before the model cap is compared: a cap that pulls a really
-  // scaled budget back under the ceiling is not "the request was simple". Only efforts below the
-  // ceiling are kept: max and xhigh already read back as xhigh, and "max" as reasoning_effort is
-  // refused by OpenAI and Codex.
+  // The effort→budget table collapses high, xhigh and max onto the same number,
+  // and setCustomBudget then reads any budget at that ceiling back as xhigh.
+  // Keep the configured effort when the multiplier did not raise the budget.
+  // Compare the pre-cap value: a model
+  // cap that pulls a genuinely scaled budget back under the ceiling is not the
+  // same as "the request was not complex". Only pin efforts below the ceiling:
+  // "max"/"xhigh" already read back as "xhigh", and writing "max" verbatim as
+  // reasoning_effort would be rejected by OpenAI/Codex.
   const result = setCustomBudget(body, budget);
   const selected = typeof cfg.effortLevel === "string" ? cfg.effortLevel : "";
   const selectedBudget = Object.hasOwn(EFFORT_BUDGETS, selected)

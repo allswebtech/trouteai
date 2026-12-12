@@ -1,12 +1,19 @@
 import { getDbInstance } from "../core";
 
 // A proxy is "alive" for resolution unless it has been explicitly marked dead
-// (by an operator or a health check). Conservative: active/null/unknown stay
+//. Conservative: active/null/unknown stay
 // usable so a working proxy is never stranded; only known-dead states are
 // excluded so a dead proxy stops being handed out (every request would
 // otherwise pay the timeout or leak out the host IP).
 export const PROXY_ALIVE_PREDICATE =
   "(p.status IS NULL OR LOWER(p.status) NOT IN ('inactive','error','disabled','dead','down'))";
+
+const PROXY_UNAVAILABLE_STATUSES = new Set(["inactive", "error", "disabled", "dead", "down"]);
+
+/** Keep by-id account proxy resolution aligned with the pool alive predicate above. */
+export function isProxyRegistryStatusAlive(status: unknown): boolean {
+  return status == null || !PROXY_UNAVAILABLE_STATUSES.has(String(status).toLowerCase());
+}
 
 export function isGlobalProxyEnabled(db: ReturnType<typeof getDbInstance>): boolean {
   try {
@@ -28,7 +35,11 @@ export function isGlobalProxyEnabled(db: ReturnType<typeof getDbInstance>): bool
  * Fail-closed guard for a connection with an assigned dead proxy pool.
  * Explicitly disabling proxying globally or for the connection allows direct egress.
  */
-export function hasBlockingProxyAssignment(connectionId: string, providerId?: string): boolean {
+export function hasBlockingProxyAssignment(
+  connectionId: string,
+  providerId?: string,
+  comboName?: string | null
+): boolean {
   try {
     const db = getDbInstance();
     if (!isGlobalProxyEnabled(db)) return false;
@@ -38,16 +49,19 @@ export function hasBlockingProxyAssignment(connectionId: string, providerId?: st
       .get(connectionId) as { provider?: string | null; proxy_enabled?: number } | undefined;
     if (conn && conn.proxy_enabled === 0) return false;
     const provider = conn?.provider ?? providerId ?? null;
+    // include combo scope — a fully dead combo-scoped pool must not
+    // fall through to direct egress.
     const dead = db
       .prepare(
         `SELECT 1 FROM proxy_assignments a JOIN proxy_registry p ON p.id = a.proxy_id
            WHERE ((a.scope = 'account' AND a.scope_id = ?)
                OR (a.scope = 'provider' AND a.scope_id = ?)
-               OR (a.scope = 'global'))
+               OR (a.scope = 'global')
+               OR (a.scope = 'combo' AND a.scope_id = ?))
              AND NOT ${PROXY_ALIVE_PREDICATE}
            LIMIT 1`
       )
-      .get(connectionId, provider);
+      .get(connectionId, provider, comboName ?? null);
     return !!dead;
   } catch {
     return false;

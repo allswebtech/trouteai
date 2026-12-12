@@ -29,6 +29,27 @@ function responsesTranslatorTakes(tool: Tool): boolean {
   );
 }
 
+// Built-in providers whose OpenAI Chat wire format takes only `type: "function"` tools. Add a
+// provider only after it rejected a non-function tool type (agentrouter GLM answered
+// `400 tools[0].type:type is illegal`); a provider with richer tool types must not be listed,
+// normalization would rewrite its requests.
+const BUILTIN_FUNCTION_TOOLS_ONLY_PROVIDERS: ReadonlySet<string> = new Set(["agentrouter"]);
+
+/**
+ * Whether non-function tool types must be converted or dropped before translation: always for a
+ * custom `openai-compatible-*` connection, for a listed built-in provider only when the wire
+ * target is OpenAI Chat (a Responses target keeps its hosted tools, Claude targets have their own
+ * normalization).
+ */
+export function shouldNormalizeFunctionToolsOnly(
+  provider: string | undefined,
+  targetFormat: string
+): boolean {
+  if (!provider) return false;
+  if (provider.startsWith("openai-compatible-")) return true;
+  return targetFormat === FORMATS.OPENAI && BUILTIN_FUNCTION_TOOLS_ONLY_PROVIDERS.has(provider);
+}
+
 /**
  * Tools for a custom OpenAI-compatible provider: tools without a name and without `.function`
  * are dropped (they cannot be converted), named non-function tools become function tools so the

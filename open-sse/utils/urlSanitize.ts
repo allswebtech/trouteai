@@ -14,6 +14,20 @@ export function stripTrailingSlashes(value: string): string {
 }
 
 /**
+ * Strip every trailing copy of a literal `suffix` (for example "/v1/v1" from
+ * "https://host/v1/v1"). Same result as `value.replace(/(?:<suffix>)+$/, "")`
+ * with the suffix escaped, in linear time.
+ */
+export function stripTrailingRepeats(value: string, suffix: string): string {
+  if (suffix.length === 0) return value;
+  let end = value.length;
+  while (end >= suffix.length && value.startsWith(suffix, end - suffix.length)) {
+    end -= suffix.length;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+/**
  * Normalize a base URL by trimming whitespace and stripping trailing slashes.
  * Handles non-string inputs gracefully (returns empty string).
  * Single source of truth — replaces per-file inline copies in config/*.ts.

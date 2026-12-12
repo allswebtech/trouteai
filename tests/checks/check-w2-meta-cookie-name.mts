@@ -24,9 +24,13 @@ const hint = (WEB_COOKIE_PROVIDERS as Record<string, { authHint?: string }>)["mu
   ?.authHint;
 
 check("the executor sends a bare value as ecto_1_sess", sentName === "ecto_1_sess", sentName);
+// The label may name more than that cookie (the WebSocket token goes with it); it must name
+// the one the executor sends and never the retired name.
 check(
   "the field label names the cookie the executor sends",
-  requirement?.credentialName === sentName,
+  typeof requirement?.credentialName === "string" &&
+    requirement.credentialName.split(/[^a-z0-9_]+/i).includes(sentName) &&
+    !requirement.credentialName.includes("abra_sess"),
   String(requirement?.credentialName)
 );
 check(

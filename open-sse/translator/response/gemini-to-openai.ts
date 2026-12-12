@@ -16,6 +16,8 @@ import {
 } from "../../utils/finishReason.ts";
 import { stripAnsiCodes } from "../../utils/streamHelpers.ts";
 import { stripObfuscationZeroWidth } from "../../utils/zeroWidth.ts";
+import { GeminiPlanningLeakFilter } from "../../utils/geminiPlanningLeak.ts";
+import { buildUsageOnlyChunk } from "../../utils/usageOnlyChunk.ts";
 
 type GeminiToOpenAIState = {
   functionIndex: number;
@@ -34,6 +36,7 @@ type GeminiToOpenAIState = {
   hasEmittedContent?: boolean;
   messageId: string;
   model: string;
+  emittedCallIndexes?: Map<string, number>;
   pendingThoughtSignature?: string | null;
   signatureNamespace?: string | null;
   toolCalls: Map<number, unknown>;
@@ -45,6 +48,7 @@ type GeminiToOpenAIState = {
   activeTextualReasoningTag?: string;
   textualReasoningContentBuffer?: string;
   textualReasoningContentTail?: string;
+  cacheEvidence?: "hit" | "miss" | "unreported" | "invalid";
   usage?: {
     prompt_tokens: number;
     completion_tokens: number;
@@ -56,6 +60,8 @@ type GeminiToOpenAIState = {
       reasoning_tokens: number;
     };
   };
+  planningLeak?: GeminiPlanningLeakFilter;
+  planningLeakEnabled?: boolean;
 };
 
 type GeminiFunctionCallPart = {
@@ -306,7 +312,24 @@ function emitFunctionCallPart(
     state.toolSchemas,
     rawToolName
   );
+  // Some providers re-send a growing snapshot of the same function call on
+  // later chunks (id stays stable, args carry the full history so far).
+  // Emitting each snapshot as a fresh tool call duplicates the delta stream:
+  // clients concatenate per-index arguments and reassemble corrupted JSON
+  // The first occurrence carries the complete call, and a serialized
+  // snapshot can never prefix-extend a complete JSON object (the closing
+  // brace shifts), so there is no valid incremental-delta representation for
+  // a repeat: it is dropped (same rule as the CLOVA translator's
+  // terminal-frame dedup). Each provider call therefore surfaces exactly once.
+  const providerCallId = part.functionCall.id;
+  const hasProviderCallId = typeof providerCallId === "string" && providerCallId.length > 0;
+  if (hasProviderCallId && (state.emittedCallIndexes ??= new Map()).has(providerCallId)) {
+    return;
+  }
   const toolCallIndex = state.functionIndex++;
+  if (hasProviderCallId) {
+    state.emittedCallIndexes!.set(providerCallId, toolCallIndex);
+  }
   const toolCall = {
     id: buildToolCallId(part.functionCall, fcName, toolCallIndex),
     index: toolCallIndex,
@@ -352,6 +375,8 @@ function geminiCount(value: unknown): number | undefined {
  * candidates and thoughts are carried separately, so thoughts are counted once in
  * completion_tokens. The cached count is reported only when 0 < count <= prompt (as for the
  * non-streamed answer) and is kept when a later snapshot omits it. A missing total is derived.
+ * `state.cacheEvidence` says what the snapshot told about the cache: a hit, a miss (0), a
+ * count that cannot be right (above the prompt), or nothing.
  */
 export function recordGeminiUsage(usageMeta: Record<string, unknown>, state): void {
   const previousUsage = state.usage;
@@ -372,6 +397,7 @@ export function recordGeminiUsage(usageMeta: Record<string, unknown>, state): vo
   // completion_tokens = candidatesTokenCount + thoughtsTokenCount (match Go code)
   const completionTokens = candidatesTokens + thoughtsTokens;
 
+  const hasCachedCount = Object.hasOwn(usageMeta, "cachedContentTokenCount");
   const reportedCached = geminiCount(usageMeta.cachedContentTokenCount);
   const previousCached = previousUsage?.prompt_tokens_details?.cached_tokens;
   const cachedTokens =
@@ -379,11 +405,19 @@ export function recordGeminiUsage(usageMeta: Record<string, unknown>, state): vo
       ? reportedCached > 0 && reportedCached <= promptTokens
         ? reportedCached
         : undefined
-      : !Object.hasOwn(usageMeta, "cachedContentTokenCount") &&
-          typeof previousCached === "number" &&
-          previousCached <= promptTokens
+      : !hasCachedCount && typeof previousCached === "number" && previousCached <= promptTokens
         ? previousCached
         : undefined;
+  if (hasCachedCount) {
+    state.cacheEvidence =
+      reportedCached === undefined || reportedCached > promptTokens
+        ? "invalid"
+        : reportedCached > 0
+          ? "hit"
+          : "miss";
+  } else {
+    state.cacheEvidence ??= "unreported";
+  }
 
   state.usage = {
     prompt_tokens: promptTokens,
@@ -436,7 +470,6 @@ export function flagTruncatedGeminiStream(state): void {
   };
 }
 
-// Convert Gemini response chunk to OpenAI format
 export function geminiToOpenAIResponse(chunk, state) {
   if (!chunk) {
     if (state?.doneMarkerSeen === true) return closeGeminiTurnOnDone(state);
@@ -491,7 +524,6 @@ export function geminiToOpenAIResponse(chunk, state) {
 
     const promptFeedback = response.promptFeedback || chunk.promptFeedback;
     if (!promptFeedback) {
-      // A usage-only tail chunk (no candidate) still carries the final counts.
       const usageOnly = response.usageMetadata || chunk.usageMetadata;
       if (usageOnly && typeof usageOnly === "object") recordGeminiUsage(usageOnly, state);
       return null;
@@ -561,7 +593,7 @@ export function geminiToOpenAIResponse(chunk, state) {
       // Normalize the part text once: strip ANSI/VT100 escape codes that some
       // upstreams (gemini-cli terminal redraws) inject, so the `<thinking>` /
       // `[Tool call:]` textual parsers below never see stray control bytes.
-      const partText = stripAnsiCodes(part.text);
+      let partText = stripAnsiCodes(part.text);
       const hasThoughtSig = part.thoughtSignature || part.thought_signature;
       const isThought = part.thought === true;
       if (hasThoughtSig && typeof hasThoughtSig === "string") {
@@ -578,7 +610,12 @@ export function geminiToOpenAIResponse(chunk, state) {
         // following functionCall is cached and can be re-attached on later
         // turns; otherwise OpenAI-format clients lose the signature and the
         // next Gemini request has to stringify historical tool calls.
-        if (hasThoughtSig && !hasTextContent && !hasFunctionCall) {
+        if (
+          hasThoughtSig &&
+          !hasTextContent &&
+          !hasFunctionCall &&
+          !(part.inlineData || part.inline_data)
+        ) {
           continue;
         }
 
@@ -607,16 +644,16 @@ export function geminiToOpenAIResponse(chunk, state) {
             // the tool call. A signed native functionCall arriving while a `<thinking>`
             // (etc.) tag opened in an earlier chunk is still buffered must not silently
             // drop that buffered reasoning — flushOpenTextualReasoning emits it and clears
-            // the active-tag/content buffers. (LEDGER-4 / #3821-review)
+            // the active-tag/content buffers. (LEDGER-4 / -review)
             flushOpenTextualReasoning(state, results);
             // Also drop any partial open-tag fragment buffered at a chunk boundary
             // (flushOpenTextualReasoning early-returns when only this is set), matching the
-            // pre-fix branch which cleared all three buffers. (#3821-review convergence)
+            // pre-fix branch which cleared all three buffers. (review convergence)
             state.textualReasoningTagBuffer = undefined;
           }
           emitFunctionCallPart(part, state, results);
         }
-        continue;
+        if (!(hasThoughtSig && (part.inlineData || part.inline_data))) continue;
       }
 
       // Text content (non-thinking). Some Gemini/Antigravity turns can imitate
@@ -625,6 +662,16 @@ export function geminiToOpenAIResponse(chunk, state) {
       // back to a structured OpenAI tool call so clients/tools do not see it as
       // assistant prose.
       if (partText !== undefined && partText !== "") {
+        if (state.planningLeakEnabled === undefined) {
+          state.planningLeakEnabled = /gemini.*flash/i.test(state.model || "");
+          if (state.planningLeakEnabled) {
+            state.planningLeak = new GeminiPlanningLeakFilter();
+          }
+        }
+        if (state.planningLeak) {
+          partText = state.planningLeak.feed(partText);
+        }
+        if (!partText) continue;
         const afterReasoning = parseTextualReasoningTags
           ? consumeTextualReasoningTags(partText, state, results)
           : partText;
@@ -798,10 +845,36 @@ export function geminiToOpenAIResponse(chunk, state) {
 
   // Usage metadata - extract before finish reason so we can include it
   const usageMeta = response.usageMetadata || chunk.usageMetadata;
-  if (usageMeta && typeof usageMeta === "object") recordGeminiUsage(usageMeta, state);
+  const hasUsageMeta = usageMeta && typeof usageMeta === "object";
+  if (hasUsageMeta) recordGeminiUsage(usageMeta, state);
+
+  // A replayed final frame can report usage after the choice has already finished.
+  const finishAlreadySent = Boolean(candidate.finishReason && state.finishReason);
+  if (finishAlreadySent && hasUsageMeta) {
+    results.push(buildUsageOnlyChunk(`chatcmpl-${state.messageId}`, state.model, state.usage));
+  }
 
   // Finish reason - include usage in final chunk
-  if (candidate.finishReason) {
+  if (candidate.finishReason && !finishAlreadySent) {
+    if (state.planningLeak) {
+      const flushed = state.planningLeak.flush();
+      if (flushed) {
+        state.hasEmittedContent = true;
+        results.push({
+          id: `chatcmpl-${state.messageId}`,
+          object: "chat.completion.chunk",
+          created: Math.floor(Date.now() / 1000),
+          model: state.model,
+          choices: [
+            {
+              index: 0,
+              delta: { content: flushed },
+              finish_reason: null,
+            },
+          ],
+        });
+      }
+    }
     if (parseTextualReasoningTags) {
       flushOpenTextualReasoning(state, results);
       // A held "<" or "<thin" at the end of the answer never became a tag: it is text.
@@ -844,6 +917,13 @@ export function geminiToOpenAIResponse(chunk, state) {
           ],
         });
       }
+    }
+
+    // A tag prefix held at a chunk boundary ("<", "<th") never became a tag: it is text.
+    // flushOpenTextualReasoning above already cleared it when a reasoning tag was open.
+    if (state.textualReasoningTagBuffer) {
+      emitTextDelta(state.textualReasoningTagBuffer, state, results);
+      state.textualReasoningTagBuffer = undefined;
     }
 
     // Live incident (dashboard log id 1784489701456-d8c0e9): MALFORMED_FUNCTION_CALL /

@@ -11,9 +11,11 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     color: "#10A37F",
     textIcon: "OA",
     website: "https://platform.openai.com",
+    serviceKinds: ["llm", "imageToText"],
   },
   reka: {
     id: "reka",
+    serviceKinds: ["llm"],
     alias: "reka",
     name: "Reka",
     icon: "auto_awesome",
@@ -22,10 +24,9 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     website: "https://docs.reka.ai/chat/overview",
     authHint:
       "Use your Reka API key. TRouteAI supports the OpenAI-compatible base URL https://api.reka.ai/v1 and sends both Authorization and X-Api-Key headers for compatibility.",
-    apiHint:
-      "Reka Chat is OpenAI-compatible on /v1. TRouteAI probes /v1/models and routes chat traffic to /v1/chat/completions.",
-    hasFree: true,
-    freeNote: "$10/month recurring free API credits",
+    apiHint: "Create a Reka API key and add credits before making requests.",
+    hasFree: false,
+    freeNote: "Reka requires prepaid credits for API requests.",
   },
   pioneer: {
     id: "pioneer",
@@ -36,12 +37,25 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     textIcon: "PN",
     website: "https://pioneer.ai",
     notice: {
-      text: "Pioneer AI by Fastino Labs. Free $75 usage credits, no credit card required. Use API key auth with a pio_sk_... key. Only open-tier models (Qwen3, Llama, Gemma, SmolLM) work directly — gated models (Claude/GPT/Gemini) require prior fine-tuning via the Pioneer platform.",
+      text: "Pioneer AI by Fastino Labs. Use API key auth with a pio_sk_... key. Only open-tier models (Qwen3, Llama, Gemma, SmolLM) work directly — gated models (Claude/GPT/Gemini) require prior fine-tuning via the Pioneer platform. No free tier — paid plans start with $40 of platform credits.",
       apiKeyUrl: "https://agent.pioneer.ai/settings/api-keys",
       signupUrl: "https://agent.pioneer.ai/auth",
     },
-    hasFree: true,
-    freeNote: "$75 free usage credits — no credit card required",
+    hasFree: false,
+    serviceKinds: ["llm"],
+  },
+  "uc-direct": {
+    id: "uc-direct",
+    alias: "ucd",
+    name: "UC Direct (uncensored.com)",
+    icon: "auto_awesome",
+    color: "#111827",
+    textIcon: "UD",
+    website: "https://uncensored.com",
+    authHint:
+      "Use your uncensored.com Developer API key (uai_sk_live_...). TRouteAI sends it as the X-api-key header to the OpenAI-compatible https://api.uncensored.com/api/v1 endpoint. The key never expires. This is the metered/credits surface; the un-metered subscription chat is the separate 'uc' provider.",
+    apiHint:
+      "UC Direct is OpenAI-compatible on /api/v1. TRouteAI probes /api/v1/models (public) and routes chat traffic to /api/v1/chat/completions. Errors: 402 out of credits, 403 moderation/scope, 429 rate limit.",
     serviceKinds: ["llm"],
   },
   anthropic: {
@@ -52,6 +66,7 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     color: "#D97757",
     textIcon: "AN",
     website: "https://platform.claude.com",
+    serviceKinds: ["llm", "imageToText"],
   },
   gemini: {
     id: "gemini",
@@ -63,7 +78,8 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     website: "https://aistudio.google.com",
     hasFree: true,
     freeNote:
-      "Free forever: 1,500 req/day for Gemini 2.5 Flash — no credit card, get key at aistudio.google.com",
+      "Free tier available through Google AI Studio; current per-model quotas and regional limits apply",
+    serviceKinds: ["llm", "imageToText"],
   },
   groq: {
     id: "groq",
@@ -74,18 +90,27 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     textIcon: "GQ",
     website: "https://groq.com",
     hasFree: true,
-    freeNote: "Free tier: 30 RPM / 14.4K RPD — no credit card",
+    freeNote:
+      "Free plan: per-model caps (200K tokens/day per chat model; see console.groq.com/docs/rate-limits for RPM/RPD) — no payment method on file.",
+    serviceKinds: ["llm", "imageToText"],
   },
   blackbox: {
     id: "blackbox",
+    serviceKinds: ["llm"],
     alias: "bb",
     name: "Blackbox AI",
     icon: "view_in_ar",
     color: "#1A1A2E",
     textIcon: "BB",
     website: "https://blackbox.ai",
-    hasFree: true,
-    freeNote: "Free tier: unlimited basic chat plus Minimax-M2.5, no credit card required",
+    hasFree: false,
+    freeNote: "Enterprise API requests draw from shared organization credits.",
+    subscriptionRisk: true,
+    riskNoticeVariant: "deprecated",
+    deprecated: true,
+    deprecationReason:
+      "api.blackbox.ai returns HTTP 404 on every path variant (sweep 2026-08-21); the public inference surface has moved to the gated enterprise.blackbox.ai/v1 endpoint.",
+    apiHint: "Blackbox Enterprise requires an organization API key and shared credits.",
   },
   xai: {
     id: "xai",
@@ -95,6 +120,14 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     color: "#1DA1F2",
     textIcon: "XA",
     website: "https://x.ai",
+    serviceKinds: ["llm", "imageToText"],
+    subscriptionRisk: true,
+    riskNoticeVariant: "oauth",
+    authHint:
+      "Use an official xAI API key, or sign in with xAI OAuth. Grok Build JWT sessions remain a separate provider.",
+    // The dashboard presents xAI as one dual-auth provider while preserving
+    // the separate backend OAuth provider ID for token refresh and quota flow.
+    oauthProviderId: "xai-oauth",
   },
   mistral: {
     id: "mistral",
@@ -104,11 +137,14 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     color: "#FF7000",
     textIcon: "MI",
     website: "https://mistral.ai",
-    hasFree: true,
-    freeNote: "Free Experiment tier: rate-limited access to all models, no credit card required",
+    hasFree: false,
+    freeNote:
+      "The free plan no longer includes API access; API keys need billing enabled (checked 2026-11-23).",
+    serviceKinds: ["llm", "imageToText"],
   },
   perplexity: {
     id: "perplexity",
+    serviceKinds: ["llm"],
     alias: "pplx",
     name: "Perplexity",
     icon: "search",
@@ -116,8 +152,24 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     textIcon: "PP",
     website: "https://www.perplexity.ai",
   },
+  "perplexity-agent": {
+    id: "perplexity-agent",
+    alias: "pplx-agent",
+    name: "Perplexity Agent",
+    icon: "search",
+    color: "#20808D",
+    textIcon: "PA",
+    website: "https://www.perplexity.ai",
+    authHint:
+      "Use your Perplexity API key. TRouteAI routes Agent API model IDs through Perplexity's Responses-compatible endpoint.",
+    apiHint:
+      "Use Agent API model IDs with the pplx-agent/ prefix, for example pplx-agent/openai/gpt-5.6-sol or pplx-agent/anthropic/claude-opus-4-5.",
+    passthroughModels: true,
+    serviceKinds: ["llm"],
+  },
   cohere: {
     id: "cohere",
+    serviceKinds: ["llm"],
     alias: "cohere",
     name: "Cohere",
     icon: "hub",
@@ -129,6 +181,7 @@ export const APIKEY_PROVIDERS_FRONTIER = {
   },
   "meta-llama": {
     id: "meta-llama",
+    serviceKinds: ["llm"],
     alias: "meta",
     name: "Meta Llama API",
     icon: "smart_toy",
@@ -138,6 +191,7 @@ export const APIKEY_PROVIDERS_FRONTIER = {
   },
   morph: {
     id: "morph",
+    serviceKinds: ["llm"],
     alias: "morph",
     name: "Morph",
     icon: "auto_fix_high",
@@ -149,6 +203,7 @@ export const APIKEY_PROVIDERS_FRONTIER = {
   },
   galadriel: {
     id: "galadriel",
+    serviceKinds: ["llm"],
     alias: "galadriel",
     name: "Galadriel",
     icon: "auto_awesome",
@@ -163,17 +218,23 @@ export const APIKEY_PROVIDERS_FRONTIER = {
   },
   ai21: {
     id: "ai21",
+    serviceKinds: ["llm"],
     alias: "ai21",
     name: "AI21 Labs",
     icon: "psychology_alt",
     color: "#0284C7",
     textIcon: "AI21",
     website: "https://www.ai21.com",
+    subscriptionRisk: true,
+    riskNoticeVariant: "unofficial-service",
     hasFree: true,
-    freeNote: "$10 trial credits on signup (valid 3 months), no credit card required",
+    freeNote:
+      "Eligible new AI21 Studio accounts get $10 in trial credits for 7 days with no credit card. Review the AI21 model terms before routing trial traffic.",
+    apiHint: "Get an AI21 Studio API key. The $10 trial lasts 7 days and requires no credit card.",
   },
   venice: {
     id: "venice",
+    serviceKinds: ["llm"],
     alias: "venice",
     name: "Venice.ai",
     icon: "travel_explore",
@@ -183,33 +244,43 @@ export const APIKEY_PROVIDERS_FRONTIER = {
   },
   codestral: {
     id: "codestral",
+    serviceKinds: ["llm"],
     alias: "codestral",
     name: "Codestral",
     icon: "terminal",
     color: "#FF7000",
     textIcon: "CS",
     website: "https://mistral.ai",
+    freeNote: "Mistral's Free mode does not include API usage.",
   },
   upstage: {
     id: "upstage",
+    serviceKinds: ["llm"],
     alias: "upstage",
     name: "Upstage",
     icon: "trending_up",
     color: "#0F766E",
     textIcon: "UP",
     website: "https://www.upstage.ai",
+    freeNote:
+      "Eligible educational and public-interest institutions can receive free Solar Pro access for up to one year.",
   },
   maritalk: {
     id: "maritalk",
+    serviceKinds: ["llm"],
     alias: "maritalk",
     name: "Maritalk",
     icon: "translate",
     color: "#1D4ED8",
     textIcon: "MT",
     website: "https://www.maritaca.ai",
+    hasFree: false,
+    freeNote: "S5-free is no longer listed in Maritaca's API pricing.",
+    apiHint: "Connect a Maritaca API key. Check the current model prices before making requests.",
   },
   "nous-research": {
     id: "nous-research",
+    serviceKinds: ["llm"],
     alias: "nous",
     name: "Nous Research",
     icon: "hub",
@@ -219,25 +290,28 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     authHint:
       "Use your Nous Portal API key. TRouteAI targets the official OpenAI-compatible inference endpoint at https://inference-api.nousresearch.com/v1.",
     apiHint:
-      "Nous exposes an OpenAI-compatible /v1 surface with a large remote /models catalog. The /chat/completions endpoint requires a valid API key for programmatic inference.",
-    hasFree: true,
-    freeNote: "Free tier: 50 RPM, 500,000 TPM — no credit card",
+      "Use a Nous Portal API key for OpenAI-compatible requests. API keys use pay-as-you-go credits separately from the Hermes plan.",
+    hasFree: false,
+    freeNote:
+      "Nous lists zero-priced models, but access with a Portal API key without a payment method is unconfirmed.",
   },
   "arcee-ai": {
     id: "arcee-ai",
+    serviceKinds: ["llm"],
     alias: "arcee",
     name: "Arcee AI",
     icon: "auto_awesome",
     color: "#8B5CF6",
     textIcon: "AR",
     website: "https://arcee.ai",
-    hasFree: true,
-    freeNote: "Free Trinity Large Thinking model (262K context). No credit card required.",
+    hasFree: false,
+    freeNote: "Paid pricing only; no free model or trial is published (checked 2026-11-23).",
     passthroughModels: true,
     authHint: "Get API key at arcee.ai",
   },
   liquid: {
     id: "liquid",
+    serviceKinds: ["llm"],
     alias: "liquid",
     name: "Liquid AI",
     icon: "water_drop",
@@ -245,13 +319,13 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     textIcon: "LQ",
     website: "https://liquid.ai",
     hasFree: true,
-    freeNote:
-      "Free LFM2.5-1.2B-Thinking and LFM2.5-1.2B-Instruct models. MIT spinoff, hybrid architecture.",
+    freeNote: "New organizations can receive a limited-time $2 API credit.",
     passthroughModels: true,
-    authHint: "Get API key at liquid.ai",
+    authHint: "Create an API key at console.liquid.ai.",
   },
   inception: {
     id: "inception",
+    serviceKinds: ["llm"],
     alias: "inception",
     name: "Inception",
     icon: "auto_awesome",
@@ -260,11 +334,13 @@ export const APIKEY_PROVIDERS_FRONTIER = {
     website: "https://docs.inceptionlabs.ai",
     apiHint:
       "Inception Labs is OpenAI-compatible at https://api.inceptionlabs.ai/v1. mercury-2 is the first diffusion LLM (dLLM) in the catalog — 5-10x faster generation than comparable autoregressive models, with tool calling, json_mode, and structured outputs.",
-    hasFree: true,
-    freeNote: "10M free tokens on signup, no credit card required.",
+    hasFree: false,
+    freeNote:
+      "The Mercury API and dashboard remain available through December 28, 2026, then close.",
   },
   writer: {
     id: "writer",
+    serviceKinds: ["llm"],
     alias: "writer",
     name: "Writer",
     icon: "auto_awesome",

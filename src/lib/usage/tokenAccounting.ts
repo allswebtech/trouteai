@@ -1,3 +1,4 @@
+import { readUsageEvidence, usableTokenCounter } from "./usageEvidence";
 type JsonRecord = Record<string, unknown>;
 
 function asRecord(value: unknown): JsonRecord {
@@ -23,7 +24,7 @@ function getPromptTokenDetails(tokens: unknown): JsonRecord {
 export function getPromptCacheReadTokens(tokens: unknown): number {
   const tokenRecord = asRecord(tokens);
   const promptDetails = getPromptTokenDetails(tokenRecord);
-  // Compatibility fields can hold a 0 while a later one reports the real cache hit.
+  // Compatibility aliases may contain zero while a later field reports a cache hit.
   const firstPositive = [
     tokenRecord.cacheRead,
     tokenRecord.cache_read_input_tokens,
@@ -33,6 +34,7 @@ export function getPromptCacheReadTokens(tokens: unknown): number {
     .map(toFiniteNumber)
     .find((value) => value > 0);
   if (firstPositive !== undefined) return firstPositive;
+
   return toFiniteNumber(
     tokenRecord.cacheRead ??
       tokenRecord.cache_read_input_tokens ??
@@ -41,18 +43,37 @@ export function getPromptCacheReadTokens(tokens: unknown): number {
   );
 }
 
+/**
+ * Every key a provider may use to report prompt cache-CREATION (write) tokens,
+ * in precedence order. Anthropic uses `cache_creation_input_tokens`; the OpenAI
+ * -shaped containers nest it under prompt/input token details, and several
+ * gateways (OpenRouter, Devin Desktop, the codex-chatgpt-web bridge) spell it
+ * `cache_write_tokens`. Consumers that only read the Anthropic key silently
+ * dropped the value whenever usage travelled in OpenAI shape (#Cache Write N/A).
+ */
+export const CACHE_CREATION_TOKEN_KEYS = [
+  "cacheCreation",
+  "cache_creation_input_tokens",
+  "cache_write_tokens",
+] as const;
+
+export const CACHE_CREATION_TOKEN_DETAIL_KEYS = [
+  "cache_creation_tokens",
+  // Some OpenAI-compatible gateways spell the nested write count this way.
+  "cache_creation_input_tokens",
+  "cache_write_tokens",
+] as const;
+
 export function getPromptCacheCreationTokens(tokens: unknown): number {
   const tokenRecord = asRecord(tokens);
   const promptDetails = getPromptTokenDetails(tokenRecord);
   return toFiniteNumber(
     tokenRecord.cacheCreation ??
       tokenRecord.cache_creation_input_tokens ??
+      tokenRecord.cache_write_tokens ??
       promptDetails.cache_creation_tokens ??
-      // Some OpenAI-compatible gateways spell the nested write count this way.
       promptDetails.cache_creation_input_tokens ??
-      // OpenRouter-style gateways call it cache_write_tokens.
-      promptDetails.cache_write_tokens ??
-      tokenRecord.cache_write_tokens
+      promptDetails.cache_write_tokens
   );
 }
 
@@ -97,19 +118,68 @@ export function getLoggedOutputTokens(tokens: unknown): number {
  * Return the reasoning/thinking output token count.
  * Checks multiple field locations used by different providers:
  *   - completion_tokens_details.reasoning_tokens (OpenAI, OpenRouter)
+ *   - output_tokens_details.reasoning_tokens (OpenAI Responses API, Codex)
  *   - reasoning_tokens (GitHub — top-level)
  *   - reasoning (usage_history DB format)
  */
 export function getReasoningTokens(tokens: unknown): number {
   const tokenRecord = asRecord(tokens);
   const completionDetails = asRecord(tokenRecord.completion_tokens_details);
+  const outputDetails = asRecord(tokenRecord.output_tokens_details);
   return toFiniteNumber(
-    tokenRecord.reasoning ?? tokenRecord.reasoning_tokens ?? completionDetails.reasoning_tokens
+    tokenRecord.reasoning ??
+      tokenRecord.reasoning_tokens ??
+      completionDetails.reasoning_tokens ??
+      outputDetails.reasoning_tokens
   );
 }
 
-// Non-greedy, single-capture, no nested variable-length quantifiers → ReDoS-safe.
-const THINK_BLOCK_RE = /<think>([\s\S]*?)<\/think>/gi;
+const THINK_OPEN_RE = /<think>/gi;
+const THINK_CLOSE_RE = /<\/think>/gi;
+
+type ObservedReasoning = { source: "content" | "think" | null; chars: number };
+
+// Two literal searches that only move forward, stopping at the first unclosed tag.
+// One lazy `<think>([\s\S]*?)</think>` retries from every unclosed `<think>`, which
+// is quadratic, and no-log attempts scan the untruncated response on the request path.
+function countThinkTagChars(text: string): number {
+  let chars = 0;
+  let cursor = 0;
+  while (true) {
+    THINK_OPEN_RE.lastIndex = cursor;
+    const open = THINK_OPEN_RE.exec(text);
+    if (!open) return chars;
+    const contentStart = open.index + open[0].length;
+    THINK_CLOSE_RE.lastIndex = contentStart;
+    const close = THINK_CLOSE_RE.exec(text);
+    if (!close) return chars;
+    chars += close.index - contentStart;
+    cursor = close.index + close[0].length;
+  }
+}
+
+// Claude-format content arrays — native Claude bodies, or the same blocks
+// wrapped in an OpenAI `choices[0].message` by Claude-compatible upstreams. Only
+// readable `thinking` text counts; `redacted_thinking` carries no observable chars.
+function observeContentBlocks(blocks: unknown[]): ObservedReasoning {
+  let thinkingChars = 0;
+  let thinkTagChars = 0;
+  for (const block of blocks) {
+    const record = asRecord(block);
+    if (
+      record.type === "thinking" &&
+      typeof record.thinking === "string" &&
+      record.thinking.trim().length > 0
+    ) {
+      thinkingChars += record.thinking.length;
+    } else if (record.type === "text" && typeof record.text === "string") {
+      thinkTagChars += countThinkTagChars(record.text);
+    }
+  }
+  if (thinkingChars > 0) return { source: "content", chars: thinkingChars };
+  if (thinkTagChars > 0) return { source: "think", chars: thinkTagChars };
+  return { source: null, chars: 0 };
+}
 
 /**
  * Inspect an assistant message for reasoning/thinking content that the usage
@@ -124,10 +194,7 @@ const THINK_BLOCK_RE = /<think>([\s\S]*?)<\/think>/gi;
  * only so call logs can distinguish "reasoned but metered 0" from
  * "did not reason at all" without corrupting billing.
  */
-export function getObservedReasoning(message: unknown): {
-  source: "content" | "think" | null;
-  chars: number;
-} {
+export function getObservedReasoning(message: unknown): ObservedReasoning {
   const record = asRecord(message);
 
   // Explicit reasoning field: `reasoning_content` is the raw provider field;
@@ -137,13 +204,12 @@ export function getObservedReasoning(message: unknown): {
     return { source: "content", chars: explicit.length };
   }
 
-  // Inline <think>...</think> blocks embedded in message content.
   const content = record.content;
+  if (Array.isArray(content)) return observeContentBlocks(content);
+
+  // Inline <think>...</think> blocks embedded in message content.
   if (typeof content === "string" && content.length > 0) {
-    let chars = 0;
-    for (const match of content.matchAll(THINK_BLOCK_RE)) {
-      chars += (match[1] ?? "").length;
-    }
+    const chars = countThinkTagChars(content);
     if (chars > 0) return { source: "think", chars };
   }
 
@@ -155,7 +221,11 @@ export function getObservedReasoning(message: unknown): {
 // vs `0` when the provider explicitly reported zero.
 
 function hasAnyKey(record: JsonRecord, keys: string[]): boolean {
-  return keys.some((k) => record[k] !== undefined && record[k] !== null);
+  return keys.some((k) => {
+    const value = record[k];
+    const normalized = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+    return usableTokenCounter(normalized);
+  });
 }
 
 /**
@@ -163,6 +233,7 @@ function hasAnyKey(record: JsonRecord, keys: string[]): boolean {
  * report any cache-read field at all.
  */
 export function getPromptCacheReadTokensOrNull(tokens: unknown): number | null {
+  if (readUsageEvidence(tokens)?.cacheRead.source === "unknown") return null;
   const tokenRecord = asRecord(tokens);
   const promptDetails = getPromptTokenDetails(tokenRecord);
   if (
@@ -179,19 +250,12 @@ export function getPromptCacheReadTokensOrNull(tokens: unknown): number | null {
  * provider didn't report any cache-creation field at all.
  */
 export function getPromptCacheCreationTokensOrNull(tokens: unknown): number | null {
+  if (readUsageEvidence(tokens)?.cacheCreation.source === "unknown") return null;
   const tokenRecord = asRecord(tokens);
   const promptDetails = getPromptTokenDetails(tokenRecord);
   if (
-    hasAnyKey(tokenRecord, [
-      "cacheCreation",
-      "cache_creation_input_tokens",
-      "cache_write_tokens",
-    ]) ||
-    hasAnyKey(promptDetails, [
-      "cache_creation_tokens",
-      "cache_creation_input_tokens",
-      "cache_write_tokens",
-    ])
+    hasAnyKey(tokenRecord, [...CACHE_CREATION_TOKEN_KEYS]) ||
+    hasAnyKey(promptDetails, [...CACHE_CREATION_TOKEN_DETAIL_KEYS])
   ) {
     return getPromptCacheCreationTokens(tokens);
   }
@@ -210,6 +274,23 @@ export function getReasoningTokensOrNull(tokens: unknown): number | null {
     hasAnyKey(completionDetails, ["reasoning_tokens"])
   ) {
     return getReasoningTokens(tokens);
+  }
+  return null;
+}
+
+/**
+ * Return non-cached (fresh) input tokens, or `null` if the provider didn't
+ * report any. Command Code reports this as `inputTokenDetails.noCacheTokens`.
+ * Informational only — the value is already included in prompt_tokens, so it
+ * must never be added to metering totals (see commandCode.ts usageFromCommandCode).
+ */
+export function getNoCacheTokens(tokens: unknown): number | null {
+  const tokenRecord = asRecord(tokens);
+  const promptDetails = getPromptTokenDetails(tokenRecord);
+  if (hasAnyKey(tokenRecord, ["no_cache_tokens"]) || hasAnyKey(promptDetails, ["noCacheTokens"])) {
+    return toFiniteNumber(
+      tokenRecord.no_cache_tokens ?? promptDetails.noCacheTokens ?? tokenRecord.noCacheTokens
+    );
   }
   return null;
 }

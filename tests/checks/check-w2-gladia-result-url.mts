@@ -7,6 +7,16 @@ process.on("warning", () => {});
 
 const { handleAudioTranscription } = await import("../../open-sse/handlers/audioTranscription.ts");
 const { getTranscriptionProvider } = await import("../../open-sse/config/audioRegistry.ts");
+const { setSafeOutboundPinnedFetchTestOverride } =
+  await import("../../src/shared/network/safeOutboundFetch.ts");
+const dns = (await import("node:dns")).default;
+// The poll looks the host up and pins its connection to the checked address. Offline: every name
+// answers with a public documentation address, so only the handler's origin rule can refuse a
+// result_url on another host (a private answer would let the address block refuse it instead).
+const realLookup = dns.promises.lookup;
+dns.promises.lookup = (async () => [
+  { address: "93.184.215.14", family: 4 },
+]) as unknown as typeof dns.promises.lookup;
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -19,7 +29,7 @@ const realFetch = globalThis.fetch;
 
 function install(resultUrl: string) {
   const polled: Array<{ url: string; key: string | null }> = [];
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  const stub = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
     const json = (value: unknown) =>
       new Response(JSON.stringify(value), {
@@ -36,6 +46,9 @@ function install(resultUrl: string) {
     polled.push({ url, key: headers.get("x-gladia-key") });
     return json({ status: "done", result: { transcription: { full_transcript: "hello there" } } });
   }) as typeof fetch;
+  // The pinned poll opens its own connection, past globalThis.fetch: it gets the same fake.
+  globalThis.fetch = stub;
+  setSafeOutboundPinnedFetchTestOverride(() => stub);
   return polled;
 }
 
@@ -81,6 +94,8 @@ try {
   }
 } finally {
   globalThis.fetch = realFetch;
+  setSafeOutboundPinnedFetchTestOverride(undefined);
+  dns.promises.lookup = realLookup;
 }
 
 console.log(failed ? `${failed} failed` : "all passed");

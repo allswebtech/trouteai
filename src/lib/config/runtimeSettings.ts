@@ -1,6 +1,24 @@
+import {
+  normalizeAntigravityCreditsOverride,
+  type CreditsMode,
+} from "@trouteai/open-sse/config/antigravityCreditsMode.ts";
+import { setAntigravityCreditsMode } from "@trouteai/open-sse/services/antigravityCredits.ts";
 import { clearHealthCheckLogCache } from "@/lib/tokenHealthCheck";
 import { setCustomBannedSignals } from "@trouteai/open-sse/services/accountFallback.ts";
+import { setOpencodeServerSettings } from "@trouteai/open-sse/services/opencodeServerSettings.ts";
+import {
+  setOperatorProviderErrorDefaults,
+  setOperatorProviderErrorRules,
+  type OperatorProviderErrorDefault,
+  type OperatorProviderErrorRule,
+} from "@trouteai/open-sse/config/providerErrorRules.ts";
 import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
+import { isSpawnCapableBypassPrefix } from "@/shared/constants/spawnCapablePrefixes";
+import {
+  normalizeCliVersionOverrides,
+  setCliVersionOverrides,
+  type CliVersionOverrides,
+} from "@trouteai/open-sse/config/cliVersions.ts";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -13,12 +31,16 @@ export type RuntimeReloadSection =
   | "usageTracking"
   | "healthCheckLogs"
   | "thoughtSignature"
+  | "antigravityCredits"
   | "modelsDevSync"
   | "corsOrigins"
   | "ccBridgeTransforms"
   | "systemTransforms"
+  | "systemPrompt"
   | "authzBypass"
-  | "bannedSignals";
+  | "bannedSignals"
+  | "opencodeServer"
+  | "cliVersionOverrides";
 
 export interface RuntimeReloadChange {
   section: RuntimeReloadSection;
@@ -38,6 +60,7 @@ interface RuntimeSettingsSnapshot {
   cliCompatProviders: string[];
   alwaysPreserveClientCache: string;
   antigravitySignatureCacheMode: string;
+  antigravityCreditsMode: CreditsMode | null;
   usageTokenBuffer: unknown;
   hideHealthCheckLogs: boolean;
   modelsDevSyncEnabled: boolean;
@@ -45,16 +68,21 @@ interface RuntimeSettingsSnapshot {
   corsOrigins: string;
   ccBridgeTransforms: unknown;
   systemTransforms: unknown;
+  systemPrompt: unknown;
   authzBypass: AuthzBypassSnapshot;
   customBannedSignals: string[];
+  providerErrorRules: Record<string, OperatorProviderErrorRule[]> | null;
+  opencodeServerUrl: string;
+  providerErrorDefaults: Record<string, OperatorProviderErrorDefault> | null;
+  cliVersionOverrides: CliVersionOverrides;
 }
 
-// Default bypass policy: kill-switch on, no bypassable prefixes. Mirrors the
-// compile-time constant so cold-boot requests (before the first
+// Default bypass policy: kill-switch on, the read-only `/api/resilience/connections` bypassable.
+// Mirrors the compile-time constant so cold-boot requests (before the first
 // `applyRuntimeSettings` call) behave the same.
 const DEFAULT_AUTHZ_BYPASS_SNAPSHOT: AuthzBypassSnapshot = {
   enabled: true,
-  prefixes: [],
+  prefixes: ["/api/resilience/connections"],
 };
 
 const DEFAULT_RUNTIME_SETTINGS_SNAPSHOT: RuntimeSettingsSnapshot = {
@@ -65,6 +93,7 @@ const DEFAULT_RUNTIME_SETTINGS_SNAPSHOT: RuntimeSettingsSnapshot = {
   cliCompatProviders: [],
   alwaysPreserveClientCache: "auto",
   antigravitySignatureCacheMode: "enabled",
+  antigravityCreditsMode: null,
   usageTokenBuffer: null,
   hideHealthCheckLogs: false,
   modelsDevSyncEnabled: false,
@@ -72,17 +101,41 @@ const DEFAULT_RUNTIME_SETTINGS_SNAPSHOT: RuntimeSettingsSnapshot = {
   corsOrigins: "",
   ccBridgeTransforms: null,
   systemTransforms: null,
+  systemPrompt: null,
   authzBypass: DEFAULT_AUTHZ_BYPASS_SNAPSHOT,
   customBannedSignals: [],
+  providerErrorRules: null,
+  opencodeServerUrl: "",
+  providerErrorDefaults: null,
+  cliVersionOverrides: {},
 };
 
 let lastAppliedSnapshot: RuntimeSettingsSnapshot | null = null;
 
-// Module-local mirror of the current bypass policy. Read by the route guard
-// on every non-loopback hit to a LOCAL_ONLY path via `getAuthzBypassSnapshot`.
+// Shared bypass-policy store, read by the route guard on every non-loopback hit
+// to a LOCAL_ONLY path via `getAuthzBypassSnapshot`. Backed by `globalThis` —
+// NOT a plain module-local `let` — so every Next.js standalone-build webpack
+// chunk that imports this module (e.g. the settings-PATCH route's bundle vs.
+// the proxy route-guard's bundle) shares one object. A module-local `let`
+// would leave a manage-scope-configured bypass prefix invisible to whichever
+// bundle evaluates the route guard, the same class of defect
+// previously fixed via globalThis in systemPrompt.ts and
+// modelDeprecation.ts.
+const AUTHZ_BYPASS_GLOBAL_KEY = "__trouteai_authzBypass_config__";
+const _authzBypassStore = globalThis as unknown as Record<string, AuthzBypassSnapshot | undefined>;
+
 // Initialised to the default so cold-boot requests (before any
 // `applyRuntimeSettings` call) behave identically to the defaults.
-let currentAuthzBypass: AuthzBypassSnapshot = DEFAULT_AUTHZ_BYPASS_SNAPSHOT;
+function getCurrentAuthzBypass(): AuthzBypassSnapshot {
+  if (!_authzBypassStore[AUTHZ_BYPASS_GLOBAL_KEY]) {
+    _authzBypassStore[AUTHZ_BYPASS_GLOBAL_KEY] = DEFAULT_AUTHZ_BYPASS_SNAPSHOT;
+  }
+  return _authzBypassStore[AUTHZ_BYPASS_GLOBAL_KEY]!;
+}
+
+function setCurrentAuthzBypass(snapshot: AuthzBypassSnapshot): void {
+  _authzBypassStore[AUTHZ_BYPASS_GLOBAL_KEY] = snapshot;
+}
 
 function isTruthyEnvFlag(value: string | undefined): boolean {
   if (typeof value !== "string") return false;
@@ -137,6 +190,49 @@ function normalizeStringArray(value: unknown): string[] {
         .filter((entry) => entry.length > 0)
     )
   );
+}
+
+/**
+ * Defensive shape-check of operator-declared error rules pulled from settings.
+ * The settings schema already validates this on write; this guard prevents a
+ * malformed stored value (or an unexpected shape) from crashing the
+ * error-classification hot path. Returns null when the value is missing or not
+ * a record of non-empty rule arrays.
+ */
+function normalizeOperatorProviderErrorRules(
+  value: unknown
+): Record<string, OperatorProviderErrorRule[]> | null {
+  if (value === null || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const result: Record<string, OperatorProviderErrorRule[]> = {};
+  for (const [provider, list] of Object.entries(record)) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    const rules = list.filter(
+      (entry): entry is OperatorProviderErrorRule =>
+        !!entry &&
+        typeof entry === "object" &&
+        (typeof (entry as OperatorProviderErrorRule).status === "number" ||
+          typeof (entry as OperatorProviderErrorRule).match === "string") &&
+        typeof (entry as OperatorProviderErrorRule).scope === "string"
+    );
+    if (rules.length > 0) result[provider.toLowerCase()] = rules;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+/** Same defensive shape-check for the operator catch-all defaults. */
+function normalizeOperatorProviderErrorDefaults(
+  value: unknown
+): Record<string, OperatorProviderErrorDefault> | null {
+  if (value === null || typeof value !== "object") return null;
+  const result: Record<string, OperatorProviderErrorDefault> = {};
+  for (const [provider, entry] of Object.entries(value as Record<string, unknown>)) {
+    const cooldownMs = (entry as OperatorProviderErrorDefault | null)?.cooldownMs;
+    if (typeof cooldownMs === "number" && cooldownMs > 0) {
+      result[provider.toLowerCase()] = entry as OperatorProviderErrorDefault;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : null;
 }
 
 function normalizeStringRecord(value: unknown): Record<string, string> {
@@ -198,7 +294,14 @@ function normalizeAuthzBypass(settings: Record<string, unknown>): AuthzBypassSna
         new Set(
           rawPrefixes
             .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
-            .filter((entry) => entry.length > 0 && entry.startsWith("/"))
+            // Defence-in-depth (Hard Rules): the settings PATCH schema already
+            // refuses spawn-capable prefixes, but other write paths (legacy JSON import,
+            // full DB restore, hand-edited rows) bypass that schema. Never let one of
+            // them become a live bypass entry.
+            .filter(
+              (entry) =>
+                entry.length > 0 && entry.startsWith("/") && !isSpawnCapableBypassPrefix(entry)
+            )
         )
       )
     : [...DEFAULT_AUTHZ_BYPASS_SNAPSHOT.prefixes];
@@ -212,11 +315,11 @@ function normalizeAuthzBypass(settings: Record<string, unknown>): AuthzBypassSna
  * Returns the default snapshot (`{ enabled: true, prefixes: [] }`)
  * before the first `applyRuntimeSettings` call. Mutated only by `applyAuthzBypassSection`.
  *
- * Hot-reload latency: <50 ms (no I/O, no async, pure read of module-local
- * state). Spec §Non-Functional Requirements / Performance.
+ * Hot-reload latency: <50 ms (no I/O, no async, pure read of the shared
+ * globalThis-backed store). Spec §Non-Functional Requirements / Performance.
  */
 export function getAuthzBypassSnapshot(): AuthzBypassSnapshot {
-  return currentAuthzBypass;
+  return getCurrentAuthzBypass();
 }
 
 export function buildRuntimeSettingsSnapshot(
@@ -237,6 +340,7 @@ export function buildRuntimeSettingsSnapshot(
       typeof settings.antigravitySignatureCacheMode === "string"
         ? settings.antigravitySignatureCacheMode
         : DEFAULT_RUNTIME_SETTINGS_SNAPSHOT.antigravitySignatureCacheMode,
+    antigravityCreditsMode: normalizeAntigravityCreditsOverride(settings.antigravityCreditsMode),
     usageTokenBuffer: settings.usageTokenBuffer ?? null,
     hideHealthCheckLogs: settings.hideHealthCheckLogs === true,
     modelsDevSyncEnabled: settings.modelsDevSyncEnabled === true,
@@ -244,8 +348,16 @@ export function buildRuntimeSettingsSnapshot(
     corsOrigins: typeof settings.corsOrigins === "string" ? settings.corsOrigins : "",
     ccBridgeTransforms: parseStoredJson(settings.ccBridgeTransforms, "ccBridgeTransforms"),
     systemTransforms: parseStoredJson(settings.systemTransforms, "systemTransforms"),
+    systemPrompt: settings.systemPrompt
+      ? parseStoredJson(settings.systemPrompt, "systemPrompt")
+      : null,
     authzBypass: normalizeAuthzBypass(settings),
     customBannedSignals: normalizeStringArray(settings.customBannedSignals),
+    providerErrorRules: normalizeOperatorProviderErrorRules(settings.providerErrorRules),
+    opencodeServerUrl:
+      typeof settings.opencode_server_url === "string" ? settings.opencode_server_url.trim() : "",
+    providerErrorDefaults: normalizeOperatorProviderErrorDefaults(settings.providerErrorDefaults),
+    cliVersionOverrides: normalizeCliVersionOverrides(settings.cliVersionOverrides),
   };
 }
 
@@ -290,10 +402,11 @@ async function applyBackgroundDegradationSection(backgroundDegradation: JsonReco
 
   setBackgroundDegradationConfig({
     enabled: backgroundDegradation.enabled === true,
-    degradationMap: {
-      ...getDefaultDegradationMap(),
-      ...normalizeStringRecord(backgroundDegradation.degradationMap),
-    },
+    // a present stored record is authoritative for degradationMap — do NOT back-fill
+    // defaults, or a key the user deleted (absent from the stored map) resurrects on every
+    // apply/restart. Mirrors detectionPatterns below, which already treats a present stored
+    // value as authoritative and only falls back to defaults when it is empty.
+    degradationMap: normalizeStringRecord(backgroundDegradation.degradationMap),
     detectionPatterns:
       normalizeStringArray(backgroundDegradation.detectionPatterns).length > 0
         ? normalizeStringArray(backgroundDegradation.detectionPatterns)
@@ -357,7 +470,7 @@ async function applyCcBridgeTransformsSection(ccBridgeTransforms: unknown) {
  * (<50 ms hot-reload) is structurally satisfied by this shape.
  */
 function applyAuthzBypassSection(snapshot: AuthzBypassSnapshot) {
-  currentAuthzBypass = { enabled: snapshot.enabled, prefixes: [...snapshot.prefixes] };
+  setCurrentAuthzBypass({ enabled: snapshot.enabled, prefixes: [...snapshot.prefixes] });
 }
 
 async function applySystemTransformsSection(systemTransforms: unknown) {
@@ -376,23 +489,43 @@ async function applySystemTransformsSection(systemTransforms: unknown) {
   setSystemTransformsConfig(systemTransforms);
 }
 
+async function applySystemPromptSection(systemPrompt: unknown) {
+  const { setSystemPromptConfig } = await import("@trouteai/open-sse/services/systemPrompt.ts");
+
+  if (systemPrompt && typeof systemPrompt === "object") {
+    setSystemPromptConfig(systemPrompt as Record<string, unknown>);
+  } else {
+    setSystemPromptConfig({
+      enabled: false,
+      prefixPrompt: "",
+      suffixPrompt: "",
+      prompt: "",
+    });
+  }
+}
+
 async function applyModelsDevSyncSection(
   previousSnapshot: RuntimeSettingsSnapshot,
   currentSnapshot: RuntimeSettingsSnapshot,
   force: boolean
 ) {
-  const { startPeriodicSync, stopPeriodicSync } = await import("@/lib/modelsDevSync");
+  const {
+    startPeriodicSync,
+    stopPeriodicSync,
+    isModelsDevSyncEnvDisabled,
+    isModelsDevSyncEnvForcedOn,
+  } = await import("@/lib/modelsDevSync");
   const skipBackgroundSyncInTests =
     (isAutomatedTestProcess() && process.env.TROUTEAI_ENABLE_RUNTIME_BACKGROUND_TASKS !== "1") ||
     isTruthyEnvFlag(process.env.TROUTEAI_DISABLE_BACKGROUND_SERVICES);
 
-  if (skipBackgroundSyncInTests) {
+  if (skipBackgroundSyncInTests || isModelsDevSyncEnvDisabled()) {
     stopPeriodicSync();
     return;
   }
 
   const wasEnabled = previousSnapshot.modelsDevSyncEnabled === true;
-  const isEnabled = currentSnapshot.modelsDevSyncEnabled === true;
+  const isEnabled = isModelsDevSyncEnvForcedOn() || currentSnapshot.modelsDevSyncEnabled === true;
   const intervalChanged =
     previousSnapshot.modelsDevSyncInterval !== currentSnapshot.modelsDevSyncInterval;
 
@@ -420,6 +553,20 @@ async function applyModelsDevSyncSection(
   }
 }
 
+function applyAntigravityCreditsSection(
+  settings: JsonRecord,
+  currentMode: CreditsMode | null,
+  previousMode: CreditsMode | null,
+  force: boolean,
+  markChanged: (section: RuntimeReloadSection) => void
+): void {
+  // Full DB snapshots provide null for inherited mode. A partial reload that
+  // omits the field must not clear an existing override.
+  if (settings.antigravityCreditsMode === undefined) return;
+  setAntigravityCreditsMode(currentMode);
+  if (force || currentMode !== previousMode) markChanged("antigravityCredits");
+}
+
 export async function applyRuntimeSettings(
   settings: Record<string, unknown>,
   options: { force?: boolean; source?: string } = {}
@@ -437,6 +584,14 @@ export async function applyRuntimeSettings(
 
   const hasChanged = <T>(currentValue: T, previousValue: T) =>
     stableSerialize(currentValue) !== stableSerialize(previousValue);
+
+  applyAntigravityCreditsSection(
+    settings,
+    currentSnapshot.antigravityCreditsMode,
+    previousSnapshot.antigravityCreditsMode,
+    force,
+    markChanged
+  );
 
   if (force || hasChanged(currentSnapshot.payloadRules, previousSnapshot.payloadRules)) {
     await applyPayloadRulesSection(currentSnapshot.payloadRules);
@@ -536,6 +691,11 @@ export async function applyRuntimeSettings(
     markChanged("systemTransforms");
   }
 
+  if (force || hasChanged(currentSnapshot.systemPrompt, previousSnapshot.systemPrompt)) {
+    await applySystemPromptSection(currentSnapshot.systemPrompt);
+    markChanged("systemPrompt");
+  }
+
   if (force || hasChanged(currentSnapshot.authzBypass, previousSnapshot.authzBypass)) {
     applyAuthzBypassSection(currentSnapshot.authzBypass);
     markChanged("authzBypass");
@@ -549,11 +709,48 @@ export async function applyRuntimeSettings(
     markChanged("bannedSignals");
   }
 
+  if (
+    force ||
+    hasChanged(currentSnapshot.providerErrorRules, previousSnapshot.providerErrorRules)
+  ) {
+    setOperatorProviderErrorRules(currentSnapshot.providerErrorRules ?? undefined);
+  }
+
+  if (force || hasChanged(currentSnapshot.opencodeServerUrl, previousSnapshot.opencodeServerUrl)) {
+    setOpencodeServerSettings({ url: currentSnapshot.opencodeServerUrl });
+    markChanged("opencodeServer");
+  }
+
+  if (
+    force ||
+    hasChanged(currentSnapshot.providerErrorDefaults, previousSnapshot.providerErrorDefaults)
+  ) {
+    setOperatorProviderErrorDefaults(currentSnapshot.providerErrorDefaults ?? undefined);
+  }
+
+  // CLI client-version overrides: swap the shared leaf store the Claude Code /
+  // Codex identity presets read on every request. Cheap and idempotent, so it is
+  // safe on every settings write (dashboard edit, import-json, config restore).
+  //
+  // An ABSENT field is not the same as an empty one here. Both production
+  // callers pass getSettings() output, where the key is always present (default
+  // `{}`), but a caller holding a PARTIAL settings object must never be able to
+  // silently drop a value that goes onto the wire as a client fingerprint —
+  // unlike the visible toggles above, this one failing is invisible.
+  if (
+    settings.cliVersionOverrides !== undefined &&
+    (force || hasChanged(currentSnapshot.cliVersionOverrides, previousSnapshot.cliVersionOverrides))
+  ) {
+    setCliVersionOverrides(currentSnapshot.cliVersionOverrides);
+    markChanged("cliVersionOverrides");
+  }
+
   lastAppliedSnapshot = currentSnapshot;
   return changes;
 }
 
 export function resetRuntimeSettingsStateForTests() {
   lastAppliedSnapshot = null;
-  currentAuthzBypass = DEFAULT_AUTHZ_BYPASS_SNAPSHOT;
+  setCurrentAuthzBypass(DEFAULT_AUTHZ_BYPASS_SNAPSHOT);
+  setAntigravityCreditsMode(null);
 }

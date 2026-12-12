@@ -143,26 +143,23 @@ async function send(opts: SendOptions) {
   }
   const clientBody = body();
   const before = JSON.stringify(clientBody);
-  const { sent } = await send({ provider: "minimax", model: "MiniMax-M2", body: clientBody });
+  const { sent } = await send({ provider: "wafer", model: "MiniMax-M2.7", body: clientBody });
   check(
-    "minimax: output_config.format removed, effort kept",
+    "wafer: output_config.format removed, effort kept",
     sent[0]?.output_config?.format === undefined && sent[0]?.output_config?.effort === "low",
     JSON.stringify(sent[0]?.output_config)
   );
-  check(
-    "minimax: the client's output_config is not changed",
-    JSON.stringify(clientBody) === before
-  );
+  check("wafer: the client's output_config is not changed", JSON.stringify(clientBody) === before);
 
   const formatOnly = { ...body(), output_config: { format: { type: "json_schema" } } };
   const { sent: sent2 } = await send({
-    provider: "minimax",
-    model: "MiniMax-M2",
+    provider: "wafer",
+    model: "MiniMax-M2.7",
     body: formatOnly,
   });
-  check("minimax: an output_config left empty is removed", !("output_config" in (sent2[0] ?? {})));
+  check("wafer: an output_config left empty is removed", !("output_config" in (sent2[0] ?? {})));
   check(
-    "minimax: the format-only client object is not changed",
+    "wafer: the format-only client object is not changed",
     (formatOnly.output_config as any).format?.type === "json_schema"
   );
 
@@ -212,13 +209,13 @@ async function send(opts: SendOptions) {
   });
   const names = (s: any) => (Array.isArray(s?.tools) ? s.tools.map((t: any) => t?.name) : []);
   const hasAddition = (s: any) => JSON.stringify(s?.messages ?? []).includes('"tool_addition"');
-  const { sent } = await send({ provider: "minimax", model: "MiniMax-M2", body: body() });
+  const { sent } = await send({ provider: "wafer", model: "MiniMax-M2.7", body: body() });
   check(
-    "minimax: the deferred MCP tool is in tools[]",
+    "wafer: the deferred MCP tool is in tools[]",
     names(sent[0]).includes("mcp__x__search") && names(sent[0]).includes("Read"),
     names(sent[0]).join(",")
   );
-  check("minimax: no tool_addition block is sent", !hasAddition(sent[0]));
+  check("wafer: no tool_addition block is sent", !hasAddition(sent[0]));
   const { sent: sentA } = await send({
     provider: "anthropic",
     model: "claude-sonnet-4-5",
@@ -285,8 +282,8 @@ async function send(opts: SendOptions) {
       JSON.stringify(clientBody) === before
     );
   }
-  const { sent } = await send({ provider: "minimax", model: "MiniMax-M2", body: body() });
-  check("minimax: its own history is sent as it is", ids(sent[0]).includes("call_abc"));
+  const { sent } = await send({ provider: "wafer", model: "MiniMax-M2.7", body: body() });
+  check("wafer: its own history is sent as it is", ids(sent[0]).includes("call_abc"));
 }
 
 // ---- Claude passthrough: prompt-cache breakpoints --------------------------------------------
@@ -333,8 +330,8 @@ async function send(opts: SendOptions) {
     markers(sentOwn[0]) === 1
   );
 
-  const { sent: sentMm } = await send({ provider: "minimax", model: "MiniMax-M2", body: body() });
-  check("minimax: no breakpoints are added", markers(sentMm[0]) === 0);
+  const { sent: sentMm } = await send({ provider: "wafer", model: "MiniMax-M2.7", body: body() });
+  check("wafer: no breakpoints are added", markers(sentMm[0]) === 0);
 
   const { sent: sentCcKey } = await send({
     provider: "anthropic",

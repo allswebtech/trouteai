@@ -9,7 +9,7 @@ import {
 import {
   generateAntigravityRequestId,
   getAntigravityEnvelopeUserAgent,
-  getAntigravitySessionId,
+  getAntigravityConversationSessionId,
 } from "../../services/antigravityIdentity.ts";
 import { fixToolPairs } from "../../services/contextManager.ts";
 import {
@@ -18,15 +18,35 @@ import {
   getDefaultThinkingBudget,
 } from "../../../src/lib/modelCapabilities.ts";
 import { getModelSpec } from "../../../src/shared/constants/modelSpecs.ts";
+import {
+  gemini38ThinkingConfig,
+  isGeminiThinkingLevelModel,
+  resolveNativeGeminiThinking,
+} from "../../services/thinkingBudget.ts";
 
 import {
   DEFAULT_SAFETY_SETTINGS,
+  buildGeminiThinkingConfig,
+  geminiModelRejectsThinkingConfig,
   convertOpenAIContentToParts,
   extractTextContent,
   tryParseJSON,
   cleanJSONSchemaForAntigravity,
 } from "../helpers/geminiHelper.ts";
 import { buildGeminiTools, sanitizeGeminiToolName } from "../helpers/geminiToolsSanitizer.ts";
+import { createSchemaBudget } from "../helpers/schemaBudget.ts";
+import {
+  isAntigravityEffortTierSelectionEnabled,
+  resolveAntigravityModelId,
+} from "../../config/antigravityModelAliases.ts";
+import {
+  isGeminiTrailingModelTurnRejectingModel,
+  stripTrailingGeminiModelTurns,
+} from "../helpers/geminiTrailingModelTurn.ts";
+import {
+  normalizeGeminiToolCallIds,
+  validateChronologicalToolCallIds,
+} from "./openai-to-gemini/toolCallIds.ts";
 import {
   type GeminiGenerationConfig,
   isVertexGeminiProvider,
@@ -40,8 +60,20 @@ import {
   escapeHistoricalContextAttribute,
   escapeHistoricalContextContent,
   buildHistoricalToolResultContext,
+  type GeminiPart,
+  type GeminiContent,
+  mergeConsecutiveSameRoleContents,
+  moveFunctionResponsesLast,
+  ensureHistoryDoesNotOpenWithFunctionCall,
   sanitizeFunctionResponseData,
 } from "./openai-to-gemini/helpers.ts";
+
+export {
+  mergeConsecutiveSameRoleContents,
+  ensureHistoryDoesNotOpenWithFunctionCall,
+  type GeminiContent,
+  type GeminiPart,
+};
 
 // Observed Antigravity wrapper output cap, not an underlying model capability.
 // Keep this bridge-local: Antigravity currently caps visible output around 16K.
@@ -57,9 +89,6 @@ const GEMINI_BUILTIN_TOOL_NAMES = new Set<string>([
   "search_web",
   "googleSearch",
 ]);
-
-type GeminiPart = Record<string, unknown>;
-type GeminiContent = { role: string; parts: GeminiPart[] };
 
 type GeminiFunctionDeclaration = {
   name: string;
@@ -120,6 +149,19 @@ function convertOpenAIToolChoiceToGemini(choice: unknown): GeminiFunctionCalling
   return { mode: "VALIDATED" };
 }
 
+// A tool message content may be an array of text parts. Gemini should see the text itself,
+// not a JSON list of {type, text} objects. Arrays with any other part stay as they are.
+export function joinToolTextParts(content: unknown): unknown {
+  if (!Array.isArray(content) || content.length === 0) return content;
+  const texts: string[] = [];
+  for (const part of content) {
+    const record = part as { type?: unknown; text?: unknown } | null;
+    if (record?.type !== "text" || typeof record.text !== "string") return content;
+    texts.push(record.text);
+  }
+  return texts.join("\n");
+}
+
 type CloudCodeEnvelope = {
   project: string;
   model?: string;
@@ -160,58 +202,55 @@ type GeminiToolNameOptions = {
   supportsSignatureBypass?: boolean;
 };
 
-// A tool message's content may be an array of text parts. Gemini should get the text itself, as
-// for a string content, not a JSON list of {type, text} objects. An array with any other part
-// stays as it is.
-export function joinToolTextParts(content: unknown): unknown {
-  if (!Array.isArray(content) || content.length === 0) return content;
-  const texts: string[] = [];
-  for (const part of content) {
-    const record = part as { type?: unknown; text?: unknown } | null;
-    if (record?.type !== "text" || typeof record.text !== "string") return content;
-    texts.push(record.text);
-  }
-  return texts.join("\n");
+const TIERED_GEMINI_FLASH_MODEL = /(?:^|\/)gemini-3\.[678]-flash(?:-(?:tiered|low|medium|high))?$/i;
+
+function floorGeminiFlashThinkingLevel(model: string, level: string): string {
+  // These Flash families accept low, medium and high as thinking levels.
+  return typeof level === "string" &&
+    level.toLowerCase() === "minimal" &&
+    TIERED_GEMINI_FLASH_MODEL.test(model)
+    ? "low"
+    : level;
 }
 
-// Gemini-family APIs (incl. Antigravity / Vertex) reject a `contents[]` array that
-// has two adjacent entries with the same role:
-//   400 INVALID_ARGUMENT "Request contains consecutive messages with the same role".
-// Client history that carries consecutive user turns — or a tool-result turn (mapped
-// to role:"user") immediately followed by a plain user turn — would otherwise leak
-// that invalid alternation through. Merge adjacent same-role entries by concatenating
-// their parts, the same normalization the Kiro and Claude request paths already apply
-//
-// When the merge folds a tool-result turn (functionResponse parts) together with a following
-// plain user turn, plain concatenation gives [functionResponse, text]. Gemini 4 rejects a user
-// turn whose last part is not a functionResponse ("Requests ending with a model turn are not
-// supported"), while [text, functionResponse] is accepted by Gemini 4, 3.x and 2.5 alike, so a
-// merged turn keeps its functionResponse parts at the end (in their own order).
-function isFunctionResponsePart(part: GeminiPart): boolean {
-  return !!part && typeof part === "object" && "functionResponse" in part;
-}
-
-function moveFunctionResponsesLast(parts: GeminiPart[]): GeminiPart[] {
-  const others: GeminiPart[] = [];
-  const responses: GeminiPart[] = [];
-  for (const part of parts) (isFunctionResponsePart(part) ? responses : others).push(part);
-  return responses.length === 0 ? parts : [...others, ...responses];
-}
-
-export function mergeConsecutiveSameRoleContents(contents: GeminiContent[]): GeminiContent[] {
-  const merged: GeminiContent[] = [];
-  for (const entry of contents) {
-    const last = merged[merged.length - 1];
-    if (last && last.role === entry.role) {
-      last.parts = moveFunctionResponsesLast([...last.parts, ...entry.parts]);
-    } else {
-      // Shallow-copy the entry and its `parts` array so a later same-role merge
-      // (`last.parts.push(...)`) never mutates the caller's input objects.
-      merged.push({ ...entry, parts: [...entry.parts] });
+// Gemini 3.x replaced the numeric `thinkingBudget` with the string enum
+// `thinkingConfig.thinkingLevel` (low|medium|high). Extract an explicit level
+// from the incoming OpenAI-format body, honoring both the camelCase and
+// snake_case spellings at the top level and nested under
+// generationConfig.thinkingConfig (the operator payload-override surface).
+// Native thinking-level models require supported enum values. Preserve the
+// pre-existing passthrough for models that do not use native thinking levels.
+function extractExplicitThinkingLevel(body: Record<string, unknown>, model: string): string | null {
+  const validatesNativeLevel = isGeminiThinkingLevelModel(model);
+  const gc = body.generationConfig as Record<string, unknown> | undefined;
+  const tc = gc?.thinkingConfig as Record<string, unknown> | undefined;
+  const tcSnake = gc?.thinking_config as Record<string, unknown> | undefined;
+  const candidates = [
+    tc?.thinkingLevel,
+    tcSnake?.thinkingLevel,
+    body.thinkingLevel,
+    body.thinking_level,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    if (!validatesNativeLevel) return floorGeminiFlashThinkingLevel(model, trimmed);
+    const level = trimmed.toLowerCase();
+    if (level === "minimal" || level === "low" || level === "medium" || level === "high") {
+      return floorGeminiFlashThinkingLevel(model, level);
     }
   }
-  return merged;
+  return null;
 }
+
+type GeminiBaseOptions = {
+  // Antigravity/Cloud Code only: keep a function-declared google_search
+  // callable instead of promoting it to native grounding when other callable
+  // functions are declared. Plain Gemini (AI Studio / Gemini CLI) keeps the
+  // historical promotion, so it stays off unless the Cloud Code caller sets it.
+  keepMixedGoogleSearchCallable?: boolean;
+};
 
 /**
  * Drop Claude Code's `x-anthropic-billing-header:` line from a system message. It rotates every
@@ -233,7 +272,8 @@ function openaiToGeminiBase(
   model: string,
   body: Record<string, unknown>,
   stream: boolean,
-  toolNameOptions: GeminiToolNameOptions = {}
+  toolNameOptions: GeminiToolNameOptions = {},
+  baseOptions: GeminiBaseOptions = {}
 ) {
   const result: GeminiRequest = {
     model: model,
@@ -241,6 +281,12 @@ function openaiToGeminiBase(
     generationConfig: {},
     safetySettings: body.safetySettings || DEFAULT_SAFETY_SETTINGS,
   };
+  // Gemini 3.x: an explicit thinkingLevel (from an operator payload override
+  // targeting generationConfig.thinkingConfig.thinkingLevel, or supplied
+  // directly) makes the numeric budget injected below redundant — and Google's
+  // 3.x migration guidance documents `thinkingBudget` as deprecated — so the
+  // level wins and no budget is set. Only the string level is forwarded.
+  const explicitThinkingLevel = extractExplicitThinkingLevel(body, model);
   const toolNameMap = new Map<string, string>();
   const sanitizeToolName = (name: string) =>
     sanitizeGeminiToolName(name, {
@@ -254,16 +300,18 @@ function openaiToGeminiBase(
   }
 
   // Generation config
-  if (body.temperature !== undefined) {
+  const allowSampling = !/(?:^|\/)gemini-4(?:$|[-.])/i.test(model);
+  if (allowSampling && body.temperature !== undefined) {
     result.generationConfig.temperature = body.temperature;
   }
-  if (body.top_p !== undefined) {
+  if (allowSampling && body.top_p !== undefined) {
     result.generationConfig.topP = body.top_p;
   }
-  if (body.top_k !== undefined) {
+  if (allowSampling && body.top_k !== undefined) {
     result.generationConfig.topK = body.top_k;
   }
-  // Only non-empty strings: Gemini refuses `stopSequences: [null]` (a client's `stop: null`).
+  // `stop: null` is how many OpenAI-compatible clients serialize "no stop"; wrapping it
+  // would send `stopSequences: [null]`, which Gemini rejects with a 400.
   const stopSequences = (Array.isArray(body.stop) ? body.stop : [body.stop]).filter(
     (value) => typeof value === "string" && value !== ""
   );
@@ -280,8 +328,16 @@ function openaiToGeminiBase(
 
   // Thinking / Reasoning support (Google Gemini 2.0+ Thinking models)
   // gemma-4 models return - 400: Thinking budget is not supported for this model.
-  // Mirrors the same guard in claude-to-gemini.ts (thinkingConfig only).
-  if (model.startsWith("gemma-4")) {
+  // Mirrors the same guard in claude-to-gemini.ts. Port of the thinkingConfig
+  // guard half of upstream (the signature-replay half of that PR
+  // is out of scope and not ported here).
+  // Models without thinking support (TTS, transcription, gemini-2.5-flash-image)
+  // 400 on ANY thinkingConfig, so every path below skips them.
+  const rejectsThinkingConfig = geminiModelRejectsThinkingConfig(model);
+  const nativeThinking = rejectsThinkingConfig ? null : resolveNativeGeminiThinking(model, body);
+  if (nativeThinking !== null) {
+    result.generationConfig.thinkingConfig = nativeThinking;
+  } else if (model.startsWith("gemma-4") || rejectsThinkingConfig) {
     // gemma-4 models returns - 400: Thinking budget is not supported for this model
   } else {
     // 1. OpenAI format: reasoning_effort (none/low/medium/high/auto/max/xhigh)
@@ -301,19 +357,24 @@ function openaiToGeminiBase(
         max: highBudget,
         xhigh: highBudget,
       };
+      const effort = floorGeminiFlashThinkingLevel(model, body.reasoning_effort as string);
       const budget =
-        budgetMap[body.reasoning_effort as string] ??
-        capThinkingBudget(model, getDefaultThinkingBudget(model) ?? 8192);
+        budgetMap[effort] ?? capThinkingBudget(model, getDefaultThinkingBudget(model) ?? 8192);
       // Always send thinkingConfig on this path — including for models with
       // thinkingBudgetCap:0 (e.g. gemini-3-flash), where the cap collapses the
       // requested budget down to 0. Omitting thinkingConfig entirely here regressed
       // the older native-defaults contract (thinkingBudget 0 / includeThoughts
       // false must still be present) and crashed callers that read
-      // .thinkingConfig.thinkingBudget unconditionally.
-      result.generationConfig.thinkingConfig = {
-        thinkingBudget: budget,
-        includeThoughts: budget !== 0,
-      };
+      // .thinkingConfig.thinkingBudget unconditionally. Flash-Lite models are the
+      // exception: AI Studio 400s on thinkingBudget 0, so it is omitted there.
+      // Gemini 3.x exception: an explicit thinkingLevel makes the numeric budget
+      // redundant (the deprecated field is dropped when the level is forwarded), so
+      // only include thinkingBudget when no explicit level was supplied.
+      result.generationConfig.thinkingConfig = explicitThinkingLevel
+        ? { includeThoughts: budget !== 0 }
+        : isGeminiThinkingLevelModel(model)
+          ? gemini38ThinkingConfig(model, budget, body)
+          : buildGeminiThinkingConfig(model, budget, budget !== 0);
     }
     // 2. Claude format: thinking (type: enabled, budget_tokens)
     // Use an explicit numeric check (not truthy) so an explicit `budget_tokens: 0` — the
@@ -333,10 +394,11 @@ function openaiToGeminiBase(
       // but thinkingBudgetCap:24576, meaning it supports thinking via budget).
       // Models not in MODEL_SPECS (thinkingBudgetCap=undefined) default to allowed.
       if (cappedBudget > 0 || getModelSpec(model)?.thinkingBudgetCap !== 0) {
-        result.generationConfig.thinkingConfig = {
-          thinkingBudget: cappedBudget,
-          includeThoughts: cappedBudget !== 0,
-        };
+        result.generationConfig.thinkingConfig = explicitThinkingLevel
+          ? { includeThoughts: cappedBudget !== 0 }
+          : isGeminiThinkingLevelModel(model)
+            ? gemini38ThinkingConfig(model, cappedBudget, body)
+            : buildGeminiThinkingConfig(model, cappedBudget, cappedBudget !== 0);
       }
     }
   }
@@ -349,7 +411,9 @@ function openaiToGeminiBase(
   // response translator. — this default-injection case is intentionally
   // unconditional (no-knob-at-all still gets includeThoughts:true); the explicit
   // "reasoning_effort: none" off-switch above is the supported opt-out.
-  if (!result.generationConfig.thinkingConfig) {
+  // Gemini 3.x: with an explicit thinkingLevel, only includeThoughts is injected —
+  // the deprecated numeric budget is omitted entirely.
+  if (!result.generationConfig.thinkingConfig && !rejectsThinkingConfig) {
     const modelLower = model.toLowerCase();
     if (
       modelLower.includes("gemini") &&
@@ -363,11 +427,45 @@ function openaiToGeminiBase(
       // Models not in MODEL_SPECS (thinkingBudgetCap=undefined) default to allowed.
       getModelSpec(model)?.thinkingBudgetCap !== 0
     ) {
-      result.generationConfig.thinkingConfig = {
-        thinkingBudget: getDefaultThinkingBudget(model) || capThinkingBudget(model, 24576),
-        includeThoughts: true,
-      };
+      let defaultBudget = getDefaultThinkingBudget(model) || capThinkingBudget(model, 24576);
+      // Gemini counts thinking tokens against maxOutputTokens. This budget was not
+      // requested by the client, so it must not be allowed to swallow the whole output
+      // cap: with max_tokens 50 and an injected budget of 24576 the model can spend
+      // every token thinking and return an empty `content`. Keep at most half of the
+      // cap for thoughts. Explicit client budgets (paths 1 and 2) are left untouched.
+      // Google documents a minimum budget for some tiers (2.5 Pro 128, 2.5 Flash-Lite
+      // 512) and a value under it may be rejected, so never shrink below that minimum.
+      const outputCap = result.generationConfig.maxOutputTokens;
+      if (typeof outputCap === "number" && outputCap > 0 && defaultBudget >= outputCap) {
+        const tierMinimum = modelLower.includes("flash-lite")
+          ? 512
+          : modelLower.includes("pro")
+            ? 128
+            : 0;
+        defaultBudget = Math.min(defaultBudget, Math.max(Math.floor(outputCap / 2), tierMinimum));
+      }
+      result.generationConfig.thinkingConfig = explicitThinkingLevel
+        ? { includeThoughts: true }
+        : isGeminiThinkingLevelModel(model)
+          ? gemini38ThinkingConfig(model, defaultBudget, body)
+          : { thinkingBudget: defaultBudget, includeThoughts: true };
     }
+  }
+
+  // 4. Forward an explicitly-supplied Gemini 3.x thinkingLevel into the request.
+  // extractExplicitThinkingLevel (above) already resolved every supported supply
+  // surface: camelCase and snake_case spellings, at both the top level and nested
+  // under generationConfig.thinkingConfig (the operator payload-override surface).
+  // The deprecated numeric thinkingBudget is never emitted alongside the level.
+  if (
+    explicitThinkingLevel &&
+    !rejectsThinkingConfig &&
+    !result.generationConfig.thinkingConfig?.thinkingLevel
+  ) {
+    result.generationConfig.thinkingConfig = {
+      ...result.generationConfig.thinkingConfig,
+      thinkingLevel: explicitThinkingLevel,
+    };
   }
 
   // Build tool_call_id -> name map
@@ -379,6 +477,7 @@ function openaiToGeminiBase(
   // OpenCode's known abort/cancel bug) reaches Google's Cloud Code envelope as an unpaired
   // functionCall, which Vertex's Claude backend rejects with HTTP 400.
   const rawMessages = body.messages as Array<Record<string, unknown>> | undefined;
+  validateChronologicalToolCallIds(rawMessages);
   const messages =
     rawMessages && Array.isArray(rawMessages)
       ? (fixToolPairs(rawMessages) as Array<Record<string, unknown>>)
@@ -468,6 +567,8 @@ function openaiToGeminiBase(
           const stringifySignaturelessToolCalls = signaturelessToolCallMode === "text";
           const contextualizeSignaturelessToolResponses =
             signaturelessToolCallMode === "text" || signaturelessToolCallMode === "context";
+          const nativeFunctionCallIds = new Set<string>();
+          let hasPrecedingSignedFunctionCall = false;
 
           for (const tc of toolCalls) {
             if (tc.type !== "function") continue;
@@ -477,6 +578,13 @@ function openaiToGeminiBase(
             if (!fn) continue;
 
             const signatureForToolCall = resolvedSignatures.get(id);
+            // Upstream Gemini only attaches thoughtSignature to the first functionCall
+            // in a parallel tool-call turn; subsequent siblings in the same turn stay
+            // native without a signature or bypass sentinel.
+            const inheritsPrecedingTurnSignature =
+              !signatureForToolCall &&
+              hasPrecedingSignedFunctionCall &&
+              signaturelessToolCallMode === "context";
 
             // Non-bypass paths (standard Gemini direct, mode "text"/"context")
             // cannot send a thoughtSignature and reject signature-less native tool
@@ -484,7 +592,7 @@ function openaiToGeminiBase(
             // inert text/context. The Antigravity/CLI bypass path
             // (supportsSignatureBypass) instead emits native parts carrying the
             // skip_thought_signature_validator sentinel below.
-            if (!toolNameOptions.supportsSignatureBypass) {
+            if (!toolNameOptions.supportsSignatureBypass && !inheritsPrecedingTurnSignature) {
               if (!signatureForToolCall && contextualizeSignaturelessToolResponses) {
                 if (!toolCallIds.includes(id)) toolCallIds.push(id);
               }
@@ -500,19 +608,32 @@ function openaiToGeminiBase(
             }
 
             const args = tryParseJSON(fn.arguments || "{}");
-            // Each functionCall carries its own signature. In a parallel tool turn every call
-            // can have a valid one, and Gemini 3 refuses the request when one is missing; only
-            // the first call used to keep its signature.
+            // each functionCall part carries its OWN resolved
+            // thoughtSignature — a parallel (multi tool_calls) turn can have a
+            // real, individually-valid signature per tool call, and Gemini 3.x
+            // rejects the request if any functionCall in the turn is missing
+            // one. Previously only the first functionCall of the message kept
+            // its signature; this dropped valid signatures for every
+            // subsequent parallel tool call in the same turn.
             const embeddedThoughtSignature = signatureForToolCall;
+            if (embeddedThoughtSignature) {
+              hasPrecedingSignedFunctionCall = true;
+            }
 
             // Gemini expects the signature on the functionCall part itself.
             // If we are in a mode where missing signatures cause 400s (and we couldn't find one),
-            // safely default to the bypass string to protect against 400s.
+            // safely default to the bypass string to protect against 400s. The bypass sentinel is
+            // an audit-trail risk (a magic validator-bypass string upstream could log/flag), so
+            // operators can disable it via ANTIGRAVITY_ALLOW_SIGNATURE_BYPASS=0 — real signatures
+            // are always preferred; the sentinel only fills the gap when none is available.
+            const signatureBypassEnabled =
+              toolNameOptions.supportsSignatureBypass &&
+              !hasPrecedingSignedFunctionCall &&
+              signaturelessToolCallMode !== "text" &&
+              process.env.ANTIGRAVITY_ALLOW_SIGNATURE_BYPASS !== "0";
             const finalSignature =
               embeddedThoughtSignature ||
-              (toolNameOptions.supportsSignatureBypass && signaturelessToolCallMode !== "text"
-                ? "skip_thought_signature_validator"
-                : undefined);
+              (signatureBypassEnabled ? "skip_thought_signature_validator" : undefined);
             parts.push({
               ...(finalSignature ? { thoughtSignature: finalSignature } : {}),
               functionCall: {
@@ -527,8 +648,10 @@ function openaiToGeminiBase(
             if (
               toolNameOptions.supportsSignatureBypass ||
               !contextualizeSignaturelessToolResponses ||
-              signatureForToolCall
+              signatureForToolCall ||
+              inheritsPrecedingTurnSignature
             ) {
+              nativeFunctionCallIds.add(id);
               toolCallIds.push(id);
             }
           }
@@ -537,10 +660,8 @@ function openaiToGeminiBase(
             result.contents.push({ role: "model", parts });
           }
 
-          // The tool responses of THIS turn: in OpenAI chat format they follow the assistant
-          // message that asked for them. A tool_call_id reused in a later turn must not hand
-          // this turn the later turn's result or function name, so this turn's own messages
-          // win and the request-wide map is only the fallback for out-of-place results.
+          // Collect turn-specific tool responses: in standard OpenAI chat format, tool responses
+          // immediately follow the assistant message that requested them.
           const turnToolResponses: Record<string, unknown> = {};
           for (let j = msgIndex + 1; j < messages.length; j++) {
             const later = messages[j];
@@ -549,6 +670,10 @@ function openaiToGeminiBase(
               turnToolResponses[later.tool_call_id as string] = joinToolTextParts(later.content);
             }
           }
+
+          // Build a turn-specific map of tool call IDs to function names from this assistant message's toolCalls.
+          // This prevents cross-turn ID collisions where an identical tool_call_id reused in a later turn
+          // would otherwise overwrite the function name and content of an earlier turn (#e59118).
           const turnTcID2Name: Record<string, string> = {};
           for (const tc of toolCalls) {
             const fn = tc.function as { name?: string } | undefined;
@@ -556,7 +681,9 @@ function openaiToGeminiBase(
               turnTcID2Name[tc.id as string] = fn.name;
             }
           }
-          // By presence, not truthiness: an empty-string result is still the call's answer.
+
+          // The turn's own response wins (presence, not truthiness, so an empty result still
+          // answers its call); own keys only, so an id such as "constructor" reads nothing.
           const resolveToolResponse = (id: string): unknown =>
             Object.prototype.hasOwnProperty.call(turnToolResponses, id)
               ? turnToolResponses[id]
@@ -570,20 +697,23 @@ function openaiToGeminiBase(
             contextualizeSignaturelessToolResponses &&
             toolCalls.some((tc) => {
               const id = tc.id as string;
-              return tc.type === "function" && !resolvedSignatures.has(id) && hasToolResponse(id);
+              return (
+                tc.type === "function" && !nativeFunctionCallIds.has(id) && hasToolResponse(id)
+              );
             });
           const hasActualResponses =
             toolCallIds.some((fid) => hasToolResponse(fid)) || hasSignaturelessTextResponses;
 
           if (hasActualResponses) {
-            const toolParts: GeminiPart[] = [];
+            const nonFunctionResponseParts: GeminiPart[] = [];
+            const nativeFunctionResponseParts: GeminiPart[] = [];
             for (const fid of toolCallIds) {
               const resp = resolveToolResponse(fid);
               if (resp === undefined) continue;
               if (
                 !toolNameOptions.supportsSignatureBypass &&
                 contextualizeSignaturelessToolResponses &&
-                !resolvedSignatures.has(fid)
+                !nativeFunctionCallIds.has(fid)
               )
                 continue;
 
@@ -598,12 +728,20 @@ function openaiToGeminiBase(
               }
               name = sanitizeToolName(name);
 
-              // The tool's answer goes as it is, not parsed: see claude-to-gemini.
-              toolParts.push({
+              const converted = Array.isArray(resp) ? convertOpenAIContentToParts(resp) : [];
+              const media = converted.filter((part) => part.inlineData || part.fileData);
+              const resultData = media.length
+                ? converted
+                    .filter((part) => typeof part.text === "string")
+                    .map((part) => part.text)
+                    .join("\n")
+                : resp;
+              nonFunctionResponseParts.push(...media);
+              nativeFunctionResponseParts.push({
                 functionResponse: {
                   ...(toolNameOptions.stripFunctionCallId ? {} : { id: fid }),
                   name: name,
-                  response: { result: sanitizeFunctionResponseData(resp) },
+                  response: { result: sanitizeFunctionResponseData(resultData) },
                 },
               });
             }
@@ -617,24 +755,33 @@ function openaiToGeminiBase(
               // functionResponse parts missing a matching thoughtSignature.
               // In context mode the matching historical functionCall is omitted,
               // avoiding pseudo tool-call records that Gemini Flash can repeat as
-              // the visible final answer.
+              // the visible final answer. Preserve media parts alongside context text.
               for (const tc of toolCalls) {
                 const id = tc.id as string;
                 if (tc.type !== "function" || !id) continue;
                 const resp = resolveToolResponse(id);
-                if (!resolvedSignatures.has(id) && resp !== undefined) {
+                if (!nativeFunctionCallIds.has(id) && resp !== undefined) {
                   const fn = tc.function as { name?: string } | undefined;
                   const name = turnTcID2Name[id] || tcID2Name[id] || fn?.name || "unknown";
-                  toolParts.push({
+                  const converted = Array.isArray(resp) ? convertOpenAIContentToParts(resp) : [];
+                  const media = converted.filter((part) => part.inlineData || part.fileData);
+                  const resultData = media.length
+                    ? converted
+                        .filter((part) => typeof part.text === "string")
+                        .map((part) => part.text)
+                        .join("\n")
+                    : resp;
+                  nonFunctionResponseParts.push(...media, {
                     text:
                       signaturelessToolCallMode === "text"
-                        ? buildInertHistoricalToolResponseText(name, resp)
-                        : buildHistoricalToolResultContext(name, resp),
+                        ? buildInertHistoricalToolResponseText(name, resultData)
+                        : buildHistoricalToolResultContext(name, resultData),
                   });
                 }
               }
             }
 
+            const toolParts = [...nonFunctionResponseParts, ...nativeFunctionResponseParts];
             if (toolParts.length > 0) {
               result.contents.push({ role: "user", parts: toolParts });
             }
@@ -647,13 +794,44 @@ function openaiToGeminiBase(
   }
 
   // Collapse any consecutive same-role contents Gemini would reject.
-  result.contents = mergeConsecutiveSameRoleContents(result.contents ?? []);
+  result.contents = mergeConsecutiveSameRoleContents(result.contents ?? [], model);
+  // A tool-result turn can mix native functionResponse parts with signature-less
+  // text contexts (partial thought-signature resolution on a parallel tool-call
+  // batch). Gemini rejects such a turn unless it ends on a functionResponse: the
+  // same rule the merge above enforces across turns. Claude models served
+  // through Antigravity need the opposite order (tool results first), which the
+  // merge above already applies, so they are left as merged.
+  const claudeModel = String(model || "")
+    .toLowerCase()
+    .includes("claude");
+  result.contents = result.contents.map((content) => {
+    if (claudeModel || content.role !== "user") return content;
+    if (
+      !content.parts.some((part) => part && typeof part === "object" && "functionResponse" in part)
+    ) {
+      return content;
+    }
+    return { ...content, parts: moveFunctionResponsesLast(content.parts) };
+  });
+  // Guard the one alternation violation the merge above cannot reach: history
+  // that opens with a functionCall-bearing turn instead of a user turn.
+  result.contents = ensureHistoryDoesNotOpenWithFunctionCall(result.contents);
+  // Gemini 3.x rejects a request ending on a model turn (prefill or an unanswered
+  // tool call). Gated so models that accept prefill are untouched.
+  if (isGeminiTrailingModelTurnRejectingModel(model)) {
+    result.contents = stripTrailingGeminiModelTurns(result.contents);
+  }
+  // Signatures must be resolved using client IDs before assigning unique wire IDs.
+  result.contents = normalizeGeminiToolCallIds(result.contents);
 
   // Convert tools
   const bodyTools = body.tools as Array<Record<string, unknown>> | undefined;
+  // One `$ref` expansion budget for every schema of this request (tools + response).
+  const schemaBudget = createSchemaBudget();
   const geminiTools = buildGeminiTools(bodyTools, {
     ...toolNameOptions,
     toolNameMap,
+    schemaBudget,
   });
 
   // Support for Google Search grounding if requested via 'google_search' tool
@@ -664,16 +842,51 @@ function openaiToGeminiBase(
     return t.type === "function" && (fn?.name === "google_search" || fn?.name === "googleSearch");
   });
 
+  // Antigravity's v1internal endpoint (keepMixedGoogleSearchCallable, set only by
+  // the Cloud Code caller) returns HTTP 400 when a native googleSearch
+  // tool is mixed with functionDeclarations in the same request. Promoting a
+  // function-declared google_search to native grounding is therefore only safe
+  // while it is the sole tool: as soon as the caller declares any other callable
+  // function (or already sent a native grounding entry), keep google_search as a
+  // plain callable declaration — the endpoint accepts declaration ids using
+  // builtin names, and the client executes the search itself (live-verified:
+  // functionDeclarations [google_search, weather] → 200; native {googleSearch:{}
+  // } + functionDeclarations → 400).
+  const hasCallableFunctionTools =
+    baseOptions.keepMixedGoogleSearchCallable === true &&
+    geminiTools?.some(
+      (t) =>
+        Array.isArray(t.functionDeclarations) &&
+        t.functionDeclarations.some((fn) => !GEMINI_BUILTIN_TOOL_NAMES.has(fn.name))
+    );
+  const hasNativeGroundingTool =
+    baseOptions.keepMixedGoogleSearchCallable === true &&
+    geminiTools?.some((t) => (t as { googleSearch?: unknown }).googleSearch !== undefined);
+
   type ToolEntry = NonNullable<GeminiRequest["tools"]>[number];
 
   if (geminiTools && geminiTools.length > 0) {
     result.tools = geminiTools;
-    if (hasGoogleSearch) {
+    if (hasGoogleSearch && !hasCallableFunctionTools && !hasNativeGroundingTool) {
       result.tools.push({ googleSearch: {} });
     }
-    result.toolConfig = {
-      functionCallingConfig: convertOpenAIToolChoiceToGemini(body.tool_choice),
-    };
+    if (result.tools.some((tool) => (tool.functionDeclarations?.length ?? 0) > 0)) {
+      const functionCallingConfig = convertOpenAIToolChoiceToGemini(body.tool_choice);
+      // The forced name must match the DECLARED (sanitized) name or Gemini rejects
+      // the config, so map it through the table buildGeminiTools filled above. A
+      // name that matches no declared tool is left as the client sent it.
+      if (functionCallingConfig.allowedFunctionNames) {
+        functionCallingConfig.allowedFunctionNames = functionCallingConfig.allowedFunctionNames.map(
+          (name) => {
+            for (const [sanitizedName, rawName] of toolNameMap.entries()) {
+              if (rawName === name) return sanitizedName;
+            }
+            return name;
+          }
+        );
+      }
+      result.toolConfig = { functionCallingConfig };
+    }
   } else if (hasGoogleSearch) {
     result.tools = [{ googleSearch: {} }];
   }
@@ -691,7 +904,13 @@ function openaiToGeminiBase(
       // Extract the schema (may be nested under .schema key)
       const schema = responseFormat.json_schema.schema || responseFormat.json_schema;
       if (schema && typeof schema === "object") {
-        result.generationConfig.responseSchema = cleanJSONSchemaForAntigravity(schema);
+        // response schemas opt in to nullability preservation; tool
+        // parameters (geminiToolsSanitizer) keep the default flattening.
+        result.generationConfig.responseSchema = cleanJSONSchemaForAntigravity(schema, {
+          preserveNullable: true,
+          budget: schemaBudget,
+          location: "response_format",
+        });
       }
     } else if (responseFormat.type === "json_object") {
       result.generationConfig.responseMimeType = "application/json";
@@ -743,14 +962,22 @@ export function openaiToCloudCodeGeminiRequest(
   options: {
     signatureNamespace?: string | null;
     signaturelessToolCallMode?: "native" | "text" | "context";
+    supportsSignatureBypass?: boolean;
   } = {}
 ) {
-  const request = openaiToGeminiBase(model, body, stream, {
-    stripNamespace: true,
-    signatureNamespace: options.signatureNamespace,
-    signaturelessToolCallMode: options.signaturelessToolCallMode,
-    supportsSignatureBypass: true,
-  });
+  const request = openaiToGeminiBase(
+    model,
+    body,
+    stream,
+    {
+      stripNamespace: true,
+      signatureNamespace: options.signatureNamespace,
+      signaturelessToolCallMode: options.signaturelessToolCallMode,
+      supportsSignatureBypass:
+        options.supportsSignatureBypass ?? options.signaturelessToolCallMode !== "context",
+    },
+    { keepMixedGoogleSearchCallable: true }
+  );
 
   // Standard Gemini requests retain the historical all-OFF defaults, but Cloud Code
   // must receive safety policy only when the caller explicitly supplied it.
@@ -759,6 +986,26 @@ export function openaiToCloudCodeGeminiRequest(
   }
 
   return request;
+}
+
+/**
+ * Prepend client system parts to the first user message so they still guide the model's
+ * behavior early in the conversation. A history that opens with a model turn gets a new
+ * user turn instead: a system text there would read as a model utterance.
+ */
+function prependClientSystemParts(
+  request: CloudCodeEnvelope["request"],
+  clientParts: GeminiPart[]
+) {
+  if (clientParts.length === 0) return;
+  const first = request.contents?.[0];
+  if (first && first.role === "user") {
+    first.parts.unshift(...clientParts);
+  } else if (first) {
+    request.contents.unshift({ role: "user", parts: [...clientParts] });
+  } else {
+    request.contents = [{ role: "user", parts: [...clientParts] }];
+  }
 }
 
 function wrapInCloudCodeEnvelope(model, cloudCodeRequest, credentials = null) {
@@ -786,7 +1033,10 @@ function wrapInCloudCodeEnvelope(model, cloudCodeRequest, credentials = null) {
     project: projectId,
     requestId: generateAntigravityRequestId(),
     request: {
-      sessionId: getAntigravitySessionId(credentials),
+      sessionId: getAntigravityConversationSessionId(
+        credentials,
+        (credentials as { _antigravitySessionKey?: string } | null)?._antigravitySessionKey
+      ),
       contents: cloudCodeRequest.contents,
       systemInstruction: cloudCodeRequest.systemInstruction,
       generationConfig: applyAntigravityGenerationDefaults(cloudCodeRequest.generationConfig),
@@ -801,32 +1051,46 @@ function wrapInCloudCodeEnvelope(model, cloudCodeRequest, credentials = null) {
     envelope._toolNameMap = cloudCodeRequest._toolNameMap;
   }
 
+  // Client system content must NOT be combined with default in systemInstruction
+  //
+  // The upstream Antigravity / Cloud Code endpoint rejects oversized systemInstruction
+  // with 429 RESOURCE_EXHAUSTED. Keep only the lightweight ANTIGRAVITY_DEFAULT_SYSTEM
+  // in systemInstruction and relocate any client system content (which can be very
+  // large — Hermes ~125k tokens) to the first user message.
   const defaultPart: GeminiPart = { text: ANTIGRAVITY_DEFAULT_SYSTEM };
-  if (envelope.request.systemInstruction?.parts) {
-    envelope.request.systemInstruction.parts.unshift(defaultPart);
-  } else {
-    envelope.request.systemInstruction = { role: "system", parts: [defaultPart] };
-  }
+  const clientParts = envelope.request.systemInstruction?.parts?.slice() ?? [];
+  envelope.request.systemInstruction = { role: "system", parts: [defaultPart] };
+  prependClientSystemParts(envelope.request, clientParts);
 
-  // Strip Gemini built-in tool *names* out of functionDeclarations: Antigravity's
-  // v1internal endpoint returns 400 when a built-in tool (google_search etc.) is
-  // mixed with functionDeclarations in the same request. Native grounding entries
-  // (e.g. `{ googleSearch: {} }`) are left intact; only the functionDeclarations
-  // arrays are cleaned, and a declarations entry that becomes empty is dropped.
+  // Strip Gemini built-in tool *names* out of functionDeclarations — but only while
+  // a native grounding entry (e.g. `{ googleSearch: {} }`) is actually present.
+  // The v1internal 400 fires on the *mix* of native grounding and
+  // functionDeclarations, not on the declaration name: a plain declaration named
+  // google_search that coexists with other callable functions is accepted upstream
+  // and lets the model issue an ordinary functionCall the client executes. Stripping
+  // unconditionally would silently delete the client's search tool from every
+  // mixed-tools request. When grounding IS present, the builtin-named duplicate is
+  // redundant and is removed; a declarations entry that becomes empty is dropped.
   if (envelope.request.tools && envelope.request.tools.length > 0) {
-    const cleanedTools = envelope.request.tools
-      .map((tool) => {
-        if (!Array.isArray(tool.functionDeclarations)) {
-          return tool;
-        }
-        const customDecls = tool.functionDeclarations.filter(
-          (fn) => !GEMINI_BUILTIN_TOOL_NAMES.has(fn.name)
-        );
-        return { ...tool, functionDeclarations: customDecls };
-      })
-      .filter(
-        (tool) => !Array.isArray(tool.functionDeclarations) || tool.functionDeclarations.length > 0
-      );
+    const hasNativeGrounding = envelope.request.tools.some(
+      (tool) => (tool as { googleSearch?: unknown }).googleSearch !== undefined
+    );
+    const cleanedTools = hasNativeGrounding
+      ? envelope.request.tools
+          .map((tool) => {
+            if (!Array.isArray(tool.functionDeclarations)) {
+              return tool;
+            }
+            const customDecls = tool.functionDeclarations.filter(
+              (fn) => !GEMINI_BUILTIN_TOOL_NAMES.has(fn.name)
+            );
+            return { ...tool, functionDeclarations: customDecls };
+          })
+          .filter(
+            (tool) =>
+              !Array.isArray(tool.functionDeclarations) || tool.functionDeclarations.length > 0
+          )
+      : envelope.request.tools;
     envelope.request.tools = cleanedTools.length > 0 ? cleanedTools : undefined;
   }
 
@@ -845,12 +1109,18 @@ function wrapInCloudCodeEnvelope(model, cloudCodeRequest, credentials = null) {
   return envelope;
 }
 
-function getAntigravityClaudeOutputTokens(body: Record<string, unknown>): number {
+function getAntigravityClaudeOutputTokens(model: string, body: Record<string, unknown>): number {
+  const resolvedModel = resolveAntigravityModelId(model);
+  const catalogCap = capMaxOutputTokens({ provider: "antigravity", model: resolvedModel });
+  const ceiling =
+    typeof catalogCap === "number" && Number.isFinite(catalogCap) && catalogCap > 0
+      ? catalogCap
+      : ANTIGRAVITY_CLAUDE_MAX_OUTPUT_TOKENS;
   const requested = body.max_tokens ?? body.max_completion_tokens;
   if (typeof requested === "number" && Number.isFinite(requested) && requested >= 1) {
-    return Math.min(Math.floor(requested), ANTIGRAVITY_CLAUDE_MAX_OUTPUT_TOKENS);
+    return Math.min(Math.floor(requested), ceiling);
   }
-  return ANTIGRAVITY_CLAUDE_MAX_OUTPUT_TOKENS;
+  return ceiling;
 }
 
 // OpenAI -> Antigravity (Sandbox Cloud Code with wrapper)
@@ -863,6 +1133,7 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
   const isThinkingGemini =
     !isClaude &&
     (modelLower.includes("thinking") ||
+      modelLower.includes("gemini-4") ||
       modelLower.includes("gemini-3") ||
       modelLower.includes("gemini-2.5") ||
       modelLower.includes("gemini-pro"));
@@ -872,44 +1143,52 @@ export function openaiToAntigravityRequest(model, body, stream, credentials = nu
     typeof (credentials as Record<string, unknown>)._signatureNamespace === "string"
       ? ((credentials as Record<string, unknown>)._signatureNamespace as string)
       : null;
+  const allowSignatureBypass =
+    process.env.ANTIGRAVITY_ALLOW_SIGNATURE_BYPASS === "1" ||
+    process.env.ANTIGRAVITY_ALLOW_SIGNATURE_BYPASS?.toLowerCase() === "true";
   const cloudCodeRequest = openaiToCloudCodeGeminiRequest(model, body, stream, {
     signatureNamespace,
     signaturelessToolCallMode: isThinkingGemini ? "context" : "native",
+    supportsSignatureBypass: isThinkingGemini ? allowSignatureBypass : true,
   });
 
   if (isClaude) {
-    cloudCodeRequest.generationConfig.maxOutputTokens = getAntigravityClaudeOutputTokens(body);
+    cloudCodeRequest.generationConfig.maxOutputTokens = getAntigravityClaudeOutputTokens(
+      model,
+      body
+    );
+  } else {
+    // openaiToGeminiBase capped the budget with the provider-neutral spec. Antigravity serves
+    // some models with a higher limit (Gemini 4: 262144 vs 65536), so cap again from the
+    // caller's request using the resolved Antigravity catalog id (covers bare aliases too).
+    const resolvedModel = resolveAntigravityModelId(model);
+    const antigravityCap = capMaxOutputTokens(
+      { provider: "antigravity", model: resolvedModel },
+      (body.max_tokens ?? body.max_completion_tokens) as number | undefined
+    );
+    if (antigravityCap !== null) cloudCodeRequest.generationConfig.maxOutputTokens = antigravityCap;
   }
 
   const envelope = wrapInCloudCodeEnvelope(model, cloudCodeRequest, credentials);
 
-  // Match real Antigravity client: don't send maxOutputTokens when the user
-  // hasn't explicitly specified max_tokens / max_completion_tokens.
-  // The Cloud Code server decides the output limit on its own.
-  // Note: read hasThinking BEFORE stripping thinkingConfig below — for Claude
-  // models the Cloud Code envelope still carries a thinkingBudget set upstream
-  // by applyAntigravityGenerationDefaults, which we must consult here so we
-  // do not accidentally drop the maxOutputTokens it bumped for us.
+  // Requests without an explicit limit use the native upstream default.
   const clientRequestedMaxTokens = body.max_tokens ?? body.max_completion_tokens;
-  const hasThinking = !!envelope.request?.generationConfig?.thinkingConfig?.thinkingBudget;
-  if (
-    clientRequestedMaxTokens === undefined &&
-    !hasThinking &&
-    envelope.request?.generationConfig
-  ) {
+  if (clientRequestedMaxTokens == null && envelope.request?.generationConfig) {
     delete envelope.request.generationConfig.maxOutputTokens;
   }
 
   // Claude models on Antigravity use their own native thinking — Gemini's thinkingConfig
   // is not understood by the Cloud Code Claude endpoint and must be stripped.
-  // applyAntigravityGenerationDefaults (inside wrapInCloudCodeEnvelope) already bumped
-  // maxOutputTokens to thinkingBudget+1 before we get here, so the budget is preserved.
-  // Must run AFTER the hasThinking-derived maxOutputTokens decision above so the
-  // budget is accounted for before the field is removed.
   if (isClaude && envelope.request?.generationConfig) {
     delete envelope.request.generationConfig.thinkingConfig;
   }
 
+  // The executor's opt-in tier selector (ANTIGRAVITY_EFFORT_TIER_SELECTION) reads the client
+  // effort from the envelope; the executor strips the key before the upstream request. Only
+  // with the flag set, so the default envelope keeps its shape.
+  if (isAntigravityEffortTierSelectionEnabled() && body.reasoning_effort !== undefined) {
+    (envelope as Record<string, unknown>).reasoning_effort = body.reasoning_effort;
+  }
   return envelope;
 }
 

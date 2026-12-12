@@ -233,11 +233,13 @@ export function isTextualReasoningTagNativeRoute(providerId: string, modelId: st
     /r1[-_/]?distill\b/.test(routeId) ||
     /(?:^|[/:_-])qwq(?:[/._:-]|$)/.test(routeId) ||
     /(?:^|[/_-])k3(?:[/._:-]|$)/.test(modelId) ||
-    // MiniMax M3 leaks raw <think>...</think> into `content` on its
-    // OpenAI-format provider tiers (trae, huggingchat, bazaarlink, ollama-cloud,
-    // opencode, cline, opencode-zen, codebuddy-cn). The direct minimax/minimax-cn
-    // tiers stay on Anthropic's Messages format (targetFormat: "claude") and
-    // already surface reasoning natively, so they are excluded here.
+    // MiniMax M3 leaks raw <think>...</think> into `content` on its OpenAI-format
+    // provider tiers (trae, huggingchat, bazaarlink, ollama-cloud, opencode, cline,
+    // opencode-zen, codebuddy-cn) and on its direct Anthropic Messages tiers
+    // (minimax, minimax-cn) too. Only non-M3 minimax models surface reasoning
+    // natively as a structured thinking block.
+    ((providerId === "minimax" || providerId === "minimax-cn") &&
+      /minimax[-_]?m3\b/.test(modelId)) ||
     (providerId !== "minimax" && providerId !== "minimax-cn" && /minimax[-_]?m3\b/.test(routeId))
   );
 }

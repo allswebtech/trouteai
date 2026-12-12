@@ -1,5 +1,6 @@
 import path from "path";
-import { resolveDataDir } from "@/lib/dataPaths";
+import { resolveDataDir } from "./dataPaths.ts";
+import { toStrictBooleanSetting } from "./db/booleanSetting.ts";
 
 const DEFAULT_APP_LOG_RETENTION_DAYS = 7;
 const DEFAULT_CALL_LOG_RETENTION_DAYS = 7;
@@ -10,6 +11,7 @@ const DEFAULT_CALL_LOG_MAX_TOTAL_MB = 300;
 const DEFAULT_CALL_LOGS_TABLE_MAX_ROWS = 100000;
 const DEFAULT_CALL_LOG_PIPELINE_MAX_SIZE_KB = 512;
 const DEFAULT_PROXY_LOGS_TABLE_MAX_ROWS = 100000;
+const DEFAULT_CALL_LOG_MIN_FREE_DISK_MB = 512;
 /**
  * Default app log path, anchored to DATA_DIR (never `process.cwd()`).
  *
@@ -124,7 +126,26 @@ export function getCallLogsTableMaxRows(): number {
 }
 
 export function getCallLogPipelineCaptureStreamChunks(): boolean {
-  return parseBoolean(process.env.CALL_LOG_PIPELINE_CAPTURE_STREAM_CHUNKS, true);
+  return parseBoolean(process.env.CALL_LOG_PIPELINE_CAPTURE_STREAM_CHUNKS, false);
+}
+
+/**
+ * Single source of truth for whether call-log pipeline capture is on. Used by
+ * isDetailedLoggingEnabled() and by the chatCore request path.
+ *
+ * `ENABLE_REQUEST_LOGS` wins when set (documented as overriding the dashboard
+ * setting). Otherwise the stored `call_log_pipeline_enabled` value is read with
+ * the same strict parser the panel uses, so the panel and the request path
+ * agree and a non-canonical stored value does not start capture on its own.
+ */
+export function resolveCallLogPipelineEnabled(settings: Record<string, unknown>): boolean {
+  const envOverride = process.env.ENABLE_REQUEST_LOGS;
+  if (envOverride !== undefined) {
+    // Same parser as the stored value, so "1"/"true" mean the same thing
+    // whichever side of the switch the operator used.
+    return toStrictBooleanSetting(envOverride) === true;
+  }
+  return toStrictBooleanSetting(settings.call_log_pipeline_enabled) === true;
 }
 
 export function getCallLogPipelineMaxSizeBytes(): number {
@@ -134,6 +155,14 @@ export function getCallLogPipelineMaxSizeBytes(): number {
       DEFAULT_CALL_LOG_PIPELINE_MAX_SIZE_KB
     ) * 1024
   );
+}
+
+/** Free bytes on the call_logs volume under which artifact writes are skipped. 0 disables the check. */
+export function getCallLogMinFreeDiskBytes(): number {
+  // Whole digits only: "0.5" must not parse to 0 and turn the check off.
+  const raw = process.env.CALL_LOG_MIN_FREE_DISK_MB?.trim();
+  const mb = raw && /^\d+$/.test(raw) ? Number(raw) : DEFAULT_CALL_LOG_MIN_FREE_DISK_MB;
+  return mb * 1024 * 1024;
 }
 
 export function getProxyLogsTableMaxRows(): number {
@@ -154,16 +183,59 @@ export function getChatLogTextLimit(): number {
   return parsePositiveInt(process.env.CHAT_LOG_TEXT_LIMIT, 64 * 1024);
 }
 
+/**
+ * Was a hardcoded/default 24, then 128 — a real agentic tool-calling turn
+ * routinely logs well over a hundred input items (reasoning/function_call/
+ * function_call_output triples per round), and `resolvePreviousResponseState`
+ * (responsesContinuationStore.ts) reads this same bounded artifact back to
+ * reconstruct `previous_response_id` history server-side: once a stored
+ * conversation's input/output array crossed the cap, that reconstruction hit
+ * the `_trouteai_truncated_array` sentinel and failed the call outright
+ * (see the sentinel-detection guard in responsesContinuationStore.ts), not
+ * just a diagnosability gap. Retention already bounds total on-disk size
+ * (CALL_LOG_RETENTION_DAYS, default 7 days) independent of this per-item cap,
+ * so raising it doesn't change the storage ceiling — it only changes how much
+ * of a single long-running conversation stays reconstructable within that
+ * window. Bumped well above realistic conversation lengths; same
+ * configurable-override pattern as the sibling CHAT_LOG_TEXT_LIMIT/
+ * CHAT_LOG_MAX_BODY_KB vars.
+ */
 export function getChatLogArrayTailItems(): number {
-  return parsePositiveInt(process.env.CHAT_LOG_ARRAY_TAIL_ITEMS, 24);
+  return parsePositiveInt(process.env.CHAT_LOG_ARRAY_TAIL_ITEMS, 1000);
 }
 
+/**
+ * Was a hardcoded 6 — trivially too shallow for real Chat Completions tool
+ * calls: `body.choices[0].message.tool_calls[0].function` alone is already
+ * 6 levels deep (body→choices→[i]→message→tool_calls→[i]→function), so
+ * EVERY logged tool call got its `function` field (name + arguments)
+ * replaced outright with the literal string "[MaxDepth]" before the name/
+ * arguments one level further in were ever reached — not an edge case, a
+ * universal truncation of tool-call data in call log artifacts.
+ */
 export function getChatLogMaxDepth(): number {
-  return parsePositiveInt(process.env.CHAT_LOG_MAX_DEPTH, 6);
+  return parsePositiveInt(process.env.CHAT_LOG_MAX_DEPTH, 20);
 }
 
 export function getChatLogMaxObjectKeys(): number {
   return parseNonNegativeInt(process.env.CHAT_LOG_MAX_OBJECT_KEYS, 80);
+}
+
+/**
+ * Cap for a single logged request/response body before it gets replaced by a
+ * bare {_truncated, _originalBytes, messageCount, ...} summary instead of the
+ * full clone (open-sse/handlers/chatCore/logTruncation.ts::truncateForLog()).
+ * Was a hardcoded 8KB — trivially exceeded by any real multi-turn agentic
+ * conversation, which meant the dashboard's "Full Conversation" transcript
+ * panel could only ever show a placeholder instead of the actual messages
+ * for nearly every logged row. Bumped 128x (to 1MB) by default and exposed
+ * as an operator override for anyone who needs it even larger (or smaller,
+ * on a memory-constrained box) — see the same "protect memory across many
+ * call sites per request" reasoning truncateForLog()'s own doc comment
+ * explains for why some cap must still exist.
+ */
+export function getChatLogMaxBodyBytes(): number {
+  return parsePositiveInt(process.env.CHAT_LOG_MAX_BODY_KB, 1024) * 1024;
 }
 
 export function isChatDebugFileEnabled(): boolean {

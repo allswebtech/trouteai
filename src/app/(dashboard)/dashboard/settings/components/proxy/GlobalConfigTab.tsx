@@ -1,11 +1,74 @@
 "use client";
+
 import { useState, useEffect, useCallback, useRef } from "react";
-import { Card, Button, ProxyConfigModal } from "@/shared/components";
-import { Rows, Row, SwitchRow } from "@/shared/components/easy";
 import { useTranslations } from "next-intl";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
+import { Badge, Card, Button, Input, Spinner, Toggle, ProxyConfigModal } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import { DEFAULT_NEW_CONNECTION_PROXY_ENABLED } from "@/shared/constants/newConnectionProxy.mjs";
+import Notice from "@/shared/components/Notice";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 type GlobalProxyConfig = { type: string; host: string; port: number } | null;
+
+type ProxyPreferences = {
+  perKeyProxyEnabled: boolean;
+  defaultNewConnectionProxyEnabled: boolean;
+  settingsRevision: number;
+};
+
+function ProxyPreferenceAction({
+  preferences,
+  setting,
+  label,
+  loading,
+  saving,
+  onChange,
+}: {
+  preferences: ProxyPreferences | null;
+  setting: "perKeyProxyEnabled" | "defaultNewConnectionProxyEnabled";
+  label: string;
+  loading: boolean;
+  saving: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  if (!preferences) return loading ? <Spinner size="sm" /> : null;
+  return (
+    <Toggle
+      ariaLabel={label}
+      checked={preferences[setting]}
+      disabled={loading || saving}
+      onChange={onChange}
+    />
+  );
+}
+
+function parsePreferences(data: Record<string, unknown>): ProxyPreferences {
+  const creationDefault =
+    data.defaultNewConnectionProxyEnabled === undefined
+      ? DEFAULT_NEW_CONNECTION_PROXY_ENABLED
+      : data.defaultNewConnectionProxyEnabled;
+  if (
+    typeof creationDefault !== "boolean" ||
+    typeof data.perKeyProxyEnabled !== "boolean" ||
+    !Number.isSafeInteger(data.settingsRevision) ||
+    Number(data.settingsRevision) < 0
+  ) {
+    throw new Error("Invalid settings response");
+  }
+  return {
+    perKeyProxyEnabled: data.perKeyProxyEnabled,
+    defaultNewConnectionProxyEnabled: creationDefault,
+    settingsRevision: Number(data.settingsRevision),
+  };
+}
 
 type HealthcheckResult = {
   proxyUrl: string;
@@ -19,11 +82,26 @@ type HealthcheckSummary = {
   failed: number;
 };
 
+async function fetchGlobalProxyConfig(): Promise<GlobalProxyConfig | undefined> {
+  try {
+    const res = await fetch("/api/settings/proxy?level=global");
+    if (res.ok) {
+      const data = await res.json();
+      return data.proxy || null;
+    }
+  } catch {}
+  return undefined;
+}
+
 export default function GlobalConfigTab() {
   const [proxyModalOpen, setProxyModalOpen] = useState(false);
   const [globalProxy, setGlobalProxy] = useState<GlobalProxyConfig>(null);
-  const [perKeyProxyEnabled, setPerKeyProxyEnabled] = useState(false);
-  const [perKeyLoading, setPerKeyLoading] = useState(true);
+  const [preferences, setPreferences] = useState<ProxyPreferences | null>(null);
+  const [preferencesLoading, setPreferencesLoading] = useState(true);
+  const [preferencesSaving, setPreferencesSaving] = useState(false);
+  const [preferencesError, setPreferencesError] = useState<string | null>(null);
+  const preferencesRequest = useRef(0);
+  const savePending = useRef(false);
   const [targetUrl, setTargetUrl] = useState("https://api.openai.com/v1/models");
   const [testing, setTesting] = useState(false);
   const [results, setResults] = useState<HealthcheckResult[] | null>(null);
@@ -34,51 +112,72 @@ export default function GlobalConfigTab() {
   const tc = useTranslations("common");
 
   const loadGlobalProxy = useCallback(async () => {
-    try {
-      const res = await fetch("/api/settings/proxy?level=global");
-      if (res.ok) {
-        const data = await res.json();
-        setGlobalProxy(data.proxy || null);
-      }
-    } catch {}
+    const proxy = await fetchGlobalProxyConfig();
+    if (proxy !== undefined) setGlobalProxy(proxy);
   }, []);
 
-  const loadPerKeyProxyEnabled = useCallback(async () => {
+  const loadPreferences = useCallback(async (signal?: AbortSignal) => {
+    const sequence = ++preferencesRequest.current;
     try {
-      const res = await fetch("/api/settings", { cache: "no-store" });
-      if (res.ok) {
-        const data = await res.json();
-        if (mountedRef.current) setPerKeyProxyEnabled(data.perKeyProxyEnabled === true);
-      }
+      const res = await fetch("/api/settings", { cache: "no-store", signal });
+      if (!res.ok) throw new Error("Settings read failed");
+      const next = parsePreferences(await res.json());
+      if (mountedRef.current && sequence === preferencesRequest.current) setPreferences(next);
     } catch {
-      /* leave default */
+      if (mountedRef.current && sequence === preferencesRequest.current && !signal?.aborted) {
+        setPreferencesError("errorPage.description");
+      }
     } finally {
-      if (mountedRef.current) setPerKeyLoading(false);
+      if (mountedRef.current && sequence === preferencesRequest.current)
+        setPreferencesLoading(false);
     }
   }, []);
 
   useEffect(() => {
     mountedRef.current = true;
-    loadGlobalProxy();
-    loadPerKeyProxyEnabled();
+    const controller = new AbortController();
+    void (async () => {
+      const proxy = await fetchGlobalProxyConfig();
+      if (mountedRef.current && proxy !== undefined) setGlobalProxy(proxy);
+    })();
+    void Promise.resolve().then(() => {
+      if (!controller.signal.aborted) return loadPreferences(controller.signal);
+    });
     return () => {
       mountedRef.current = false;
+      controller.abort();
     };
-  }, [loadGlobalProxy, loadPerKeyProxyEnabled]);
+  }, [loadPreferences]);
 
-  const handleTogglePerKeyProxyEnabled = async () => {
-    const newValue = !perKeyProxyEnabled;
+  const savePreference = async (
+    key: "perKeyProxyEnabled" | "defaultNewConnectionProxyEnabled",
+    newValue: boolean
+  ) => {
+    if (!preferences || preferencesLoading || savePending.current) return;
+    savePending.current = true;
+    setPreferencesSaving(true);
+    setPreferencesError(null);
+    const sequence = ++preferencesRequest.current;
     try {
       const res = await fetch("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ perKeyProxyEnabled: newValue }),
+        body: JSON.stringify({ [key]: newValue, expectedRevision: preferences.settingsRevision }),
       });
-      if (res.ok) {
-        setPerKeyProxyEnabled(newValue);
+      if (!res.ok) throw new Error("Settings save failed");
+      const next = parsePreferences(await res.json());
+      if (next[key] !== newValue || next.settingsRevision <= preferences.settingsRevision) {
+        throw new Error("Unconfirmed settings save");
       }
-    } catch (err) {
-      console.error("Failed to update per-key proxy setting:", err);
+      if (mountedRef.current && sequence === preferencesRequest.current) setPreferences(next);
+    } catch {
+      if (mountedRef.current && sequence === preferencesRequest.current) {
+        setPreferencesError("settingSaveFailed");
+      }
+    } finally {
+      savePending.current = false;
+      if (mountedRef.current && sequence === preferencesRequest.current)
+        setPreferencesSaving(false);
     }
   };
 
@@ -112,126 +211,170 @@ export default function GlobalConfigTab() {
   };
 
   return (
-    <>
-      <Rows>
-        <Row
-          icon="vpn_lock"
-          title={t("globalProxy")}
-          sub={
-            globalProxy
-              ? `${globalProxy.type}://${globalProxy.host}:${globalProxy.port}`
-              : t("noGlobalProxy")
-          }
-          action={{
-            label: globalProxy ? tc("edit") : t("configure"),
-            onClick: () => {
+    <div className="flex flex-col gap-4">
+      <Card icon="vpn_lock" title={t("globalProxy")} subtitle={t("globalProxyDesc")}>
+        <div className="flex flex-wrap items-center gap-3">
+          {globalProxy ? (
+            <Badge variant="success" className="font-mono uppercase">
+              {globalProxy.type}://{globalProxy.host}:{globalProxy.port}
+            </Badge>
+          ) : (
+            <span className="text-sm text-text-muted">{t("noGlobalProxy")}</span>
+          )}
+          <Button
+            size="sm"
+            variant={globalProxy ? "secondary" : "primary"}
+            icon="settings"
+            onClick={() => {
               loadGlobalProxy();
               setProxyModalOpen(true);
-            },
-          }}
-        />
-        <SwitchRow
-          title={t("perKeyProxyEnabled")}
-          sub={t("perKeyProxyEnabledDesc")}
-          checked={perKeyProxyEnabled}
-          disabled={perKeyLoading}
-          onChange={handleTogglePerKeyProxyEnabled}
-        />
-      </Rows>
-      <p className="mx-1 mt-2 text-[12.5px] leading-snug text-text-muted">{t("globalProxyDesc")}</p>
+            }}
+          >
+            {globalProxy ? tc("edit") : t("configure")}
+          </Button>
+        </div>
+      </Card>
 
-      <Card className="p-0 overflow-hidden">
-        <div className="p-6">
-          <div className="flex items-center gap-2 mb-4">
-            <span className="material-symbols-outlined text-xl text-text-muted" aria-hidden="true">
-              network_check
-            </span>
-            <h2 className="text-sm font-semibold text-text-main">{t("bulkHealthcheck")}</h2>
-          </div>
-          <p className="text-sm text-text-muted mb-4">{t("bulkHealthcheckDesc")}</p>
-          <div className="mb-4 flex flex-wrap items-center gap-3">
-            <input
-              type="text"
-              value={targetUrl}
-              onChange={(e) => setTargetUrl(e.target.value)}
-              placeholder="https://api.openai.com/v1/models"
-              className="min-h-11 min-w-0 flex-1 basis-full px-3 py-2 rounded-control bg-surface-2 border border-border text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/50"
-            />
+      <Card
+        icon="vpn_lock"
+        title={t("defaultNewConnectionProxyEnabled")}
+        subtitle={t("defaultNewConnectionProxyEnabledDesc")}
+        action={
+          <ProxyPreferenceAction
+            preferences={preferences}
+            setting="defaultNewConnectionProxyEnabled"
+            label={t("defaultNewConnectionProxyEnabled")}
+            loading={preferencesLoading}
+            saving={preferencesSaving}
+            onChange={(next) => void savePreference("defaultNewConnectionProxyEnabled", next)}
+          />
+        }
+      >
+        {preferencesError && (
+          <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-error">
+            <span>{t(preferencesError)}</span>
             <Button
               size="sm"
-              variant="primary"
-              icon={testing ? "refresh" : "play_arrow"}
-              disabled={testing}
-              onClick={runHealthcheck}
+              variant="secondary"
+              disabled={preferencesLoading || preferencesSaving}
+              onClick={() => {
+                setPreferencesLoading(true);
+                setPreferencesError(null);
+                void loadPreferences();
+              }}
             >
-              {testing ? t("healthcheckTesting") : t("healthcheckAll")}
+              {tc("retry")}
             </Button>
           </div>
+        )}
+      </Card>
 
-          {error && (
-            <div className="p-3 rounded-lg bg-error/10 border border-error/30 text-sm text-error">
-              {error}
-            </div>
-          )}
+      <Card
+        icon="key"
+        title={t("perKeyProxyEnabled")}
+        subtitle={t("perKeyProxyEnabledDesc")}
+        className="[&>[data-slot=card-header]]:mb-0"
+        action={
+          <ProxyPreferenceAction
+            preferences={preferences}
+            setting="perKeyProxyEnabled"
+            label={t("perKeyProxyEnabled")}
+            loading={preferencesLoading}
+            saving={preferencesSaving}
+            onChange={(next) => void savePreference("perKeyProxyEnabled", next)}
+          />
+        }
+      />
 
-          {testing && !results && (
-            <div className="flex items-center gap-2 text-sm text-text-muted py-2">
-              <span className="material-symbols-outlined animate-spin text-lg">refresh</span>
-              {t("healthcheckTestingAll")}
-            </div>
-          )}
-
-          {summary && (
-            <div className="flex items-center gap-4 mb-3 text-sm">
-              <span className="text-text-muted">
-                {t("healthcheckTotal")}: <strong>{summary.total}</strong>
-              </span>
-              <span className="text-success">
-                {t("healthcheckWorking")}: <strong>{summary.working}</strong>
-              </span>
-              <span className="text-error">
-                {t("healthcheckFailedLabel")}: <strong>{summary.failed}</strong>
-              </span>
-            </div>
-          )}
-
-          {results && results.length > 0 && (
-            <div className="max-h-64 overflow-y-auto rounded-lg border border-border">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="bg-surface-2">
-                    <th className="text-left px-3 py-2 font-medium text-text-muted">
-                      {t("healthcheckStatus")}
-                    </th>
-                    <th className="text-left px-3 py-2 font-medium text-text-muted">
-                      {t("healthcheckProxyUrl")}
-                    </th>
-                    <th className="text-right px-3 py-2 font-medium text-text-muted">
-                      {t("healthcheckLatency")}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {results.map((r, i) => (
-                    <tr key={i} className="border-t border-border">
-                      <td className="px-3 py-1.5">
-                        {r.ok ? (
-                          <span className="text-success text-sm">✓</span>
-                        ) : (
-                          <span className="text-error text-sm">✗</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-1.5 font-mono truncate max-w-xs">{r.proxyUrl}</td>
-                      <td className="px-3 py-1.5 text-right text-text-muted">
-                        {r.latencyMs !== null ? `${r.latencyMs}ms` : "—"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+      <Card icon="network_check" title={t("bulkHealthcheck")} subtitle={t("bulkHealthcheckDesc")}>
+        <div className="flex flex-col gap-3 mb-4 sm:flex-row sm:items-end">
+          <Input
+            type="url"
+            aria-label={t("bulkHealthcheck")}
+            value={targetUrl}
+            onChange={(e) => setTargetUrl(e.target.value)}
+            placeholder="https://api.openai.com/v1/models"
+            className="flex-1"
+            mono
+          />
+          <Button
+            size="sm"
+            variant="primary"
+            icon="play_arrow"
+            loading={testing}
+            onClick={runHealthcheck}
+          >
+            {testing ? t("healthcheckTesting") : t("healthcheckAll")}
+          </Button>
         </div>
+
+        {error && <Notice variant="critical">{error}</Notice>}
+
+        {testing && !results && (
+          <div className="flex items-center gap-2 text-sm text-text-muted py-2" role="status">
+            <Spinner size="sm" />
+            {t("healthcheckTestingAll")}
+          </div>
+        )}
+
+        {summary && (
+          <div className="flex flex-wrap items-center gap-4 mb-3 text-sm">
+            <span className="text-text-muted">
+              {t("healthcheckTotal")}: <strong>{summary.total}</strong>
+            </span>
+            <span className="text-success">
+              {t("healthcheckWorking")}: <strong>{summary.working}</strong>
+            </span>
+            <span className="text-error">
+              {t("healthcheckFailedLabel")}: <strong>{summary.failed}</strong>
+            </span>
+          </div>
+        )}
+
+        {results && results.length > 0 && (
+          <Table
+            scrollbarLabel={t("bulkHealthcheck")}
+            variant="plain"
+            density="compact"
+            maxHeight="16rem"
+            scrollLabel={t("bulkHealthcheck")}
+          >
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t("healthcheckStatus")}</TableHead>
+                <TableHead>{t("healthcheckProxyUrl")}</TableHead>
+                <TableHead numeric>{t("healthcheckLatency")}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {results.map((r, i) => (
+                <TableRow key={i}>
+                  <TableCell>
+                    {r.ok ? (
+                      <Icon
+                        name="check_circle"
+                        size={16}
+                        className="text-success"
+                        ariaLabel={t("healthcheckWorking")}
+                      />
+                    ) : (
+                      <Icon
+                        name="cancel"
+                        size={16}
+                        className="text-error"
+                        ariaLabel={t("healthcheckFailedLabel")}
+                      />
+                    )}
+                  </TableCell>
+                  <TableCell className="font-mono truncate max-w-xs">{r.proxyUrl}</TableCell>
+                  <TableCell numeric className="text-text-muted">
+                    {r.latencyMs !== null ? `${r.latencyMs}ms` : "—"}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
       </Card>
 
       <ProxyConfigModal
@@ -241,6 +384,6 @@ export default function GlobalConfigTab() {
         levelLabel={t("globalLabel")}
         onSaved={loadGlobalProxy}
       />
-    </>
+    </div>
   );
 }

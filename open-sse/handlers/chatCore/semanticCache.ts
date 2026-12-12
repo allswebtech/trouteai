@@ -6,6 +6,7 @@ import {
   recordSemanticCacheMiss,
 } from "@/lib/semanticCache";
 import { calculateCost } from "@/lib/usage/costCalculator";
+import { isSemanticCacheDbEnabled } from "@/lib/db/databaseSettings";
 import { trackPendingRequest } from "@/lib/usageDb";
 import { finalizePendingRequestById } from "@/lib/usage/usageHistory";
 import type { PendingRequestScope } from "@/lib/usage/pendingRequestScope";
@@ -14,6 +15,7 @@ import { attachTRouteAIMetaHeaders } from "@/domain/trouteaiResponseMeta";
 import { extractUsageFromResponse } from "../usageExtractor.ts";
 import { TROUTEAI_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { echoModelInObject } from "../../services/responseModelEcho.ts";
+import { getSemanticCacheManager } from "../../services/cache/semanticCacheManager.ts";
 import { semanticCacheConversation } from "./semanticCacheStore.ts";
 import { FORMATS } from "../../translator/formats.ts";
 import { getHeaderValueCaseInsensitive } from "./headers.ts";
@@ -68,7 +70,8 @@ function finishPendingHit(
   cached: unknown,
   fallback: { model: string; provider: string; connectionId: string | null }
 ): void {
-  if (scope?.id && finalizePendingRequestById(scope.id, { status: 200, clientResponse: cached })) {
+  const identity = scope ? (scope.owner ?? (scope.id || null)) : null;
+  if (identity && finalizePendingRequestById(identity, { status: 200, clientResponse: cached })) {
     return;
   }
   trackPendingRequest(
@@ -76,6 +79,19 @@ function finishPendingHit(
     scope?.provider ?? fallback.provider,
     scope ? scope.connectionId : fallback.connectionId,
     false
+  );
+}
+
+export function isSemanticCacheEnabled(
+  settings: Record<string, unknown>,
+  apiKeyInfo?: { cacheDefaultMode?: unknown } | null
+): boolean {
+  // Use the same decision for lookup and both response-store paths. The database
+  // toggle lives outside the general settings namespace.
+  return (
+    apiKeyInfo?.cacheDefaultMode !== "bypass" &&
+    settings.semanticCacheEnabled !== false &&
+    isSemanticCacheDbEnabled()
   );
 }
 
@@ -88,16 +104,17 @@ export async function checkSemanticCache({
   stream,
   reqLogger,
   effectiveServiceTier,
-  connectionId,
+  connectionId = null,
+  pendingScope,
   startTime,
   log,
   persistAttemptLogs,
   apiKeyId,
+  cacheDefaultMode,
   echoModel = null,
   requestedModel = null,
   cacheParams,
   clientResponseFormat,
-  pendingScope,
 }: {
   semanticCacheEnabled: boolean;
   // Only the fields this read path actually touches are named; everything else
@@ -109,11 +126,14 @@ export async function checkSemanticCache({
   stream: boolean;
   reqLogger: { logConvertedResponse: (response: Record<string, unknown>) => void };
   effectiveServiceTier: string | null | undefined;
-  connectionId: string | null;
+  connectionId?: string | null;
+  /** The pending entry of this request, so a hit closes exactly that one. */
+  pendingScope?: PendingRequestScope | null;
   startTime: number;
   log: { debug?: (...args: unknown[]) => void } | null;
   persistAttemptLogs: (args: unknown) => void;
   apiKeyId?: string | null;
+  cacheDefaultMode?: "legacy" | "bypass" | null;
   /** The name to answer with (the client's own string), or null to keep the stored one. */
   echoModel?: string | null;
   /** The model string the client sent, for the routing headers. */
@@ -122,83 +142,118 @@ export async function checkSemanticCache({
   cacheParams?: string | null;
   /** The wire format the client reads; worked out from the endpoint when not given. */
   clientResponseFormat?: string | null;
-  /** The pending entry of this request, so a hit closes exactly that one. */
-  pendingScope?: PendingRequestScope | null;
 }) {
-  if (semanticCacheEnabled && isCacheableForRead(body, clientRawRequest?.headers)) {
-    const signature = generateSignature(
-      model,
-      semanticCacheConversation(body, cacheParams),
-      body.temperature,
-      body.top_p,
-      apiKeyId ?? undefined
+  if (provider === "muse-code" || cacheDefaultMode === "bypass") return null;
+  if (!semanticCacheEnabled || !isCacheableForRead(body, clientRawRequest?.headers)) return null;
+
+  const signature = generateSignature(
+    model,
+    semanticCacheConversation(body, cacheParams),
+    body.temperature,
+    body.top_p,
+    apiKeyId ?? undefined
+  );
+
+  // The optional similarity layer (off unless configured) is asked first; then the exact store.
+  const manager = getSemanticCacheManager();
+  const managerResult = await manager.lookup({
+    body,
+    headers: clientRawRequest?.headers,
+    model,
+    provider,
+    stream,
+    apiKeyId: apiKeyId ?? undefined,
+    cacheDefaultMode,
+  });
+  const managerEntry = managerResult.hit ? managerResult.entry : undefined;
+  // Counted below, once it is known whether this entry is served.
+  const entry = managerEntry ? null : getCachedResponseEntry(signature, false);
+  const stored = (managerEntry?.response ?? entry?.response) as
+    Record<string, unknown> | null | undefined;
+  if (!stored) return null;
+
+  const clientFormat =
+    clientResponseFormat === undefined
+      ? clientFormatOf(clientRawRequest, body, provider)
+      : (clientResponseFormat ?? null);
+  if (!canReplayCachedResponse(stored, clientFormat, stream)) {
+    if (entry) recordSemanticCacheMiss();
+    log?.debug?.(
+      "CACHE",
+      `Semantic cache entry not served: not replayable as ${clientFormat} (stream=${stream})`
     );
-    // Counted below, once it is known whether this entry is served.
-    const entry = getCachedResponseEntry(signature, false);
-    const stored = entry?.response as Record<string, unknown> | null | undefined;
-    const clientFormat =
-      stored && clientResponseFormat === undefined
-        ? clientFormatOf(clientRawRequest, body, provider)
-        : (clientResponseFormat ?? null);
-    if (stored && !canReplayCachedResponse(stored, clientFormat, stream)) {
-      recordSemanticCacheMiss();
-      log?.debug?.(
-        "CACHE",
-        `Semantic cache entry not served: not replayable as ${clientFormat} (stream=${stream})`
-      );
-    } else if (stored) {
-      recordSemanticCacheHit(signature, entry?.tokensSaved ?? 0, entry?.fromMemory !== true);
-      // The store keeps one object for every hit and other clients may have asked under
-      // another name: answer with a copy that carries this client's name.
-      const cached = echoModel ? echoModelInObject(structuredClone(stored), echoModel) : stored;
-      log?.debug?.("CACHE", `Semantic cache HIT for ${model} (stream=${stream})`);
-      reqLogger.logConvertedResponse(cached as Record<string, unknown>);
-      const cachedUsage =
-        extractUsageFromResponse(cached as Record<string, unknown>, provider) ||
-        ((cached as Record<string, unknown>)?.usage as Record<string, unknown> | undefined);
-      // Entries written before the cost was stored, and streamed writes, price the stored usage.
-      const cachedCost =
-        entry?.originalCostUsd ??
-        (cachedUsage
-          ? await calculateCost(provider, model, cachedUsage as Record<string, number>, {
-              serviceTier: effectiveServiceTier,
-            })
-          : 0);
-      persistAttemptLogs({
-        status: 200,
-        tokens: (cached as Record<string, unknown>)?.usage,
-        responseBody: cached,
-        providerRequest: null,
-        providerResponse: null,
-        clientResponse: cached,
-        cacheSource: "semantic",
-      });
-      finishPendingHit(pendingScope, cached, { model, provider, connectionId });
-      const cachedSse = stream ? synthesizeOpenAiSseFromJson(JSON.stringify(cached)) : "";
-      const headers: Record<string, string> = {
-        "Content-Type": cachedSse ? "text/event-stream" : "application/json",
-        [TROUTEAI_RESPONSE_HEADERS.cache]: "HIT",
-      };
-      // A cache HIT serves WITHOUT an upstream call, so the incremental cost billed to
-      // the client is 0 (consumers that sum X-TRouteAI-Response-Cost must not charge for
-      // hits). The original/would-have-been cost is surfaced via X-TRouteAI-Cost-Saved.
-      attachTRouteAIMetaHeaders(headers, {
-        provider,
-        model,
-        requestedModel,
-        cacheHit: true,
-        latencyMs: Date.now() - startTime,
-        usage: cachedUsage,
-        costUsd: 0,
-        costSavedUsd: cachedCost,
-      });
-      return {
-        success: true,
-        response: new Response(cachedSse || JSON.stringify(cached), {
-          headers,
-        }),
-      };
-    }
+    return null;
   }
-  return null;
+
+  const hitType = managerEntry ? managerResult.type || "exact" : "exact";
+  const tokensSaved = managerEntry ? (managerResult.tokensSaved ?? 0) : (entry?.tokensSaved ?? 0);
+  if (managerEntry) {
+    const hitSignature = managerEntry.signature || managerEntry.hash;
+    if (hitSignature) recordSemanticCacheHit(hitSignature, tokensSaved);
+  } else {
+    recordSemanticCacheHit(signature, tokensSaved, entry?.fromMemory !== true);
+  }
+  // The store keeps one object for every hit and other clients may have asked under
+  // another name: answer with a copy that carries this client's name.
+  const cached = echoModel ? echoModelInObject(structuredClone(stored), echoModel) : stored;
+  log?.debug?.("CACHE", `Semantic cache HIT (${hitType}) for ${model} (stream=${stream})`);
+  reqLogger.logConvertedResponse(cached as Record<string, unknown>);
+  const cachedUsage =
+    extractUsageFromResponse(cached as Record<string, unknown>, provider) ||
+    ((cached as Record<string, unknown>)?.usage as Record<string, unknown> | undefined);
+  // Entries written before the cost was stored, and streamed writes, price the stored usage.
+  const originalCostUsd = managerEntry ? managerEntry.originalCostUsd : entry?.originalCostUsd;
+  const cachedCost =
+    originalCostUsd ??
+    (cachedUsage
+      ? await calculateCost(provider, model, cachedUsage as Record<string, number>, {
+          serviceTier: effectiveServiceTier,
+        })
+      : 0);
+  persistAttemptLogs({
+    status: 200,
+    tokens: (cached as Record<string, unknown>)?.usage,
+    responseBody: cached,
+    providerRequest: null,
+    providerResponse: null,
+    clientResponse: cached,
+    // Both hit types are served without an upstream call.
+    cacheSource: "semantic",
+  });
+  finishPendingHit(pendingScope, cached, { model, provider, connectionId });
+  const cachedSse = !stream
+    ? ""
+    : managerEntry && !echoModel
+      ? manager.synthesizeSseFromEntry(managerEntry)
+      : synthesizeOpenAiSseFromJson(JSON.stringify(cached));
+  const headers: Record<string, string> = {
+    "Content-Type": cachedSse ? "text/event-stream" : "application/json",
+    [TROUTEAI_RESPONSE_HEADERS.cache]: "HIT",
+    // Served from the cache: the latency is not an upstream latency.
+    [TROUTEAI_RESPONSE_HEADERS.cacheLatency]: "synthetic",
+    [TROUTEAI_RESPONSE_HEADERS.savingsTokens]: String(tokensSaved),
+  };
+  if (hitType === "semantic" && typeof managerResult.similarity === "number") {
+    headers[TROUTEAI_RESPONSE_HEADERS.cacheSimilarity] = managerResult.similarity.toFixed(4);
+  }
+  // A replayed stream skips the central response-header path, so a reverse proxy must be told
+  // here not to buffer it.
+  if (cachedSse) headers["X-Accel-Buffering"] = "no";
+  // A cache HIT serves WITHOUT an upstream call, so the incremental cost billed to
+  // the client is 0 (consumers that sum X-TRouteAI-Response-Cost must not charge for
+  // hits). The original/would-have-been cost is surfaced via X-TRouteAI-Cost-Saved.
+  attachTRouteAIMetaHeaders(headers, {
+    provider,
+    model,
+    requestedModel,
+    cacheHit: true,
+    latencyMs: Date.now() - startTime,
+    usage: cachedUsage,
+    costUsd: 0,
+    costSavedUsd: cachedCost,
+  });
+  return {
+    success: true,
+    response: new Response(cachedSse || JSON.stringify(cached), { headers }),
+  };
 }

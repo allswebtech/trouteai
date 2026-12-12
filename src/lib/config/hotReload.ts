@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { SQLITE_FILE } from "@/lib/db/core";
 import { getSettings } from "@/lib/db/settings";
+import { isBackgroundServicesDisabled } from "@/lib/env/backgroundServices";
 import { pauseWhileIdle } from "@/lib/idleState";
 import { applyRuntimeSettings, type RuntimeReloadChange } from "./runtimeSettings";
 
@@ -12,6 +13,7 @@ let activeCheck: Promise<void> | null = null;
 let queuedSource: string | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let sqliteWatcher: fs.FSWatcher | null = null;
+let hotReloadStarted = false;
 
 function getPollIntervalMs() {
   const parsed = Number.parseInt(process.env.TROUTEAI_CONFIG_HOT_RELOAD_MS || "", 10);
@@ -91,35 +93,40 @@ function resumePolling(pollIntervalMs: number) {
 
 let stopped = false;
 
+function watchSqliteFile(pollEnabled: boolean) {
+  if (!SQLITE_FILE) return;
+  try {
+    sqliteWatcher = fs.watch(path.dirname(SQLITE_FILE), (_eventType, filename) => {
+      if (isRelevantSqliteChange(typeof filename === "string" ? filename : null)) {
+        queueHotReloadCheck("hot-reload:fs-watch");
+      }
+    });
+  } catch (error) {
+    console.warn(
+      pollEnabled
+        ? "[HOT_RELOAD] SQLite file watch unavailable, polling only:"
+        : "[HOT_RELOAD] SQLite file watch unavailable and polling is off, settings apply at restart:",
+      error instanceof Error ? error.message : error
+    );
+  }
+}
+
 export function startRuntimeConfigHotReload(options: { pollIntervalMs?: number } = {}) {
-  if (pollTimer || sqliteWatcher) return;
+  if (hotReloadStarted) return;
+  hotReloadStarted = true;
   stopped = false;
 
+  const pollEnabled = !isBackgroundServicesDisabled();
   const pollIntervalMs = Math.max(
     options.pollIntervalMs || getPollIntervalMs(),
     MIN_POLL_INTERVAL_MS
   );
 
-  startPollTimer(pollIntervalMs);
-
-  if (SQLITE_FILE) {
-    try {
-      sqliteWatcher = fs.watch(path.dirname(SQLITE_FILE), (_eventType, filename) => {
-        const normalizedFilename = typeof filename === "string" ? filename : filename?.toString();
-        if (isRelevantSqliteChange(normalizedFilename || null)) {
-          queueHotReloadCheck("hot-reload:fs-watch");
-        }
-      });
-    } catch (error) {
-      console.warn(
-        "[HOT_RELOAD] SQLite file watch unavailable, polling only:",
-        error instanceof Error ? error.message : error
-      );
-    }
-  }
+  if (pollEnabled) startPollTimer(pollIntervalMs);
+  watchSqliteFile(pollEnabled);
 
   console.log(
-    `[HOT_RELOAD] Runtime config hot-reload started (poll=${pollIntervalMs}ms, fsWatch=${
+    `[HOT_RELOAD] Runtime config hot-reload started (poll=${pollEnabled ? `${pollIntervalMs}ms` : "off"}, fsWatch=${
       sqliteWatcher ? "on" : "off"
     })`
   );
@@ -135,6 +142,7 @@ export function stopRuntimeConfigHotReloadForTests() {
   }
   sqliteWatcher?.close();
   sqliteWatcher = null;
+  hotReloadStarted = false;
   queuedSource = null;
   activeCheck = null;
 }

@@ -11,7 +11,8 @@
 // parameter as scripts/dev/private-file.mjs does; `os.platform()` is answered at build time too.
 // Places left folded on purpose, as in 1.1.1, are on LEFT_FOLDED with the reason: the check fails
 // when one of them is no longer folded (or no longer there), and when the build's marker of a dropped
-// branch ("TURBOPACK unreachable") shows up in the built copy of any other file. The marker catches
+// branch ("TURBOPACK unreachable") shows up in the built copy of any other file (MARKER_ALLOWED
+// names the few files whose marker comes from something else, with the reason). The marker catches
 // the helper form (`const isWindows = () => process.platform === "win32"` and its calls), where the
 // comparison itself survives and the branches at its calls are dropped.
 // Only comparisons with a system name are looked at: `process.arch` is not.
@@ -35,17 +36,20 @@ const NOT_BUNDLED: Record<string, string> = {
     "the command's and the start script's data folder rule (bin/, scripts/build/bootstrap-env.mjs)",
   "scripts/build/bootstrap-env.mjs": "run by the start script (scripts/dev/run-next.mjs) in Node",
   "scripts/build/buildExternals.mjs": "a build step, run by Node on the computer that builds",
-  "scripts/dev/ensure-native-sqlite.mjs": "run by the install and start scripts in Node",
   "scripts/release/publish.mjs": "the release script, run by Node by hand",
 };
 
 // Places the build answers for Linux and that stay so in this release, as they were in 1.1.1.
 const LEFT_FOLDED: Record<string, string> = {
-  "src/shared/services/cliRuntime.ts:270": "left as in 1.1.1 until tried on Windows",
-  "open-sse/executors/auggie.ts:241": "left as in 1.1.1 until tried on Windows",
+  "open-sse/executors/auggie.ts:260": "left as in 1.1.1 until tried on Windows",
   "open-sse/executors/devin-cli.ts:44": "left as in 1.1.1 until tried on Windows",
 };
 const MARKER = "TURBOPACK unreachable";
+// Files whose built copy may hold the marker for a reason other than a platform comparison.
+const MARKER_ALLOWED: Record<string, string> = {
+  "open-sse/executors/tinycmsSigner.ts":
+    "the browser branch of the wasm-bindgen `typeof window` accessor, dropped on the server; not a platform comparison",
+};
 
 const ROOT = process.cwd();
 const SOURCE_DIRS = ["src", "open-sse", "scripts", "bin"];
@@ -57,11 +61,20 @@ const COMPARISON = new RegExp(
 
 type Place = { file: string; line: number; literal: string; text: string };
 
+// The worker bundles (`<entry>.js` next to each WORKER_ENTRIES source) are made by `npm run build`
+// from sources this walk already reads, and esbuild leaves their platform comparisons to run time:
+// they are build output, not sources the Next build should contain.
+const { WORKER_ENTRIES } = await import("../../scripts/build/bundleWorkers.mjs");
+const WORKER_BUNDLES = new Set(
+  (WORKER_ENTRIES as string[]).map((entry) => path.join(ROOT, `${entry}.js`))
+);
+
 function walk(dir: string, out: string[]) {
   if (!fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
     const full = path.join(dir, entry.name);
+    if (WORKER_BUNDLES.has(full)) continue;
     if (entry.isDirectory()) walk(full, out);
     else if (SOURCE_EXT.test(entry.name) && !/\.(test|spec)\./.test(entry.name)) out.push(full);
   }
@@ -307,9 +320,13 @@ if (!fs.existsSync(server)) {
     unfolded.join(", ")
   );
   const leftFiles = new Set(Object.keys(LEFT_FOLDED).map((where) => where.replace(/:\d+$/, "")));
-  const strayMarkers = [...markerFiles.keys()].filter((file) => !leftFiles.has(file));
+  for (const [file, why] of Object.entries(MARKER_ALLOWED))
+    if (markerFiles.has(file)) console.log(`INFO  "${MARKER}" allowed in ${file}  (${why})`);
+  const strayMarkers = [...markerFiles.keys()].filter(
+    (file) => !leftFiles.has(file) && !MARKER_ALLOWED[file]
+  );
   check(
-    `"${MARKER}" is only in the built copies of files on LEFT_FOLDED`,
+    `"${MARKER}" is only in the built copies of files on LEFT_FOLDED or MARKER_ALLOWED`,
     strayMarkers.length === 0,
     strayMarkers.join(", ")
   );

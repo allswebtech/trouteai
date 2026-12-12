@@ -19,10 +19,10 @@
  * U+200B ZERO WIDTH SPACE and U+FEFF have no shaping role and are always removed.
  */
 
-const ANY_ZERO_WIDTH = /[​-‍﻿]/;
-const ZERO_WIDTH_SPACE_OR_BOM = /[​﻿]/g;
+const ANY_ZERO_WIDTH = /[\u200B-\u200D\uFEFF]/;
+const ZERO_WIDTH_SPACE_OR_BOM = /[\u200B\uFEFF]/g;
 const JOINER_BETWEEN_ASCII_WORD_CHARS =
-  /(?<=[A-Za-z0-9_])[‌‍]+(?=[A-Za-z0-9_]|$)|^[‌‍]+(?=[A-Za-z0-9_])/g;
+  /(?<=[A-Za-z0-9_])[\u200C\u200D]+(?=[A-Za-z0-9_]|$)|^[\u200C\u200D]+(?=[A-Za-z0-9_])/g;
 
 /**
  * Strip the zero-width markers used for agent-word obfuscation while keeping ZWNJ/ZWJ that

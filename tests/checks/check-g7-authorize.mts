@@ -4,6 +4,7 @@
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-g7-authorize.mts
 import { randomUUID } from "node:crypto";
+import { createTraeLoginState } from "../../src/lib/oauth/traeLoginState.ts";
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -22,21 +23,24 @@ const { getProviderConnections } = await import("../../src/lib/db/providers.ts")
 const traeCount = async () =>
   ((await getProviderConnections({ provider: "trae" })) as any[]).length;
 
-const callbackUrl = (n: number) => {
+// Every call carries a login state the dashboard really issued, so a refusal below comes from
+// the loopback rule and not from an unknown state.
+const callbackUrl = (n: number, state: string) => {
   const q = new URLSearchParams({
     userJwt: JSON.stringify({
       Token: "made-up-" + "trae-" + n,
       RefreshToken: "made-up-" + "r-" + n,
     }),
     userInfo: JSON.stringify({ UserID: "u" + n }),
-    loginTraceID: "trace-" + n,
+    loginTraceID: state,
   });
   return `http://127.0.0.1:20140/authorize?${q}`;
 };
 
 const ask = async (n: number, headers: Record<string, string>) => {
-  const res = await GET(new Request(callbackUrl(n), { headers }));
-  return { status: res.status, text: await res.text() };
+  const state = createTraeLoginState();
+  const res = await GET(new Request(callbackUrl(n, state), { headers }));
+  return { status: res.status, text: await res.text(), state };
 };
 
 const stamp = (ip: string, viaProxy: boolean) => ({
@@ -79,7 +83,7 @@ check(
   (await traeCount()) === before + 1 && r.text.includes("✓"),
   r.text.slice(0, 120)
 );
-check("the success page carries the trace id back", r.text.includes("trace-6"));
+check("the success page carries the trace id back", r.text.includes(r.state));
 
 before = await traeCount();
 r = await ask(7, stamp("::1", false));

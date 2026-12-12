@@ -2,7 +2,8 @@
 // The id goes in the x-session-id header and the envelope threadId (the same value). Turns of one
 // conversation share it; another connection with the same opening gets another id; a session the
 // client names is used (a UUID as is, anything else hashed into a UUID); the connection's key never
-// appears in what is sent. Fake upstream only; no network.
+// appears in what is sent. The id goes to the CLI endpoint, which the executor uses when the provider
+// endpoint answers 403 or 404. Fake upstream only; no network.
 // Run from the repository root:
 //   sh tests/checks/run.sh check-cache-commandcode-session.mts
 for (const level of ["log", "info", "debug", "warn"] as const) console[level] = () => {};
@@ -14,7 +15,10 @@ const { commandCodeSessionId, isCommandCodeThreadId } =
 const FAKE_KEY = ["fake", "key", "for", "this", "check"].join("-");
 
 const sent: Array<{ headers: Record<string, string>; body: Record<string, unknown> }> = [];
-const fakeFetch = (async (_url: string, init: RequestInit) => {
+// The executor tries Command Code's provider endpoint first and goes to the CLI endpoint
+// (/alpha/generate), which takes the session id, when that one answers 403 or 404.
+const fakeFetch = (async (url: string, init: RequestInit) => {
+  if (!String(url).endsWith("/alpha/generate")) return new Response("no plan", { status: 403 });
   sent.push({
     headers: init.headers as Record<string, string>,
     body: JSON.parse(String(init.body)),

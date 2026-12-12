@@ -3,12 +3,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import Link from "next/link";
+import { PageHeader, SectionHeader as KitSectionHeader } from "@trouteai/ui-kit/page-header";
+import { Progress } from "@trouteai/ui-kit/progress";
+import { Tile } from "@trouteai/ui-kit/tile";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
+import Button from "@/shared/components/Button";
 import Card from "@/shared/components/Card";
+import Icon from "@/shared/components/Icon";
+import { Spinner } from "@/shared/components/Loading";
+import Select from "@/shared/components/Select";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import ModelCooldownsCard from "./components/ModelCooldownsCard";
-import CostViewCard from "./components/CostViewCard";
-import { Fold, ScrollX } from "@/shared/components/easy";
-import { useProviderNodeMap, resolveProviderName } from "@/lib/display/useProviderNodeMap";
+import {
+  useProviderNodeMap,
+  resolveProviderName,
+  type ProviderNodeEntry,
+} from "@/lib/display/useProviderNodeMap";
+import Badge from "@/shared/components/Badge";
 
 type KnownBreakerState = "CLOSED" | "OPEN" | "HALF_OPEN" | "DEGRADED";
 type BreakerState = KnownBreakerState | (string & {});
@@ -121,32 +139,31 @@ const EMPTY_PROVIDER_BREAKERS: ProviderBreaker[] = [];
 type BreakerTone = { dot: string; bg: string; ring: string; label: string; icon: string };
 
 const BREAKER_TONE: Record<string, BreakerTone> = {
-  // Healthy breakers stay neutral; only the dot carries the "OK" color.
   CLOSED: {
     dot: "var(--color-success)",
-    bg: "var(--color-surface)",
-    ring: "var(--color-border)",
+    bg: "color-mix(in srgb, var(--color-success) 10%, transparent)",
+    ring: "color-mix(in srgb, var(--color-success) 30%, transparent)",
     label: "OK",
     icon: "check_circle",
   },
   HALF_OPEN: {
     dot: "var(--color-warning)",
-    bg: "color-mix(in oklab, var(--color-warning) 8%, transparent)",
-    ring: "color-mix(in oklab, var(--color-warning) 30%, transparent)",
+    bg: "color-mix(in srgb, var(--color-warning) 10%, transparent)",
+    ring: "color-mix(in srgb, var(--color-warning) 30%, transparent)",
     label: "RECOV",
     icon: "sync",
   },
   DEGRADED: {
     dot: "var(--color-warning)",
-    bg: "color-mix(in oklab, var(--color-warning) 8%, transparent)",
-    ring: "color-mix(in oklab, var(--color-warning) 30%, transparent)",
+    bg: "color-mix(in srgb, var(--color-warning) 10%, transparent)",
+    ring: "color-mix(in srgb, var(--color-warning) 30%, transparent)",
     label: "DEG",
     icon: "warning",
   },
   OPEN: {
     dot: "var(--color-error)",
-    bg: "color-mix(in oklab, var(--color-error) 8%, transparent)",
-    ring: "color-mix(in oklab, var(--color-error) 30%, transparent)",
+    bg: "color-mix(in srgb, var(--color-error) 10%, transparent)",
+    ring: "color-mix(in srgb, var(--color-error) 30%, transparent)",
     label: "OPEN",
     icon: "block",
   },
@@ -154,8 +171,8 @@ const BREAKER_TONE: Record<string, BreakerTone> = {
 
 const FALLBACK_BREAKER_TONE: BreakerTone = {
   dot: "var(--color-text-muted)",
-  bg: "var(--color-surface-2)",
-  ring: "var(--color-border)",
+  bg: "color-mix(in srgb, var(--color-text-muted) 10%, transparent)",
+  ring: "color-mix(in srgb, var(--color-text-muted) 30%, transparent)",
   label: "UNK",
   icon: "help",
 };
@@ -165,11 +182,11 @@ const FEED_KIND_META: Record<FeedEventKind, { icon: string; color: string; group
   "circuit-degraded": { icon: "warning", color: "var(--color-warning)", group: "circuits" },
   "circuit-recovered": { icon: "sync", color: "var(--color-warning)", group: "circuits" },
   "circuit-closed": { icon: "check_circle", color: "var(--color-success)", group: "circuits" },
-  "cooldown-added": { icon: "ac_unit", color: "var(--color-warning)", group: "cooldowns" },
+  "cooldown-added": { icon: "ac_unit", color: "var(--color-info)", group: "cooldowns" },
   "cooldown-cleared": { icon: "lock_open", color: "var(--color-success)", group: "cooldowns" },
   "lockout-added": { icon: "lock", color: "var(--color-warning)", group: "lockouts" },
   "lockout-cleared": { icon: "lock_open", color: "var(--color-success)", group: "lockouts" },
-  "session-new": { icon: "fingerprint", color: "var(--color-text-muted)", group: "sessions" },
+  "session-new": { icon: "fingerprint", color: "var(--color-chart-2)", group: "sessions" },
   "quota-alert": { icon: "warning", color: "var(--color-warning)", group: "quotas" },
   "quota-exhausted": { icon: "error", color: "var(--color-error)", group: "quotas" },
   "quota-recovered": { icon: "check_circle", color: "var(--color-success)", group: "quotas" },
@@ -466,8 +483,7 @@ export default function RuntimePageClient() {
     try {
       const [healthRes, connsRes] = await Promise.all([
         fetch("/api/monitoring/health"),
-        // The masked list: the page shows no key or token, so it does not poll them every 5 s.
-        fetch("/api/providers"),
+        fetch("/api/providers/client"),
       ]);
       const healthData = healthRes.ok ? toPageHealth(await healthRes.json()) : null;
       const connsData = connsRes.ok ? await connsRes.json() : null;
@@ -570,45 +586,54 @@ export default function RuntimePageClient() {
 
   return (
     <div className="flex flex-col gap-4">
-      {/* One bar: the time of the last update, Pause and the one Refresh */}
-      <div className="flex items-center justify-end gap-2">
-        <span className="mr-auto text-xs text-text-muted tabular-nums">
-          {lastUpdated ? `↻ ${fmtClock(lastUpdated)}` : "—"}
-        </span>
-        <button
-          type="button"
-          onClick={() => setPaused((p) => !p)}
-          className="inline-flex min-h-[var(--tap)] items-center gap-1.5 rounded-control border border-border-strong bg-surface px-3.5 text-xs font-semibold text-text-main cursor-pointer hover:bg-surface-2"
-        >
-          <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-            {paused ? "play_arrow" : "pause"}
-          </span>
-          {paused ? t("resume") : t("pause")}
-        </button>
-        <button
-          type="button"
-          onClick={() => fetchAll()}
-          disabled={loading}
-          className="inline-flex min-h-[var(--tap)] items-center gap-1.5 rounded-control border border-border-strong bg-surface px-3.5 text-xs font-semibold text-text-main cursor-pointer hover:bg-surface-2 disabled:opacity-50"
-        >
-          <span
-            className={`material-symbols-outlined text-[16px] ${loading ? "animate-spin" : ""}`}
-            aria-hidden="true"
-          >
-            refresh
-          </span>
-          {t("refreshNow")}
-        </button>
-      </div>
+      {/* Header */}
+      <PageHeader
+        compact
+        icon={<Icon name="bolt" className="text-primary" />}
+        title={t("title")}
+        description={t("description")}
+        actions={
+          <>
+            <span className="inline-flex items-center gap-1 text-2xs text-text-muted tabular-nums">
+              {lastUpdated ? (
+                <>
+                  <Icon name="refresh" size={12} />
+                  {fmtClock(lastUpdated)}
+                </>
+              ) : (
+                "—"
+              )}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              icon={paused ? "play_arrow" : "pause"}
+              onClick={() => setPaused((p) => !p)}
+            >
+              {paused ? t("resume") : t("pause")}
+            </Button>
+            <Button
+              variant="outline"
+              size="icon"
+              onClick={() => fetchAll()}
+              disabled={loading}
+              title={t("refreshNow")}
+              aria-label={t("refreshNow")}
+            >
+              {loading ? <Spinner decorative size="sm" /> : <Icon name="refresh" size={16} />}
+            </Button>
+          </>
+        }
+      />
 
       {/* Row 1 — KPIs */}
-      <div className="grid grid-cols-2 wide:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
           icon="fingerprint"
           label={t("kpiSessions")}
           value={counts.sessions}
           hint={t("hintStickyBound", { count: counts.stickyBound })}
-          tone="neutral"
+          tone="var(--color-chart-2)"
           onClick={() => setFeedFilter("sessions")}
           active={feedFilter === "sessions"}
         />
@@ -627,10 +652,10 @@ export default function RuntimePageClient() {
           }
           tone={
             counts.openCircuits > 0
-              ? "error"
+              ? "var(--color-error)"
               : counts.halfCircuits + counts.degradedCircuits + counts.unknownCircuits > 0
-                ? "warning"
-                : "neutral"
+                ? "var(--color-warning)"
+                : "var(--color-success)"
           }
           onClick={() => setFeedFilter("circuits")}
           active={feedFilter === "circuits"}
@@ -640,7 +665,7 @@ export default function RuntimePageClient() {
           label={t("kpiCooldowns")}
           value={counts.cooldowns}
           hint={t("hintConnsCooling")}
-          tone={counts.cooldowns > 0 ? "warning" : "neutral"}
+          tone={counts.cooldowns > 0 ? "var(--color-info)" : "var(--color-success)"}
           onClick={() => setFeedFilter("cooldowns")}
           active={feedFilter === "cooldowns"}
         />
@@ -649,15 +674,13 @@ export default function RuntimePageClient() {
           label={t("kpiLockouts")}
           value={counts.lockouts}
           hint={t("hintModelsBlocked")}
-          tone={counts.lockouts > 0 ? "warning" : "neutral"}
+          tone={counts.lockouts > 0 ? "var(--color-warning)" : "var(--color-success)"}
           onClick={() => setFeedFilter("lockouts")}
           active={feedFilter === "lockouts"}
         />
       </div>
 
-      <ModelCooldownsCard hideRefresh />
-
-      <CostViewCard />
+      <ModelCooldownsCard />
 
       {/* Row 2 — Resilience layers (left, 2/3) + Live Feed (right, 1/3) */}
       <div className="grid grid-cols-1 xl:grid-cols-[2fr_1fr] gap-3">
@@ -667,24 +690,38 @@ export default function RuntimePageClient() {
             title={t("resilienceTitle")}
             subtitle={t("resilienceSubtitle")}
             trailing={
-              <div className="flex items-center gap-3 text-[11px]">
-                <span className="text-success tabular-nums">✓ {overallHealthy}</span>
-                <span className="text-warning tabular-nums">
-                  ⚠ {counts.halfCircuits + counts.degradedCircuits + counts.unknownCircuits}
+              <div className="flex items-center gap-3 text-2xs">
+                <span className="inline-flex items-center gap-1 text-success">
+                  <Icon name="check_circle" size={12} />
+                  {overallHealthy}
                 </span>
-                <span className="text-error tabular-nums">⛔ {counts.openCircuits}</span>
+                <span className="inline-flex items-center gap-1 text-warning">
+                  <Icon name="warning" size={12} />
+                  {counts.halfCircuits + counts.degradedCircuits + counts.unknownCircuits}
+                </span>
+                <span className="inline-flex items-center gap-1 text-error">
+                  <Icon name="block" size={12} />
+                  {counts.openCircuits}
+                </span>
               </div>
             }
           />
 
           <div className="mb-4 mt-2">
-            <div className="h-2 rounded-full bg-surface-2 overflow-hidden">
-              <div
-                className="h-full rounded-full bg-primary"
-                style={{ width: `${overallPercent}%` }}
-              />
-            </div>
-            <div className="mt-1 text-[11px] text-text-muted tabular-nums">
+            <Progress
+              aria-label={t("resilienceTitle")}
+              aria-valuetext={t("providersHealthy", { percent: overallPercent })}
+              value={overallPercent}
+              tone={
+                counts.openCircuits > 0
+                  ? "danger"
+                  : counts.halfCircuits + counts.degradedCircuits + counts.unknownCircuits > 0
+                    ? "warning"
+                    : "success"
+              }
+              animate={false}
+            />
+            <div className="mt-1 text-2xs text-text-muted tabular-nums">
               {t("providersHealthy", { percent: overallPercent })}
             </div>
           </div>
@@ -716,23 +753,20 @@ export default function RuntimePageClient() {
                   return (
                     <div
                       key={b.provider}
-                      className="rounded-control border px-2.5 py-2 flex flex-col gap-0.5"
+                      className="rounded-md border px-2.5 py-2 flex flex-col gap-0.5"
                       style={{ borderColor: tone.ring, background: tone.bg }}
                       title={`${resolveProviderName(b.provider, nodeMap)} · ${state || "UNKNOWN"} · failures ${b.failureCount}`}
                     >
-                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-text-main">
+                      <div className="flex items-center gap-1.5 text-2xs font-semibold text-text-main">
                         <ProviderIcon providerId={b.provider} size={14} />
-                        <span
-                          className="truncate flex-1"
-                          title={resolveProviderName(b.provider, nodeMap)}
-                        >
+                        <span className="truncate flex-1">
                           {resolveProviderName(b.provider, nodeMap)}
                         </span>
-                        <span style={{ color: tone.dot }} className="text-[10px] font-semibold">
+                        <span style={{ color: tone.dot }} className="text-3xs font-semibold">
                           {tone.label}
                         </span>
                       </div>
-                      <div className="text-[10px] text-text-muted tabular-nums">
+                      <div className="text-3xs text-text-muted tabular-nums">
                         {state === "OPEN"
                           ? `retry ${fmtMs(b.retryAfterMs)}`
                           : `${b.failureCount} failures`}
@@ -750,7 +784,7 @@ export default function RuntimePageClient() {
             title={t("layer2Title")}
             description={t("layer2Desc")}
             badge={t("badgeCooling", { count: counts.cooldowns })}
-            badgeTone={counts.cooldowns > 0 ? "amber" : "green"}
+            badgeTone={counts.cooldowns > 0 ? "blue" : "green"}
           >
             {cooldowns.length === 0 ? (
               <EmptyHint text={t("emptyCooldowns")} />
@@ -770,33 +804,29 @@ export default function RuntimePageClient() {
                       <div className="flex items-center gap-2 min-w-0">
                         <ProviderIcon providerId={c.provider} size={18} />
                         <div className="min-w-0">
-                          <div className="text-[12px] text-text-main truncate font-medium">
+                          <div className="text-xs text-text-main truncate font-medium">
                             {resolveProviderName(c.provider, nodeMap)}/{label}
                           </div>
                           {c.lastErrorType && (
-                            <div className="text-[10px] text-text-muted truncate">
+                            <div className="text-3xs text-text-muted truncate">
                               {c.lastErrorType}
                             </div>
                           )}
                         </div>
                       </div>
-                      <div className="text-[11px] tabular-nums text-warning">
-                        {fmtMs(remaining)}
-                      </div>
-                      <div className="text-[10px] text-text-muted truncate">
-                        {c.lastError || "—"}
-                      </div>
-                      <div className="text-[10px] text-text-muted tabular-nums">
+                      <div className="text-2xs tabular-nums text-info">{fmtMs(remaining)}</div>
+                      <div className="text-3xs text-text-muted truncate">{c.lastError || "—"}</div>
+                      <div className="text-3xs text-text-muted tabular-nums">
                         L{c.backoffLevel ?? 0}
                       </div>
-                      <div className="text-[10px] text-text-muted tabular-nums text-right">
+                      <div className="text-3xs text-text-muted tabular-nums text-right">
                         {c.errorCode ?? ""}
                       </div>
                     </div>
                   );
                 })}
                 {cooldowns.length > 8 && (
-                  <div className="pt-2 text-[10px] text-text-muted">
+                  <div className="pt-2 text-3xs text-text-muted">
                     {t("moreCooldowns", { count: cooldowns.length - 8 })}
                   </div>
                 )}
@@ -826,24 +856,20 @@ export default function RuntimePageClient() {
                       style={{ gridTemplateColumns: "minmax(0,1.5fr) minmax(0,1fr) 70px" }}
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="material-symbols-outlined text-[14px] text-text-muted shrink-0">
-                          lock
-                        </span>
-                        <span className="text-[12px] text-text-main truncate font-medium">
-                          {key}
-                        </span>
+                        <Icon name="lock" size={14} className="text-warning" />
+                        <span className="text-xs text-text-main truncate font-medium">{key}</span>
                       </div>
-                      <div className="text-[10px] text-text-muted truncate">
+                      <div className="text-3xs text-text-muted truncate">
                         {lk.reason || "rate limit"}
                       </div>
-                      <div className="text-[11px] tabular-nums text-warning text-right">
+                      <div className="text-2xs tabular-nums text-warning text-right">
                         {remaining > 0 ? fmtMs(remaining) : "—"}
                       </div>
                     </div>
                   );
                 })}
                 {lockoutEntries.length > 8 && (
-                  <div className="pt-2 text-[10px] text-text-muted">
+                  <div className="pt-2 text-3xs text-text-muted">
                     {t("moreLockouts", { count: lockoutEntries.length - 8 })}
                   </div>
                 )}
@@ -858,38 +884,34 @@ export default function RuntimePageClient() {
             icon="rss_feed"
             title={t("feedTitle")}
             subtitle={t("feedSubtitle", { count: filteredFeed.length })}
-            trailing={
-              <div className="flex items-center gap-1.5">
-                <select
-                  value={feedFilter}
-                  onChange={(e) => setFeedFilter(e.target.value as FeedFilter)}
-                  className="text-xs bg-surface border border-border rounded-control px-2 py-1 cursor-pointer text-text-main"
-                >
-                  <option value="all">{t("feedFilterAll")}</option>
-                  <option value="circuits">{t("feedFilterCircuits")}</option>
-                  <option value="cooldowns">{t("feedFilterCooldowns")}</option>
-                  <option value="lockouts">{t("feedFilterLockouts")}</option>
-                  <option value="sessions">{t("feedFilterSessions")}</option>
-                  <option value="quotas">{t("feedFilterQuotas")}</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={() => setFeed([])}
-                  className="text-xs px-2 py-1 rounded-control border border-border text-text-muted hover:text-text-main hover:bg-surface-2 cursor-pointer"
-                  title={t("feedClear")}
-                >
-                  {t("feedClear")}
-                </button>
-              </div>
-            }
           />
+          {/* Under the title: in the narrow third of the row, beside it they would leave the card. */}
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <Select
+              native
+              compact
+              className="w-auto min-w-0"
+              aria-label={t("feedFilterLabel")}
+              value={feedFilter}
+              onChange={(e) => setFeedFilter(e.target.value as FeedFilter)}
+              options={[
+                { value: "all", label: t("feedFilterAll") },
+                { value: "circuits", label: t("feedFilterCircuits") },
+                { value: "cooldowns", label: t("feedFilterCooldowns") },
+                { value: "lockouts", label: t("feedFilterLockouts") },
+                { value: "sessions", label: t("feedFilterSessions") },
+                { value: "quotas", label: t("feedFilterQuotas") },
+              ]}
+            />
+            <Button variant="ghost" size="sm" onClick={() => setFeed([])}>
+              {t("feedClear")}
+            </Button>
+          </div>
 
           <div className="mt-2 flex flex-col gap-1.5 max-h-[640px] overflow-auto pr-1">
             {filteredFeed.length === 0 ? (
               <div className="text-center py-12 text-text-muted">
-                <span className="material-symbols-outlined text-[32px] text-text-muted/60 block mb-2">
-                  hourglass_empty
-                </span>
+                <Icon name="hourglass_empty" size={40} className="opacity-30 block mb-2" />
                 <p className="text-xs">
                   {feed.length === 0 ? t("feedEmptyWaiting") : t("feedEmptyFiltered")}
                 </p>
@@ -900,24 +922,21 @@ export default function RuntimePageClient() {
                 return (
                   <div
                     key={ev.id}
-                    className="flex items-start gap-2 px-2 py-1.5 rounded-control hover:bg-surface-2"
+                    className="flex items-start gap-2 px-2 py-1.5 rounded hover:bg-bg-subtle"
                   >
-                    <span
-                      className="material-symbols-outlined text-[14px] mt-0.5"
-                      style={{ color: meta.color }}
-                    >
-                      {meta.icon}
+                    <span className="mt-0.5" style={{ color: meta.color }}>
+                      <Icon name={meta.icon} size={14} />
                     </span>
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
-                        <div className="text-[11px] font-medium text-text-main truncate">
+                        <div className="text-2xs font-medium text-text-main truncate">
                           {ev.title}
                         </div>
-                        <span className="text-[10px] text-text-muted tabular-nums shrink-0">
+                        <span className="text-3xs text-text-muted tabular-nums shrink-0">
                           {fmtClock(ev.ts)}
                         </span>
                       </div>
-                      <div className="text-[10px] text-text-muted truncate">{ev.detail}</div>
+                      <div className="text-xs text-text-muted truncate">{ev.detail}</div>
                     </div>
                   </div>
                 );
@@ -929,76 +948,73 @@ export default function RuntimePageClient() {
 
       {/* Row 3 — Sessions table + Quota Monitors */}
       <div className="grid grid-cols-1 xl:grid-cols-[3fr_2fr] gap-3">
-        <Fold title={t("sessionsTitle")} count={counts.sessions} className="mt-0 self-start">
-          <p className="mb-2 text-xs text-text-muted">{t("sessionsSubtitle")}</p>
+        <Card padding="md">
+          <SectionHeader
+            icon="fingerprint"
+            title={t("sessionsTitle")}
+            subtitle={t("sessionsSubtitle")}
+            trailing={
+              <span className="text-2xs text-text-muted">
+                {t("sessionsActive", { count: counts.sessions })}
+              </span>
+            }
+          />
 
           {(health?.sessions?.top ?? []).length === 0 ? (
             <div className="text-center py-8 text-text-muted">
-              <span className="material-symbols-outlined text-[32px] text-text-muted/60 block mb-2">
-                fingerprint
-              </span>
+              <Icon name="fingerprint" size={40} className="opacity-30 block mb-2" />
               <p className="text-sm">{t("sessionsEmptyTitle")}</p>
               <p className="text-xs mt-1">{t("sessionsEmptyHint")}</p>
             </div>
           ) : (
-            <ScrollX className="mt-2">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-border">
-                    <th className="text-left py-2 px-2 text-xs font-medium text-text-muted">
-                      {t("tblSession")}
-                    </th>
-                    <th className="text-right py-2 px-2 text-xs font-medium text-text-muted">
-                      {t("tblAge")}
-                    </th>
-                    <th className="text-right py-2 px-2 text-xs font-medium text-text-muted">
-                      {t("tblIdle")}
-                    </th>
-                    <th className="text-right py-2 px-2 text-xs font-medium text-text-muted">
-                      {t("tblReqs")}
-                    </th>
-                    <th className="text-left py-2 px-2 text-xs font-medium text-text-muted">
-                      {t("tblBoundTo")}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
+            <div className="mt-2">
+              <Table
+                variant="plain"
+                density="compact"
+                scrollbarLabel={t("sessionsTitle")}
+                scrollLabel={t("sessionsTitle")}
+              >
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("tblSession")}</TableHead>
+                    <TableHead numeric>{t("tblAge")}</TableHead>
+                    <TableHead numeric>{t("tblIdle")}</TableHead>
+                    <TableHead numeric>{t("tblReqs")}</TableHead>
+                    <TableHead>{t("tblBoundTo")}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {(health?.sessions?.top ?? []).map((s) => (
-                    <tr
-                      key={s.sessionId}
-                      className="border-b border-border last:border-b-0 hover:bg-surface-2/50"
-                    >
-                      <td className="py-2 px-2">
-                        <span className="font-mono text-[11px] text-text-muted">
+                    <TableRow key={s.sessionId}>
+                      <TableCell>
+                        <span className="font-mono text-text-muted">
                           {shortId(s.sessionId, 14)}
                         </span>
-                      </td>
-                      <td className="py-2 px-2 text-right text-[11px] text-text-muted tabular-nums">
+                      </TableCell>
+                      <TableCell numeric className="text-text-muted">
                         {fmtMs(s.ageMs)}
-                      </td>
-                      <td className="py-2 px-2 text-right text-[11px] text-text-muted tabular-nums">
+                      </TableCell>
+                      <TableCell numeric className="text-text-muted">
                         {fmtMs(s.idleMs)}
-                      </td>
-                      <td className="py-2 px-2 text-right">
-                        <span className="text-[11px] font-semibold tabular-nums text-text-main">
-                          {s.requestCount}
-                        </span>
-                      </td>
-                      <td className="py-2 px-2">
+                      </TableCell>
+                      <TableCell numeric>
+                        <span className="font-semibold">{s.requestCount}</span>
+                      </TableCell>
+                      <TableCell>
                         {s.connectionId ? (
-                          <span className="font-mono text-[10px] text-text-main">
+                          <span className="font-mono text-chart-2-ink">
                             {shortId(s.connectionId, 12)}
                           </span>
                         ) : (
-                          <span className="text-text-muted/70">—</span>
+                          <span className="text-text-muted/40">—</span>
                         )}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))}
-                </tbody>
-              </table>
+                </TableBody>
+              </Table>
               {Object.keys(health?.sessions?.byApiKey ?? {}).length > 0 && (
-                <div className="mt-2 pt-2 border-t border-border/40 text-[10px] text-text-muted">
+                <div className="mt-2 pt-2 border-t border-border/40 text-xs text-text-muted">
                   {t("topApiKeys")}:{" "}
                   {Object.entries(health?.sessions?.byApiKey ?? {})
                     .sort((a, b) => b[1] - a[1])
@@ -1007,9 +1023,9 @@ export default function RuntimePageClient() {
                     .join(" · ")}
                 </div>
               )}
-            </ScrollX>
+            </div>
           )}
-        </Fold>
+        </Card>
 
         <Card padding="md">
           <SectionHeader
@@ -1017,10 +1033,7 @@ export default function RuntimePageClient() {
             title={t("quotaMonitorsTitle")}
             subtitle={t("quotaMonitorsSubtitle")}
             trailing={
-              <Link
-                href="/dashboard/quota"
-                className="inline-flex min-h-[44px] items-center text-[11px] text-primary-text hover:underline"
-              >
+              <Link href="/dashboard/quota" className="text-xs text-primary hover:underline">
                 {t("openQuota")} →
               </Link>
             }
@@ -1035,9 +1048,7 @@ export default function RuntimePageClient() {
             if (total === 0) {
               return (
                 <div className="text-center py-8 text-text-muted">
-                  <span className="material-symbols-outlined text-[32px] text-text-muted/60 block mb-2">
-                    radar
-                  </span>
+                  <Icon name="radar" size={40} className="opacity-30 block mb-2" />
                   <p className="text-sm">{t("allQuotasHealthy")}</p>
                 </div>
               );
@@ -1045,13 +1056,28 @@ export default function RuntimePageClient() {
             return (
               <div className="mt-2 flex flex-col gap-3">
                 {exhausted.length > 0 && (
-                  <QuotaGroup tone="red" label={t("statusExhausted")} items={exhausted} />
+                  <QuotaGroup
+                    tone="red"
+                    label={t("statusExhausted")}
+                    items={exhausted}
+                    nodeMap={nodeMap}
+                  />
                 )}
                 {alerting.length > 0 && (
-                  <QuotaGroup tone="amber" label={t("statusAlerting")} items={alerting} />
+                  <QuotaGroup
+                    tone="amber"
+                    label={t("statusAlerting")}
+                    items={alerting}
+                    nodeMap={nodeMap}
+                  />
                 )}
                 {errors.length > 0 && (
-                  <QuotaGroup tone="orange" label={t("statusError")} items={errors} />
+                  <QuotaGroup
+                    tone="orange"
+                    label={t("statusError")}
+                    items={errors}
+                    nodeMap={nodeMap}
+                  />
                 )}
               </div>
             );
@@ -1079,33 +1105,34 @@ function KpiCard({
   label: string;
   value: string | number;
   hint: string;
-  tone: "neutral" | "warning" | "error";
+  tone: string;
   onClick: () => void;
   active: boolean;
 }) {
-  // The value is neutral unless it signals a warning or an error.
-  const valueTone =
-    tone === "error" ? "text-error" : tone === "warning" ? "text-warning" : "text-text-main";
+  // Kit Tile as a feed-filter toggle (aria-pressed). The title — the accessible name — keeps the
+  // label and the value; the hint is the description. The tone only colours the glyph and value.
   return (
-    <button
-      type="button"
+    <Tile
+      pressed={active}
       onClick={onClick}
-      aria-pressed={active}
-      className={`min-w-0 text-left rounded-card px-3.5 py-3 shadow-[var(--shadow-1)] transition-colors cursor-pointer ${
-        active ? "bg-primary-soft ring-1 ring-primary/40" : "bg-surface hover:bg-surface-2"
-      }`}
-    >
-      <div className="flex items-center gap-1.5 text-xs font-medium text-text-muted">
-        <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-          {icon}
+      className="px-4 py-3"
+      meta={
+        <span style={{ color: tone }}>
+          <Icon name={icon} size={16} />
         </span>
-        <span className="min-w-0">{label}</span>
-      </div>
-      <div className={`mt-0.5 text-[22px] font-semibold leading-tight tracking-tight tabular-nums ${valueTone}`}>
-        {value}
-      </div>
-      <div className="text-xs leading-snug text-text-muted">{hint}</div>
-    </button>
+      }
+      title={
+        <>
+          <span className="ci-eyebrow block" data-size="2xs" data-weight="medium">
+            {label}
+          </span>{" "}
+          <span className="mt-1 block text-2xl font-semibold tabular-nums" style={{ color: tone }}>
+            {value}
+          </span>
+        </>
+      }
+      description={<span className="block truncate">{hint}</span>}
+    />
   );
 }
 
@@ -1121,18 +1148,26 @@ function SectionHeader({
   trailing?: React.ReactNode;
 }) {
   return (
-    <div className="flex items-start justify-between gap-3">
-      <div className="flex items-start gap-2">
-        <span className="material-symbols-outlined text-[18px] text-text-muted mt-px">{icon}</span>
-        <div>
-          <h2 className="text-sm font-semibold text-text-main leading-tight">{title}</h2>
-          {subtitle && <p className="text-xs text-text-muted mt-0.5">{subtitle}</p>}
-        </div>
-      </div>
-      {trailing && <div className="shrink-0">{trailing}</div>}
-    </div>
+    <KitSectionHeader
+      title={
+        <span className="inline-flex items-center gap-2">
+          <Icon name={icon} size={20} className="text-primary" />
+          {title}
+        </span>
+      }
+      description={subtitle}
+      actions={trailing}
+    />
   );
 }
+
+const LAYER_BADGE_VARIANT = {
+  red: "error",
+  amber: "warning",
+  orange: "warning",
+  green: "success",
+  blue: "info",
+} as const;
 
 function LayerSection({
   id,
@@ -1149,25 +1184,20 @@ function LayerSection({
   badgeTone: "red" | "amber" | "green" | "blue" | "orange";
   children: React.ReactNode;
 }) {
-  const t = useTranslations("runtime");
-  const toneMap = {
-    red: "bg-error/10 text-error",
-    amber: "bg-warning/10 text-warning",
-    green: "bg-success/10 text-success",
-    blue: "bg-primary/10 text-primary-text",
-    orange: "bg-warning/10 text-warning",
-  } as const;
-  const tone = toneMap[badgeTone];
   return (
-    <div className="mt-4 border-t border-border pt-3 first-of-type:border-t-0 first-of-type:pt-0">
+    <div className="mt-4 border-t border-border/40 pt-3 first-of-type:border-t-0 first-of-type:pt-0">
       <div className="flex items-center justify-between gap-2 mb-2">
         <div className="flex items-center gap-2">
-          <span className="text-xs font-medium text-text-muted">{t("layer", { n: id })}</span>
-          <h3 className="text-[13px] font-semibold text-text-main">{title}</h3>
+          <span className="ci-eyebrow" data-size="3xs" data-weight="medium">
+            Layer {id}
+          </span>
+          <h3 className="ci-heading text-text-main" data-size="sm">
+            {title}
+          </h3>
         </div>
-        <span className={`text-[11px] font-medium px-2 py-0.5 rounded-full tabular-nums ${tone}`}>
+        <Badge variant={LAYER_BADGE_VARIANT[badgeTone]} size="sm" className="tabular-nums">
           {badge}
-        </span>
+        </Badge>
       </div>
       <p className="text-xs text-text-muted mb-2">{description}</p>
       {children}
@@ -1177,7 +1207,7 @@ function LayerSection({
 
 function EmptyHint({ text }: { text: string }) {
   return (
-    <div className="text-xs text-text-muted py-3 text-center bg-surface-2/50 rounded-control">
+    <div className="text-xs text-text-muted italic py-3 text-center bg-bg-subtle/40 rounded-md">
       {text}
     </div>
   );
@@ -1187,44 +1217,65 @@ function QuotaGroup({
   tone,
   label,
   items,
+  nodeMap,
 }: {
   tone: "red" | "amber" | "orange";
   label: string;
   items: QuotaMonitor[];
+  nodeMap: Map<string, ProviderNodeEntry>;
 }) {
   const t = useTranslations("runtime");
-  const nodeMap = useProviderNodeMap();
   const toneMap = {
-    red: { text: "text-error", row: "bg-error/5 border-error/20" },
-    amber: { text: "text-warning", row: "bg-warning/5 border-warning/20" },
-    orange: { text: "text-error", row: "bg-error/5 border-error/20" },
+    red: {
+      text: "var(--color-error)",
+      bg: "color-mix(in srgb, var(--color-error) 8%, transparent)",
+      border: "color-mix(in srgb, var(--color-error) 20%, transparent)",
+    },
+    amber: {
+      text: "var(--color-warning)",
+      bg: "color-mix(in srgb, var(--color-warning) 8%, transparent)",
+      border: "color-mix(in srgb, var(--color-warning) 20%, transparent)",
+    },
+    orange: {
+      text: "var(--color-warning)",
+      bg: "color-mix(in srgb, var(--color-warning) 8%, transparent)",
+      border: "color-mix(in srgb, var(--color-warning) 20%, transparent)",
+    },
   } as const;
   const tc = toneMap[tone];
   return (
     <div>
-      <div className={`text-xs font-medium mb-1.5 ${tc.text}`}>{label}</div>
+      <div
+        className="ci-eyebrow mb-1.5"
+        data-size="3xs"
+        data-weight="medium"
+        style={{ color: tc.text }}
+      >
+        {label}
+      </div>
       <div className="flex flex-col gap-1">
         {items.slice(0, 6).map((m, i) => (
           <div
             key={`${m.accountId ?? ""}:${m.window ?? ""}:${i}`}
-            className={`rounded-control border px-2.5 py-1.5 flex items-center justify-between gap-2 ${tc.row}`}
+            className="rounded-md border px-2.5 py-1.5 flex items-center justify-between gap-2"
+            style={{ background: tc.bg, borderColor: tc.border }}
           >
             <div className="min-w-0">
-              <div className="text-[11px] font-medium text-text-main truncate">
+              <div className="text-2xs font-medium text-text-main truncate">
                 {m.accountId ?? "—"}
                 {m.provider ? ` / ${resolveProviderName(m.provider, nodeMap)}` : ""}
               </div>
-              <div className="text-[10px] text-text-muted">{m.window ?? ""}</div>
+              <div className="text-3xs text-text-muted">{m.window ?? ""}</div>
             </div>
             {typeof m.remainingPercent === "number" && (
-              <span className={`text-[11px] font-semibold tabular-nums ${tc.text}`}>
+              <span className="text-2xs font-semibold tabular-nums" style={{ color: tc.text }}>
                 {Math.round(m.remainingPercent)}%
               </span>
             )}
           </div>
         ))}
         {items.length > 6 && (
-          <div className="text-[10px] text-text-muted text-center pt-1">
+          <div className="text-3xs text-text-muted text-center pt-1">
             {t("moreSuffix", { count: items.length - 6 })}
           </div>
         )}

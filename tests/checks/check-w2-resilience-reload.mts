@@ -107,7 +107,8 @@ async function rounds(page: { render(): unknown }, n: number) {
   const page = mount(ModelLockoutCard);
   let tree = await rounds(page, 2);
   const field = () => find(tree, (el) => el.props.label === words.modelLockoutBaseCooldown);
-  field()?.props.onChange(300000);
+  // The kit number field takes the number through onValueChange.
+  field()?.props.onValueChange(300000);
   tree = page.render();
   check("Blocked models: the typed value is in the field", field()?.props.value === 300000);
   const id = store.info("Saved elsewhere");

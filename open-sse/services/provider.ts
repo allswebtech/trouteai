@@ -1,17 +1,28 @@
 // @ts-nocheck
 import { PROVIDERS } from "../config/constants.ts";
 import { getRegistryEntry } from "../config/providerRegistry.ts";
+import { NO_ADDRESS_PROVIDER_CONFIG } from "../config/unknownProvider.ts";
 import { resolveAlternateFormat } from "../config/providers/alternateFormats.ts";
 import {
   buildClaudeCodeCompatibleHeaders,
   CLAUDE_CODE_COMPATIBLE_DEFAULT_CHAT_PATH,
   joinClaudeCodeCompatibleUrl,
+  maybeAppendSkillsBeta,
 } from "./claudeCodeCompatible.ts";
 import { getClaudeCodeCompatibleRequestDefaults } from "@/lib/providers/requestDefaults";
-import { buildClineHeaders } from "@/shared/utils/clineAuth";
+import { buildClinepassHeaders } from "@/shared/utils/clineAuth";
 import { usesCcWireImage } from "./ccWireImageBuiltins.ts";
+import { getKiroMachineId, getKiroUserAgentHeaders } from "../config/kiroIdentity.ts";
 
 const OPENAI_COMPATIBLE_PREFIX = "openai-compatible-";
+const OPENAI_COMPATIBLE_ID_TYPES = [
+  "responses",
+  "custom-json",
+  "embeddings",
+  "audio-transcriptions",
+  "audio-speech",
+  "images-generations",
+] as const;
 const OPENAI_COMPATIBLE_DEFAULTS = {
   baseUrl: "https://api.openai.com/v1",
 };
@@ -56,19 +67,24 @@ export function getOpenAICompatibleType(
     configuredType === "embeddings" ||
     configuredType === "audio-transcriptions" ||
     configuredType === "audio-speech" ||
-    configuredType === "images-generations"
+    configuredType === "images-generations" ||
+    configuredType === "custom-json"
   ) {
     return configuredType;
   }
-  if (provider.includes("responses")) return "responses";
-  if (provider.includes("embeddings")) return "embeddings";
-  if (provider.includes("audio-transcriptions")) return "audio-transcriptions";
-  if (provider.includes("audio-speech")) return "audio-speech";
-  if (provider.includes("images-generations")) return "images-generations";
-  return "chat";
+  // Legacy fallback: the type is the fixed segment right after the prefix
+  // (`openai-compatible-<type>-<suffix>`, or the bare `openai-compatible-<type>`).
+  // Anchored so an operator-chosen suffix (e.g. `-chat-my-responses`) never flips it.
+  const marker = provider.slice(OPENAI_COMPATIBLE_PREFIX.length);
+  const legacyType = OPENAI_COMPATIBLE_ID_TYPES.find(
+    (type) => marker === type || marker.startsWith(`${type}-`)
+  );
+  return legacyType || "chat";
 }
 
 function buildOpenAICompatibleUrl(baseUrl, apiType) {
+  // Custom JSON API nodes store the complete business endpoint URL.
+  if (apiType === "custom-json") return baseUrl;
   const normalized = baseUrl.replace(/\/$/, "");
   let path = "/chat/completions";
   if (apiType === "responses") {
@@ -104,12 +120,30 @@ export function detectFormatFromEndpoint(body, endpointPath = "") {
     return "claude";
   }
 
-  // Antigravity/cloudcode-compatible inbound endpoint: the AgentBridge
+  // the /v1beta Gemini ingress converts gemini -> openai chat format
+  // before re-entering handleChat while the request URL keeps its /v1beta
+  // path (e.g. /v1beta/models/... or /v1beta/models/antigravity/...).
+  // This check MUST run before any provider-specific path matching so converted
+  // bodies are classified as "openai" and properly translated to the upstream format.
+  // The ingress always produces an openai chat body; a body that still carries
+  // the raw gemini `contents` envelope keeps the body-based detection below.
+  if (/\/v1beta(?:\/|$)/i.test(path) || /^v1beta(?:\/|$)/i.test(path)) {
+    if (!(body && typeof body === "object" && body.contents && Array.isArray(body.contents))) {
+      return "openai";
+    }
+  }
+
+  // Antigravity/cloudcode-compatible inbound endpoint (D4): the AgentBridge
   // proxy forwards the IDE's cloudcode envelope here. Path-based detection
   // (mirrors /messages → claude) makes the pipeline translate the request
   // antigravity→openai and the response openai→antigravity, so the IDE gets
   // a cloudcode reply regardless of which provider actually served it.
-  if (/\/antigravity(?=\/|:|$)/i.test(path) || /^antigravity(?=\/|:|$)/i.test(path)) {
+  // Must NOT match model subpaths (e.g. /models/antigravity/...) or /v1beta ingress.
+  if (
+    !/\/models(?:\/|$)/i.test(path) &&
+    (/(?:^|\/)(?:api\/)?v1\/antigravity(?=\/|:|$)/i.test(path) ||
+      /^antigravity(?=\/|:|$)/i.test(path))
+  ) {
     return "antigravity";
   }
 
@@ -138,10 +172,12 @@ export function detectFormatFromUrl(body, requestUrl) {
   const rawUrl = typeof requestUrl === "string" ? requestUrl : "";
   let pathname = rawUrl;
   try {
-    // A base URL keeps a relative endpoint (`/v1/messages`) valid; only the path is used.
-    pathname = new URL(rawUrl || "/", "http://localhost").pathname;
+    // Supplying a base URL keeps relative client endpoints (for example,
+    // `/v1/messages`) valid while preserving pathname-only detection.
+    pathname = new URL(rawUrl || "/", "http://trouteai.local").pathname;
   } catch {
-    // Not a URL at all: detectFormatFromEndpoint is safe for any path text.
+    // Fall back to the raw value; detectFormatFromEndpoint is intentionally
+    // safe for unknown or malformed paths.
   }
   return detectFormatFromEndpoint(body, pathname);
 }
@@ -190,6 +226,12 @@ export function detectFormat(body) {
   // Claude format: messages with content as array of objects with type
   // Claude requires content to be array with specific structure
   if (body.messages && Array.isArray(body.messages)) {
+    // Claude's messages are only user and assistant turns (its system prompt is a top-level
+    // field), so a system or developer turn is OpenAI's, whatever max_tokens says below.
+    if (body.messages.some((m) => m?.role === "system" || m?.role === "developer")) {
+      return "openai";
+    }
+
     const firstMsg = body.messages[0];
 
     // If content is array, check if it follows Claude structure
@@ -257,7 +299,8 @@ export function getProviderConfig(provider, providerSpecificData = null) {
       baseUrl: ANTHROPIC_COMPATIBLE_DEFAULTS.baseUrl,
     };
   }
-  return PROVIDERS[provider] || PROVIDERS.openai;
+  // An id without a registry entry gets no other provider's address.
+  return PROVIDERS[provider] || NO_ADDRESS_PROVIDER_CONFIG;
 }
 
 // Get number of fallback URLs for provider (for retry logic)
@@ -291,12 +334,15 @@ export function buildProviderUrl(
     const apiType = getOpenAICompatibleType(provider, providerSpecificData);
     const baseUrl =
       options?.baseUrl ||
-      (typeof providerSpecificData?.baseUrl === "string" ? providerSpecificData.baseUrl : null) ||
-      OPENAI_COMPATIBLE_DEFAULTS.baseUrl;
+      (typeof providerSpecificData?.baseUrl === "string" ? providerSpecificData.baseUrl : null);
+    // A custom node is reached only at its own address, never at OpenAI's with its key.
+    if (!baseUrl) return undefined;
     return buildOpenAICompatibleUrl(baseUrl, apiType);
   }
   if (isAnthropicCompatible(provider)) {
-    const baseUrl = options?.baseUrl || ANTHROPIC_COMPATIBLE_DEFAULTS.baseUrl;
+    const baseUrl = options?.baseUrl;
+    // The same for an Anthropic-compatible node: no address of its own, no address.
+    if (!baseUrl) return undefined;
     if (isClaudeCodeCompatible(provider)) {
       return joinClaudeCodeCompatibleUrl(baseUrl, CLAUDE_CODE_COMPATIBLE_DEFAULT_CHAT_PATH);
     }
@@ -331,14 +377,24 @@ export function buildProviderUrl(
   return config.baseUrl;
 }
 
+// Kiro's client identity, the same one the Kiro executor sends for this account
+function buildKiroHeaders(credentials) {
+  const psd = credentials?.providerSpecificData;
+  const token =
+    psd?.authMethod === "api_key"
+      ? credentials?.apiKey || credentials?.accessToken
+      : credentials?.accessToken || credentials?.apiKey;
+  return getKiroUserAgentHeaders("streaming", getKiroMachineId(psd, token));
+}
+
 // Build provider headers
 export function buildProviderHeaders(provider, credentials, stream = true, body = null) {
-  void body;
   const config = getProviderConfig(provider);
   const entry = getRegistryEntry(provider);
   const headers = {
     "Content-Type": "application/json",
     ...config.headers,
+    ...(provider === "kiro" && buildKiroHeaders(credentials)),
   };
 
   // Add auth header
@@ -368,6 +424,9 @@ export function buildProviderHeaders(provider, credentials, stream = true, body 
         ccHeaders["Authorization"] = `Bearer ${token}`;
       }
     }
+    // For CC-compatible providers returning early, ensure skills beta is conditionally applied
+    // (within this block, isClaudeCodeCompatible(provider) is guaranteed true):
+    maybeAppendSkillsBeta(ccHeaders, provider, body, true);
     return ccHeaders;
   }
   if (isAnthropicCompatible(provider)) {
@@ -393,11 +452,26 @@ export function buildProviderHeaders(provider, credentials, stream = true, body 
     if (!stream) {
       headers["Accept"] = "application/json";
     }
-  } else if (provider === "cline") {
-    // Cline's API requires the bearer token prefixed with `workos:` plus a set
-    // of Cline client-identification headers; plain `Bearer <token>` is rejected
-    // upstream. buildClineHeaders() emits both.
-    Object.assign(headers, buildClineHeaders(credentials.apiKey || credentials.accessToken));
+  } else if (provider === "cline" || provider === "clinepass") {
+    // Cline is dual-auth: an OAuth connection carries a WorkOS token in
+    // `accessToken` and MUST be sent as `Bearer workos:<token>`; a BYOK connection
+    // carries an `sk_...` key in `apiKey` and MUST be sent as a plain
+    // `Bearer <key>` — the `workos:` prefix is rejected upstream for BYOK keys.
+    //
+    // The decision is keyed off the CREDENTIAL SHAPE (`accessToken` present or not),
+    // not off `authType`, which can diverge from the real stored credential. The
+    // previous `credentials.apiKey || credentials.accessToken` order sent a BYOK key
+    // through buildClineHeaders() and prefixed it with `workos:`, so every BYOK
+    // Cline request was rejected. The `apiKey ||` order was copied generic
+    // boilerplate from the sibling branches (b9fdcfc006), back when Cline
+    // was OAuth-only and had no BYOK path; it never meant an OAuth token lives in
+    // `apiKey` — every Cline OAuth write site persists to `accessToken` (see
+    // src/lib/oauth/providers/cline.ts mapTokens and
+    // src/lib/oauth/connectionPersistence.ts).
+    //
+    // buildClinepassHeaders() is the single source of truth for that decision and
+    // also emits the Cline client-identification headers.
+    Object.assign(headers, buildClinepassHeaders(credentials, credentials.apiKey));
   } else if (entry) {
     // Registry-driven auth
     const authHeader = entry.authHeader || "bearer";
@@ -431,13 +505,21 @@ export function buildProviderHeaders(provider, credentials, stream = true, body 
     headers["Accept"] = "text/event-stream";
   }
 
+  // For standard/compatible provider paths, ensure skills beta is conditionally applied
+  maybeAppendSkillsBeta(headers, provider, body);
+
   return headers;
 }
 
 // Get target format for provider
-export function getTargetFormat(provider, providerSpecificData = null) {
+export function getTargetFormat(provider, providerSpecificData: unknown = null) {
   if (isOpenAICompatible(provider)) {
-    return getOpenAICompatibleType(provider, providerSpecificData) === "responses"
+    // Callers pass connection.providerSpecificData, which is untyped JSON from the DB.
+    const settings =
+      providerSpecificData && typeof providerSpecificData === "object"
+        ? (providerSpecificData as Record<string, unknown>)
+        : null;
+    return getOpenAICompatibleType(provider, settings) === "responses"
       ? "openai-responses"
       : "openai";
   }
@@ -472,9 +554,9 @@ export function hasThinkingConfig(body) {
 
 // Normalize thinking config based on last message role
 // - Only an assistant/model prefill (last turn) removes Claude/Gemini-style thinking config
-// - Tool-result turns (OpenAI role "tool", Gemini role "function") keep thinking, so an agent
-//   loop does not drop to non-thinking mode after its first tool call
-// - An explicit Claude opt-out is request-level intent and stays
+// - Tool-result turns (OpenAI role "tool", Claude user tool_result, Gemini role "function")
+//   keep thinking, so agentic loops do not silently degrade to non-thinking mode
+// - Preserve an explicit Claude opt-out; it is request-level intent, not a thinking turn
 // - Keep OpenAI Chat Completions reasoning_effort as a request-level option.
 export function normalizeThinkingConfig(body) {
   const messages = body.messages || body.contents;

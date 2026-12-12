@@ -4,6 +4,7 @@ import {
   CLIENT_IP_HEADER,
   PEER_IP_HEADER,
   PEER_LOCALITY_HEADER,
+  PIPELINE_VERDICT_HEADERS,
   VIA_PROXY_HEADER,
   stampPeerIp,
 } from "./peer-stamp.mjs";
@@ -61,6 +62,7 @@ export function stampPeerIpKeepingBridgeStamp(req) {
     ) {
       delete headers[CLIENT_IP_HEADER];
       delete headers[PEER_LOCALITY_HEADER];
+      for (const name of PIPELINE_VERDICT_HEADERS) delete headers[name];
       return;
     }
   } catch {

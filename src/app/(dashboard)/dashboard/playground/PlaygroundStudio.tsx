@@ -4,9 +4,11 @@
 
 import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
-import { useState } from "react";
 import { useTranslations } from "next-intl";
+import { useState } from "react";
+import { PageHeader } from "@trouteai/ui-kit/page-header";
 import type { StreamMetrics } from "@/shared/schemas/playground";
+import { SegmentedPanel, SegmentedTabs } from "@/shared/components/SegmentedControl";
 import StudioTopBar, { type StudioTab } from "./components/StudioTopBar";
 import StudioConfigPane, { type ConfigState } from "./components/StudioConfigPane";
 import { DEFAULT_PARAMS } from "./components/ParamSliders";
@@ -47,11 +49,13 @@ function resolveTab(value: string | null): StudioTab {
  * - Manages shared configState for all tabs
  * - Renders StudioTopBar + content + StudioConfigPane
  *
- * Slots:
- * - SLOT_PRESETS: PresetPicker in StudioConfigPane
- * - SLOT_IMPROVE: ImprovePromptButton in StudioConfigPane
+ * F7 SLOTS:
+ * - SLOT_PRESETS: F7 will replace the comment in StudioConfigPane with PresetPicker
+ * - SLOT_IMPROVE: F7 will replace the comment in StudioConfigPane with ImprovePromptButton
  */
 export function PlaygroundStudio() {
+  const tSidebar = useTranslations("sidebar");
+  const tHeader = useTranslations("header");
   const searchParams = useSearchParams();
   // Derive active tab from URL — no effect needed, avoids setState-in-effect lint violation.
   // When URL changes (client nav), searchParams updates, component re-renders with new tab.
@@ -61,9 +65,6 @@ export function PlaygroundStudio() {
 
   const [configState, setConfigState] = useState<ConfigState>(INITIAL_CONFIG);
   const [metrics, setMetrics] = useState<StreamMetrics>(INITIAL_METRICS);
-  // Phone: the other tabs and the config sit in one sheet behind one press.
-  const [sheetOpen, setSheetOpen] = useState(false);
-  const tp = useTranslations("playground");
 
   function handleTabChange(tab: StudioTab) {
     setManualTab(tab);
@@ -74,13 +75,21 @@ export function PlaygroundStudio() {
   }
 
   return (
-    <div className="flex h-[calc(100dvh-12rem)] flex-col overflow-hidden md:h-[calc(100vh-4rem)]">
+    <SegmentedTabs
+      value={effectiveTab}
+      onChange={(tab) => handleTabChange(tab as StudioTab)}
+      className="h-[calc(100vh-4rem)] gap-0 overflow-hidden"
+    >
+      {/* Inside the fixed-height column: the studio below keeps what the title leaves. */}
+      <PageHeader
+        compact
+        className="shrink-0 pb-4"
+        title={tSidebar("playground")}
+        description={tHeader("playgroundDescription")}
+      />
       {/* Top bar with tabs + token/cost counter + export button */}
       <StudioTopBar
-        activeTab={effectiveTab}
-        onTabChange={handleTabChange}
         metrics={metrics}
-        onOpenSheet={() => setSheetOpen(true)}
         exportState={{
           endpoint: configState.endpoint,
           baseUrl: configState.baseUrl,
@@ -91,56 +100,30 @@ export function PlaygroundStudio() {
       />
 
       {/* Main content area: tab content + config pane */}
-      <div className="flex flex-1 overflow-hidden">
+      {/* Below md the pane stacks under the tab content: a side column at 390 px
+          left the chat ~100 px wide. Stacked, the tab content keeps a 10rem minimum (the pane
+          shrinks and scrolls instead) and scrolls itself, since ApiTab has no height of its own. */}
+      <div className="flex flex-1 flex-col overflow-hidden md:flex-row">
         {/* Tab content */}
-        <div className="flex-1 overflow-hidden">
-          {effectiveTab === "chat" && (
+        <div className="min-h-40 flex-1 overflow-y-auto md:min-h-0 md:overflow-hidden">
+          <SegmentedPanel value="chat" className="h-full">
             <ChatTab configState={configState} onMetricsUpdate={handleMetricsUpdate} />
-          )}
-          {effectiveTab === "compare" && <CompareTab configState={configState} />}
-          {effectiveTab === "api" && <ApiTab configState={configState} />}
-          {effectiveTab === "build" && <BuildTab configState={configState} />}
+          </SegmentedPanel>
+          <SegmentedPanel value="compare" className="h-full">
+            <CompareTab configState={configState} />
+          </SegmentedPanel>
+          <SegmentedPanel value="api" className="h-full">
+            <ApiTab configState={configState} />
+          </SegmentedPanel>
+          <SegmentedPanel value="build" className="h-full">
+            <BuildTab configState={configState} />
+          </SegmentedPanel>
         </div>
 
         {/* Config pane — always visible, collapsible */}
         {/* SLOT_PRESETS and SLOT_IMPROVE are inside StudioConfigPane */}
-        <StudioConfigPane
-          configState={configState}
-          setConfigState={setConfigState}
-          mobileOpen={sheetOpen}
-          onMobileClose={() => setSheetOpen(false)}
-          mobileExtra={
-            <div className="md:hidden grid grid-cols-2 gap-2" role="tablist">
-              {(
-                [
-                  ["chat", "tabChat"],
-                  ["compare", "tabCompare"],
-                  ["api", "tabApi"],
-                  ["build", "tabBuild"],
-                ] as const
-              ).map(([id, labelKey]) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={effectiveTab === id}
-                  onClick={() => {
-                    handleTabChange(id);
-                    setSheetOpen(false);
-                  }}
-                  className={`min-h-11 rounded-control border px-3 text-sm font-medium ${
-                    effectiveTab === id
-                      ? "border-primary bg-primary/10 text-primary-text"
-                      : "border-border text-text-main"
-                  }`}
-                >
-                  {tp(labelKey)}
-                </button>
-              ))}
-            </div>
-          }
-        />
+        <StudioConfigPane configState={configState} setConfigState={setConfigState} />
       </div>
-    </div>
+    </SegmentedTabs>
   );
 }

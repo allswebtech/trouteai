@@ -26,7 +26,7 @@ const body = (start: string, end: string) => {
 const fetchLogs = body("const fetchLogs = useCallback(", "const fetchExplanation = useCallback(");
 const fetchExplanation = body("const fetchExplanation = useCallback(", "useEffect(");
 const errorCard = body('t("routeUnableToLoad")', 't("retry")');
-const retry = errorCard.match(/onClick=\{([\s\S]*?)\}\s*className=/)?.[1] ?? "";
+const retry = errorCard.match(/onClick=\{([\s\S]*?)\}\s*>/)?.[1] ?? "";
 
 check("the page has the error card with its Retry button", errorCard !== "" && retry !== "");
 check(

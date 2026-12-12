@@ -22,7 +22,7 @@
  */
 
 import { getEnabledProviders } from "@/lib/freeProxyProviders";
-import { getFreeProxyStats } from "@/lib/localDb";
+import { getFreeProxyStats } from "@/lib/db/freeProxies";
 import { runFreeProxySyncCycle, type FreeProxySyncCycleResult } from "./syncCycle";
 import { isBuildProcess } from "@/shared/utils/testProcess";
 import { runUnlessIdle } from "@/lib/idleState";

@@ -15,6 +15,7 @@ const { handleLeonardoImageGeneration } =
   await import("../../open-sse/handlers/imageGeneration/providers/leonardo.ts");
 const { handleIdeogramImageGeneration } =
   await import("../../open-sse/handlers/imageGeneration/providers/ideogram.ts");
+const { setPinnedFetchTestOverride } = await import("../../open-sse/utils/remoteMediaFetch.ts");
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -80,7 +81,7 @@ function install(
   download?: () => Response
 ) {
   const downloads: string[] = [];
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  const stub = (async (input: string | URL | Request) => {
     const url = String(input instanceof Request ? input.url : input);
     if (url.startsWith(API)) {
       return new Response(JSON.stringify(answer(new URL(url).pathname, imageUrl)), {
@@ -93,6 +94,9 @@ function install(
       ? download()
       : new Response(IMAGE, { status: 200, headers: { "content-type": "image/png" } });
   }) as typeof fetch;
+  // A pinned download opens its own connection, past globalThis.fetch: it gets the same stub.
+  globalThis.fetch = stub;
+  setPinnedFetchTestOverride(stub);
   return downloads;
 }
 
@@ -182,6 +186,7 @@ try {
   }
 } finally {
   globalThis.fetch = realFetch;
+  setPinnedFetchTestOverride(undefined);
   globalThis.setTimeout = realSetTimeout;
 }
 

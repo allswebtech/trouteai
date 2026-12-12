@@ -13,7 +13,7 @@ import {
 } from "../config/kiroIdentity.ts";
 import { createHash } from "node:crypto";
 import { v4 as uuidv4 } from "uuid";
-import { refreshKiroToken } from "../services/tokenRefresh.ts";
+import { getAccessToken } from "../services/tokenRefresh.ts";
 import {
   isExternalIdpAuthMethod,
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_HEADER,
@@ -1076,12 +1076,11 @@ export class KiroExecutor extends BaseExecutor {
     if (!credentials.refreshToken) return null;
 
     try {
-      // Use centralized refreshKiroToken function (handles both AWS SSO OIDC and Social Auth)
-      const result = await refreshKiroToken(
-        credentials.refreshToken,
-        credentials.providerSpecificData,
-        log
-      );
+      // Through getAccessToken, as the refresh before a request: the requests that meet a 401 on
+      // one account share one refresh (Kiro's refresh tokens work once), Kiro's refreshes run one
+      // at a time, and inside that lane a token another request already rotated, or a newer one
+      // the account holds, is taken without a second call.
+      const result = await getAccessToken(this.provider, credentials, log);
 
       if (!result || result.error) return result;
 

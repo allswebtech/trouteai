@@ -1,5 +1,5 @@
 /**
- * Session-affinity pin resolution + TTL, extracted from auth.ts as a
+ * session-affinity-pin resolution + TTL, extracted from auth.ts as a
  * pure leaf so the frozen god-file `auth.ts` does not grow.
  *
  * Problem: reset-aware (and other quota-scoring) combo strategies recompute a
@@ -17,19 +17,26 @@
  * connection, so the existing 429-driven `deleteSessionAccountAffinity`
  * failover still owns rotating away from a pin that stops working.
  *
+ * @changes
+ * - [2026-07-24] [Composer] - Drop forcedConnectionId when excluded or ineligible (429 loop fix)
+ *
  * This module stays decoupled from auth.ts internals: the three predicates that
  * live in (or would cause a cycle back into) auth.ts —
  * `isTerminalConnectionStatus`, `isCodexScopeUnavailable`, and the quota-policy
  * check wrapping `evaluateQuotaLimitPolicy` — are injected as callbacks.
  */
 
+import { contentDigest } from "@trouteai/open-sse/utils/digests.ts";
 import {
   getSessionAccountAffinity,
-  upsertSessionAccountAffinity,
-  touchSessionAccountAffinity,
-  deleteSessionAccountAffinity,
+  getSessionAffinityStore,
+  type SessionAccountAffinityRecord,
 } from "@/lib/db/sessionAccountAffinity";
-import { updateProviderConnection } from "@/lib/db/providers";
+import {
+  sessionAffinityAccountIdentity,
+  resolveSessionAffinityConnection,
+} from "@/lib/db/sessionAffinity/accountIdentity";
+import { touchConnectionLastUsed } from "@/lib/db/providers";
 import { isModelExcludedByConnection } from "@/domain/connectionModelRules";
 import { isAccountQuotaExhausted } from "@/domain/quotaCache";
 import {
@@ -37,6 +44,192 @@ import {
   isModelLocked,
 } from "@trouteai/open-sse/services/accountFallback.ts";
 import * as log from "../utils/logger";
+import { readHeaderValue } from "./headerReader.ts";
+
+export { readHeaderValue } from "./headerReader.ts";
+export {
+  evictSessionAffinityOnComboTimeout,
+  evictSessionAffinityOnComboTimeoutAsync,
+  type ComboTimeoutAffinityEvictionParams,
+} from "./comboTimeoutSessionAffinity";
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** Maximum accepted session-key input length. Longer identifiers are rejected before processing. */
+const SESSION_KEY_MAX_INPUT_LEN = 4096;
+
+function normalizeSessionKey(value: unknown, prefix: string): string | null {
+  if (typeof value !== "string" || value.length > SESSION_KEY_MAX_INPUT_LEN) return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.length <= 180 && /^[A-Za-z0-9._:-]+$/.test(trimmed)) {
+    return `${prefix}:${trimmed}`;
+  }
+  return `${prefix}:sha256:${contentDigest(trimmed)}`;
+}
+
+/** Upper bound on text extracted for session hashing (matches the slice in extractSessionAffinityKey). */
+const SESSION_HASH_TEXT_LIMIT = 4096;
+
+function extractBoundedNonEmptyText(
+  value: unknown,
+  limit = SESSION_HASH_TEXT_LIMIT
+): string | null {
+  if (typeof value !== "string" || limit <= 0) return null;
+  const bounded = value.slice(0, limit);
+  return bounded.trim().length > 0 ? bounded : null;
+}
+
+/**
+ * Extracts human-readable text from a value for session-affinity hashing.
+ *
+ * Design constraints (post-adversarial-review):
+ * - NEVER calls `JSON.stringify` on arbitrary objects — avoids synchronous
+ *   Event Loop blocking on huge payloads (e.g. 50MB multimodal base64).
+ * - NEVER returns structural tokens like `"[]"` or `"{}"` — avoids global
+ *   session-key collisions across unrelated users with empty payloads.
+ * - Only extracts values from known text fields (`.text`, `.content`) or
+ *   raw strings.  Payloads without recognisable text content get `null`,
+ *   which correctly signals "no input-based session affinity" — callers
+ *   should use explicit session IDs instead.
+ */
+function extractTextForSessionHash(value: unknown): string | null {
+  if (typeof value === "string") return extractBoundedNonEmptyText(value);
+
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    let totalLen = 0;
+    for (const item of value) {
+      if (totalLen >= SESSION_HASH_TEXT_LIMIT) break;
+      let candidate: unknown = null;
+      if (typeof item === "string") {
+        candidate = item;
+      } else {
+        const record = asRecord(item);
+        if (typeof record.text === "string") candidate = record.text;
+        else if (typeof record.content === "string") candidate = record.content;
+      }
+      const separatorLength = parts.length > 0 ? 1 : 0;
+      const text = extractBoundedNonEmptyText(
+        candidate,
+        SESSION_HASH_TEXT_LIMIT - totalLen - separatorLength
+      );
+      if (text) {
+        parts.push(text);
+        totalLen += separatorLength + text.length;
+      }
+    }
+    return parts.length > 0 ? parts.join("\n") : null;
+  }
+
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    // Known text fields — covers OpenAI, Anthropic, and most providers
+    const directText =
+      extractBoundedNonEmptyText(record.text) ??
+      extractBoundedNonEmptyText(record.content) ??
+      extractBoundedNonEmptyText(record.prompt);
+    if (directText) return directText;
+    // Gemini format: { parts: [{ text: "..." }, ...] }
+    if (Array.isArray(record.parts)) {
+      const partsText = extractTextForSessionHash(record.parts);
+      if (partsText) return partsText;
+    }
+    // No recognisable text field — return null rather than risking a
+    // potentially huge JSON.stringify on arbitrary payload shapes.
+    return null;
+  }
+
+  return null;
+}
+
+function getFirstInputText(body: unknown): string | null {
+  const record = asRecord(body);
+
+  // Codex / Responses API: { input: "..." | [...] }
+  if (record.input !== undefined) {
+    if (typeof record.input === "string") return extractBoundedNonEmptyText(record.input);
+    if (Array.isArray(record.input)) {
+      for (const item of record.input) {
+        const itemRecord = asRecord(item);
+        const text = extractTextForSessionHash(itemRecord.content ?? item);
+        if (text) return text;
+      }
+    }
+    const text = extractTextForSessionHash(record.input);
+    if (text) return text;
+  }
+
+  // OpenAI Chat / Anthropic Messages: { messages: [...] }
+  if (Array.isArray(record.messages)) {
+    const userMessage = record.messages.find((message) => asRecord(message).role === "user");
+    const firstMessage = userMessage ?? record.messages[0];
+    const text = extractTextForSessionHash(asRecord(firstMessage).content ?? firstMessage);
+    if (text) return text;
+  }
+
+  // Google Gemini: { contents: [{ role: "user", parts: [{ text: "..." }] }] }
+  if (Array.isArray(record.contents)) {
+    const userContent = record.contents.find((c) => asRecord(c).role === "user");
+    const firstContent = userContent ?? record.contents[0];
+    const text = extractTextForSessionHash(asRecord(firstContent).parts ?? firstContent);
+    if (text) return text;
+  }
+
+  // OpenAI Legacy Completions / Anthropic /v1/complete / Ollama: { prompt: "..." }
+  const prompt = extractBoundedNonEmptyText(record.prompt);
+  if (prompt) return prompt;
+
+  // Other common root-level text fields
+  const query = extractBoundedNonEmptyText(record.query);
+  if (query) return query;
+  const instruction = extractBoundedNonEmptyText(record.instruction);
+  if (instruction) return instruction;
+
+  return null;
+}
+
+/**
+ * Derives the stable connection-affinity key for a request.
+ *
+ * @param body - Parsed request body containing explicit session identifiers or recognized text.
+ * @param headers - Optional request headers that may carry an explicit session identifier.
+ * @returns A namespaced affinity key, or `null` when no safe key can be derived.
+ */
+export function extractSessionAffinityKey(
+  body: unknown,
+  headers?: Headers | { get?: (name: string) => string | null } | null
+): string | null {
+  const headerKey = normalizeSessionKey(
+    readHeaderValue(headers, "x-codex-session-id") ??
+      readHeaderValue(headers, "x-session-id") ??
+      readHeaderValue(headers, "x-trouteai-session") ??
+      // Claude Code's per-session UUID. Its first user message starts with the same
+      // CLAUDE.md / system-reminder preamble in every session, so the input-hash fallback
+      // below collides across concurrent sessions of the same project.
+      readHeaderValue(headers, "x-claude-code-session-id"),
+    "header"
+  );
+  if (headerKey) return headerKey;
+
+  const record = asRecord(body);
+  const metadata = asRecord(record.metadata);
+  const explicitKey =
+    normalizeSessionKey(metadata.session_id, "metadata") ??
+    normalizeSessionKey(metadata.sessionId, "metadata") ??
+    normalizeSessionKey(record.conversation_id, "conversation") ??
+    normalizeSessionKey(record.session_id, "session") ??
+    normalizeSessionKey(record.prompt_cache_key, "prompt-cache");
+  if (explicitKey) return explicitKey;
+
+  const inputText = getFirstInputText(body);
+  if (!inputText) return null;
+  return `input:sha256:${contentDigest(inputText)}`;
+}
 
 /** Minimal structural view of a provider connection this module reads. */
 export interface AffinityPinConnection {
@@ -52,6 +245,16 @@ export interface SessionAffinityConnection {
   lastUsedAt?: string | null;
   consecutiveUseCount?: number | null;
   priority?: number | null;
+}
+
+export function syncSessionAffinityRuntimeFields(
+  connections: SessionAffinityConnection[],
+  selected: SessionAffinityConnection
+): void {
+  const cached = connections.find((connection) => connection.id === selected.id);
+  if (!cached) return;
+  cached.lastUsedAt = selected.lastUsedAt;
+  cached.consecutiveUseCount = selected.consecutiveUseCount;
 }
 
 export function formatSessionKeyForLog(sessionKey: string): string {
@@ -71,60 +274,201 @@ function compareLruConnections(a: SessionAffinityConnection, b: SessionAffinityC
 }
 
 /**
+ * Account strategies that spread unpinned requests. A new session pin keeps the LRU start
+ * under them: LRU is round-robin's rotation step and least-used's own pick, and spreads
+ * session starts the way p2c, random and strict-random spread requests. expiry-first
+ * keeps it too: OAuth session spreading does not treat it as a priority strategy, so a pin on
+ * its pick could be served from another account. Every other strategy pins the account it
+ * would route the request to (fill-first: the first eligible account in priority order), so
+ * lower priorities stay failover-only.
+ */
+const LRU_SESSION_START_STRATEGIES = new Set<unknown>([
+  "round-robin",
+  "least-used",
+  "p2c",
+  "random",
+  "strict-random",
+  "expiry-first",
+]);
+
+export function startsNewSessionsOnLru(strategy: unknown): boolean {
+  return LRU_SESSION_START_STRATEGIES.has(strategy);
+}
+
+function liveAffinitySnapshot(
+  record: SessionAccountAffinityRecord | null | undefined
+): SessionAccountAffinityRecord | null {
+  return record && Date.parse(record.expiresAt) > Date.now() ? record : null;
+}
+
+/** Keep obsolete-pin deletion and its log in the caller's synchronous turn. */
+function clearObsoleteSessionAffinity(
+  store: ReturnType<typeof getSessionAffinityStore>,
+  existing: SessionAccountAffinityRecord | null,
+  sessionKey: string,
+  provider: string,
+  logSelection: boolean
+): void {
+  if (!existing) return;
+  // Redis replaces the obsolete observation in one CAS, never delete-then-create.
+  if (store.driver === "sqlite") store.delete(sessionKey, provider);
+  if (logSelection)
+    log.info(
+      "AUTH",
+      `affinity cleared for session_key=${formatSessionKeyForLog(sessionKey)} provider=${provider}`
+    );
+}
+
+function logSessionAffinitySelection(
+  sessionKey: string,
+  connection: SessionAffinityConnection,
+  reused: boolean
+): void {
+  log.info(
+    "AUTH",
+    reused
+      ? `session_key=${formatSessionKeyForLog(sessionKey)} -> connection ${connection.id.slice(0, 8)} (affinity)`
+      : `new affinity created for session_key=${formatSessionKeyForLog(sessionKey)} -> connection ${connection.id.slice(0, 8)}`
+  );
+}
+
+function logSharedSessionAffinitySelection(
+  sessionKey: string,
+  provider: string,
+  selected: SessionAffinityConnection,
+  winner: SessionAccountAffinityRecord | null | void,
+  adopted: SessionAffinityConnection | null
+): void {
+  if (winner === undefined) logSessionAffinitySelection(sessionKey, selected, false);
+  else if (adopted) logSessionAffinitySelection(sessionKey, selected, true);
+  else
+    log.debug(
+      "AUTH",
+      `shared affinity winner unavailable for session_key=${formatSessionKeyForLog(sessionKey)} provider=${provider}; keeping connection ${selected.id.slice(0, 8)} without changing the shared pin`
+    );
+}
+
+/**
  * Session-affinity account selection (moved from auth.ts alongside the
  * pin-override so all session-affinity logic lives in one leaf). Reuses an
- * active pin when its connection is in the pool; otherwise picks the LRU
- * connection and creates a fresh pin. Behavior byte-identical to the original.
+ * active pin when its connection is in the pool; otherwise pins the connection
+ * `pickNewPin` returns (default: the LRU connection). SQLite preserves the original reads,
+ * mutation order, first yield and selection logs; Redis store operations are awaited.
  */
 export async function selectSessionAffinityConnection<T extends SessionAffinityConnection>(
   provider: string,
   sessionKey: string | null | undefined,
   connections: T[],
-  ttlMs = 0
+  ttlMs = 0,
+  affinityRecord?: SessionAccountAffinityRecord | null,
+  pickNewPin = (pool: T[]): T | undefined => [...pool].sort(compareLruConnections)[0]
 ): Promise<T | null> {
   if (!sessionKey || connections.length === 0 || ttlMs <= 0) return null;
 
-  const existing = getSessionAccountAffinity(sessionKey, provider, ttlMs);
-  if (existing) {
-    const connection = connections.find((candidate) => candidate.id === existing.connectionId);
-    if (connection) {
-      touchSessionAccountAffinity(sessionKey, provider, Date.now(), ttlMs);
-      await updateProviderConnection(connection.id, {
-        lastUsedAt: new Date().toISOString(),
-        consecutiveUseCount: (connection.consecutiveUseCount || 0) + 1,
-      });
-      log.info(
-        "AUTH",
-        `session_key=${formatSessionKeyForLog(sessionKey)} -> connection ${connection.id.slice(
-          0,
-          8
-        )} (affinity)`
-      );
-      return connection;
+  const store = getSessionAffinityStore();
+  if (store.driver === "sqlite") {
+    // Keep the base selector's single await directly in this function. Awaiting
+    // plan.commit would add a completion microtask even with synchronous storage.
+    const existing =
+      affinityRecord === undefined
+        ? getSessionAccountAffinity(sessionKey, provider, ttlMs)
+        : liveAffinitySnapshot(affinityRecord);
+    const pinned = resolveSessionAffinityConnection(existing, connections, provider);
+    const connection = pinned ?? pickNewPin(connections);
+    if (!connection) return null;
+    if (pinned) {
+      store.touch(sessionKey, provider, Date.now(), ttlMs);
+    } else {
+      clearObsoleteSessionAffinity(store, existing, sessionKey, provider, true);
+      store.upsert(sessionKey, provider, connection.id, Date.now(), ttlMs);
     }
-
-    deleteSessionAccountAffinity(sessionKey, provider);
-    log.info(
-      "AUTH",
-      `affinity cleared for session_key=${formatSessionKeyForLog(sessionKey)} provider=${provider}`
-    );
+    const nextCount = pinned ? (connection.consecutiveUseCount || 0) + 1 : 1;
+    await touchConnectionLastUsed(connection.id, nextCount);
+    connection.lastUsedAt = new Date().toISOString();
+    connection.consecutiveUseCount = nextCount;
+    logSessionAffinitySelection(sessionKey, connection, Boolean(pinned));
+    return connection;
   }
+  const existing =
+    affinityRecord === undefined ? await store.get(sessionKey, provider, ttlMs) : affinityRecord;
+  const plan = planSessionAffinityConnection(
+    provider,
+    sessionKey,
+    connections,
+    ttlMs,
+    existing,
+    pickNewPin
+  );
+  if (!plan) return null;
+  await plan.commit(true, true);
+  return plan.connection;
+}
 
-  const connection = [...connections].sort(compareLruConnections)[0] ?? null;
+/**
+ * Read-only affinity selection used when another durable authority must claim
+ * the candidate before any affinity/LRU state is changed. A miss plans a new pin
+ * on `pickNewPin`'s choice, as in selectSessionAffinityConnection.
+ */
+export function planSessionAffinityConnection<T extends SessionAffinityConnection>(
+  provider: string,
+  sessionKey: string | null | undefined,
+  connections: T[],
+  ttlMs = 0,
+  affinityRecord?: SessionAccountAffinityRecord | null,
+  pickNewPin = (pool: T[]): T | undefined => [...pool].sort(compareLruConnections)[0]
+) {
+  if (!sessionKey || connections.length === 0 || ttlMs <= 0) return null;
+  const store = getSessionAffinityStore();
+  const observed =
+    affinityRecord === undefined
+      ? getSessionAccountAffinity(sessionKey, provider, ttlMs)
+      : affinityRecord;
+  const existing = affinityRecord === undefined ? observed : liveAffinitySnapshot(observed);
+  const existingConnection = resolveSessionAffinityConnection(existing, connections, provider);
+  const connection = existingConnection ?? pickNewPin(connections) ?? null;
   if (!connection) return null;
 
-  upsertSessionAccountAffinity(sessionKey, provider, connection.id, Date.now(), ttlMs);
-  await updateProviderConnection(connection.id, {
-    lastUsedAt: new Date().toISOString(),
-    consecutiveUseCount: 1,
-  });
-  log.info(
-    "AUTH",
-    `new affinity created for session_key=${formatSessionKeyForLog(
-      sessionKey
-    )} -> connection ${connection.id.slice(0, 8)}`
-  );
-  return connection;
+  const plan = {
+    connection,
+    // On rejected CAS, lease commits keep the claimed candidate for this request
+    // only, leaving the shared winner untouched; ordinary selection may adopt it.
+    commit: async (logSelection = false, adoptSharedWinner = false): Promise<void> => {
+      if (existingConnection) {
+        const touched = store.touch(sessionKey, provider, Date.now(), ttlMs);
+        if (touched instanceof Promise) await touched;
+        const nextCount = (connection.consecutiveUseCount || 0) + 1;
+        await touchConnectionLastUsed(connection.id, nextCount);
+        connection.lastUsedAt = new Date().toISOString();
+        connection.consecutiveUseCount = nextCount;
+        if (logSelection) logSessionAffinitySelection(sessionKey, connection, true);
+        return;
+      }
+      clearObsoleteSessionAffinity(store, existing, sessionKey, provider, logSelection);
+      const upserted = store.upsert(
+        sessionKey,
+        provider,
+        connection.id,
+        Date.now(),
+        ttlMs,
+        store.driver === "redis" ? sessionAffinityAccountIdentity(connection, provider) : undefined,
+        observed
+      );
+      const winner = upserted instanceof Promise ? await upserted : upserted;
+      const adopted =
+        adoptSharedWinner && winner
+          ? resolveSessionAffinityConnection(liveAffinitySnapshot(winner), connections, provider)
+          : null;
+      const selected = adopted ?? connection;
+      plan.connection = selected;
+      const nextCount = adopted ? (selected.consecutiveUseCount || 0) + 1 : 1;
+      await touchConnectionLastUsed(selected.id, nextCount);
+      selected.lastUsedAt = new Date().toISOString();
+      selected.consecutiveUseCount = nextCount;
+      if (logSelection)
+        logSharedSessionAffinitySelection(sessionKey, provider, selected, winner, adopted);
+    },
+  };
+  return plan;
 }
 
 /** Subset of credential-selection options the pin resolution consults. */
@@ -185,6 +529,8 @@ export interface AffinityPinPredicates {
 }
 
 export interface ApplySessionAffinityPinParams extends AffinityPinPredicates {
+  /** Prefetched once by the async request caller; null explicitly means a miss. */
+  affinityRecord?: SessionAccountAffinityRecord | null;
   forcedConnectionId: string | null;
   options: AffinityPinOptions;
   sessionAffinityTtlMs: number;
@@ -239,17 +585,85 @@ export function applySessionAffinityPin(params: ApplySessionAffinityPinParams): 
   const sessionKey = options.sessionKey;
   if (!forcedConnectionId || !sessionKey || sessionAffinityTtlMs <= 0) return null;
 
-  const pinned = getSessionAccountAffinity(sessionKey, provider, sessionAffinityTtlMs);
-  if (!pinned || pinned.connectionId === forcedConnectionId) return null;
-
-  const pinnedConnection = connections.find((conn) => conn.id === pinned.connectionId);
-  if (!pinnedConnection || !isConnectionEligibleForAffinityPin(pinnedConnection, params)) {
+  const pinned =
+    params.affinityRecord === undefined
+      ? getSessionAccountAffinity(sessionKey, provider, sessionAffinityTtlMs)
+      : liveAffinitySnapshot(params.affinityRecord);
+  const pinnedConnection = resolveSessionAffinityConnection(pinned, connections, provider);
+  if (
+    !pinnedConnection ||
+    pinnedConnection.id === forcedConnectionId ||
+    !isConnectionEligibleForAffinityPin(pinnedConnection, params)
+  ) {
     return null;
   }
 
   log.info(
     "AUTH",
-    `session affinity pin ${pinned.connectionId.slice(0, 8)}... overrides forcedConnectionId ${forcedConnectionId.slice(0, 8)}...`
+    `session affinity pin ${pinnedConnection.id.slice(0, 8)}... overrides forcedConnectionId ${forcedConnectionId.slice(0, 8)}... (#5903)`
   );
-  return pinned.connectionId;
+  return pinnedConnection.id;
+}
+
+export interface ResolveForcedConnectionForPoolParams {
+  forcedConnectionId: string | null;
+  excludedConnectionIds: ReadonlySet<string>;
+  connections: AffinityPinConnection[];
+  allowRateLimitedConnections: boolean;
+  bypassQuotaPolicy: boolean;
+  isQuotaExhausted: (connectionId: string) => boolean;
+  isQuotaPolicyBlocked: (connection: AffinityPinConnection) => boolean;
+}
+
+/**
+ * Reset-aware combo routing pins a single `forcedConnectionId` per target. When
+ * that account 429s (quota exhausted / cooldown), the chat retry loop excludes
+ * it — but keeping the force would narrow the pool back to the same dead
+ * account. Drop the pin whenever the forced id is excluded or no longer eligible.
+ */
+export function resolveForcedConnectionForCredentialPool(
+  params: ResolveForcedConnectionForPoolParams
+): string | null {
+  const forced = params.forcedConnectionId?.trim() || null;
+  if (!forced || params.excludedConnectionIds.has(forced)) return null;
+
+  if (params.connections.length === 0) {
+    return forced;
+  }
+
+  const forcedConn = params.connections.find((conn) => conn.id === forced);
+  if (!forcedConn) return null;
+
+  if (!params.allowRateLimitedConnections && isAccountUnavailable(forcedConn.rateLimitedUntil)) {
+    return null;
+  }
+  if (params.isQuotaExhausted(forced)) return null;
+  if (!params.bypassQuotaPolicy && params.isQuotaPolicyBlocked(forcedConn)) return null;
+
+  return forced;
+}
+
+/**
+ * A forced connection (combo step `connectionId` / `x-trouteai-connection`) is an
+ * operator instruction, not a suggestion. resolveForcedConnectionForCredentialPool()
+ * above returns null for two very different reasons: (a) intentional pin-release
+ * cases it already handles correctly (the forced id was excluded after a failed
+ * attempt, is cooling down, or is quota-blocked — those must keep degrading to
+ * normal sibling fallback), and (b) the forced id simply not being present in the
+ * pool at all (e.g. an operator deactivated that connection). Only (b) must be
+ * treated as a hard failure instead of falling through to dynamic sibling
+ * selection across the rest of the provider's connections — this predicate
+ * identifies exactly (b), checked *before* resolveForcedConnectionForCredentialPool
+ * runs, so the two cases are never conflated.
+ */
+export function isForcedConnectionMissingFromPool(
+  forcedConnectionId: string | null,
+  excludedConnectionIds: ReadonlySet<string>,
+  connections: AffinityPinConnection[]
+): boolean {
+  return (
+    forcedConnectionId !== null &&
+    !excludedConnectionIds.has(forcedConnectionId) &&
+    !connections.some((conn) => conn.id === forcedConnectionId)
+  );
 }

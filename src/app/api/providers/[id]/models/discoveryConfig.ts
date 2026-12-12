@@ -1,32 +1,14 @@
+import { z } from "zod";
 import { getRegistryEntry } from "@trouteai/open-sse/config/providerRegistry.ts";
-import type { ProviderModelsConfigEntry } from "./discovery/providerModelsConfig";
+import { INFERBASE_AUTO_MODEL } from "@trouteai/open-sse/config/providers/registry/inferbase/index.ts";
+import { buildJamaiBaseProjectHeaders } from "@trouteai/open-sse/config/providers/registry/jamaibase/index.ts";
+import { asRecord } from "./discovery/helpers";
+import {
+  parseRegistryModelsResponse,
+  type ProviderModelsConfigEntry,
+} from "./discovery/providerModelsConfig";
 
-const DISCOVERY_EXCLUDED_MODEL_IDS: Readonly<Record<string, ReadonlySet<string>>> = {
-  "github-models": new Set([
-    "meta/llama-3.2-11b-vision-instruct",
-    "meta/llama-3.2-90b-vision-instruct",
-  ]),
-};
-
-function parseRegistryModelsResponse(provider: string, data: unknown): unknown[] {
-  const response = data as { data?: unknown; models?: unknown } | null;
-  const models = Array.isArray(data)
-    ? data
-    : Array.isArray(response?.data)
-      ? response.data
-      : Array.isArray(response?.models)
-        ? response.models
-        : [];
-  const excludedIds = DISCOVERY_EXCLUDED_MODEL_IDS[provider];
-
-  if (!excludedIds) return models;
-
-  return models.filter((model) => {
-    if (!model || typeof model !== "object" || !("id" in model)) return true;
-    const id = (model as { id?: unknown }).id;
-    return typeof id !== "string" || !excludedIds.has(id.toLowerCase());
-  });
-}
+const inferbaseAutoModel = z.object({ id: z.literal(INFERBASE_AUTO_MODEL) });
 
 /**
  * Derive a models-discovery config from the provider's registry `modelsUrl`
@@ -41,13 +23,33 @@ export function deriveConfigFromRegistryModelsUrl(
 ): ProviderModelsConfigEntry | undefined {
   const entry = getRegistryEntry(provider);
   if (typeof entry?.modelsUrl === "string" && entry.modelsUrl.length > 0) {
+    if (entry.id === "jamaibase") {
+      return {
+        url: `${entry.modelsUrl}?capabilities=chat`,
+        method: "GET",
+        headers: {},
+        buildHeaders: (token, connection) => ({
+          Authorization: `Bearer ${token}`,
+          ...buildJamaiBaseProjectHeaders(asRecord(connection?.providerSpecificData).projectId),
+        }),
+        parseResponse: parseRegistryModelsResponse,
+      };
+    }
+    let parseResponse = parseRegistryModelsResponse;
+    // Inferbase lists paid and pinned models upstream, while the executor exposes Auto.
+    if (entry.id === "inferbase") {
+      parseResponse = (data) =>
+        parseRegistryModelsResponse(data).filter(
+          (model) => inferbaseAutoModel.safeParse(model).success
+        );
+    }
     return {
       url: entry.modelsUrl,
       method: "GET",
       authHeader: "Authorization",
       authPrefix: "Bearer ",
       headers: { "Content-Type": "application/json" },
-      parseResponse: (data) => parseRegistryModelsResponse(provider, data),
+      parseResponse,
     };
   }
   return undefined;

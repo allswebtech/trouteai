@@ -21,6 +21,28 @@ export async function isNoAuthProviderBlockedBySettings(providerId: string): Pro
 }
 
 /**
+ * Per-provider opt-out of the anonymous (no-auth) credential fallback. Only for API-key gateway
+ * providers whose fallback comes from `anonymousFallback: true` on the provider definition (e.g.
+ * opencode-go, opencode-zen). Keyless providers (NOAUTH_PROVIDERS / WEB_COOKIE_PROVIDERS) are not
+ * matched here: for them the anonymous credential is the only one, and `blockedProviders` or the
+ * switch below turns them off. A settings-read error returns false (the fallback keeps working).
+ */
+export async function isAnonymousFallbackDisabledBySettings(providerId: string): Promise<boolean> {
+  try {
+    const settings = await getCachedSettings();
+    return isProviderBlockedByIdOrAlias(providerId, settings.noAuthFallbackDisabledProviders);
+  } catch (error) {
+    log.warn(
+      "AUTH",
+      `Could not read no-auth fallback disabled settings for ${providerId}: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+    return false;
+  }
+}
+
+/**
  * Whether the owner switched a keyless provider on by an act of their own: it is not blocked,
  * and either the owner enabled it in the dashboard (settings.enabledNoAuthProviders) or added
  * an account row for it (or for the no-auth provider it shares its endpoint with). With nothing
@@ -64,7 +86,7 @@ export async function isNoAuthProviderSwitchedOn(providerId: string): Promise<bo
 
 /**
  * Once, on the first start of a version with the switch: keyless providers an existing combo
- * of the owner already names (by its id or alias as the model prefix) count as switched on, so
+ * of the owner already names count as switched on, so
  * an update does not stop a combo the owner built. Nothing else is switched on.
  */
 export async function seedEnabledNoAuthProvidersFromCombos(): Promise<string[] | null> {

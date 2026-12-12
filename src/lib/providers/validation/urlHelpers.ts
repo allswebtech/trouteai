@@ -66,6 +66,21 @@ export function trimTrailingSlashes(value: string): string {
   return end === value.length ? value : value.slice(0, end);
 }
 
+/**
+ * Shape an OpenAI-compatible base URL into its `/v1/chat/completions` route. Accepts the API
+ * root, a `/v1` root, a `/v1/models` URL, or a full `/v1/chat/completions` URL. Used by the
+ * validators whose public `/v1/models` cannot prove a key (Zylo, Inception).
+ */
+export function resolveV1ChatCompletionsUrl(baseUrl: string) {
+  const normalized = normalizeBaseUrl(baseUrl);
+  if (!normalized) return "";
+  const cleaned = normalized
+    .replace(/\/chat\/completions$/, "")
+    .replace(/\/models$/, "")
+    .replace(/\/v1$/, "");
+  return `${cleaned}/v1/chat/completions`;
+}
+
 const AZURE_DEPLOYMENTS_PATH = "/openai/deployments/";
 const AZURE_CHAT_PATH = "/chat/completions";
 

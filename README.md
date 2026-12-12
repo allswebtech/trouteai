@@ -142,13 +142,12 @@ account sign-in. Any OpenAI- or Anthropic-compatible server can be added as a cu
 You need [Node.js](https://nodejs.org) 26 (recommended), 24, or 22.22.2 and newer.
 
 ```bash
-npm install -g trouteai --allow-scripts=tls-client-node,koffi --loglevel=error
+npm install -g trouteai --loglevel=error
 trouteai
 ```
 
-The extra options keep the install quiet and let the two TLS helpers of the browser-session
-providers (ChatGPT Web, Claude Web, Grok Web, Perplexity Web) finish their setup. Plain
-`npm install -g trouteai` works too; newer npm versions then print a note about install scripts.
+`--loglevel=error` keeps the install quiet. Plain `npm install -g trouteai` works too; npm then
+also prints its warnings.
 
 If the install stops with `EACCES` (permission denied), install Node.js from nodejs.org or with
 nvm, which put it in your own folder, or run `npm config set prefix ~/.npm-global` and add

@@ -60,7 +60,7 @@ check(
 );
 
 // ── through the route's last step ───────────────────────────────────────────────────────
-const res = finalizeCatalogResponse(
+const res = await finalizeCatalogResponse(
   new Request("http://127.0.0.1/v1/models"),
   [
     {
@@ -86,7 +86,9 @@ const res = finalizeCatalogResponse(
   {}
 );
 const body = (await res.json()) as { data: Row[] };
-const [modelRow, comboRow] = body.data;
+// The response orders the rows itself (combos first), so each one is found by its id.
+const modelRow = body.data.find((row) => row.id === "fake/claude-opus-mock");
+const comboRow = body.data.find((row) => row.id === "fake-combo");
 check(
   "the response carries the completed fields for a model row",
   modelRow?.max_input_tokens === 200000 && params(modelRow).includes("tools"),

@@ -1,7 +1,10 @@
 "use client";
 
+import Icon from "@/shared/components/Icon";
+import { Spinner } from "@/shared/components/Loading";
+
 /**
- * ImportProgressModal
+ * ImportProgressModal — Phase 1k
  *
  * Extracted from the inline Import Progress Modal JSX in ProviderDetailPageClient.
  * Pure presentational component driven entirely by props.
@@ -9,7 +12,9 @@
  * Cycle-safe: no import from ProviderDetailPageClient.
  */
 
-import { Modal } from "@/shared/components";
+import { Progress } from "@trouteai/ui-kit/progress";
+import { Button, Modal } from "@/shared/components";
+import { DiscoveryDegradedNotice } from "@/shared/components/DiscoveryDegradedNotice";
 import type { ImportProgress } from "../hooks/useModelImportHandlers";
 import type { ProviderMessageTranslator } from "../providerPageHelpers";
 
@@ -33,26 +38,38 @@ export default function ImportProgressModal({
       title={t("importingModelsTitle")}
       size="md"
       closeOnOverlay={false}
-      showCloseButton={importProgress.phase === "done" || importProgress.phase === "error"}
+      showCloseButton={
+        importProgress.phase === "done" ||
+        importProgress.phase === "error" ||
+        importProgress.phase === "warning"
+      }
     >
       <div className="flex flex-col gap-4">
+        {/* The fallback catalog notice comes first: it is the sign the operator
+            reads before the status line, and it carries the reason. */}
+        <DiscoveryDegradedNotice
+          degraded={importProgress.degraded}
+          cause={importProgress.degradedCause}
+        />
+
         {/* Status text */}
-        <div className="flex items-center gap-3">
-          {importProgress.phase === "fetching" && (
-            <span className="material-symbols-outlined text-primary animate-spin">
-              progress_activity
-            </span>
-          )}
-          {importProgress.phase === "importing" && (
-            <span className="material-symbols-outlined text-primary animate-spin">
-              progress_activity
-            </span>
-          )}
-          {importProgress.phase === "done" && (
-            <span className="material-symbols-outlined text-success">check_circle</span>
-          )}
-          {importProgress.phase === "error" && (
-            <span className="material-symbols-outlined text-error">error</span>
+        <div role="status" className="flex items-center gap-3">
+          {" "}
+          {importProgress.degraded ? (
+            <Icon name="warning" className="text-warning" />
+          ) : (
+            <>
+              {(importProgress.phase === "fetching" || importProgress.phase === "importing") && (
+                <Spinner decorative size="sm" className="text-text-muted" />
+              )}
+              {importProgress.phase === "done" && (
+                <Icon name="check_circle" className="text-success" />
+              )}
+              {importProgress.phase === "warning" && (
+                <Icon name="warning" className="text-warning" />
+              )}
+              {importProgress.phase === "error" && <Icon name="error" className="text-error" />}
+            </>
           )}
           <span className="text-sm font-medium text-text-main">{importProgress.status}</span>
         </div>
@@ -60,41 +77,23 @@ export default function ImportProgressModal({
         {/* Progress bar */}
         {(importProgress.phase === "importing" || importProgress.phase === "done") &&
           importProgress.total > 0 && (
-            <div className="w-full">
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-xs text-text-muted">
-                  {importProgress.current} / {importProgress.total}
-                </span>
-                <span className="text-xs text-text-muted">
-                  {Math.round((importProgress.current / importProgress.total) * 100)}%
-                </span>
-              </div>
-              <div className="w-full h-2.5 bg-surface-2 rounded-full overflow-hidden">
-                <div
-                  className="h-full rounded-full transition-all duration-300 ease-out"
-                  style={{
-                    width: `${(importProgress.current / importProgress.total) * 100}%`,
-                    background:
-                      importProgress.phase === "done"
-                        ? "var(--color-success)"
-                        : "var(--color-primary)",
-                  }}
-                />
-              </div>
-            </div>
+            <Progress
+              value={importProgress.current}
+              max={importProgress.total}
+              label={`${importProgress.current} / ${importProgress.total}`}
+              showValue
+              animate={false}
+              tone={importProgress.phase === "done" ? "success" : "default"}
+            />
           )}
 
-        {/* Fetching indeterminate bar */}
+        {/* Fetching: no measurable progress, so the bar is indeterminate (no aria-valuenow). */}
         {importProgress.phase === "fetching" && (
-          <div className="w-full h-2.5 bg-surface-2 rounded-full overflow-hidden">
-            <div
-              className="h-full rounded-full animate-pulse"
-              style={{
-                width: "60%",
-                background: "var(--color-primary)",
-              }}
-            />
-          </div>
+          <Progress
+            indeterminate
+            data-testid="import-fetching-bar"
+            aria-label={t("importingModelsTitle")}
+          />
         )}
 
         {/* Error message */}
@@ -106,7 +105,7 @@ export default function ImportProgressModal({
 
         {/* Log list */}
         {importProgress.logs.length > 0 && (
-          <div className="max-h-48 overflow-y-auto rounded-lg bg-surface-2 p-3 border border-border">
+          <div className="max-h-48 overflow-y-auto rounded-lg bg-bg-subtle p-3 border border-border">
             <div className="flex flex-col gap-1">
               {importProgress.logs.map((log, i) => (
                 <p
@@ -125,14 +124,9 @@ export default function ImportProgressModal({
         )}
 
         {/* Close button */}
-        {importProgress.phase === "done" && (
+        {(importProgress.phase === "done" || importProgress.phase === "warning") && (
           <div className="flex justify-center">
-            <button
-              onClick={onClose}
-              className="px-4 py-2 text-sm font-medium rounded-lg bg-primary text-on-primary hover:opacity-90 transition-opacity"
-            >
-              {t("close")}
-            </button>
+            <Button onClick={onClose}>{t("close")}</Button>
           </div>
         )}
       </div>

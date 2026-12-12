@@ -11,7 +11,10 @@ import {
 } from "@/models";
 import { KiroService } from "@/lib/oauth/services/kiro";
 import { findKiroConnectionByIdentity } from "@/lib/oauth/kiroConnectionIdentity";
-import { runWithProxyContext } from "@trouteai/open-sse/utils/proxyFetch.ts";
+import {
+  runCommittedWithProxyContext,
+  runWithProxyContext,
+} from "@trouteai/open-sse/utils/proxyFetch.ts";
 import {
   emailFromExternalIdpToken,
   isExternalIdpAuthMethod,
@@ -445,8 +448,8 @@ export function findKiroConnectionByProfileArn(
 
 // ── Save to TRouteAI DB ──────────────────────────────────────────────────────
 
-type SaveAndRespondResult = Awaited<ReturnType<typeof tryKiroCliSqlite>> & {
-  // Fields added by tryAwsSsoCache for IDC tokens
+type SaveAndRespondResult = Omit<Awaited<ReturnType<typeof tryKiroCliSqlite>>, "authMethod"> & {
+  // kiro-cli gives builder-id or idc; tryAwsSsoCache also gives external_idp, social or none
   authMethod?: string | null;
   // Fields added by tryAwsSsoCache for External IdP (organization) tokens
   tokenEndpoint?: string | null;
@@ -477,7 +480,7 @@ async function saveAndRespond(
         scope,
         region,
       };
-      const refreshed = await runWithProxyContext(proxy, () =>
+      const refreshed = await runCommittedWithProxyContext(proxy, () =>
         kiroService.refreshToken(result.refreshToken!, externalIdpPsd)
       );
       const email =
@@ -582,7 +585,7 @@ async function saveAndRespond(
     }
 
     // Refresh token to get a fresh access token and confirm it works
-    const refreshed = await runWithProxyContext(proxy, () =>
+    const refreshed = await runCommittedWithProxyContext(proxy, () =>
       kiroService.refreshToken(refreshToken, providerSpecificData)
     );
 

@@ -6,14 +6,26 @@ import path from "path";
 import fs from "fs";
 import {
   getDbInstance,
-  resetDbInstance,
+  DbRestoreInProgressError,
+  swapDbFileForRestore,
   isBuildPhase,
   isCloud,
   SQLITE_FILE,
   DB_BACKUPS_DIR,
   DATA_DIR,
 } from "./core";
+import { listBackupIds, resolveBackupFile, verifyContentAddressedSnapshot } from "./backupPaths";
+import { chmodQuiet, DB_SECRET_DIR_MODE, DB_SECRET_FILE_MODE } from "./filePermissions";
 import { resetAllDbModuleState } from "./stateReset";
+import {
+  DB_BACKUP_SETTINGS_NAMESPACE,
+  DB_BACKUP_MAX_FILES_KEY,
+  DB_BACKUP_RETENTION_DAYS_KEY,
+  pruneBackupDirectory,
+  resolveDbBackupRetention,
+} from "./backupRetention";
+import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
+import { SYSTEM_API_KEY_SOURCE } from "./apiKeys/systemKey";
 import { ownLegacyKey } from "./encryption";
 import {
   KEY_FILE_SUFFIX,
@@ -23,53 +35,14 @@ import {
   readKeyFileBeside,
   writeKeyFileBeside,
 } from "./backupSeal";
-import { isAutomatedTestProcess } from "@/shared/utils/testProcess";
 
 type CountRow = { cnt?: number };
 
 // ──────────────── Backup Config ────────────────
 
 let _lastBackupAt = 0;
-const BACKUP_THROTTLE_MS = 60 * 60 * 1000; // 60 minutes
-const MAX_DB_BACKUPS = 20;
-const DEFAULT_DB_BACKUP_RETENTION_DAYS = 0;
+const BACKUP_THROTTLE_MS = 60 * 60 * 1000; // 60 minutes — high-churn pre-write (models.dev pricing) must not copy the whole SQLite file every call
 const TRUE_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
-
-function parsePositiveInt(value: string | undefined, fallback: number) {
-  if (!value) return fallback;
-  const parsed = Number.parseInt(value, 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-function parseNonNegativeInt(value: string | undefined, fallback: number) {
-  if (value === undefined) return fallback;
-  const parsed = Number.parseInt(value, 10);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
-}
-
-// The "Keep latest backups" UI value is persisted here so it survives a page
-// refresh / the loadStorageHealth() refetch. A dedicated namespace avoids any
-// cross-talk with the databaseSettings key_value store (which rewrites all of its own
-// keys on every update). It is intentionally separate from the orphan
-// `databaseSettings.backup.keepLastNBackups` (default 5) so existing installs keep the
-// historical default of 20 until an operator explicitly changes it here.
-const DB_BACKUP_SETTINGS_NAMESPACE = "dbBackup";
-const DB_BACKUP_MAX_FILES_KEY = "maxFiles";
-const DB_BACKUP_RETENTION_DAYS_KEY = "retentionDays";
-
-function getStoredDbBackupInteger(key: string, options: { min: number }): number | undefined {
-  try {
-    const db = getDbInstance();
-    const row = db
-      .prepare("SELECT value FROM key_value WHERE namespace = ? AND key = ?")
-      .get(DB_BACKUP_SETTINGS_NAMESPACE, key) as { value?: string } | undefined;
-    if (!row?.value) return undefined;
-    const parsed = JSON.parse(row.value);
-    return Number.isInteger(parsed) && parsed >= options.min ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 function setStoredDbBackupInteger(key: string, value: number, options: { min: number }): void {
   if (!Number.isInteger(value) || value < options.min) return;
@@ -87,11 +60,7 @@ export function setDbBackupMaxFiles(value: number): void {
 }
 
 export function getDbBackupMaxFiles() {
-  // Precedence: DB_BACKUP_MAX_FILES env override (ops) → persisted UI value → default.
-  if (process.env.DB_BACKUP_MAX_FILES) {
-    return parsePositiveInt(process.env.DB_BACKUP_MAX_FILES, MAX_DB_BACKUPS);
-  }
-  return getStoredDbBackupInteger(DB_BACKUP_MAX_FILES_KEY, { min: 1 }) ?? MAX_DB_BACKUPS;
+  return resolveDbBackupRetention(getDbInstance()).maxFiles;
 }
 
 /** Persist the operator-chosen age-based backup retention window. */
@@ -100,127 +69,39 @@ export function setDbBackupRetentionDays(value: number): void {
 }
 
 export function getDbBackupRetentionDays() {
-  // Precedence: DB_BACKUP_RETENTION_DAYS env override (ops) → persisted UI value → default.
-  if (process.env.DB_BACKUP_RETENTION_DAYS) {
-    return parseNonNegativeInt(
-      process.env.DB_BACKUP_RETENTION_DAYS,
-      DEFAULT_DB_BACKUP_RETENTION_DAYS
-    );
-  }
-  return (
-    getStoredDbBackupInteger(DB_BACKUP_RETENTION_DAYS_KEY, { min: 0 }) ??
-    DEFAULT_DB_BACKUP_RETENTION_DAYS
-  );
+  return resolveDbBackupRetention(getDbInstance()).retentionDays;
 }
 
 function getBackupDir() {
   return DB_BACKUPS_DIR || path.join(DATA_DIR, "db_backups");
 }
 
-function getBackupFamilyBase(filename: string) {
-  // The key file beside a backup (backupSeal KEY_FILE_SUFFIX) belongs to it and goes with it.
-  if (filename.endsWith(".sqlite-key")) return filename.slice(0, -4);
-  if (filename.endsWith("-wal") || filename.endsWith("-shm")) return filename.slice(0, -4);
-  if (filename.endsWith("-journal")) return filename.slice(0, -8);
-  return filename;
-}
-
-function collectBackupFamilies(backupDir: string) {
-  if (!fs.existsSync(backupDir)) return [];
-
-  const families = new Map<
-    string,
-    {
-      base: string;
-      hasPrimary: boolean;
-      primaryMtimeMs: number;
-      latestMtimeMs: number;
-      files: string[];
-    }
-  >();
-
-  for (const name of fs.readdirSync(backupDir)) {
-    if (!name.startsWith("db_")) continue;
-    const base = getBackupFamilyBase(name);
-    const filePath = path.join(backupDir, name);
-
-    let stat;
-    try {
-      stat = fs.statSync(filePath);
-    } catch {
-      continue;
-    }
-
-    const family = families.get(base) || {
-      base,
-      hasPrimary: false,
-      primaryMtimeMs: 0,
-      latestMtimeMs: 0,
-      files: [],
-    };
-
-    family.files.push(name);
-    family.latestMtimeMs = Math.max(family.latestMtimeMs, stat.mtimeMs);
-    if (name === base && name.endsWith(".sqlite")) {
-      family.hasPrimary = true;
-      family.primaryMtimeMs = stat.mtimeMs;
-    }
-
-    families.set(base, family);
-  }
-
-  return [...families.values()];
-}
-
-export function cleanupDbBackups(options?: { maxFiles?: number; retentionDays?: number }) {
-  const backupDir = getBackupDir();
-  if (!fs.existsSync(backupDir)) {
-    return {
-      deletedBackupFamilies: 0,
-      deletedFiles: 0,
-      keptBackupFamilies: 0,
-      maxFiles: options?.maxFiles ?? getDbBackupMaxFiles(),
-      retentionDays: options?.retentionDays ?? getDbBackupRetentionDays(),
-    };
-  }
-
-  const maxFiles = Math.max(1, options?.maxFiles ?? getDbBackupMaxFiles());
-  const retentionDays = Math.max(0, options?.retentionDays ?? getDbBackupRetentionDays());
-  const cutoffMs = retentionDays > 0 ? Date.now() - retentionDays * 24 * 60 * 60 * 1000 : 0;
-  const families = collectBackupFamilies(backupDir);
-  const primaryFamilies = families
-    .filter((family) => family.hasPrimary)
-    .sort((a, b) => b.primaryMtimeMs - a.primaryMtimeMs);
-  const keepPrimaryBases = new Set(primaryFamilies.slice(0, maxFiles).map((family) => family.base));
-
-  let deletedBackupFamilies = 0;
-  let deletedFiles = 0;
-
-  for (const family of families) {
-    const isOverflowPrimary = family.hasPrimary && !keepPrimaryBases.has(family.base);
-    const isExpired = retentionDays > 0 && family.latestMtimeMs < cutoffMs;
-    const isOrphan = !family.hasPrimary;
-    if (!isOverflowPrimary && !isExpired && !isOrphan) continue;
-
-    deletedBackupFamilies += 1;
-    for (const name of family.files) {
+function listBackupFilesNewestFirst(backupDir: string) {
+  return listBackupIds(backupDir)
+    .flatMap((filename) => {
       try {
-        fs.unlinkSync(path.join(backupDir, name));
-        deletedFiles += 1;
+        return [{ filename, stat: fs.statSync(resolveBackupFile(backupDir, filename)) }];
       } catch {
-        /* ignore */
+        // A concurrent retention pass may remove an entry after readdir.
+        return [];
       }
-    }
-  }
+    })
+    .sort(
+      (left, right) =>
+        right.stat.mtimeMs - left.stat.mtimeMs || right.filename.localeCompare(left.filename)
+    );
+}
 
-  return {
-    deletedBackupFamilies,
-    deletedFiles,
-    keptBackupFamilies: collectBackupFamilies(backupDir).filter((family) => family.hasPrimary)
-      .length,
-    maxFiles,
-    retentionDays,
-  };
+export function cleanupDbBackups(options?: {
+  maxFiles?: number;
+  retentionDays?: number;
+  backupDir?: string;
+}) {
+  const backupDir = options?.backupDir ?? getBackupDir();
+  const maxFiles = options?.maxFiles ?? getDbBackupMaxFiles();
+  const retentionDays = options?.retentionDays ?? getDbBackupRetentionDays();
+
+  return pruneBackupDirectory({ backupDir, maxFiles, retentionDays });
 }
 
 function coerceBoolean(value: unknown): boolean | null {
@@ -310,6 +191,123 @@ export function isAutoBackupDisabledBySetting(): boolean {
   }
 }
 
+export type AutoBackupFrequency = "never" | "daily" | "weekly" | "monthly";
+
+function coerceFrequency(value: unknown): AutoBackupFrequency | null {
+  if (typeof value === "string") {
+    const v = value.trim().toLowerCase();
+    if (v === "never" || v === "daily" || v === "weekly" || v === "monthly") {
+      return v;
+    }
+  }
+  return null;
+}
+
+/**
+ * resolve the persisted `backup.autoBackupFrequency` dashboard setting.
+ * Mirrors the precedence used by `databaseSettings.getUserDatabaseSettings()`
+ * while reading `key_value` rows directly to avoid a circular dependency with
+ * `databaseSettings.ts`.
+ */
+export function getAutoBackupFrequencySetting(): AutoBackupFrequency | null {
+  try {
+    const db = getDbInstance();
+    const rows = db
+      .prepare("SELECT namespace, key, value FROM key_value WHERE namespace IN (?, ?)")
+      .all("settings", "databaseSettings") as Array<{
+      namespace: string;
+      key: string;
+      value: string;
+    }>;
+
+    let fromSettingsNested: AutoBackupFrequency | null = null;
+    let fromSettingsBackup: AutoBackupFrequency | null = null;
+    let fromDbFlat: AutoBackupFrequency | null = null;
+    let fromDbNested: AutoBackupFrequency | null = null;
+
+    for (const row of rows) {
+      const parsed = parseStoredJson(row.value);
+
+      if (row.namespace === "settings") {
+        if (row.key === "databaseSettings" && isPlainObject(parsed)) {
+          const backup = (parsed as Record<string, unknown>).backup;
+          if (isPlainObject(backup)) {
+            const f = coerceFrequency((backup as Record<string, unknown>).autoBackupFrequency);
+            if (f !== null) fromSettingsNested = f;
+          }
+        } else if (row.key === "backup" && isPlainObject(parsed)) {
+          const f = coerceFrequency((parsed as Record<string, unknown>).autoBackupFrequency);
+          if (f !== null) fromSettingsBackup = f;
+        }
+      } else if (row.namespace === "databaseSettings") {
+        if (row.key === "autoBackupFrequency") {
+          const f = coerceFrequency(parsed);
+          if (f !== null) fromDbFlat = f;
+        } else if (row.key === "backup.autoBackupFrequency") {
+          const f = coerceFrequency(parsed);
+          if (f !== null) fromDbNested = f;
+        }
+      }
+    }
+
+    let frequency: AutoBackupFrequency | null = null;
+    for (const candidate of [fromSettingsNested, fromSettingsBackup, fromDbFlat, fromDbNested]) {
+      if (candidate !== null) frequency = candidate;
+    }
+
+    return frequency;
+  } catch {
+    return null;
+  }
+}
+
+export function getAutoBackupFrequencyIntervalMs(
+  frequency: AutoBackupFrequency | null
+): number | null {
+  // Explicit "never" is the only value that disables automatic backups.
+  // An absent setting keeps the pre-#15550 hourly throttle instead of
+  // treating unset as off.
+  if (frequency === "never") return null;
+  if (!frequency) return BACKUP_THROTTLE_MS;
+  switch (frequency) {
+    case "daily":
+      return 24 * 60 * 60 * 1000;
+    case "weekly":
+      return 7 * 24 * 60 * 60 * 1000;
+    case "monthly":
+      return 30 * 24 * 60 * 60 * 1000;
+    default:
+      return BACKUP_THROTTLE_MS;
+  }
+}
+
+/**
+ * determine whether an automatic backup is due based on configured frequency
+ * and the persistent timestamp (mtime) of the newest valid backup on disk.
+ */
+export function isAutoBackupDueByFrequency(options?: {
+  backupDir?: string;
+  now?: number;
+}): boolean {
+  const frequency = getAutoBackupFrequencySetting();
+  const intervalMs = getAutoBackupFrequencyIntervalMs(frequency);
+  if (intervalMs === null) return false;
+
+  const backupDir = options?.backupDir ?? getBackupDir();
+  if (!fs.existsSync(backupDir)) return true;
+
+  const now = options?.now ?? Date.now();
+  const entries = listBackupFilesNewestFirst(backupDir);
+
+  for (const { stat } of entries) {
+    if (stat.size >= 4096) {
+      return now - stat.mtimeMs >= intervalMs;
+    }
+  }
+
+  return true;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -326,9 +324,10 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function unlinkFileWithRetry(
-  filePath: string,
-  options?: { maxAttempts?: number; retryableCodes?: string[]; baseDelayMs?: number }
+async function retryOnBusy(
+  op: () => void,
+  options?: { maxAttempts?: number; retryableCodes?: string[]; baseDelayMs?: number },
+  ignoreMissing = true
 ) {
   const maxAttempts = Math.max(1, options?.maxAttempts ?? 10);
   const retryableCodes = new Set(options?.retryableCodes ?? ["EBUSY", "EPERM"]);
@@ -336,12 +335,12 @@ export async function unlinkFileWithRetry(
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      op();
       return;
     } catch (err: unknown) {
       const code =
         err && typeof err === "object" && "code" in err ? (err as NodeJS.ErrnoException).code : "";
-      if (code === "ENOENT") return;
+      if (ignoreMissing && code === "ENOENT") return;
       if (retryableCodes.has(String(code)) && attempt < maxAttempts - 1) {
         await sleep(baseDelayMs * (attempt + 1));
       } else {
@@ -351,96 +350,144 @@ export async function unlinkFileWithRetry(
   }
 }
 
+export async function unlinkFileWithRetry(
+  filePath: string,
+  options?: { maxAttempts?: number; retryableCodes?: string[]; baseDelayMs?: number }
+) {
+  await retryOnBusy(() => {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  }, options);
+}
+
+async function renameFileWithRetry(from: string, to: string) {
+  // A missing source is a real failure here, unlike a missing file to delete.
+  await retryOnBusy(() => fs.renameSync(from, to), undefined, false);
+}
+
 // ──────────────── Backup ────────────────
 
-export function backupDbFile(reason = "auto") {
-  return startDbBackup(reason)?.info ?? null;
-}
+type BackupPlan = { backupFile: string; size: number };
 
 /**
- * The same backup as backupDbFile, but the promise resolves once the copy is complete (null when
- * a gate skipped it or the copy failed; it never rejects). A write that wants its "pre-write"
- * snapshot to hold the values from before the write awaits this before writing: SQLite's online
- * backup copies pages in steps, and a write through the same connection while it runs lands in
- * the copy too.
+ * Run the gates for `reason`; return where to write the snapshot, or null to skip it.
+ * A `mandatory` snapshot (manual, pre-restore, or an awaited safety copy before a
+ * destructive operation) skips the routine gates: auto-backup toggle, env switch, hourly
+ * throttle, frequency and shrink guard.
  */
-export async function backupDbFileAwaited(
-  reason = "auto"
-): Promise<{ filename: string; size: number } | null> {
-  const started = startDbBackup(reason);
-  if (!started) return null;
-  return (await started.done) ? started.info : null;
-}
+function planBackup(reason: string, mandatory: boolean): BackupPlan | null {
+  if (isBuildPhase || isCloud) return null;
+  if (!SQLITE_FILE || !fs.existsSync(SQLITE_FILE)) return null;
+  if (!mandatory && isSqliteAutoBackupDisabled()) return null;
+  // honor the persisted `backup.autoBackupEnabled` dashboard toggle. Only
+  // mandatory backups bypass this gate; automatic + pre-write safety
+  // snapshots must stop firing once the operator disables auto-backup in the UI.
+  if (!mandatory && isAutoBackupDisabledBySetting()) return null;
 
-function startDbBackup(
-  reason: string
-): { info: { filename: string; size: number }; done: Promise<boolean> } | null {
-  try {
-    if (isBuildPhase || isCloud) return null;
-    if (!SQLITE_FILE || !fs.existsSync(SQLITE_FILE)) return null;
-    if (reason !== "manual" && isSqliteAutoBackupDisabled()) return null;
-    // Honor the persisted `backup.autoBackupEnabled` dashboard toggle. Only
-    // manual and pre-restore backups bypass this gate; automatic + pre-write safety
-    // snapshots must stop firing once the operator disables auto-backup in the UI.
-    if (reason !== "manual" && reason !== "pre-restore" && isAutoBackupDisabledBySetting())
-      return null;
+  const stat = fs.statSync(SQLITE_FILE);
+  if (stat.size < 4096) {
+    console.warn(`[DB] Backup SKIPPED — DB too small (${stat.size}B)`);
+    return null;
+  }
 
-    const stat = fs.statSync(SQLITE_FILE);
-    if (stat.size < 4096) {
-      console.warn(`[DB] Backup SKIPPED — DB too small (${stat.size}B)`);
-      return null;
-    }
+  // Throttle
+  const now = Date.now();
+  if (!mandatory && now - _lastBackupAt < BACKUP_THROTTLE_MS) return null;
 
-    // Throttle
-    const now = Date.now();
-    if (reason !== "manual" && reason !== "pre-restore" && now - _lastBackupAt < BACKUP_THROTTLE_MS)
-      return null;
-    _lastBackupAt = now;
+  // Honor the persisted `backup.autoBackupFrequency` setting against the newest valid backup on
+  // disk. Migration 046 stores "never" in every database and versions before this one never showed
+  // the setting, so "never" does not switch off the safety snapshots taken before a change
+  // ("pre-write", "pre-json-import", ...): the automatic backup switch above does. Any other
+  // frequency spaces them out too.
+  if (
+    !mandatory &&
+    !(reason.startsWith("pre-") && getAutoBackupFrequencySetting() === "never") &&
+    !isAutoBackupDueByFrequency({ backupDir: getBackupDir(), now })
+  ) {
+    return null;
+  }
 
-    const backupDir = getBackupDir();
-    if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+  _lastBackupAt = now;
 
-    if (reason !== "manual" && reason !== "pre-restore") {
-      // Shrink detection is useful for automatic safety backups, but it should
-      // never block an explicit operator action like manual backup or pre-restore.
-      const existingBackups = fs
-        .readdirSync(backupDir)
-        .filter((f) => f.startsWith("db_") && f.endsWith(".sqlite"))
-        .sort();
-      if (existingBackups.length > 0) {
-        const latestBackup = existingBackups[existingBackups.length - 1];
+  const backupDir = getBackupDir();
+  if (!fs.existsSync(backupDir))
+    fs.mkdirSync(backupDir, { recursive: true, mode: DB_SECRET_DIR_MODE });
+
+  if (!mandatory) {
+    // Shrink detection is useful for automatic safety backups, but it should
+    // never block an explicit operator action like manual backup or pre-restore.
+    // Only timestamp-named automatic/manual backups are shrink baselines. The
+    // content-addressed migration snapshots are restore points, not periodic size
+    // samples; excluding them also keeps this lookup to names only with a single stat
+    // even in legacy directories containing tens of thousands of timestamp backups.
+    const existingBackups = fs
+      .readdirSync(backupDir)
+      .filter((filename) => /^db_\d{4}-.*\.sqlite$/.test(filename))
+      .sort();
+    if (existingBackups.length > 0) {
+      const latestBackup = existingBackups.at(-1)!;
+      try {
         const latestStat = fs.statSync(path.join(backupDir, latestBackup));
         if (latestStat.size > 4096 && stat.size < latestStat.size * 0.5) {
           console.warn(`[DB] Backup SKIPPED — DB shrank from ${latestStat.size}B to ${stat.size}B`);
           return null;
         }
+      } catch (error: unknown) {
+        if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw error;
       }
     }
+  }
 
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const backupFile = path.join(backupDir, `db_${timestamp}_${reason}.sqlite`);
+  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+  return { backupFile: path.join(backupDir, `db_${timestamp}_${reason}.sqlite`), size: stat.size };
+}
+
+function finishBackup({ backupFile, size }: BackupPlan) {
+  chmodQuiet(backupFile, DB_SECRET_FILE_MODE);
+  console.log(`[DB] Backup created: ${backupFile} (${size} bytes)`);
+  cleanupDbBackups();
+}
+
+export function backupDbFile(reason = "auto") {
+  try {
+    const plan = planBackup(reason, reason === "manual" || reason === "pre-restore");
+    if (!plan) return null;
 
     // Use native SQLite backup API for consistency
-    const db = getDbInstance();
-    const done = db
-      .backup(backupFile)
-      .then(() => {
-        console.log(`[DB] Backup created: ${backupFile} (${stat.size} bytes)`);
-        cleanupDbBackups();
-        return true;
-      })
+    getDbInstance()
+      .backup(plan.backupFile)
+      .then(() => finishBackup(plan))
       .catch((err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
         console.error("[DB] Backup failed:", message);
         return false;
       });
 
-    return { info: { filename: path.basename(backupFile), size: stat.size }, done };
+    return { filename: path.basename(plan.backupFile), size: plan.size };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     console.error("[DB] Backup failed:", message);
     return null;
   }
+}
+
+/**
+ * Like `backupDbFile`, but resolves only after the snapshot is complete and REJECTS if
+ * it fails. Await it before a destructive write (database import, a settings or combo
+ * change that promises rollback): the fire-and-forget form returns before the copy is
+ * done, so a following `resetDbInstance()` or write races it and a failure is only
+ * logged. `mandatory: true` skips the routine gates, so a destructive import keeps its
+ * safety copy even when routine backups are off. Resolves null when a gate skips the
+ * snapshot (nothing was written).
+ */
+export async function backupDbFileAwaited(
+  reason = "pre-write",
+  options?: { mandatory?: boolean }
+): Promise<{ filename: string; size: number } | null> {
+  const plan = planBackup(reason, options?.mandatory === true);
+  if (!plan) return null;
+  await getDbInstance().backup(plan.backupFile);
+  finishBackup(plan);
+  return { filename: path.basename(plan.backupFile), size: plan.size };
 }
 
 // ──────────────── List Backups ────────────────
@@ -450,16 +497,11 @@ export async function listDbBackups() {
   try {
     if (!fs.existsSync(backupDir)) return [];
 
-    const entries = fs
-      .readdirSync(backupDir)
-      .filter((f) => f.startsWith("db_") && f.endsWith(".sqlite"))
-      .sort()
-      .reverse();
+    const entries = listBackupFilesNewestFirst(backupDir);
 
     const { tryOpenSync } = await import("@/lib/db/adapters/driverFactory");
-    return entries.map((filename) => {
-      const filePath = path.join(backupDir, filename);
-      const stat = fs.statSync(filePath);
+    return entries.map(({ filename, stat }) => {
+      const filePath = resolveBackupFile(backupDir, filename);
       const match = filename.match(/^db_(.+?)_([^.]+)\.sqlite$/);
       const reason = match ? match[2] : "unknown";
 
@@ -496,26 +538,25 @@ export async function listDbBackups() {
 
 // ──────────────── Restore Backup ────────────────
 
+let dbRestoreInProgress = false;
+
 /**
  * The pre-import copy for an import that replaces this gateway's key: made now and awaited, with
  * the running key settings beside it (mode 600). Older backups without a key file get one too: they
- * were made under the same key. Returns the copy's name. Throws when the copy cannot be made, so
- * the import stops before anything is replaced.
+ * were made under the same key. Returns the copy's name, or null when there is no database to copy.
+ * Throws when the copy cannot be made, so the import stops before anything is replaced.
  */
 export async function makeKeyedPreImportCopy(): Promise<string | null> {
-  if (!SQLITE_FILE || !fs.existsSync(SQLITE_FILE)) return null;
+  const copy = await backupDbFileAwaited("pre-import", { mandatory: true });
+  if (!copy) return null;
   const backupDir = getBackupDir();
-  fs.mkdirSync(backupDir, { recursive: true });
-  const name = `db_${new Date().toISOString().replace(/[:.]/g, "-")}_pre-import.sqlite`;
-  const file = path.join(backupDir, name);
-  await getDbInstance().backup(file);
-  writeKeyFileBeside(file);
+  writeKeyFileBeside(path.join(backupDir, copy.filename));
   for (const other of fs.readdirSync(backupDir)) {
-    if (!other.startsWith("db_") || !other.endsWith(".sqlite") || other === name) continue;
+    if (!other.startsWith("db_") || !other.endsWith(".sqlite") || other === copy.filename) continue;
     const otherFile = path.join(backupDir, other);
     if (!fs.existsSync(otherFile + KEY_FILE_SUFFIX)) writeKeyFileBeside(otherFile);
   }
-  return name;
+  return copy.filename;
 }
 
 /**
@@ -559,7 +600,61 @@ async function keysForRestore(
   }
 }
 
+/** Swaps the backup in; `keys` (the key the backup's accounts open with) go in force with it. */
+async function restoreBackupFile(
+  backupPath: string,
+  sqliteFile: string,
+  keys: Record<string, string> | null
+) {
+  // Stage the copy next to the live file while its connection is still usable.
+  const stagedFile = `${sqliteFile}.restore-${process.pid}.tmp`;
+  try {
+    fs.copyFileSync(backupPath, stagedFile);
+    const stagedSize = fs.statSync(stagedFile).size;
+    const sourceSize = fs.statSync(backupPath).size;
+    if (stagedSize !== sourceSize) {
+      throw new Error(
+        `Restore copy is incomplete: expected ${sourceSize} bytes, got ${stagedSize}`
+      );
+    }
+    const fd = fs.openSync(stagedFile, "r+");
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    return await swapDbFileForRestore(async () => {
+      resetAllDbModuleState();
+
+      // On Windows, the file handle may be released asynchronously after close.
+      await sleep(500);
+
+      // Remove sidecars to avoid stale frame replay. The atomic rename leaves either the
+      // old database or the new one on disk. Retry on EBUSY/EPERM for Windows handles.
+      for (const filePath of [`${sqliteFile}-wal`, `${sqliteFile}-shm`, `${sqliteFile}-journal`]) {
+        await unlinkFileWithRetry(filePath);
+      }
+      await renameFileWithRetry(stagedFile, sqliteFile);
+      if (keys) putKeysInForce(DATA_DIR, keys);
+    });
+  } catch (error) {
+    fs.rmSync(stagedFile, { force: true });
+    throw error;
+  }
+}
+
 export async function restoreDbBackup(backupId: string) {
+  if (dbRestoreInProgress) throw new DbRestoreInProgressError();
+  dbRestoreInProgress = true;
+  try {
+    return await restoreDbBackupFromDisk(backupId);
+  } finally {
+    dbRestoreInProgress = false;
+  }
+}
+
+async function restoreDbBackupFromDisk(backupId: string) {
   const backupDir = getBackupDir();
 
   // Validate format: must be db_<timestamp>_<reason>.sqlite, no path separators
@@ -572,7 +667,7 @@ export async function restoreDbBackup(backupId: string) {
     throw new Error("Invalid backup ID");
   }
 
-  const backupPath = path.resolve(backupDir, backupId);
+  const backupPath = path.resolve(resolveBackupFile(backupDir, backupId));
   // Prevent path traversal: resolved path must stay within backupDir
   if (
     !backupPath.startsWith(path.resolve(backupDir) + path.sep) &&
@@ -584,6 +679,9 @@ export async function restoreDbBackup(backupId: string) {
   if (!fs.existsSync(backupPath)) {
     throw new Error(`Backup not found: ${backupId}`);
   }
+
+  // A content-addressed snapshot must still hash to the SHA-256 in its id.
+  verifyContentAddressedSnapshot(backupId, backupPath);
 
   // Validate backup integrity
   try {
@@ -611,59 +709,42 @@ export async function restoreDbBackup(backupId: string) {
   const restoreChoice = await keysForRestore(backupPath, backupDir, backupId);
   const restoreKeys = restoreChoice.keys;
 
-  // Force pre-restore backup (bypass throttle) and await so the DB is not closed while backup runs
-  if (!isSqliteAutoBackupDisabled()) {
-    _lastBackupAt = 0;
-    const backupDirForPre = getBackupDir();
-    if (SQLITE_FILE && fs.existsSync(SQLITE_FILE)) {
-      const stat = fs.statSync(SQLITE_FILE);
-      if (stat.size >= 4096) {
-        if (!fs.existsSync(backupDirForPre)) fs.mkdirSync(backupDirForPre, { recursive: true });
-        const preBackupPath = path.join(
-          backupDirForPre,
-          `db_${new Date().toISOString().replace(/[:.]/g, "-")}_pre-restore.sqlite`
-        );
+  // Force pre-restore backup (bypass throttle) and await so the DB is not closed while backup runs.
+  // This copy is mandatory, not routine: DISABLE_SQLITE_AUTO_BACKUP and the dashboard toggle
+  // switch off routine backups only, and must not remove the restore safety net.
+  _lastBackupAt = 0;
+  const backupDirForPre = getBackupDir();
+  if (SQLITE_FILE && fs.existsSync(SQLITE_FILE)) {
+    const stat = fs.statSync(SQLITE_FILE);
+    if (stat.size >= 4096) {
+      if (!fs.existsSync(backupDirForPre))
+        fs.mkdirSync(backupDirForPre, { recursive: true, mode: DB_SECRET_DIR_MODE });
+      const preBackupPath = path.join(
+        backupDirForPre,
+        `db_${new Date().toISOString().replace(/[:.]/g, "-")}_pre-restore.sqlite`
+      );
+      try {
         const dbForBackup = getDbInstance();
         await dbForBackup.backup(preBackupPath);
-        if (restoreKeys) writeKeyFileBeside(preBackupPath);
-        _lastBackupAt = Date.now();
+      } catch (e: unknown) {
+        // The restore stops here, before any live data is touched. Say which step failed.
+        const message = e instanceof Error ? e.message : String(e);
+        throw new Error(`Pre-restore safety backup failed: ${message}`, { cause: e });
       }
+      chmodQuiet(preBackupPath, DB_SECRET_FILE_MODE);
+      // The key changes with this restore: the copy of the data it replaces keeps its own key.
+      if (restoreKeys) writeKeyFileBeside(preBackupPath);
+      _lastBackupAt = Date.now();
     }
   }
-
-  // Close and reset current connection
-  resetDbInstance();
-
-  // Clear all cached prepared statements and other state bound to the old connection
-  resetAllDbModuleState();
 
   const sqliteFile = SQLITE_FILE;
   if (!sqliteFile) {
     throw new Error("SQLITE_FILE is unavailable in local backup restore");
   }
 
-  // On Windows, the file handle may be released asynchronously after close; give it a moment.
-  await sleep(500);
+  const db = await restoreBackupFile(backupPath, sqliteFile, restoreKeys);
 
-  // Remove main file and WAL sidecars to avoid stale frame replay after restore.
-  // Retry unlink on EBUSY/EPERM (Windows may hold the handle briefly).
-  const sqliteFilesToReplace = [
-    sqliteFile,
-    `${sqliteFile}-wal`,
-    `${sqliteFile}-shm`,
-    `${sqliteFile}-journal`,
-  ];
-  for (const filePath of sqliteFilesToReplace) {
-    if (!filePath) continue;
-    await unlinkFileWithRetry(filePath);
-  }
-
-  // Copy backup over current DB
-  fs.copyFileSync(backupPath, sqliteFile);
-  if (restoreKeys) putKeysInForce(DATA_DIR, restoreKeys);
-
-  // Reopen
-  const db = getDbInstance();
   const connCount =
     (db.prepare("SELECT COUNT(*) as cnt FROM provider_connections").get() as CountRow | undefined)
       ?.cnt || 0;
@@ -692,6 +773,40 @@ export async function restoreDbBackup(backupId: string) {
 
 // ──────────────── Export-All helpers (for /api/db-backups/exportAll) ────────────────
 
+export const SCRUBBED_SYSTEM_API_KEY_MARKER = "scrubbed-system-key:";
+
+/** Remove system API key secrets from a staged download before publishing it. */
+export async function scrubSystemApiKeySecretsInCopy(filePath: string): Promise<void> {
+  const { openDatabaseAsync } = await import("./adapters/driverFactory");
+  const db = await openDatabaseAsync(filePath, { fileMustExist: true });
+  const persistedCopy = db.driver === "sql.js" ? `${filePath}.scrubbed` : null;
+  try {
+    const journalMode = db.pragma("journal_mode = DELETE", { simple: true });
+    if (journalMode !== "delete" && !(persistedCopy && journalMode === "memory")) {
+      throw new Error("Could not disable WAL on the database export copy");
+    }
+    db.pragma("secure_delete = ON");
+
+    // The row-specific marker satisfies UNIQUE(key). Keeping the original key_hash
+    // makes the marker unusable as a credential, including after an import.
+    db.prepare("UPDATE api_keys SET key = ? || id, key_prefix = '' WHERE source = ?").run(
+      SCRUBBED_SYSTEM_API_KEY_MARKER,
+      SYSTEM_API_KEY_SOURCE
+    );
+    // Rebuild the file to discard stale bytes in freed pages and indexes.
+    db.exec("VACUUM");
+    // The WASM adapter's close is best-effort. Its backup propagates write errors.
+    if (persistedCopy) await db.backup(persistedCopy);
+  } finally {
+    db.close();
+  }
+
+  if (persistedCopy) fs.renameSync(persistedCopy, filePath);
+  if (["-wal", "-shm", "-journal"].some((suffix) => fs.existsSync(`${filePath}${suffix}`))) {
+    throw new Error("Database export copy has unexpected journal files");
+  }
+}
+
 export interface ExportAllRows {
   settings: Record<string, string>;
   combos: unknown[];
@@ -707,8 +822,8 @@ export interface ExportAllRows {
  * - combos:    full combos table
  * - providers: provider_connections rows, **excluding sensitive credentials**
  *              (id, provider, name, auth_type, is_active, email, created_at only)
- * - apiKeys:   api_keys rows with masked prefix
- *              (id, name, first 8 chars of key, machine_id, created_at)
+ * - apiKeys:   api_keys metadata (id, name, prefix, machine_id, created_at).
+ *              System keys have a blank prefix. Other keys retain their first 8 stored chars.
  *
  * Each category is wrapped in a try/catch so a missing table never aborts the
  * entire export — consistent with the original inline behaviour.
@@ -754,9 +869,10 @@ export function exportAllSummaryRows(): ExportAllRows {
     apiKeys.push(
       ...db
         .prepare(
-          "SELECT id, name, substr(key, 1, 8) as prefix, machine_id, created_at FROM api_keys"
+          `SELECT id, name, CASE WHEN source = ? THEN '' ELSE substr(key, 1, 8) END AS prefix,
+                  machine_id, created_at FROM api_keys`
         )
-        .all()
+        .all(SYSTEM_API_KEY_SOURCE)
     );
   } catch {
     // api_keys table might not exist
@@ -811,4 +927,46 @@ export function countImportedRows(): {
   const comboCount = (db.prepare("SELECT COUNT(*) as cnt FROM combos").get() as any)?.cnt || 0;
   const keyCount = (db.prepare("SELECT COUNT(*) as cnt FROM api_keys").get() as any)?.cnt || 0;
   return { connCount, nodeCount, comboCount, keyCount };
+}
+
+type ReadonlyAdapterLike = {
+  prepare: (sql: string) => { get: () => unknown };
+};
+
+function countTableFromAdapter(adapter: ReadonlyAdapterLike, table: string): number {
+  return (adapter.prepare(`SELECT COUNT(*) as cnt FROM ${table}`).get() as CountRow)?.cnt || 0;
+}
+
+/**
+ * Summarizes an **already-opened** candidate database (not the live one) for the import
+ * dry run: the row counts a real import would load, plus the newest applied migration
+ * version (`null` when the backup predates migration tracking). Callers must have
+ * validated that the four required tables exist first.
+ */
+export function summarizeImportCandidate(
+  adapter: ReadonlyAdapterLike,
+  tableNames: string[]
+): {
+  connCount: number;
+  nodeCount: number;
+  comboCount: number;
+  keyCount: number;
+  schemaVersion: string | null;
+} {
+  let schemaVersion: string | null = null;
+  if (tableNames.includes("_trouteai_migrations")) {
+    const row = adapter
+      .prepare(
+        "SELECT version FROM _trouteai_migrations ORDER BY CAST(version AS INTEGER) DESC, version DESC LIMIT 1"
+      )
+      .get() as { version?: string } | undefined;
+    schemaVersion = row?.version ?? null;
+  }
+  return {
+    connCount: countTableFromAdapter(adapter, "provider_connections"),
+    nodeCount: countTableFromAdapter(adapter, "provider_nodes"),
+    comboCount: countTableFromAdapter(adapter, "combos"),
+    keyCount: countTableFromAdapter(adapter, "api_keys"),
+    schemaVersion,
+  };
 }
