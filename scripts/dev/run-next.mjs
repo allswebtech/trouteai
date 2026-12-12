@@ -15,10 +15,13 @@ import { bootstrapEnv } from "../build/bootstrap-env.mjs";
 import { resolveRuntimePorts, withRuntimePortEnv } from "../build/runtime-env.mjs";
 import { createTrouteaiWsBridge } from "./v1-ws-bridge.mjs";
 import { createResponsesWsProxy } from "./responses-ws-proxy.mjs";
+import { createClientWork } from "./client-work.mjs";
 import { ensurePeerStampToken, stampPeerIp } from "./peer-stamp.mjs";
 import { stampPeerIpKeepingBridgeStamp } from "./ws-peer-forward.mjs";
 import methodGuard from "./http-method-guard.cjs";
 import headResponseGuard from "./head-response-guard.cjs";
+import h2cUpgradeGuard from "./h2c-upgrade-guard.cjs";
+import { attachRequestStreamGuards, installProcessCrashGuard } from "./httpClientAbortGuard.mjs";
 import { ensureNativeSqlite } from "./ensure-native-sqlite.mjs";
 import { isTurbopackCacheCorruption, purgeAllTurbopackCaches } from "./turbopackCacheHeal.mjs";
 import { randomUUID } from "node:crypto";
@@ -31,6 +34,7 @@ import { addEventStreamProxyHeaders } from "./event-stream-headers.mjs";
 import { ensureCliTokenFile } from "./cli-token-file.mjs";
 
 const { maybeHandleDisallowedMethod } = methodGuard;
+const { handleH2cUpgrade, withH2cUpgradeGuard } = h2cUpgradeGuard;
 
 // Node 25+ exposes a localStorage getter on the server that prints an
 // ExperimentalWarning on first access unless --localstorage-file is given.
@@ -78,8 +82,7 @@ if (fs.existsSync(rootAppDir) && fs.statSync(rootAppDir).isDirectory()) {
 const mode = process.argv[2] === "start" ? "start" : "dev";
 const dev = mode === "dev";
 
-// Self-heal a stale better-sqlite3 native binary after a Node version switch
-// (nvm 22 <-> 24) before bootstrap touches the DB. No-op when the ABI matches.
+// Report a broken better-sqlite3 install with a repair hint before bootstrap touches the DB.
 if (dev) {
   ensureNativeSqlite();
 }
@@ -127,10 +130,14 @@ const { dashboardPort } = runtimePorts;
 // Only this computer (127.0.0.1 and ::1) unless HOST says otherwise; see listen-hosts.mjs.
 const listen = resolveListenHosts(process.env.HOST);
 const hostname = listen.primary;
+// The address this server binds, for the startup warning about an anonymous /v1 open to the
+// network (src/lib/startup/nonLoopbackApiKeyGuard.ts).
+process.env.TROUTEAI_BOUND_HOST = hostname;
 // Turbopack by default in dev (matches the Next 16 CLI default and the production
 // build default in build-next-isolated.mjs); TROUTEAI_USE_TURBOPACK=0 is the
-// webpack escape hatch.
-const useTurbopack = dev && mergedEnv.TROUTEAI_USE_TURBOPACK !== "0";
+// webpack escape hatch. Bun has no Turbopack native bindings, so it always uses webpack.
+const isBun = Boolean(process.versions.bun);
+const useTurbopack = dev && mergedEnv.TROUTEAI_USE_TURBOPACK !== "0" && !isBun;
 process.env.TROUTEAI_WS_BRIDGE_SECRET ||= randomUUID();
 // Per-process secret used to prove the trusted peer-IP stamp came from this
 // server (read by the authz middleware in the same process). See peer-stamp.mjs.
@@ -167,6 +174,9 @@ function createNextApp() {
 // server and resume on the next request. Created before Next starts, so the jobs started at boot
 // see it; no request yet means the server is idle until its first request.
 const activityState = (globalThis.__trouteaiActivity ||= { lastRequestAt: 0, inFlight: 0 });
+// A client's real work only, for an updater's quiet moment (client-work.mjs, the ready route).
+const clientWork = createClientWork();
+globalThis.__trouteaiClientWork = clientWork.state;
 
 let nextApp = createNextApp();
 
@@ -197,6 +207,11 @@ async function prepareWithHeal() {
 }
 
 async function start() {
+  // A client that drops its connection (navigation, hot reload, a cancelled fetch) makes Node
+  // emit "aborted" / ECONNRESET on the request stream; with no listener that would end the whole
+  // server. Those errors are logged and dropped; any other uncaught error still ends the process.
+  installProcessCrashGuard();
+
   await prepareWithHeal();
 
   const requestHandler = nextApp.getRequestHandler();
@@ -209,6 +224,8 @@ async function start() {
   const responsesWsProxy = createResponsesWsProxy({
     baseUrl: `http://127.0.0.1:${dashboardPort}`,
     bridgeSecret: process.env.TROUTEAI_WS_BRIDGE_SECRET,
+    // A Responses socket that passed its sign-in is a client's work while it stays open.
+    onSession: (socket) => clientWork.hold(socket),
   });
   // Live dashboard WebSocket (src/server/ws/liveServer.ts) is served on the main port at this
   // path; the handler is registered on globalThis by the live server at boot.
@@ -232,8 +249,9 @@ async function start() {
     activeRequests: 0,
   });
   const basePath = normalizeBasePath(process.env.TROUTEAI_BASE_PATH);
-  // Health probes come every few seconds from hosting panels and do not count as use.
-  const healthProbePaths = new Set(["/healthz", "/api/health/ping"]);
+  // Health probes come every few seconds from hosting panels and do not count as use. The ready
+  // probe reports inFlight and idleMs, so counting it would make every poll see itself in flight.
+  const healthProbePaths = new Set(["/healthz", "/api/health/ping", "/api/health/ready"]);
   const isHealthProbePath = (pathname) => {
     let p = pathname.replace(/\/+$/, "") || "/";
     if (basePath && (p === basePath || p.startsWith(`${basePath}/`))) {
@@ -242,6 +260,7 @@ async function start() {
     return healthProbePaths.has(p);
   };
   const requestListener = wrapRequestListenerWithHeadResponseGuard((req, res) => {
+    attachRequestStreamGuards(req, res);
     if (maybeHandleDisallowedMethod(req, res)) return;
     req.url = stripApiTrailingSlash(req.url, basePath);
     addEventStreamProxyHeaders(res);
@@ -249,6 +268,8 @@ async function start() {
     // middleware can decide LOCAL_ONLY locality without trusting the Host header. A WebSocket
     // bridge's loopback call keeps the stamp of the upgrade it serves (ws-peer-forward.mjs).
     stampPeerIpKeepingBridgeStamp(req);
+    // Its ticket, for the authz pipeline to count it as a client's work after the sign-in.
+    clientWork.track(req, res);
     shutdownState.activeRequests++;
     const isHealthProbe = isHealthProbePath((req.url || "/").split("?")[0]);
     if (!isHealthProbe) {
@@ -272,7 +293,10 @@ async function start() {
     return requestHandler(req, res);
   });
   // One server per listen address (127.0.0.1 and ::1 by default), all with the same handlers.
-  const servers = listen.hosts.map(() => http.createServer(requestListener));
+  // withH2cUpgradeGuard: a request that offers only a cleartext HTTP/2 upgrade (the JDK HTTP
+  // client of JetBrains IDEs) is answered in HTTP/1.1 instead of being sent to the upgrade
+  // listener, which has nothing for it and would close the socket without an answer.
+  const servers = listen.hosts.map(() => http.createServer(withH2cUpgradeGuard(), requestListener));
   // Node's http.Server default keepAliveTimeout (5_000ms) races pooled
   // keep-alive HTTP clients that idle longer than that between requests (e.g.
   // the JVM java.net.http.HttpClient used by JetBrains AI Assistant), which
@@ -283,10 +307,21 @@ async function start() {
   for (const server of servers) {
     server.keepAliveTimeout = mainServerTimeouts.keepAliveTimeoutMs;
     server.headersTimeout = mainServerTimeouts.headersTimeoutMs;
+    // TCP keep-alive probes find a client that vanished without closing (a sleeping laptop, a
+    // dropped network) while a long answer streams to it; 0 turns them off.
+    if (mainServerTimeouts.tcpKeepAliveInitialDelayMs > 0) {
+      server.on("connection", (socket) => {
+        socket.setKeepAlive(true, mainServerTimeouts.tcpKeepAliveInitialDelayMs);
+      });
+    }
   }
-  const onUpgrade = async (req, socket, head) => {
-    // An open WebSocket (a live dashboard page, a Responses session) is use for as long as it
-    // stays open.
+  const onUpgrade = async (server, req, socket, head) => {
+    // A Node version without shouldUpgradeCallback (older 22 and 24 releases) delivers the h2c-only
+    // request here: it goes back to the HTTP/1.1 path (counted there, not here).
+    if (handleH2cUpgrade(server, req, socket, head)) return;
+    // An open WebSocket (a live dashboard page, a Responses session) is use for the background
+    // jobs for as long as it stays open; the client-work count takes only a signed-in Responses
+    // socket (onSession above).
     activityState.inFlight++;
     activityState.lastRequestAt = Date.now();
     if (typeof activityState.wake === "function") activityState.wake();
@@ -314,7 +349,9 @@ async function start() {
       console.error("[WS] Upgrade handling failed:", error);
     }
   };
-  for (const server of servers) server.on("upgrade", onUpgrade);
+  for (const server of servers) {
+    server.on("upgrade", (req, socket, head) => onUpgrade(server, req, socket, head));
+  }
 
   const closeServers = () =>
     Promise.all(servers.map((server) => new Promise((resolve) => server.close(() => resolve()))));

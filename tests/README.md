@@ -8,7 +8,8 @@ default data folder (`~/.trouteai`) and the default port 20017 are never touched
 `checks/run.sh` keeps every check offline: `checks/no-network.mjs` (loaded with `node --import`)
 refuses each connection and DNS lookup that leaves this computer and names it on stderr, and
 `checks/stand-ins.mts` answers the calls the gateway makes to the internet by itself (the egress-IP
-lookup of `src/lib/proxyEgress.ts`). A check that needs an upstream sets its fake `fetch` after its
+lookup of `src/lib/proxyEgress.ts`) and turns off the Adobe Firefly browser warm, which would start
+the computer's Chrome or Edge. A check that needs an upstream sets its fake `fetch` after its
 imports (`open-sse/utils/proxyFetch.ts` replaces `globalThis.fetch` when it loads).
 
 Build first (the server tests start the built app with `node app.cjs`):
@@ -46,6 +47,7 @@ named suites.
 |                             | stream headers and keep-alives, SIGTERM with a stream open, `/healthz`, `trouteai key create` and its command token                                                                                                                                                                                                                                                                                                                                                                                                                                |
 |                             | (`fit-e2e.mjs` against `mock-slow.mjs`, `checks/check-fit.mts`, `checks/check-cli-token.mts`, `checks/check-local-request.mts` and `smoke/local-host-e2e.mjs`: a loopback socket is local only with a loopback Host and no forwarding header); also the provider list (`GET /api/providers/catalog`) and the one-time sign-in link (`POST /api/auth/link`, `GET /login/link`); a key that is removed, switched off or banned is refused on the very next request (`smoke/key-removal-e2e.mjs`, 4 checks; `KEY_WATCH_SECONDS=180` measures instead) |
 | `smoke/restart.sh`          | the Restart button: `POST /api/restart` on a gateway started by the `trouteai` command brings it back on the same port under the same parent (twice); stopping the command stops it                                                                                                                                                                                                                                                                                                                                                                | 5/5         |
+| `smoke/kiro-refresh-e2e.mjs`| a whole Kiro token refresh against the fake Kiro's sign-in services (Kiro's own and IAM Identity Center): parallel requests to two accounts that run out make one refresh each, one after the other, and go out with the new token; two accounts whose refresh is refused are switched off and the next account answers; parallel requests that meet a 401 on two accounts whose token has not run out make one refresh each and all get their answer; the rotated tokens are stored encrypted and, after a restart, read back with no second refresh; the credential sweep and the dashboard's Test leave the refused accounts off                                              | 42          |
 | `smoke/idle.sh`             | an unused server: no timer shorter than a minute and no connection out of the machine; a health probe does not wake it, a request does                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `smoke/load.sh`             | load playback: 650 requests in about a minute to one round-robin combo of three accounts (two with 3 slots each, one with its quota used up); no refusal while a slot is free within the 45 s wait (past it a busy 429 with Retry-After), no 'usage limit' words while an account has quota, Retry-After on every 429, no account above 65 % of the answered, the answer's model is the combo name (`load-e2e.mjs` against `mock-load.mjs`)                                                                                                                                               | 5/5         |
 | `smoke/speed.sh`            | the first byte through the gateway against an instant stand-in, plain and streamed, small and about 100 KB, ten one after another and twenty at once; twenty at once must not take longer than twenty single requests (`speed-e2e.mjs` against `mock-speed.mjs`; `SPEED_ASSERT=1`)                                                                                                                                                                                                                                                                 | 4/4         |
@@ -86,7 +88,8 @@ named suites.
 `node tests/smoke/install-e2e.mjs [tarball]` is not part of `test:all` (it needs the network and a packed build). It installs the packed
 build with the README's line into a prefix of its own, starts it with `--port`, `--host` and `--data-dir`, makes a key, asks `/v1/models`, stops it
 with SIGTERM (port free, no process left), then upgrades from the released 1.0.10 on the same data folder and prints the idle memory and CPU.
-`.github/workflows/install.yml` runs it on Linux, macOS and Windows with Node 24 and 26.
+`.github/workflows/install.yml` packs once on Linux, as the release job does, and runs it with that tarball on Linux, macOS and
+Windows with Node 24 and 26.
 
 `npm test` runs `smoke/run.sh`; `npm run test:all` runs `all.sh` (smoke, context, quota, status,
 answers, models, fit, idle, load, speed and the checks suite). The checks suite runs every
@@ -98,7 +101,8 @@ check file is neither run nor named in `not-here.txt`, or when a reason there is
 ## Layout
 
 - `smoke/`: suites that start the built server against mock providers: `run.sh` + `e2e.mjs` +
-  `mock-upstream.mjs`; `kiro-mock.sh` + `mock-kiro.mjs` + `kiro-seed.mts` (fake Kiro accounts)
+  `mock-upstream.mjs`; `kiro-mock.sh` + `mock-kiro.mjs` + `kiro-seed.mts` (fake Kiro accounts);
+  `kiro-refresh-e2e.mjs` + `kiro-refresh-seed.mts` (a Kiro token refresh and a restart)
   - `anthropic-conformance.mjs` + `kiro-stream-failures.mjs` (+ `claude-code-e2e.mjs`, real
     Claude Code); `context.sh` + `context-e2e.mjs`; `quota.sh` + `quota-e2e.mjs`;
     `mock-anthropic.mjs` is shared by the last two.

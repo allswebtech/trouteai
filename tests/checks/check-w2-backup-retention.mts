@@ -55,8 +55,12 @@ function typeInto(label: string, typed: string) {
     onCleanupBackups: () => {},
   };
   const tree = mount(Card, props).render();
-  const input = findAll(tree, (el) => el.type === "input" && el.props["aria-label"] === label)[0];
-  input?.props.onChange({ target: { value: typed } });
+  // The kit number field hands the typed number to onValueChange (its bounds apply only on blur).
+  const input = findAll(
+    tree,
+    (el) => typeof el.props?.onValueChange === "function" && el.props.label === label
+  )[0];
+  input?.props.onValueChange(typed === "" ? null : Number(typed));
   return { found: !!input, options };
 }
 

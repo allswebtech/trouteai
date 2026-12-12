@@ -22,7 +22,8 @@ import { NextResponse } from "next/server";
 import { buildErrorBody } from "@trouteai/open-sse/utils/error";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { GroupRenameSchema } from "@/shared/schemas/quota";
-import { renameGroup, deleteGroup, getGroup, getPoolsByGroup } from "@/lib/localDb";
+import { renameGroup, deleteGroup, getGroup } from "@/lib/db/quotaGroups";
+import { getPoolsByGroup } from "@/lib/db/quotaPools";
 
 export const dynamic = "force-dynamic";
 

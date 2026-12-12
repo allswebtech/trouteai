@@ -1,8 +1,11 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { Rows, GroupHead, SwitchRow, FieldBlock } from "@/shared/components/easy";
 import { useTranslations } from "next-intl";
+import { Field } from "@trouteai/ui-kit/field";
+import { Card, Textarea, Toggle } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import IconChip from "@/shared/components/IconChip";
 
 export default function SystemPromptTab() {
   const [config, setConfig] = useState({ enabled: false, prefixPrompt: "", suffixPrompt: "" });
@@ -62,47 +65,93 @@ export default function SystemPromptTab() {
   };
 
   return (
-    <section>
-      <GroupHead title={t("globalSystemPrompt")} />
-      <Rows>
-        <SwitchRow
-          title={t("globalSystemPrompt")}
-          sub={status === "saved" ? t("saved") : status === "error" ? t("saveFailed") : undefined}
-          checked={config.enabled}
-          onChange={() => save({ enabled: !config.enabled })}
-          disabled={loading}
-        />
-        {config.enabled && (
-          <>
-        <FieldBlock title={t("beforePromptLabel")} sub={t("beforePromptDesc")}>
-          <textarea
-            value={config.prefixPrompt}
-            onChange={(e) => handleFieldChange("prefixPrompt", e.target.value)}
-            placeholder={t("beforePromptPlaceholder")}
-            rows={6}
-            className="min-h-[140px] w-full resize-y rounded-control border border-border bg-surface px-3 py-2 text-sm placeholder:text-text-muted"
+    <Card>
+      <div className="flex items-center gap-3 mb-5">
+        <IconChip>
+          <Icon name="edit_note" size={20} />
+        </IconChip>
+        <div className="flex-1">
+          <h3 className="ci-heading" data-size="lg">
+            {t("globalSystemPrompt")}
+          </h3>
+        </div>
+        <div className="flex items-center gap-3">
+          {status === "saved" && (
+            <span className="text-xs font-medium text-success flex items-center gap-1">
+              <Icon name="check_circle" size={14} /> {t("saved")}
+            </span>
+          )}
+          {status === "error" && (
+            <span className="text-xs font-medium text-error flex items-center gap-1">
+              <Icon name="error" size={14} /> {t("saveFailed")}
+            </span>
+          )}
+          <Toggle
+            checked={config.enabled}
+            onChange={() => save({ enabled: !config.enabled })}
             disabled={loading}
+            ariaLabel={t("globalSystemPrompt")}
           />
-          <p className="mt-1 text-end text-xs tabular-nums text-text-muted">
-            {t("chars", { count: config.prefixPrompt.length })}
-          </p>
-        </FieldBlock>
-        <FieldBlock title={t("afterPromptLabel")} sub={t("afterPromptDesc")}>
-          <textarea
-            value={config.suffixPrompt}
-            onChange={(e) => handleFieldChange("suffixPrompt", e.target.value)}
-            placeholder={t("afterPromptPlaceholder")}
-            rows={6}
-            className="min-h-[140px] w-full resize-y rounded-control border border-border bg-surface px-3 py-2 text-sm placeholder:text-text-muted"
-            disabled={loading}
-          />
-          <p className="mt-1 text-end text-xs tabular-nums text-text-muted">
-            {t("chars", { count: config.suffixPrompt.length })}
-          </p>
-        </FieldBlock>
-          </>
-        )}
-      </Rows>
-    </section>
+        </div>
+      </div>
+
+      {config.enabled && (
+        <div className="flex flex-col gap-5">
+          {/* Before Prompt — injected BEFORE agent/provider instructions */}
+          <Field
+            htmlFor="system-prompt-before"
+            label={
+              <span className="flex items-center gap-1.5">
+                <Icon name="vertical_align_top" size={16} />
+                {t("beforePromptLabel")}
+              </span>
+            }
+            hint={t("beforePromptDesc")}
+          >
+            <div className="relative">
+              <Textarea
+                id="system-prompt-before"
+                value={config.prefixPrompt}
+                onChange={(e) => handleFieldChange("prefixPrompt", e.target.value)}
+                placeholder={t("beforePromptPlaceholder")}
+                rows={9}
+                className="min-h-[220px] resize-y"
+                disabled={loading}
+              />
+              <div className="absolute bottom-2 right-3 text-xs text-text-muted tabular-nums">
+                {t("chars", { count: config.prefixPrompt.length })}
+              </div>
+            </div>
+          </Field>
+
+          {/* After Prompt — injected AFTER agent/provider instructions */}
+          <Field
+            htmlFor="system-prompt-after"
+            label={
+              <span className="flex items-center gap-1.5">
+                <Icon name="vertical_align_bottom" size={16} />
+                {t("afterPromptLabel")}
+              </span>
+            }
+            hint={t("afterPromptDesc")}
+          >
+            <div className="relative">
+              <Textarea
+                id="system-prompt-after"
+                value={config.suffixPrompt}
+                onChange={(e) => handleFieldChange("suffixPrompt", e.target.value)}
+                placeholder={t("afterPromptPlaceholder")}
+                rows={9}
+                className="min-h-[220px] resize-y"
+                disabled={loading}
+              />
+              <div className="absolute bottom-2 right-3 text-xs text-text-muted tabular-nums">
+                {t("chars", { count: config.suffixPrompt.length })}
+              </div>
+            </div>
+          </Field>
+        </div>
+      )}
+    </Card>
   );
 }

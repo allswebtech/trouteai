@@ -9,11 +9,15 @@ type Json = any;
 const { CommandCodeExecutor } = await import("../../open-sse/executors/commandCode.ts");
 
 let upstreamLines: string[] = [];
-const fakeFetch = (async () =>
-  new Response(upstreamLines.map((line) => `data: ${line}\n`).join(""), {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream" },
-  })) as typeof fetch;
+// The provider endpoint answers 403 (a plan without it), so the executor goes on to the CLI
+// endpoint (/alpha/generate), whose stream this check is about.
+const fakeFetch = (async (url: string) =>
+  !String(url).endsWith("/alpha/generate")
+    ? new Response("no plan", { status: 403 })
+    : new Response(upstreamLines.map((line) => `data: ${line}\n`).join(""), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      })) as typeof fetch;
 // The import loads the proxy layer, which replaces globalThis.fetch; the fake goes in after it.
 globalThis.fetch = fakeFetch;
 if (globalThis.fetch !== fakeFetch) {

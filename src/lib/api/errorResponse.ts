@@ -1,6 +1,15 @@
 import { randomUUID } from "crypto";
 
-export type ApiErrorType = "invalid_request" | "not_found" | "conflict" | "server_error";
+import { sanitizeErrorMessage } from "@trouteai/open-sse/utils/errorSanitization.ts";
+
+// upstream_error and timeout: a call this route made to another service failed or ran out of time.
+export type ApiErrorType =
+  | "invalid_request"
+  | "not_found"
+  | "conflict"
+  | "server_error"
+  | "upstream_error"
+  | "timeout";
 
 interface ApiErrorPayload {
   status: number;
@@ -24,7 +33,7 @@ export function createErrorResponse(payload: ApiErrorPayload): Response {
   return Response.json(
     {
       error: {
-        message: payload.message,
+        message: sanitizeErrorMessage(payload.message),
         type: resolvedType,
         details: payload.details,
       },

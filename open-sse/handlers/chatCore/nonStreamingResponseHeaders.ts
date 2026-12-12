@@ -15,13 +15,14 @@ export function buildNonStreamingResponseHeaders(
   args: {
     provider: string | null | undefined;
     model: string | null | undefined;
+    contextWindow?: number;
     requestedModel?: string | null | undefined;
     fallback?: string | null | undefined;
     fallbackAttempts?: number;
     startTime: number;
-    responseUsage: unknown;
+    responseUsage: Record<string, unknown> | null | undefined;
     estimatedCost: number;
-    requestId: unknown;
+    requestId: string | null | undefined;
     compressionResponseMeta?: string | null | undefined;
     comboStrategy?: string | null | undefined;
   },
@@ -37,6 +38,7 @@ export function buildNonStreamingResponseHeaders(
   deps.attachTRouteAIMetaHeaders(responseHeaders, {
     provider: args.provider,
     model: args.model,
+    contextWindow: args.contextWindow,
     requestedModel: args.requestedModel,
     fallback: args.fallback,
     fallbackAttempts: args.fallbackAttempts,

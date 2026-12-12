@@ -8,7 +8,8 @@
  * work across multiple process instances (no cross-instance dedup).
  */
 
-import { createHash } from "node:crypto";
+import { contentDigest } from "../utils/digests.ts";
+import type { ModelServiceTierSelection } from "../utils/modelServiceTier.ts";
 
 const MAX_INFLIGHT = 1000;
 
@@ -39,15 +40,50 @@ const HASH_EXCLUDED_FIELDS = new Set(["stream", "user", "metadata"]);
 
 /**
  * Compute a deterministic hash for a request body: every field except stream, user and
- * metadata, in sorted key order.
+ * metadata, in sorted key order. It is called on the translated body, so whatever shape the
+ * target format produced (messages, contents, input, a Cloud Code or Kiro envelope) is covered.
+ *
+ * `tenantId` (the calling API key and connection) namespaces the hash. Dedup shares ONE upstream
+ * call, and so one response, between everyone landing on the same hash: without it two API keys
+ * sending the same request joined one in-flight call, answered with the first key's connection
+ * and policy and billed to it. It is a plain prefix, not digest input: an internal namespace,
+ * not a credential. Omitting it keeps the un-namespaced hash (keyless local installs).
+ *
+ * `trustedContext` is what the server decided about the request outside its body (the model it
+ * came in as, the resolved thinking effort, the service tier); two requests with the same body
+ * but a different decision must not share an answer either.
+ *
+ * A lookup key, not a password hash: a KDF would break the determinism dedup depends on.
  */
-export function computeRequestHash(requestBody: unknown): string {
+export function computeRequestHash(
+  requestBody: unknown,
+  tenantId?: string | null,
+  trustedContext?: {
+    originModel?: string | null;
+    resolvedThinkingEffort?: string | null;
+    defaultThinkingEffort?: string | null;
+    modelServiceTier?: ModelServiceTierSelection;
+  }
+): string {
   const body = (requestBody ?? {}) as Record<string, unknown>;
   const canonical: Record<string, unknown> = {};
   for (const key of Object.keys(body).sort()) {
     if (!HASH_EXCLUDED_FIELDS.has(key)) canonical[key] = body[key];
   }
-  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 16);
+  const hashed =
+    trustedContext === undefined
+      ? canonical
+      : {
+          body: canonical,
+          trustedContext: {
+            originModel: trustedContext.originModel ?? null,
+            resolvedThinkingEffort: trustedContext.resolvedThinkingEffort ?? null,
+            defaultThinkingEffort: trustedContext.defaultThinkingEffort ?? null,
+            modelServiceTier: trustedContext.modelServiceTier,
+          },
+        };
+  const digest = contentDigest(JSON.stringify(hashed)).slice(0, 16);
+  return tenantId ? `${tenantId}.${digest}` : digest;
 }
 
 /** Determine whether a request should be deduplicated */
@@ -87,12 +123,10 @@ export async function deduplicate<T>(
     if (oldestKey !== undefined) inflight.delete(oldestKey);
   }
 
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const sharedPromise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
+  // Defer fn until the shared promise is registered so synchronous re-entry
+  // sees this request. The initiator and every follower await the same promise;
+  // a separate rejected shadow promise would be unhandled when there are no followers.
+  const sharedPromise = Promise.resolve().then(fn);
   inflight.set(hash, sharedPromise as Promise<unknown>);
 
   const timer = setTimeout(() => {
@@ -100,12 +134,8 @@ export async function deduplicate<T>(
   }, config.timeoutMs);
 
   try {
-    const result = await fn();
-    resolve(result);
+    const result = await sharedPromise;
     return { result, wasDeduplicated: false, hash };
-  } catch (err) {
-    reject(err);
-    throw err;
   } finally {
     clearTimeout(timer);
     if (inflight.get(hash) === sharedPromise) inflight.delete(hash);

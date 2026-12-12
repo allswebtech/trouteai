@@ -87,6 +87,25 @@ export function extractPreservedBlocks(
   let result = text;
 
   result = extractFrontmatter(result, addBlock);
+
+  // Whole-region patterns run before fenced code and the inline built-ins: those leave
+  // sentinels inside a region, and replacePattern skips any match that already holds one.
+  // user preservePatterns go first so an explicit user region wins.
+  // then the instruction envelopes agentic CLIs inject into user messages —
+  // compressing them inverts negations, drops emphasis and breaks the XML tags.
+  const regionPatterns: CompiledPattern[] = [
+    ...compileUserPatterns(options.preservePatterns),
+    { pattern: /<system-reminder>[\s\S]*?<\/system-reminder>/g, kind: "system_instruction" },
+    { pattern: /<instructions?>[\s\S]*?<\/instructions?>/g, kind: "system_instruction" },
+    {
+      pattern: /<project[- ]instructions?>[\s\S]*?<\/project[- ]instructions?>/g,
+      kind: "system_instruction",
+    },
+  ];
+  for (const { pattern, kind } of regionPatterns) {
+    result = replacePattern(result, ensureGlobal(pattern), kind, addBlock);
+  }
+
   result = extractFencedCodeBlocks(result, (content) => addBlock(content, "fenced_code"));
 
   const builtIns: CompiledPattern[] = [
@@ -127,7 +146,7 @@ export function extractPreservedBlocks(
     },
   ];
 
-  for (const { pattern, kind } of [...builtIns, ...compileUserPatterns(options.preservePatterns)]) {
+  for (const { pattern, kind } of builtIns) {
     result = replacePattern(result, ensureGlobal(pattern), kind, addBlock);
   }
 
@@ -135,7 +154,7 @@ export function extractPreservedBlocks(
 }
 
 /**
- * Wrap explicit literal spans (by offset) into SENTINEL placeholders, reusing
+ * Wrap explicit literal spans into SENTINEL placeholders, reusing
  * the exact placeholder family that every engine already treats as opaque.
  * Spans must be non-overlapping and pre-sorted ascending. Restored via
  * `restorePreservedBlocks`.

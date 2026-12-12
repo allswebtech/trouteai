@@ -1,4 +1,4 @@
-import crypto from "crypto";
+import { contentDigest } from "@trouteai/open-sse/utils/digests.ts";
 
 interface Message {
   role: string;
@@ -60,7 +60,7 @@ export function analyzePrefix(messages: Message[]): PrefixAnalysis {
 
   const prefixMessages = messages.slice(0, prefixEndIdx + 1);
   const prefixText = prefixMessages.map((m) => normalizeContent(m.content)).join("\n");
-  const prefixHash = crypto.createHash("sha256").update(prefixText).digest("hex");
+  const prefixHash = contentDigest(prefixText);
   const prefixTokens = estimateTokens(prefixText);
 
   return {

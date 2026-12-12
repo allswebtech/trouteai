@@ -2,12 +2,21 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useTranslations } from "next-intl";
+import { Progress } from "@trouteai/ui-kit/progress";
 import Card from "@/shared/components/Card";
 import Badge from "@/shared/components/Badge";
 import { Skeleton } from "@/shared/components/Loading";
 import TimeRangeSelector from "@/shared/components/analytics/TimeRangeSelector";
 import type { UtilizationTimeRange } from "@/shared/types/utilization";
-import { cn } from "@/shared/utils/cn";
+
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
 
 type CacheHealthVerdict = "healthy" | "degraded" | "thrash" | "no-data";
 
@@ -26,6 +35,13 @@ type CacheHealthResponse = {
   cacheWriteTotal: number;
   writeReadRatio: number;
   warmCalls: number;
+  cacheWrite5mTotal?: number;
+  cacheWrite1hTotal?: number;
+  cacheWriteUnknownTotal?: number;
+  cacheWriteUnreportedCalls?: number;
+  cacheWriteInvalidCalls?: number;
+  cacheWriteUnpricedTotal?: number;
+  cacheWriteKnownTierCostUsd?: number | null;
   coldCalls: number;
   rewriteCalls: number;
   uncachedCalls: number;
@@ -55,13 +71,6 @@ function text(t: Translator, key: string, fallback: string) {
 const compact = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 0 });
 const pct = (n: number) => `${(n * 100).toFixed(1)}%`;
 
-const VERDICT_WORDS: Record<string, string> = {
-  healthy: "good",
-  degraded: "so-so",
-  thrash: "poor",
-  "no-data": "no data",
-};
-
 function verdictVariant(v: CacheHealthVerdict) {
   if (v === "thrash") return "error" as const;
   if (v === "degraded") return "warning" as const;
@@ -71,13 +80,60 @@ function verdictVariant(v: CacheHealthVerdict) {
 
 function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1">
-      <span className="text-xs font-medium text-text-muted">{label}</span>
-      <span className="text-2xl font-semibold tracking-tight text-text-main tabular-nums">
-        {value}
-      </span>
+    <div className="flex flex-col gap-1">
+      <span className="ci-eyebrow">{label}</span>
+      <span className="text-2xl font-semibold text-text-main">{value}</span>
       {hint ? <span className="text-xs text-text-muted">{hint}</span> : null}
     </div>
+  );
+}
+
+function CacheWriteTiers({ data, t }: { data: CacheHealthResponse; t: Translator }) {
+  return (
+    <Card>
+      <h3 className="ci-heading mb-3" data-size="sm">
+        {text(t, "cacheHealthWriteTiers", "Reported cache-write tiers")}
+      </h3>
+      <div className="grid grid-cols-2 gap-6 md:grid-cols-4">
+        <Metric
+          label={text(t, "cacheHealthWrite5m", "5m cache-write tokens")}
+          value={data.cacheWrite5mTotal == null ? "—" : compact(data.cacheWrite5mTotal)}
+        />
+        <Metric
+          label={text(t, "cacheHealthWrite1h", "1h cache-write tokens")}
+          value={data.cacheWrite1hTotal == null ? "—" : compact(data.cacheWrite1hTotal)}
+        />
+        <Metric
+          label={text(t, "cacheHealthWriteUnknown", "Unknown-tier tokens")}
+          value={data.cacheWriteUnknownTotal == null ? "—" : compact(data.cacheWriteUnknownTotal)}
+        />
+        <Metric
+          label={text(t, "cacheHealthWriteEstimate", "API-equivalent write estimate (known tiers)")}
+          value={
+            data.cacheWriteKnownTierCostUsd == null
+              ? text(t, "cacheHealthPriceUnknown", "Not available")
+              : `$${data.cacheWriteKnownTierCostUsd.toFixed(6)}`
+          }
+        />
+      </div>
+      <p className="mt-3 text-xs text-text-muted">
+        {text(
+          t,
+          "cacheHealthWriteEstimateHint",
+          "Price estimate for reported, priced tiers only; not cash spend or subscription quota. Unknown tiers are never inferred from request TTL. Prices are captured when the call is logged."
+        )}
+      </p>
+      <p className="mt-2 text-xs text-text-muted">
+        {text(t, "cacheHealthWriteUnpriced", "Unpriced write tokens")}:{" "}
+        {data.cacheWriteUnpricedTotal == null ? "—" : compact(data.cacheWriteUnpricedTotal)}
+        {" · "}
+        {text(t, "cacheHealthWriteUnreported", "Calls without a write total")}:{" "}
+        {data.cacheWriteUnreportedCalls == null ? "—" : compact(data.cacheWriteUnreportedCalls)}
+        {" · "}
+        {text(t, "cacheHealthWriteInvalid", "Invalid or conflicting tier calls")}:{" "}
+        {data.cacheWriteInvalidCalls == null ? "—" : compact(data.cacheWriteInvalidCalls)}
+      </p>
+    </Card>
   );
 }
 
@@ -104,7 +160,9 @@ export default function CacheHealthTab() {
   }, []);
 
   useEffect(() => {
-    void load(range);
+    void (async () => {
+      await load(range);
+    })();
   }, [load, range]);
 
   if (loading) return <Skeleton className="h-64 w-full" />;
@@ -113,7 +171,7 @@ export default function CacheHealthTab() {
     return (
       <Card>
         <p className="text-sm text-text-muted">
-          {text(t, "cacheHealthLoadError", "Could not load the saved-copy summary.")}
+          {text(t, "cacheHealthLoadError", "Could not load the prompt-cache summary.")}
         </p>
       </Card>
     );
@@ -125,11 +183,11 @@ export default function CacheHealthTab() {
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <h2 className="text-xl font-semibold tracking-tight text-text-main">
-            {text(t, "cacheHealthTitle", "How well the saved copy is reused")}
+          <h2 className="ci-heading" data-size="lg">
+            {text(t, "cacheHealthTitle", "Prompt cache health")}
           </h2>
           <Badge variant={verdictVariant(data.verdict)}>
-            {text(t, `cacheHealthVerdict.${data.verdict}`, VERDICT_WORDS[data.verdict] ?? data.verdict)}
+            {text(t, `cacheHealthVerdict.${data.verdict}`, data.verdict)}
           </Badge>
         </div>
         <TimeRangeSelector value={range} onChange={setRange} />
@@ -139,16 +197,16 @@ export default function CacheHealthTab() {
         {text(
           t,
           "cacheHealthIntro",
-          "When it goes well, the start of a chat is saved once and after that only the new part " +
-            "is paid for. If a few requests account for most of the saving, the saved start is being " +
-            "made again and again. This usually happens when the app rewrites the earlier part of the chat."
+          "A warm loop writes the prefix once and then only pays the delta. When a few calls " +
+            "carry most of the writes, the prefix is being rebuilt — usually because the client " +
+            "rewrote its history or alternates between two request shapes."
         )}
       </p>
 
       {!hasData ? (
         <Card>
           <p className="text-sm text-text-muted">
-            {text(t, "cacheHealthEmpty", "No request in this period reported the saved copy.")}
+            {text(t, "cacheHealthEmpty", "No calls with cache accounting in this window.")}
           </p>
         </Card>
       ) : (
@@ -156,126 +214,123 @@ export default function CacheHealthTab() {
           <Card>
             <div className="grid grid-cols-2 gap-6 md:grid-cols-4">
               <Metric
-                label={text(t, "cacheHealthRatio", "Saved / reused")}
+                label={text(t, "cacheHealthRatio", "Write / read")}
                 value={data.writeReadRatio.toFixed(2)}
-                hint={text(t, "cacheHealthRatioHint", "below 0.20 is good")}
+                hint={text(t, "cacheHealthRatioHint", "below 0.20 is a warm loop")}
               />
               <Metric
-                label={text(t, "cacheHealthRead", "Tokens reused")}
+                label={text(t, "cacheHealthRead", "Tokens read")}
                 value={compact(data.cacheReadTotal)}
               />
               <Metric
-                label={text(t, "cacheHealthWrite", "Tokens saved")}
+                label={text(t, "cacheHealthWrite", "Tokens written")}
                 value={compact(data.cacheWriteTotal)}
               />
               <Metric
-                label={text(t, "cacheHealthCalls", "Requests")}
+                label={text(t, "cacheHealthCalls", "Calls")}
                 value={compact(data.totalCalls)}
                 hint={
                   data.truncated
-                    ? text(t, "cacheHealthTruncated", "only the newest 5000")
+                    ? text(t, "cacheHealthTruncated", "newest 5000 only")
                     : `${compact(data.warmCalls)} warm · ${compact(data.coldCalls)} cold`
                 }
               />
             </div>
           </Card>
 
-          {/* Concentration is what the average hides — so it gets its own highlight. */}
+          <CacheWriteTiers data={data} t={t} />
+
+          {/* Concentration highlights the tail hidden by the average. */}
           <Card>
             <div className="flex flex-col gap-3">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h3 className="text-sm font-semibold text-text-main">
-                  {text(t, "cacheHealthConcentration", "Which requests save the most")}
+                <h3 className="ci-heading" data-size="sm">
+                  {text(t, "cacheHealthConcentration", "Where the writes are concentrated")}
                 </h3>
                 <span className="text-xs text-text-muted">
-                  {text(t, "cacheHealthThreshold", "large when above")}{" "}
+                  {text(t, "cacheHealthThreshold", "outlier above")}{" "}
                   {compact(data.heavyWriteThreshold)} {text(t, "cacheHealthTokens", "tokens")}
                 </span>
               </div>
               <p className="text-sm text-text-main">
                 <strong>{pct(data.heavyWriteCallShare)}</strong>{" "}
-                {text(t, "cacheHealthOfCalls", "of the requests carry")}{" "}
+                {text(t, "cacheHealthOfCalls", "of the calls carry")}{" "}
                 <strong>{pct(data.heavyWriteTokenShare)}</strong>{" "}
-                {text(t, "cacheHealthOfWrites", "of all tokens saved")} (
-                {compact(data.heavyWriteCalls)} {text(t, "cacheHealthCallsLower", "requests")}).
+                {text(t, "cacheHealthOfWrites", "of all written tokens")} (
+                {compact(data.heavyWriteCalls)} {text(t, "cacheHealthCallsLower", "calls")}).
               </p>
-              <div className="h-2 w-full overflow-hidden rounded-full bg-bg-subtle">
-                <div
-                  className={cn(
-                    "h-full rounded-full",
-                    data.heavyWriteTokenShare > 0.75 ? "bg-error" : "bg-warning"
-                  )}
-                  style={{ width: `${Math.min(100, data.heavyWriteTokenShare * 100)}%` }}
-                />
-              </div>
+              <Progress
+                aria-label={text(
+                  t,
+                  "cacheHealthConcentration",
+                  "Where the writes are concentrated"
+                )}
+                aria-valuetext={pct(data.heavyWriteTokenShare)}
+                value={data.heavyWriteTokenShare * 100}
+                tone={data.heavyWriteTokenShare > 0.75 ? "danger" : "warning"}
+                animate={false}
+              />
               <div className="grid grid-cols-2 gap-4 pt-1 md:grid-cols-4">
-                <Metric label="Typical (p50)" value={compact(data.writeP50)} />
-                <Metric label="Large (p90)" value={compact(data.writeP90)} />
-                <Metric label="Very large (p99)" value={compact(data.writeP99)} />
-                <Metric label="Largest" value={compact(data.writeMax)} />
+                <Metric label="p50" value={compact(data.writeP50)} />
+                <Metric label="p90" value={compact(data.writeP90)} />
+                <Metric label="p99" value={compact(data.writeP99)} />
+                <Metric label="max" value={compact(data.writeMax)} />
               </div>
             </div>
           </Card>
 
           <Card>
-            <h3 className="mb-3 text-sm font-semibold text-text-main">
-              {text(t, "cacheHealthByModel", "By model (the worst first)")}
+            <h3 className="ci-heading mb-3" data-size="sm">
+              {text(t, "cacheHealthByModel", "By model (worst ratio first)")}
             </h3>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[560px] text-sm">
-                <thead>
-                  <tr className="border-b border-border text-left text-xs text-text-muted">
-                    <th className="pb-2 pr-4 font-medium">
-                      {text(t, "cacheHealthModel", "Model")}
-                    </th>
-                    <th className="pb-2 pr-4 text-right font-medium">
-                      {text(t, "cacheHealthCalls", "Requests")}
-                    </th>
-                    <th className="pb-2 pr-4 text-right font-medium">
-                      {text(t, "cacheHealthRead", "Reused")}
-                    </th>
-                    <th className="pb-2 pr-4 text-right font-medium">
-                      {text(t, "cacheHealthWrite", "Saved")}
-                    </th>
-                    <th className="pb-2 pr-4 text-right font-medium">W/R</th>
-                    <th className="pb-2 text-right font-medium">
-                      {text(t, "cacheHealthHeavy", "Large")}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.byModel.map((m) => (
-                    <tr key={m.model} className="border-b border-border/50 last:border-0">
-                      <td className="py-2 pr-4 font-mono text-xs text-text-main">{m.model}</td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-text-muted">
-                        {compact(m.calls)}
-                      </td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-text-muted">
-                        {compact(m.cacheReadTotal)}
-                      </td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-text-muted">
-                        {compact(m.cacheWriteTotal)}
-                      </td>
-                      <td
-                        className={cn(
-                          "py-2 pr-4 text-right font-medium tabular-nums",
-                          m.writeReadRatio > 1
-                            ? "text-error"
-                            : m.writeReadRatio > 0.2
-                              ? "text-warning"
-                              : "text-text-main"
-                        )}
-                      >
-                        {m.writeReadRatio.toFixed(2)}
-                      </td>
-                      <td className="py-2 text-right tabular-nums text-text-muted">
-                        {compact(m.heavyWriteCalls)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <Table
+              className="min-w-[560px]"
+              variant="plain"
+              scrollbarLabel={text(t, "cacheHealthByModel", "By model (worst ratio first)")}
+              scrollLabel={text(t, "cacheHealthByModel", "By model (worst ratio first)")}
+            >
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{text(t, "cacheHealthModel", "Model")}</TableHead>
+                  <TableHead numeric>{text(t, "cacheHealthCalls", "Calls")}</TableHead>
+                  <TableHead numeric>{text(t, "cacheHealthRead", "Read")}</TableHead>
+                  <TableHead numeric>{text(t, "cacheHealthWrite", "Written")}</TableHead>
+                  <TableHead numeric>W/R</TableHead>
+                  <TableHead numeric>{text(t, "cacheHealthHeavy", "Heavy")}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.byModel.map((m) => (
+                  <TableRow key={m.model}>
+                    <TableCell className="font-mono text-xs text-text-main">{m.model}</TableCell>
+                    <TableCell numeric className="text-text-muted">
+                      {compact(m.calls)}
+                    </TableCell>
+                    <TableCell numeric className="text-text-muted">
+                      {compact(m.cacheReadTotal)}
+                    </TableCell>
+                    <TableCell numeric className="text-text-muted">
+                      {compact(m.cacheWriteTotal)}
+                    </TableCell>
+                    <TableCell
+                      numeric
+                      className={
+                        m.writeReadRatio > 1
+                          ? "text-error"
+                          : m.writeReadRatio > 0.2
+                            ? "text-warning"
+                            : "text-text-main"
+                      }
+                    >
+                      {m.writeReadRatio.toFixed(2)}
+                    </TableCell>
+                    <TableCell numeric className="text-text-muted">
+                      {compact(m.heavyWriteCalls)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
           </Card>
         </>
       )}

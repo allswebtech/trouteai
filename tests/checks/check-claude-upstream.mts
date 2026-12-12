@@ -16,6 +16,12 @@ import { createProviderConnection } from "../../src/lib/db/providers.ts";
 import { appendFileSync } from "node:fs";
 import { stainlessArch, stainlessOS } from "../../open-sse/executors/claudeIdentity.ts";
 import { EXPECTED } from "./claude-upstream-expected.mts";
+import { createApiKey } from "../../src/lib/db/apiKeys.ts";
+
+// The /v1 routes check the client's key themselves (an in-process call has no authz proxy
+// in front), so the requests carry a real key of the throwaway database.
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+const CLIENT_KEY = ((await createApiKey("check client", "check-machine")) as { key: string }).key;
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -125,7 +131,7 @@ const clientHeaders = (betas = CLIENT_BETAS): Record<string, string> => ({
   "x-stainless-runtime": "node",
   "x-stainless-runtime-version": "v26.12.1",
   "x-stainless-timeout": "600",
-  authorization: "Bearer gateway-client-key",
+  authorization: `Bearer ${CLIENT_KEY}`,
 });
 const billing = {
   type: "text",

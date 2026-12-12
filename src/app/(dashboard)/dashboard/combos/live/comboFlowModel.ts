@@ -46,12 +46,13 @@ export interface TargetNodeModel {
   latencyMs?: number;
   error?: string;
   failKind?: FailKind;
-  /** Real circuit-breaker state for this target's provider.
+  connectionId?: string | null;
+  /** Real circuit-breaker state for this target's provider (U1b enrichment).
    * Only set when the breaker is non-healthy (OPEN/HALF_OPEN/DEGRADED). */
   cbState?: CbState;
   /** Milliseconds until the breaker allows a probe again (when cbState is set). */
   cbRetryAfterMs?: number;
-  /** Connections for this provider currently in cooldown.
+  /** Connections for this provider currently in cooldown (U1b Slice 2).
    * Only set when at least one connection is cooling down. */
   cooldownCount?: number;
   /** Total connections configured for this provider (set with cooldownCount). */
@@ -85,6 +86,7 @@ export interface ComboEventInput {
   latencyMs?: number;
   error?: string;
   timestamp: number;
+  connectionId?: string | null;
 }
 
 // ── classifyFailKind ──────────────────────────────────────────────────────
@@ -133,11 +135,13 @@ export function reduceComboEvent(run: ComboRunModel | null, ev: ComboEventInput)
         ? new Map(run.targets.map((t) => [t.targetIndex, t]))
         : new Map<number, TargetNodeModel>();
 
+      const existingTarget = existingTargets.get(ev.targetIndex);
       const updatedTarget: TargetNodeModel = {
         targetIndex: ev.targetIndex,
         provider: ev.provider,
         model: ev.model,
         state: "attempting",
+        connectionId: ev.connectionId ?? existingTarget?.connectionId ?? null,
       };
 
       existingTargets.set(ev.targetIndex, updatedTarget);
@@ -167,6 +171,7 @@ export function reduceComboEvent(run: ComboRunModel | null, ev: ComboEventInput)
           latencyMs: ev.latencyMs,
           error: ev.error,
           failKind: classifyFailKind(ev.error),
+          connectionId: ev.connectionId ?? null,
         };
         return {
           comboName: ev.comboName,
@@ -185,6 +190,7 @@ export function reduceComboEvent(run: ComboRunModel | null, ev: ComboEventInput)
               latencyMs: ev.latencyMs,
               error: ev.error,
               failKind: classifyFailKind(ev.error),
+              connectionId: ev.connectionId ?? t.connectionId,
             }
           : t
       );
@@ -203,6 +209,7 @@ export function reduceComboEvent(run: ComboRunModel | null, ev: ComboEventInput)
           model: ev.model,
           state: "succeeded",
           latencyMs: ev.latencyMs,
+          connectionId: ev.connectionId ?? null,
         };
         return {
           comboName: ev.comboName,
@@ -220,6 +227,7 @@ export function reduceComboEvent(run: ComboRunModel | null, ev: ComboEventInput)
               ...t,
               state: "succeeded" as TargetState,
               latencyMs: ev.latencyMs,
+              connectionId: ev.connectionId ?? t.connectionId,
             }
           : t
       );
@@ -318,6 +326,7 @@ export function comboRunToFlow(run: ComboRunModel): { nodes: Node[]; edges: Edge
         cooldownCount: t.cooldownCount,
         cooldownTotal: t.cooldownTotal,
         cooldownRetryAfterMs: t.cooldownRetryAfterMs,
+        connectionId: t.connectionId,
       },
     });
 
@@ -363,7 +372,7 @@ export function comboRunToFlow(run: ComboRunModel): { nodes: Node[]; edges: Edge
   return { nodes, edges };
 }
 
-// ── enrichRunWithBreakers ───────────────────────────────────────────
+// ── enrichRunWithBreakers (U1b) ───────────────────────────────────────────
 
 /**
  * Per-provider circuit-breaker snapshot, as exposed by GET /api/monitoring/health
@@ -385,7 +394,7 @@ function normalizeCbState(state: string | undefined): CbState | undefined {
 }
 
 /**
- * Overlay real circuit-breaker state onto a combo run's targets. Returns a
+ * Overlay real circuit-breaker state onto a combo run's targets (U1b). Returns a
  * new run (pure) only when something changed; otherwise the same reference.
  *
  * A badge is attached only when the breaker is non-healthy (OPEN/HALF_OPEN/
@@ -427,7 +436,7 @@ export function enrichRunWithBreakers(
   return changed ? { ...run, targets } : run;
 }
 
-// ── enrichRunWithConnectionCooldown ─────────────────────────────
+// ── enrichRunWithConnectionCooldown (U1b Slice 2) ─────────────────────────────
 
 /**
  * Per-provider connection-cooldown summary, as exposed by GET /api/monitoring/health
@@ -442,7 +451,7 @@ export interface ConnectionCooldownSnapshot {
 
 /**
  * Overlay real per-provider connection-cooldown state onto a combo run's targets
- * Returns a new run (pure) only when something changed; otherwise the
+ * (U1b Slice 2). Returns a new run (pure) only when something changed; otherwise the
  * same reference. Composes with {@link enrichRunWithBreakers} — it only touches the
  * `cooldown*` fields, leaving `cbState`/`cbRetryAfterMs` intact.
  *

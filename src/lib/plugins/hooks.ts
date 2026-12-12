@@ -8,6 +8,7 @@
  */
 
 import { logger } from "../../../open-sse/utils/logger.ts";
+import { assertPluginHandlerAllowed, canInitializeRequestPlugins } from "./executionGuard";
 
 const log = logger("PLUGIN_HOOKS");
 
@@ -47,6 +48,7 @@ export const BUILTIN_EVENTS = [
   "onActivate",
   "onDeactivate",
   "onUninstall",
+  "onStreamComplete",
 ] as const;
 
 export type BuiltinEvent = (typeof BUILTIN_EVENTS)[number];
@@ -151,6 +153,7 @@ export async function emitHook(event: string, payload: unknown): Promise<void> {
   if (!list || list.length === 0) return;
 
   for (const reg of list) {
+    assertPluginHandlerAllowed();
     if (isRateLimited(reg.pluginName)) {
       log.warn("hook.rate_limited", { event, pluginName: reg.pluginName });
       continue;
@@ -188,11 +191,9 @@ export async function emitHookBlocking(
   let mergedMetadata: Record<string, unknown> = (ctx.metadata as Record<string, unknown>) || {};
 
   for (const reg of list) {
-    // Mirror emitHook: rate-limit the hot blocking path too
-    if (isRateLimited(reg.pluginName)) {
-      log.warn("hook.blocking_rate_limited", { event, pluginName: reg.pluginName });
-      continue;
-    }
+    assertPluginHandlerAllowed();
+    // No rate limit here: this handler decides on the request, so skipping it would let
+    // the request through unchecked. Only fire-and-forget hooks (emitHook) are limited.
     try {
       // Chain the payload: each handler must see the body/metadata as mutated by
       // previous handlers, not the original static payload — otherwise plugin B
@@ -234,7 +235,54 @@ export interface PluginContext {
   model: string;
   provider: string;
   apiKeyInfo?: unknown;
+  /** Client request headers available at the call site. Optional — not all callers
+   *  have access to headers (e.g. internal triggers, retries). Credential headers are removed
+   *  before a hook sees the context (see redactPluginContext). */
+  headers?: Record<string, string | string[] | undefined>;
   metadata: Record<string, unknown>;
+}
+
+// ── Credential redaction ──
+// Plugins are third-party code running as an ordinary Node process with the TRouteAI
+// user's privileges, so anything in the hook context is readable by them. The client's
+// credentials never go there: the request pipeline keeps its own (unmodified) copy.
+
+const CREDENTIAL_HEADER_NAMES: ReadonlySet<string> = new Set([
+  "authorization",
+  "x-api-key",
+  "proxy-authorization",
+  // The dashboard session token travels in a cookie.
+  "cookie",
+]);
+
+/** API key record fields that carry the key itself or a fingerprint of it. */
+const API_KEY_SECRET_FIELDS: ReadonlySet<string> = new Set(["key", "apiKey", "rawKey", "keyHash"]);
+
+function omitFields(
+  record: Record<string, unknown>,
+  shouldOmit: (field: string) => boolean
+): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([field]) => !shouldOmit(field)));
+}
+
+/**
+ * Copy of a hook context without the client's credentials: drops the `authorization`,
+ * `x-api-key`, `proxy-authorization` and `cookie` headers (any casing) and the key value/fingerprint
+ * from the API key record. The input is never mutated.
+ */
+function redactPluginContext<T extends PluginContext>(ctx: T): T {
+  const redacted: T = { ...ctx };
+  if (ctx.headers && typeof ctx.headers === "object") {
+    redacted.headers = omitFields(ctx.headers, (name) =>
+      CREDENTIAL_HEADER_NAMES.has(name.toLowerCase())
+    ) as PluginContext["headers"];
+  }
+  if (ctx.apiKeyInfo && typeof ctx.apiKeyInfo === "object") {
+    redacted.apiKeyInfo = omitFields(ctx.apiKeyInfo as Record<string, unknown>, (field) =>
+      API_KEY_SECRET_FIELDS.has(field)
+    );
+  }
+  return redacted;
 }
 
 export interface PluginResult {
@@ -258,6 +306,38 @@ export interface Plugin {
   onActivate?: (payload: unknown) => Promise<void> | void;
   onDeactivate?: (payload: unknown) => Promise<void> | void;
   onUninstall?: (payload: unknown) => Promise<void> | void;
+  onStreamComplete?: (payload: PluginOnStreamCompletePayload) => Promise<void> | void;
+}
+
+// ── onStreamComplete event types ──
+
+/** Counts and timing only: no body, header or key reaches this hook. */
+export type PluginOnStreamCompletePayload = {
+  status: number;
+  /** The id onRequest/onResponse got for the same request. */
+  requestId?: string;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    reasoning_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
+  timing?: {
+    latencyMs: number;
+    ttft?: number;
+  };
+  model?: string;
+  provider?: string;
+  errorCode?: string;
+};
+
+/**
+ * Run onStreamComplete hooks: fire-and-forget, once an SSE stream is fully read and its
+ * usage and timing are known.
+ */
+export async function runOnStreamComplete(payload: PluginOnStreamCompletePayload): Promise<void> {
+  await emitHook("onStreamComplete", payload);
 }
 
 /**
@@ -295,8 +375,11 @@ function ensurePluginsLoaded(): Promise<void> {
  * Run onRequest hooks — blocking. Plugins can modify body/metadata or block with 403.
  */
 export async function runOnRequest(ctx: PluginContext): Promise<PluginResult> {
+  // A strict proof must fail if any plugin policy is active, never skip that policy.
+  // When no plugins exist, avoid lazy loading arbitrary plugin code in this request.
+  if (!canInitializeRequestPlugins()) return {};
   await ensurePluginsLoaded();
-  return emitHookBlocking("onRequest", ctx);
+  return emitHookBlocking("onRequest", redactPluginContext(ctx));
 }
 
 /**
@@ -305,9 +388,11 @@ export async function runOnRequest(ctx: PluginContext): Promise<PluginResult> {
 export async function runOnResponse(ctx: PluginContext, response: unknown): Promise<unknown> {
   let currentResponse = response;
   const list = hooks.get("onResponse") || [];
+  const hookCtx = redactPluginContext(ctx);
   for (const reg of list) {
+    assertPluginHandlerAllowed();
     try {
-      const result = await reg.handler({ ...ctx, response: currentResponse });
+      const result = await reg.handler({ ...hookCtx, response: currentResponse });
       if (
         result !== undefined &&
         result !== null &&
@@ -328,7 +413,7 @@ export async function runOnResponse(ctx: PluginContext, response: unknown): Prom
  * Run onError hooks — fire-and-forget notification.
  */
 export async function runOnError(ctx: PluginContext, error: Error): Promise<void> {
-  await emitHook("onError", { ...ctx, error });
+  await emitHook("onError", { ...redactPluginContext(ctx), error });
 }
 
 /**

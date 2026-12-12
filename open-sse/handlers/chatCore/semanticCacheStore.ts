@@ -16,14 +16,15 @@ import {
   responseCarriesToolCalls,
 } from "@/lib/semanticCache";
 import { isSmallEnoughForSemanticCache as defaultIsSmallEnough } from "../../utils/estimateSize.ts";
+import { getSemanticCacheManager } from "../../services/cache/semanticCacheManager.ts";
 
 type LoggerLike = { debug?: (...args: unknown[]) => void } | null | undefined;
 
 type CacheBody = {
   messages?: unknown;
   input?: unknown;
-  temperature?: unknown;
-  top_p?: unknown;
+  temperature?: number;
+  top_p?: number;
 };
 
 type UsageLike = { prompt_tokens?: number; completion_tokens?: number } | null | undefined;
@@ -151,17 +152,22 @@ export function storeSemanticCacheResponse(
     headers: unknown;
     translatedResponse: unknown;
     model: string;
-    apiKeyId?: string | number;
+    provider?: string;
+    apiKeyId?: string;
     usage?: UsageLike;
     log?: LoggerLike;
     /** semanticCacheParams() of the request as it was at the cache read. */
     cacheParams?: string | null;
     /** What this request cost in USD; a later hit reports it as the saving. */
     originalCostUsd?: number | null;
+    /** Reversible PII vault minted tokens: a cached copy would replay unresolvable tokens. */
+    piiTokensMinted?: boolean;
   },
   deps: SemanticCacheStoreDeps = DEFAULT_DEPS
 ): void {
   if (
+    args.provider === "muse-code" ||
+    args.piiTokensMinted ||
     !args.enabled ||
     !deps.isCacheableForWrite(args.body, args.headers) ||
     !isReusableAnswer(args.translatedResponse, deps) ||
@@ -186,4 +192,23 @@ export function storeSemanticCacheResponse(
     args.originalCostUsd
   );
   args.log?.debug?.("CACHE", `Stored response for ${args.model} (${tokensSaved} tokens)`);
+
+  if (args.translatedResponse && typeof args.translatedResponse === "object") {
+    getSemanticCacheManager()
+      .store({
+        body: args.body as Record<string, unknown>,
+        headers: args.headers,
+        response: args.translatedResponse as Record<string, unknown>,
+        model: args.model,
+        provider:
+          args.provider ||
+          ((args.translatedResponse as Record<string, unknown>).provider as string) ||
+          "",
+        apiKeyId: args.apiKeyId,
+        signature,
+        tokensSaved,
+        originalCostUsd: args.originalCostUsd ?? undefined,
+      })
+      .catch(() => {});
+  }
 }

@@ -4,7 +4,12 @@ import { useState, useMemo, useEffect } from "react";
 import { useTranslations } from "next-intl";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { maskEmailLikeValue } from "@/shared/utils/maskEmail";
-import { Fold, GroupHead } from "@/shared/components/easy";
+import Button from "@/shared/components/Button";
+import Card from "@/shared/components/Card";
+import { InlineCode } from "@trouteai/ui-kit/inline-code";
+import Icon from "@/shared/components/Icon";
+
+import Select from "@/shared/components/Select";
 import {
   quotaModelName,
   quotaGroupSlug,
@@ -277,57 +282,60 @@ export default function QuotaEndpointsCard({
   const hasData = groups.length > 0 && pools.length > 0;
 
   return (
-    <section>
-      <GroupHead title={t("endpointsTitle")} />
-      <p className="mb-2.5 max-w-lg text-xs text-text-muted">{t("endpointsHint")}</p>
+    <Card padding="sm">
+      {/* Header row */}
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div className="flex items-start gap-2">
+          <Icon name="api" size={18} className="text-primary mt-0.5" />
+          <div>
+            <span className="text-sm font-semibold text-text-main">{t("endpointsTitle")}</span>
+            <p className="text-xs text-text-muted mt-0.5 max-w-lg">{t("endpointsHint")}</p>
+          </div>
+        </div>
 
-      {/* Key preview selector + collapse toggle */}
-      <div className="flex flex-wrap items-center gap-2">
-        {apiKeys.length > 0 && (
-          <>
-            <label htmlFor="quota-preview-key" className="text-xs font-semibold text-text-muted">
-              {t("previewForKey")}
-            </label>
-            <select
-              id="quota-preview-key"
-              value={selectedKeyId}
-              onChange={(e) => void handleKeyChange(e.target.value)}
-              className="min-h-[var(--tap)] min-w-0 max-w-full flex-1 rounded-control border border-border-strong bg-surface px-3 text-sm text-text-main wide:flex-none"
-            >
-              <option value="">{t("previewKeyNone")}</option>
-              {apiKeys.map((k) => (
-                <option key={k.id} value={k.id}>
-                  {keyLabel(k)}
-                </option>
-              ))}
-            </select>
-          </>
-        )}
-        <button
-          type="button"
-          onClick={() => setCollapsed((c) => !c)}
-          title={collapsed ? t("endpointsExpand") : t("endpointsCollapse")}
-          aria-label={collapsed ? t("endpointsExpand") : t("endpointsCollapse")}
-          aria-expanded={!collapsed}
-          className="ml-auto inline-flex min-h-[var(--tap)] min-w-[var(--tap)] cursor-pointer items-center justify-center rounded-control text-text-muted transition-colors hover:bg-surface-2 hover:text-text-main"
-        >
-          <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
-            {collapsed ? "expand_more" : "expand_less"}
-          </span>
-        </button>
+        {/* Key preview selector + collapse toggle */}
+        <div className="flex items-center gap-2 shrink-0">
+          {apiKeys.length > 0 && (
+            <>
+              <Select
+                compact
+                label={t("previewForKey")}
+                value={selectedKeyId}
+                onChange={(e) => void handleKeyChange(e.target.value)}
+                selectClassName="min-w-[140px]"
+              >
+                <option value="">{t("previewKeyNone")}</option>
+                {apiKeys.map((k) => (
+                  <option key={k.id} value={k.id}>
+                    {keyLabel(k)}
+                  </option>
+                ))}
+              </Select>
+            </>
+          )}
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => setCollapsed((c) => !c)}
+            title={collapsed ? t("endpointsExpand") : t("endpointsCollapse")}
+            aria-label={collapsed ? t("endpointsExpand") : t("endpointsCollapse")}
+            aria-expanded={!collapsed}
+            tone="muted"
+          >
+            <Icon name={collapsed ? "expand_more" : "expand_less"} size={18} />
+          </Button>
+        </div>
       </div>
 
       {!collapsed && (
         <>
-          {/* Base URL line(s): a developer detail, in a titled fold */}
-          <Fold title={t("endpointsDevTitle")}>
-          <div>
-          <div className="rounded-md bg-bg-subtle/50 border border-border/40 px-3 py-2 space-y-1 overflow-x-auto">
+          {/* Base URL line(s) */}
+          <Card.Section className="mt-3 space-y-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-xs font-medium text-text-muted shrink-0">
+              <span className="ci-eyebrow shrink-0" data-size="3xs" data-weight="medium">
                 {t("endpointsBaseUrl")}
               </span>
-              <code className="text-xs text-primary-text font-mono">POST /v1/chat/completions</code>
+              <code className="text-xs text-primary font-mono">POST /v1/chat/completions</code>
               <span className="text-xs text-text-muted mx-1">·</span>
               <code className="text-xs text-text-muted font-mono">
                 model: &quot;qtSd/&lt;group&gt;/&lt;provider&gt;/&lt;model&gt;&quot;
@@ -335,46 +343,44 @@ export default function QuotaEndpointsCard({
             </div>
             {hasAnthropic && (
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-medium text-text-muted shrink-0">
+                <span className="ci-eyebrow shrink-0" data-size="3xs" data-weight="medium">
                   {t("endpointsBaseUrl")}
                 </span>
-                <code className="text-xs text-primary-text font-mono">POST /v1/messages</code>
+                <code className="text-xs text-primary font-mono">POST /v1/messages</code>
                 <span className="text-xs text-text-muted mx-1">·</span>
                 <code className="text-xs text-text-muted font-mono">
                   model: &quot;qtSd/&lt;group&gt;/&lt;provider&gt;/&lt;model&gt;&quot;
                 </code>
-                <span className="text-[10px] text-text-muted">({t("endpointsAnthropicNote")})</span>
+                <span className="text-3xs text-text-muted">({t("endpointsAnthropicNote")})</span>
               </div>
             )}
             {hasResponses && (
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-medium text-text-muted shrink-0">
+                <span className="ci-eyebrow shrink-0" data-size="3xs" data-weight="medium">
                   {t("endpointsBaseUrl")}
                 </span>
-                <code className="text-xs text-primary-text font-mono">POST /v1/responses</code>
+                <code className="text-xs text-primary font-mono">POST /v1/responses</code>
                 <span className="text-xs text-text-muted mx-1">·</span>
                 <code className="text-xs text-text-muted font-mono">
                   model: &quot;qtSd/&lt;group&gt;/&lt;provider&gt;/&lt;model&gt;&quot;
                 </code>
-                <span className="text-[10px] text-text-muted">({t("endpointsResponsesNote")})</span>
+                <span className="text-3xs text-text-muted">({t("endpointsResponsesNote")})</span>
               </div>
             )}
             {hasCodex && (
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-medium text-text-muted shrink-0">
+                <span className="ci-eyebrow shrink-0" data-size="3xs" data-weight="medium">
                   {t("endpointsBaseUrl")}
                 </span>
-                <code className="text-xs text-primary-text font-mono">WS /v1/responses</code>
+                <code className="text-xs text-primary font-mono">WS /v1/responses</code>
                 <span className="text-xs text-text-muted mx-1">·</span>
                 <code className="text-xs text-text-muted font-mono">
                   model: &quot;qtSd/&lt;group&gt;/codex/&lt;model&gt;&quot;
                 </code>
-                <span className="text-[10px] text-text-muted">({t("endpointsWsNote")})</span>
+                <span className="text-3xs text-text-muted">({t("endpointsWsNote")})</span>
               </div>
             )}
-          </div>
-          </div>
-          </Fold>
+          </Card.Section>
 
           {/* Model listing */}
           <div className="mt-3">
@@ -389,9 +395,7 @@ export default function QuotaEndpointsCard({
                   <ul className="space-y-0.5">
                     {previewModels.map((m) => (
                       <li key={m}>
-                        <code className="text-[11px] font-mono text-text-main bg-bg-subtle/40 rounded px-1.5 py-0.5 inline-block">
-                          {m}
-                        </code>
+                        <InlineCode>{m}</InlineCode>
                       </li>
                     ))}
                   </ul>
@@ -405,25 +409,19 @@ export default function QuotaEndpointsCard({
                   return (
                     <div key={group.id}>
                       <div className="flex items-center gap-1.5 mb-1">
-                        <span className="material-symbols-outlined text-[13px] text-text-muted">
-                          folder
-                        </span>
-                        <span className="text-xs font-medium text-text-muted">
+                        <Icon name="folder" size={13} className="text-text-muted" />
+                        <span className="ci-eyebrow" data-size="2xs" data-weight="medium">
                           {quotaGroupSlug(group.name)}
                         </span>
                       </div>
                       <div className="space-y-1 pl-4">
                         {entries.map(({ provider, models }) => (
                           <div key={provider} className="space-y-0.5">
-                            <span className="text-[10px] text-text-muted font-medium">
-                              {provider}
-                            </span>
+                            <span className="text-3xs text-text-muted font-medium">{provider}</span>
                             <ul className="space-y-0.5">
                               {models.map((m) => (
                                 <li key={m}>
-                                  <code className="text-[11px] font-mono text-text-main bg-bg-subtle/40 rounded px-1.5 py-0.5 inline-block">
-                                    {m}
-                                  </code>
+                                  <InlineCode>{m}</InlineCode>
                                 </li>
                               ))}
                             </ul>
@@ -437,12 +435,16 @@ export default function QuotaEndpointsCard({
             ) : (
               // No pools yet — show the format placeholder
               <div className="text-xs text-text-muted italic">
+                <code className="font-mono text-2xs">
+                  qtSd/&lt;groupSlug&gt;/&lt;provider&gt;/&lt;model&gt;
+                </code>
+                {" — "}
                 {t("emptyDescription")}
               </div>
             )}
           </div>
         </>
       )}
-    </section>
+    </Card>
   );
 }

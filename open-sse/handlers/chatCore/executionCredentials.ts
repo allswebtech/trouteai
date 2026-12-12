@@ -1,12 +1,12 @@
 /**
- * chatCore execution-credentials resolver (chatCore god-file
+ * chatCore execution-credentials resolver (Quality Gate v2 / Fase 9 — chatCore god-file
  * decomposition).
  *
  * Pure builder extracted from handleChatCore: derives the per-execution credentials object from the
  * resolved request context. Applies the native-Codex passthrough endpoint override, forces
  * apiType=responses (and the responses-upstream marker) for Azure AI Foundry / OCI when the model
- * routes to the OpenAI Responses format, and threads the Claude Code session id when present.
- * Side-effect-free; behaviour is byte-identical to the previous inline closure.
+ * routes to the OpenAI Responses format, synchronizes AgentRouter's per-request alternate protocol,
+ * and threads the Claude Code session id when present. Side-effect-free.
  */
 
 import { getKimiCodeStaticThinkingPolicy } from "../../config/providers/registry/kimi/coding/runtime.ts";
@@ -19,6 +19,10 @@ type CredentialsLike =
     }
   | null
   | undefined;
+
+type ResolvedExecutionCredentials = Record<string, unknown> & {
+  providerSpecificData: Record<string, unknown>;
+};
 
 function buildKimiThinkingMetadata(
   modelInfo: Record<string, unknown> | null | undefined,
@@ -71,6 +75,81 @@ function applyKimiExecutionMetadata(
   );
 }
 
+/** Claude Messages `output_config.effort`; blank or non-string values do not count. */
+function claudeOutputEffort(requestBody: Record<string, unknown> | undefined): string | undefined {
+  const outputConfig = requestBody?.output_config;
+  if (!outputConfig || typeof outputConfig !== "object") return undefined;
+  const effort = (outputConfig as Record<string, unknown>).effort;
+  return typeof effort === "string" && effort.trim() ? effort : undefined;
+}
+
+/** OpenAI Responses `reasoning.effort`. */
+function nestedReasoningEffort(requestBody: Record<string, unknown> | undefined): unknown {
+  const reasoning = requestBody?.reasoning;
+  if (!reasoning || typeof reasoning !== "object") return undefined;
+  return (reasoning as Record<string, unknown>).effort;
+}
+
+/** Catalog reasoning metadata for the Codex executor (discovered tiers + the caller's raw effort). */
+function buildCodexThinkingMetadata(
+  provider: string | null | undefined,
+  modelInfo: Record<string, unknown> | null | undefined,
+  requestBody: Record<string, unknown> | undefined
+): Record<string, unknown> | null {
+  if (provider !== "codex") return null;
+  const hasCatalog = Array.isArray(modelInfo?.supportedThinkingEfforts);
+  const claudeEffort = claudeOutputEffort(requestBody);
+  const nestedEffort = nestedReasoningEffort(requestBody);
+  const requestedThinkingEffort = claudeEffort ?? nestedEffort ?? requestBody?.reasoning_effort;
+  if (!hasCatalog && requestedThinkingEffort === undefined) return null;
+  return {
+    ...(hasCatalog
+      ? {
+          model: modelInfo?.model,
+          supportedThinkingEfforts: modelInfo?.supportedThinkingEfforts,
+          defaultThinkingEffort: modelInfo?.defaultThinkingEffort,
+          resolvedThinkingEffort: modelInfo?.resolvedThinkingEffort,
+        }
+      : {}),
+    ...(requestedThinkingEffort !== undefined ? { requestedThinkingEffort } : {}),
+  };
+}
+
+/** DotHoosh picks its wire per model: carry the target format and use the registry base URL. */
+function applyDothooshExecutionMetadata(
+  providerSpecificData: Record<string, unknown>,
+  provider: string,
+  targetFormat: unknown
+): void {
+  if (provider !== "dothoosh") return;
+  providerSpecificData.targetFormat = targetFormat;
+  delete providerSpecificData.baseUrl;
+}
+
+function shouldSurfaceRequestTargetFormat(
+  provider: string | null | undefined,
+  targetFormat: string
+): boolean {
+  switch (provider) {
+    // Z.ai and GLM Coding default to Claude Messages. Surface the per-model
+    // OpenAI override so DefaultExecutor.buildUrl() can select the compatible endpoint.
+    case "zai":
+    case "glm-coding-apikey":
+      return targetFormat === FORMATS.OPENAI;
+    // AgentRouter uses distinct URLs and auth schemes for Claude, OpenAI Chat, and
+    // OpenAI Responses. Keep the selected protocol request-local.
+    case "agentrouter":
+      return targetFormat === FORMATS.OPENAI || targetFormat === FORMATS.OPENAI_RESPONSES;
+    // GitHub Copilot's executor consults the static model registry, so it needs the
+    // per-model override to route custom Codex models to the native /responses endpoint.
+    case "github":
+    case "ghe-copilot":
+      return targetFormat === FORMATS.OPENAI_RESPONSES;
+    default:
+      return false;
+  }
+}
+
 export function resolveExecutionCredentials(opts: {
   credentials: CredentialsLike;
   nativeCodexPassthrough: boolean;
@@ -79,7 +158,8 @@ export function resolveExecutionCredentials(opts: {
   provider: string | null | undefined;
   ccSessionId: string | null;
   modelInfo?: Record<string, unknown> | null;
-}) {
+  requestBody?: Record<string, unknown>;
+}): ResolvedExecutionCredentials {
   const {
     credentials,
     nativeCodexPassthrough,
@@ -88,6 +168,7 @@ export function resolveExecutionCredentials(opts: {
     provider,
     ccSessionId,
     modelInfo,
+    requestBody,
   } = opts;
 
   const nextCredentials = nativeCodexPassthrough
@@ -118,18 +199,29 @@ export function resolveExecutionCredentials(opts: {
     providerSpecificData._trouteaiForceResponsesUpstream = true;
   }
 
-  // "zai"/"glm-coding-apikey" default to the Anthropic Messages wire format
-  // (registry format:"claude"), but a per-model targetFormat override (custom-model
-  // dropdown) can resolve targetFormat to "openai" — e.g. for a vision model
-  // like glm-4.6v that the operator wants routed through the OpenAI-compatible
-  // endpoint. DefaultExecutor.buildUrl()'s "zai" branch has no other way to see that
-  // override, so surface it on providerSpecificData for buildUrl to read.
-  if (targetFormat === FORMATS.OPENAI && (provider === "zai" || provider === "glm-coding-apikey")) {
+  // Poe's native /v1/responses surface — DefaultExecutor.buildUrl("poe")
+  // reads this marker so Responses requests do not land on chat/completions.
+  // Mistral too: a custom model configured for Responses is not in the static
+  // registry, so buildUrl("mistral") cannot see that opt-in any other way.
+  if (targetFormat === FORMATS.OPENAI_RESPONSES && (provider === "poe" || provider === "mistral")) {
+    providerSpecificData._trouteaiForceResponsesUpstream = true;
+  }
+
+  // Claude-tagged Poe models speak Anthropic Messages wire format. Keep
+  // DefaultExecutor from injecting OpenAI stream_options onto that body.
+  if (targetFormat === FORMATS.CLAUDE && provider === "poe") {
+    providerSpecificData.disableStreamOptions = true;
+  }
+
+  if (shouldSurfaceRequestTargetFormat(provider, targetFormat)) {
     providerSpecificData.targetFormat = targetFormat;
   }
 
+  applyDothooshExecutionMetadata(providerSpecificData, provider, targetFormat);
   applyKimiExecutionMetadata(providerSpecificData, provider, targetFormat, modelInfo);
-
+  // Request-local resolved catalog metadata; never persist this on the connection.
+  const codexThinking = buildCodexThinkingMetadata(provider, modelInfo, requestBody);
+  if (codexThinking) providerSpecificData._trouteaiCodexThinking = codexThinking;
   const withApiType = {
     ...nextCredentials,
     providerSpecificData,
@@ -144,4 +236,10 @@ export function resolveExecutionCredentials(opts: {
       ccSessionId,
     },
   };
+}
+
+export function getExecutionConnectionId(credentials: unknown): string | null {
+  if (!credentials || typeof credentials !== "object") return null;
+  const connectionId = (credentials as Record<string, unknown>).connectionId;
+  return typeof connectionId === "string" && connectionId.trim() ? connectionId.trim() : null;
 }

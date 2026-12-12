@@ -1,4 +1,6 @@
+import { applyOpenRouterRouting } from "../services/openRouterRouting.ts";
 import { CORS_HEADERS } from "../utils/cors.ts";
+import { trackOpenRouterSpeech } from "../utils/speechUsage.ts";
 import { stripTrailingSlashes } from "../utils/urlSanitize.ts";
 /**
  * Audio Speech Handler (TTS)
@@ -20,13 +22,33 @@ import { stripTrailingSlashes } from "../utils/urlSanitize.ts";
 import { getSpeechProvider, parseSpeechModel } from "../config/audioRegistry.ts";
 import { buildAuthHeaders } from "../config/registryUtils.ts";
 import { kieExecutor } from "../executors/kie.ts";
-import { vertexGenerateSpeech } from "../executors/vertexMedia.ts";
+import { extractSpeechInstruction, vertexGenerateSpeech } from "../executors/vertexMedia.ts";
+import { handleGeminiTtsSpeech } from "../executors/geminiTts.ts";
 import { handleAwsPollySpeech } from "../executors/awsPollyTts.ts";
-import { handleEdgeTtsSpeech } from "../executors/edgeTts.ts";
 import { GttsUpstreamError, normalizeGttsLang, synthesizeGtts } from "../executors/gtts.ts";
+import { handleFishAudioSpeech } from "../executors/fishAudioTts.ts";
+import { handleDashscopeTtsSpeech } from "../executors/dashscopeTts.ts";
 import { errorResponse } from "../utils/error.ts";
-import { audioStreamResponse, upstreamErrorResponse } from "../utils/audioResponse.ts";
-import { fetchRemoteImage } from "@/shared/network/remoteImageFetch";
+import {
+  ASSIGNED_PROXY_UNAVAILABLE,
+  runWithAssignedConnectionProxy,
+} from "../utils/assignedConnectionProxy.ts";
+import { handleGrokSpeech } from "./grokMedia.ts";
+import { resolveElevenLabsVoiceId } from "./elevenLabsVoiceMap.ts";
+import {
+  audioErrorResponse,
+  audioStreamResponse,
+  upstreamErrorResponse,
+} from "../utils/audioResponse.ts";
+import { handleSyntxSpeech } from "./syntxAudio.ts";
+import { handleRenderhourSpeech } from "./renderhourSpeech.ts";
+import { handleEdgeTtsSpeech } from "../executors/edgeTts.ts";
+import {
+  UPSTREAM_MEDIA_LIMITS,
+  downloadUpstreamMedia,
+  upstreamAudioContentType,
+  upstreamMediaErrorText,
+} from "../utils/remoteMediaFetch.ts";
 import {
   getKieCallbackUrl,
   getKieErrorMessage,
@@ -118,13 +140,25 @@ function findKieAudioUrl(recordData: unknown): string | null {
   return null;
 }
 
+// Kie returns the finished audio as a URL in its task result; download it with the
+// upstream-media policy instead of streaming whatever that URL answers.
+async function kieAudioResponse(url: string): Promise<Response> {
+  try {
+    const { buffer, contentType } = await downloadUpstreamMedia(url, UPSTREAM_MEDIA_LIMITS.audio);
+    return new Response(buffer, {
+      status: 200,
+      headers: { ...CORS_HEADERS, "Content-Type": upstreamAudioContentType(contentType) },
+    });
+  } catch (err) {
+    return errorResponse(502, `Failed to download Kie audio: ${upstreamMediaErrorText(err)}`);
+  }
+}
+
 /**
  * Validate a path segment to prevent path traversal / SSRF.
  * Returns true if safe, false if it contains traversal sequences.
  */
 function isValidPathSegment(segment: string): boolean {
-  // The URL parser reads %2e as a dot and drops tabs and newlines, so ".%2e" or ".<tab>."
-  // also climbs out of the provider path.
   return !segment.includes("..") && !segment.includes("//") && !/%2e|[\t\n\r]/i.test(segment);
 }
 
@@ -157,6 +191,29 @@ function normalizeXiaomiMimoMimeType(format) {
     case "wav":
     case "audio/wav":
       return "audio/wav";
+    default:
+      return null;
+  }
+}
+
+/**
+ * The Xiaomi MiMo upstream expects `audio.format` to be the enum `mp3` | `wav`
+ * (not an IANA media type). A missing `response_format` defaults to `mp3`.
+ */
+function normalizeXiaomiMimoRequestFormat(format) {
+  switch (getStringValue(format)?.toLowerCase()) {
+    case undefined:
+    case null:
+    case "mp3":
+    case "mpeg":
+    case "audio/mp3":
+    case "audio/mpeg":
+      return "mp3";
+    case "wav":
+    case "wave":
+    case "audio/wav":
+    case "audio/wave":
+      return "wav";
     default:
       return null;
   }
@@ -232,13 +289,95 @@ async function handleDeepgramSpeech(providerConfig, body, modelId, token) {
 }
 
 /**
+ * Voice-note clients send response_format=ogg. OpenAI TTS documents opus, not ogg.
+ * TRouteAI already returns Ogg/Opus bytes for opus — alias ogg → opus.
+ */
+export function normalizeSpeechResponseFormat(fmt) {
+  if (typeof fmt !== "string" || !fmt) return "mp3";
+  const lower = fmt.toLowerCase();
+  return lower === "ogg" ? "opus" : lower;
+}
+
+// Soniox /tts requires `language` and `voice`. Every Soniox voice speaks every
+// supported language, so a fixed default voice is safe; OpenAI stock voice names
+// are not Soniox voices and fall back to it. Defaults match the Soniox SDK/docs.
+const SONIOX_DEFAULT_VOICE = "Adrian";
+const SONIOX_DEFAULT_LANGUAGE = "en";
+const OPENAI_STOCK_VOICES = new Set([
+  "alloy",
+  "ash",
+  "ballad",
+  "cedar",
+  "coral",
+  "echo",
+  "fable",
+  "marin",
+  "nova",
+  "onyx",
+  "sage",
+  "shimmer",
+  "verse",
+]);
+
+function resolveSonioxVoice(voice: unknown): string {
+  const value = typeof voice === "string" ? voice.trim() : "";
+  return value && !OPENAI_STOCK_VOICES.has(value) ? value : SONIOX_DEFAULT_VOICE;
+}
+
+/**
+ * Handle Soniox TTS (OpenAI speech shape → Soniox /tts, returns raw audio bytes)
+ */
+async function handleSonioxSpeech(providerConfig, body, modelId, token) {
+  const fmt = typeof body.response_format === "string" ? body.response_format : "mp3";
+  const audioFormat = fmt === "pcm" ? "pcm_s16le" : fmt;
+  const language =
+    typeof body.language === "string" && body.language.trim()
+      ? body.language.trim()
+      : SONIOX_DEFAULT_LANGUAGE;
+
+  const res = await fetch(providerConfig.baseUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...buildAuthHeaders(providerConfig, token),
+    },
+    body: JSON.stringify({
+      text: body.input,
+      model: modelId,
+      language,
+      voice: resolveSonioxVoice(body.voice),
+      audio_format: audioFormat,
+    }),
+  });
+
+  if (!res.ok) {
+    return upstreamErrorResponse(res, await res.text());
+  }
+
+  const contentType = fmt === "wav" ? "audio/wav" : fmt === "opus" ? "audio/opus" : "audio/mpeg";
+  return audioStreamResponse(res, contentType);
+}
+
+/**
  * Handle ElevenLabs TTS
  * POST {baseUrl}/{voice_id} with { text, model_id }
  * voice_id is mapped from the OpenAI `voice` parameter
  */
 async function handleElevenLabsSpeech(providerConfig, body, modelId, token) {
-  // ElevenLabs uses voice_id in URL path; default to "21m00Tcm4TlvDq8ikWAM" (Rachel)
-  const voiceId = body.voice || "21m00Tcm4TlvDq8ikWAM";
+  // ElevenLabs uses voice_id in URL path. body.voice may be an OpenAI stock voice name
+  // (alloy, echo, ...), a known ElevenLabs display name (Rachel, ...), or a raw voice_id;
+  // resolve it to a real voice_id before it ever reaches the URL. Defaults to Rachel
+  // ("21m00Tcm4TlvDq8ikWAM") when omitted.
+  if (typeof body.voice === "string" && !isValidPathSegment(body.voice)) {
+    return errorResponse(400, "Invalid voice ID");
+  }
+  const voiceId = resolveElevenLabsVoiceId(body.voice);
+  if (!voiceId) {
+    return errorResponse(
+      400,
+      "Unknown ElevenLabs voice. Provide a real ElevenLabs voice_id, a supported OpenAI voice name (alloy, echo, fable, onyx, nova, shimmer), or a known ElevenLabs display name."
+    );
+  }
   if (!isValidPathSegment(voiceId)) {
     return errorResponse(400, "Invalid voice ID");
   }
@@ -404,35 +543,6 @@ async function handleCartesiaSpeech(providerConfig, body, modelId, token) {
 }
 
 /**
- * Handle Fish Audio TTS
- * POST { text, format, reference_id, prosody } → binary audio bytes
- * Auth: Authorization: Bearer <api-key>, model as an HTTP header
- * Docs: https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech
- */
-async function handleFishAudioSpeech(providerConfig, body, modelId, token) {
-  const res = await fetch(providerConfig.baseUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-      model: modelId,
-    },
-    body: JSON.stringify({
-      text: body.input,
-      format: body.response_format || "mp3",
-      ...(body.voice ? { reference_id: body.voice } : {}),
-      ...(body.speed ? { prosody: { speed: body.speed } } : {}),
-    }),
-  });
-
-  if (!res.ok) {
-    return upstreamErrorResponse(res, await res.text());
-  }
-
-  return audioStreamResponse(res);
-}
-
-/**
  * Handle PlayHT TTS
  * POST { text, voice, voice_engine, output_format } → audio stream
  * Auth: X-USER-ID header (from token string "userId:apiKey")
@@ -466,28 +576,6 @@ async function handlePlayHtSpeech(providerConfig, body, modelId, token) {
   }
 
   return audioStreamResponse(res);
-}
-
-// Kie names the finished audio by URL. The answer decides that address, so it is downloaded
-// through the outbound guard (every redirect hop checked, a size and time limit), and a failed
-// download is an error, not audio.
-const KIE_AUDIO_MAX_BYTES = 50 * 1024 * 1024;
-const KIE_AUDIO_DOWNLOAD_TIMEOUT_MS = 60_000;
-
-async function fetchKieAudio(url: string): Promise<Response> {
-  try {
-    const audio = await fetchRemoteImage(url, {
-      maxBytes: KIE_AUDIO_MAX_BYTES,
-      timeoutMs: KIE_AUDIO_DOWNLOAD_TIMEOUT_MS,
-    });
-    // The download helper names a missing type octet-stream; keep the audio/mpeg default.
-    const headers =
-      audio.contentType === "application/octet-stream" ? {} : { "content-type": audio.contentType };
-    return audioStreamResponse(new Response(audio.buffer, { headers }));
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : "download failed";
-    return errorResponse(502, `Kie audio download failed: ${reason}`);
-  }
 }
 
 /**
@@ -524,15 +612,24 @@ async function handleKieAudioSpeech(providerConfig, body, modelId, token) {
     });
   } catch (err: unknown) {
     const status = getKieErrorStatus(err, 502);
-    return Response.json(
-      {
-        error: { message: getKieErrorMessage(err, "Kie audio createTask failed"), code: status },
-      },
-      {
-        status,
-        headers: { ...CORS_HEADERS },
-      }
-    );
+    // E-02 (wave 1.4): the caught error is the RAW upstream body text —
+    // `kieExecutor.createTask` throws `new Error(await res.text())`
+    // (open-sse/executors/kie.ts:57-61) — and `getKieErrorMessage` returns
+    // `error.message` raw on all three branches. Building the body by hand
+    // therefore put upstream stack frames and credential-shaped substrings
+    // straight into the client response. This is byte-for-byte the defect E-02
+    // fixed in audioTranscription.ts:629 via the SAME executor (commit
+    // 566c203381), which never reached this file.
+    //
+    // Route it through the canonical builder. CORS headers are merged back on
+    // because the hand-rolled Response.json attached `{ ...CORS_HEADERS }` and
+    // this route does not otherwise set them on the POST response — dropping
+    // them would break browser clients. (E-02's PR hit exactly this.)
+    const response = errorResponse(status, getKieErrorMessage(err, "Kie audio createTask failed"));
+    for (const [header, value] of Object.entries(CORS_HEADERS)) {
+      response.headers.set(header, value);
+    }
+    return response;
   }
 
   const taskId = data?.data?.taskId || data?.taskId;
@@ -542,7 +639,7 @@ async function handleKieAudioSpeech(providerConfig, body, modelId, token) {
 
   const audioUrl = findKieAudioUrl(data);
   if (typeof audioUrl === "string" && audioUrl.length > 0) {
-    return fetchKieAudio(audioUrl);
+    return kieAudioResponse(audioUrl);
   }
 
   return errorResponse(
@@ -569,7 +666,7 @@ async function pollKieAudioResult(baseUrl, modelId, taskId, token) {
     if (state === "success") {
       const url = findKieAudioUrl(data);
       if (url) {
-        return fetchKieAudio(url);
+        return kieAudioResponse(url);
       }
       return errorResponse(502, "Kie audio task completed without audio URL");
     }
@@ -590,10 +687,12 @@ async function pollKieAudioResult(baseUrl, modelId, taskId, token) {
 async function handleXiaomiMimoSpeech(providerConfig, body, modelId, token, credentials) {
   const providerSpecificData = getProviderSpecificData(credentials);
   const url = normalizeXiaomiMimoSpeechUrl(providerSpecificData.baseUrl || providerConfig.baseUrl);
-  const audioMimeType = normalizeXiaomiMimoMimeType(body.response_format);
-  if (!audioMimeType) {
+  const requestFormat = normalizeXiaomiMimoRequestFormat(body.response_format);
+  if (!requestFormat) {
     return errorResponse(400, "Xiaomi MiMo TTS supports response_format mp3 or wav only");
   }
+  // IANA media type for the response Content-Type; the upstream body takes the enum.
+  const audioMimeType = normalizeXiaomiMimoMimeType(requestFormat) || "audio/mpeg";
 
   const res = await fetch(url, {
     method: "POST",
@@ -605,7 +704,7 @@ async function handleXiaomiMimoSpeech(providerConfig, body, modelId, token, cred
       model: modelId,
       messages: [{ role: "assistant", content: body.input }],
       audio: {
-        format: audioMimeType,
+        format: requestFormat,
         voice: body.voice || getStringValue(providerSpecificData.defaultVoice) || "mimo_default",
       },
     }),
@@ -639,6 +738,7 @@ async function handleXiaomiMimoSpeech(providerConfig, body, modelId, token, cred
 /**
  * MiniMax T2A v2 — POST returns hex-encoded audio in a JSON envelope guarded by
  * `base_resp.status_code` (0 = success).
+ * Port of upstream.
  */
 function hexToBytes(audioHex): Uint8Array<ArrayBuffer> {
   const clean = typeof audioHex === "string" ? audioHex.trim() : "";
@@ -649,7 +749,7 @@ function hexToBytes(audioHex): Uint8Array<ArrayBuffer> {
   const len = clean.length / 2;
   const out = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
-    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    out[i] = parseInt(clean.substr(i * 2, 2), 16);
   }
   return out;
 }
@@ -719,6 +819,43 @@ async function handleMinimaxSpeech(providerConfig, body, modelId, token) {
     headers: {
       ...CORS_HEADERS,
       "Content-Type": "audio/mpeg",
+    },
+  });
+}
+
+/** Ollama speech (Phonon): only wav and pcm are served; anything else is a 400 before any call. */
+async function handleOllamaSpeech(providerConfig, body, modelId) {
+  const requested = typeof body.response_format === "string" ? body.response_format : "";
+  // Missing, mp3 and wav all map to wav (a choice, not a vendor rule; the vendor documents wav and pcm only).
+  const format =
+    requested === "pcm"
+      ? "pcm"
+      : requested === "" || requested === "mp3" || requested === "wav"
+        ? "wav"
+        : null;
+  if (!format) {
+    return errorResponse(400, "Ollama speech supports response_format wav or pcm only");
+  }
+
+  const res = await fetch(providerConfig.baseUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: modelId,
+      input: body.input,
+      voice: body.voice || providerConfig.defaultVoice || "default",
+      response_format: format,
+    }),
+  });
+
+  if (!res.ok) {
+    return upstreamErrorResponse(res, await res.text());
+  }
+
+  return new Response(res.body, {
+    status: 200,
+    headers: {
+      "Content-Type": format === "pcm" ? "audio/L16" : "audio/wav",
     },
   });
 }
@@ -799,6 +936,36 @@ async function handleGttsSpeech(body) {
   }
 }
 
+/** Style / pace / output-format options shared by the AI Studio and Vertex Gemini TTS paths. */
+function googleSpeechStyleOptions(body: Record<string, unknown>): {
+  instructions?: string;
+  speed?: number;
+  response_format?: string;
+} {
+  return {
+    instructions: extractSpeechInstruction(body),
+    speed: typeof body.speed === "number" ? body.speed : undefined,
+    response_format: typeof body.response_format === "string" ? body.response_format : undefined,
+  };
+}
+
+async function handleAudioSpeechWithProxy(options: Parameters<typeof handleAudioSpeech>[0]) {
+  return runWithAssignedConnectionProxy(
+    options.credentials?.connectionId,
+    () => handleAudioSpeech(options),
+    () => audioErrorResponse(ASSIGNED_PROXY_UNAVAILABLE.status, ASSIGNED_PROXY_UNAVAILABLE.error)
+  );
+}
+
+export { handleAudioSpeechWithProxy as handleAudioSpeech };
+
+function isOpenRouterSpeech(config: { id: string; baseUrl: string }): boolean {
+  return (
+    config.id === "openrouter" ||
+    URL.parse(config.baseUrl)?.href === "https://openrouter.ai/api/v1/audio/speech"
+  );
+}
+
 /**
  * Handle audio speech (TTS) request
  *
@@ -808,7 +975,7 @@ async function handleGttsSpeech(body) {
  * @returns {Response}
  */
 /** @returns {Promise<unknown>} */
-export async function handleAudioSpeech({
+async function handleAudioSpeech({
   body,
   credentials,
   resolvedProvider = null,
@@ -835,28 +1002,59 @@ export async function handleAudioSpeech({
   if (!providerConfig) {
     return errorResponse(
       400,
-      `No speech provider found for model "${body.model}". Use format provider/model. Available: openai, hyperbolic, deepgram, nvidia, elevenlabs, huggingface, inworld, cartesia, fishaudio, playht, kie, aws-polly, xiaomi-mimo, edgetts, gtts, coqui, tortoise, qwen`
+      `No speech provider found for model "${body.model}". Use format provider/model. Available: openai, hyperbolic, deepgram, nvidia, elevenlabs, huggingface, inworld, cartesia, fishaudio, playht, kie, aws-polly, xiaomi-mimo, gtts, coqui, tortoise, qwen`
     );
   }
 
-  // Skip credential check for local providers (authType: "none")
+  // Skip credential check for local providers (authType: "none") and for UC TTS,
+  // whose durable Clerk credential lives in providerSpecificData (no apiKey token).
   const token =
     providerConfig.authType === "none" ? null : credentials?.apiKey || credentials?.accessToken;
-  if (providerConfig.authType !== "none" && !token) {
+  if (providerConfig.authType !== "none" && providerConfig.format !== "uc-tts" && !token) {
     return errorResponse(401, `No credentials for speech provider: ${providerConfig.id}`);
   }
 
   try {
     // Route to provider-specific handler
+    if (providerConfig.format === "grok-tts") {
+      return await handleGrokSpeech(providerConfig, body, credentials);
+    }
+
+    if (providerConfig.format === "uc-tts") {
+      const { handleUcTextToSpeech } = await import("./uc/ucTts.ts");
+      const result = await handleUcTextToSpeech({
+        text: typeof body.input === "string" ? body.input : "",
+        voice: typeof body.voice === "string" ? body.voice : undefined,
+        model: modelId,
+        credentials,
+      });
+      if (!result.ok || !result.audio) {
+        return errorResponse(result.status ?? 502, result.error || "UC TTS failed");
+      }
+      return new Response(result.audio, {
+        status: 200,
+        headers: { ...CORS_HEADERS, "Content-Type": result.contentType || "audio/mpeg" },
+      });
+    }
+
     if (providerConfig.format === "vertex-gemini-tts") {
       const { audio, contentType } = await vertexGenerateSpeech(credentials, {
         model: modelId,
         input: body.input,
         voice: body.voice,
+        ...googleSpeechStyleOptions(body),
       });
       return new Response(audio, {
         status: 200,
         headers: { ...CORS_HEADERS, "Content-Type": contentType },
+      });
+    }
+    if (providerConfig.format === "gemini-tts") {
+      return await handleGeminiTtsSpeech(credentials, {
+        model: modelId,
+        text: body.input,
+        voice: body.voice,
+        ...googleSpeechStyleOptions(body),
       });
     }
 
@@ -866,6 +1064,10 @@ export async function handleAudioSpeech({
 
     if (providerConfig.format === "deepgram") {
       return await handleDeepgramSpeech(providerConfig, body, modelId, token);
+    }
+
+    if (providerConfig.format === "soniox-tts") {
+      return await handleSonioxSpeech(providerConfig, body, modelId, token);
     }
 
     if (providerConfig.format === "elevenlabs") {
@@ -916,6 +1118,10 @@ export async function handleAudioSpeech({
       return await handleXiaomiMimoSpeech(providerConfig, body, modelId, token, credentials);
     }
 
+    if (providerConfig.format === "dashscope-tts") {
+      return await handleDashscopeTtsSpeech(providerConfig, body, modelId, token, credentials);
+    }
+
     if (providerConfig.format === "minimax-tts") {
       return await handleMinimaxSpeech(providerConfig, body, modelId, token);
     }
@@ -928,28 +1134,56 @@ export async function handleAudioSpeech({
       return await handleTortoiseSpeech(providerConfig, body);
     }
 
+    if (providerConfig.format === "renderhour-tts") {
+      return await handleRenderhourSpeech({ providerConfig, body, modelId, credentials });
+    }
+
+    if (providerConfig.format === "ollama-tts") {
+      return await handleOllamaSpeech(providerConfig, body, modelId);
+    }
+
+    if (providerConfig.format === "syntx-audio") {
+      return await handleSyntxSpeech({
+        model: modelId,
+        body,
+        credentials,
+      });
+    }
+
     // Default: OpenAI-compatible JSON → audio stream proxy (also used by Qwen3)
+    let upstreamBody: Record<string, unknown> = {
+      model: modelId,
+      input: body.input,
+      voice: body.voice || providerConfig.defaultVoice || "alloy",
+      response_format: normalizeSpeechResponseFormat(body.response_format),
+      speed: body.speed || 1.0,
+      ...(typeof body.instructions === "string" && body.instructions
+        ? { instructions: body.instructions }
+        : {}),
+    };
+    if (isOpenRouterSpeech(providerConfig)) {
+      const routing = await applyOpenRouterRouting(
+        { ...upstreamBody, provider: body.provider },
+        "audio"
+      );
+      if ("error" in routing) return errorResponse(routing.status, routing.error);
+      upstreamBody = routing.body;
+    }
     const res = await fetch(providerConfig.baseUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         ...buildAuthHeaders(providerConfig, token),
       },
-      body: JSON.stringify({
-        model: modelId,
-        input: body.input,
-        voice: body.voice || "alloy",
-        response_format: body.response_format || "mp3",
-        speed: body.speed || 1.0,
-      }),
+      body: JSON.stringify(upstreamBody),
     });
 
     if (!res.ok) {
       return upstreamErrorResponse(res, await res.text());
     }
 
-    return audioStreamResponse(res);
+    return trackOpenRouterSpeech(res, audioStreamResponse(res), providerConfig.baseUrl, token);
   } catch (err) {
-    return errorResponse(500, `Speech request failed: ${err.message}`);
+    return audioErrorResponse(500, `Speech request failed: ${err.message}`);
   }
 }

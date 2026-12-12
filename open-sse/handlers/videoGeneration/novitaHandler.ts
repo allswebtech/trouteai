@@ -8,7 +8,9 @@
  */
 
 import { sanitizeErrorMessage } from "../../utils/error.ts";
-import { boundPollIntervalMs, boundPollTimeoutMs } from "../../utils/pollBounds.ts";
+import { sleep } from "../../utils/sleep.ts";
+import { clampVideoPollIntervalMs, clampPollTimeoutMs } from "../../utils/pollBounds.ts";
+import { abortedVideoResult } from "./abort.ts";
 import {
   buildNovitaPollUrl,
   buildNovitaSubmitBody,
@@ -28,12 +30,11 @@ interface NovitaHandlerArgs {
     info?: (scope: string, message: string) => void;
     error?: (scope: string, message: string) => void;
   } | null;
+  signal?: AbortSignal | null;
 }
 
 const DEFAULT_TIMEOUT_MS = 300_000;
 const DEFAULT_POLL_INTERVAL_MS = 2500;
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 type NovitaHandlerResult =
   | { success: true; data: { created: number; data: [{ url: string; format: string }] } }
@@ -72,13 +73,8 @@ function resolveNovitaTiming(body: NovitaHandlerArgs["body"]): {
   timeoutMs: number;
   pollIntervalMs: number;
 } {
-  // The request names these waits: keep them inside the shared poll bounds (pollBounds.ts).
-  const timeoutMs = boundPollTimeoutMs(
-    Number(body.timeout_ms) > 0 ? Number(body.timeout_ms) : DEFAULT_TIMEOUT_MS
-  );
-  const pollIntervalMs = boundPollIntervalMs(
-    Number(body.poll_interval_ms) > 0 ? Number(body.poll_interval_ms) : DEFAULT_POLL_INTERVAL_MS
-  );
+  const timeoutMs = clampPollTimeoutMs(body.timeout_ms, DEFAULT_TIMEOUT_MS);
+  const pollIntervalMs = clampVideoPollIntervalMs(body.poll_interval_ms, DEFAULT_POLL_INTERVAL_MS);
   return { timeoutMs, pollIntervalMs };
 }
 
@@ -88,13 +84,18 @@ async function pollNovitaTask(
   token: string,
   taskId: string,
   deadline: number,
-  pollIntervalMs: number
+  pollIntervalMs: number,
+  signal?: AbortSignal | null
 ): Promise<NovitaHandlerResult> {
   let lastStatus = "UNKNOWN";
 
   while (Date.now() < deadline) {
-    await sleep(pollIntervalMs);
-    const pollRes = await fetch(pollUrl, { headers: { Authorization: `Bearer ${token}` } });
+    await sleep(pollIntervalMs, signal);
+    if (signal?.aborted) return abortedVideoResult();
+    const pollRes = await fetch(pollUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+      ...(signal ? { signal } : {}),
+    });
     const pollData = await pollRes.json().catch(() => ({}));
     const result = parseNovitaTaskResult(pollData);
     lastStatus = result.status;
@@ -128,6 +129,7 @@ export async function handleNovitaVideoGeneration({
   body,
   credentials,
   log,
+  signal = null,
 }: NovitaHandlerArgs): Promise<NovitaHandlerResult> {
   const token = credentials?.apiKey || credentials?.accessToken;
   if (!token) {
@@ -157,15 +159,26 @@ export async function handleNovitaVideoGeneration({
       token,
       submitted.taskId,
       Date.now() + timeoutMs,
-      pollIntervalMs
+      pollIntervalMs,
+      signal
     );
   } catch (err) {
-    const e = (err ?? {}) as { message?: string; status?: number };
-    log?.error?.("VIDEO", `Novita video generation failed: ${e.message}`);
-    return {
-      success: false,
-      status: typeof e.status === "number" ? e.status : 502,
-      error: sanitizeErrorMessage(e.message || "Novita video generation failed"),
-    };
+    return novitaFailureResult(err, signal, log);
   }
+}
+
+/** A thrown submit/poll error as a result: 499 on caller abort, else the upstream status or 502. */
+function novitaFailureResult(
+  err: unknown,
+  signal: AbortSignal | null | undefined,
+  log: NovitaHandlerArgs["log"]
+): NovitaHandlerResult {
+  if (signal?.aborted) return abortedVideoResult();
+  const e = (err ?? {}) as { message?: string; status?: number };
+  log?.error?.("VIDEO", `Novita video generation failed: ${e.message}`);
+  return {
+    success: false,
+    status: typeof e.status === "number" ? e.status : 502,
+    error: sanitizeErrorMessage(e.message || "Novita video generation failed"),
+  };
 }

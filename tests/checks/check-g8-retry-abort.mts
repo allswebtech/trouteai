@@ -72,7 +72,8 @@ check("no answer is asked for after the cancel", cancelled.calls <= 2, `${cancel
 // A 429 and then a working answer: retried once after the wait, as before.
 const retried = await run([429, 200], null);
 check("a 429 then a working answer is retried and answers", retried.outcome === "answered" && retried.status === 200, `${retried.outcome} ${retried.status}`);
-check("the retry waited about 2 s", retried.ms >= 1800 && retried.ms < 4000, `${retried.ms} ms`);
+// The wait is jittered to between half and all of the 2 s delay (so parallel retries spread).
+check("the retry waited 1 to 2 s", retried.ms >= 900 && retried.ms < 4000, `${retried.ms} ms`);
 check("the same URL was asked twice", retried.calls === 2, `${retried.calls} fetch calls`);
 
 clearInterval(keepAlive);

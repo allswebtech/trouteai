@@ -1,10 +1,14 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { getProviderAlias } from "@/shared/constants/providers";
+import { SectionHeader } from "@trouteai/ui-kit/page-header";
+import { Badge, Button, ProviderCardGrid } from "@/shared/components";
+import { computeNextBlockedProviders } from "@/shared/utils/noAuthProviders";
 import type { ProviderEntry } from "../providerPageUtils";
 import ProviderCard from "./ProviderCard";
+import { CategoryDot } from "./CategoryDot";
 import ProviderCountBadge from "./ProviderCountBadge";
+import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 /** Provider shape consumed by {@link ProviderCard} for a no-auth entry. */
 interface NoAuthProvider {
@@ -32,14 +36,12 @@ interface NoAuthProvidersSectionProps {
   blockedEntries: NoAuthEntry[];
   /** Current blocked-provider list (id/alias), used to compute the un-block delta. */
   blockedProviders: string[];
-  /** Persist a new blocked-provider list after an un-block. */
+  /** Persist a new blocked-provider list after a block / un-block. */
   onBlockedChange: (next: string[]) => void;
-  /** Surface a failure message (un-block PATCH failed). */
+  /** Surface a failure message (block / un-block PATCH failed). */
   onError: (message: string) => void;
   testingMode: string | null;
   onBatchTest: (mode: string) => void;
-  /** Show the section's "Test all" button (an advanced tool, off by default). */
-  showTestAll?: boolean;
   onToggleProvider: (providerId: string, toggleAuthType: string, active: boolean) => void;
 }
 
@@ -47,6 +49,10 @@ interface NoAuthProvidersSectionProps {
  * The "No Auth" section of the providers page. Disabled (blocked) no-auth
  * providers are surfaced in a dedicated "Disabled" group with an Enable button
  * that un-blocks them in place, instead of vanishing from the page.
+ *
+ * No-auth providers usually have no connection rows, so their card toggle and the
+ * Disable all / Enable all actions write `settings.blockedProviders`; each change is
+ * also forwarded to `onToggleProvider` so any connection rows follow the same state.
  */
 export default function NoAuthProvidersSection({
   visibleEntries,
@@ -57,108 +63,182 @@ export default function NoAuthProvidersSection({
   onError,
   testingMode,
   onBatchTest,
-  showTestAll = true,
   onToggleProvider,
 }: NoAuthProvidersSectionProps) {
   const t = useTranslations("providers");
 
-  const handleUnblock = async (providerId: string) => {
-    const alias = getProviderAlias(providerId);
-    const keysToRemove = new Set([providerId, alias].filter(Boolean) as string[]);
+  const saveBlocked = async (body: Record<string, unknown>, sent: string[]) => {
+    const response = await fetch("/api/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(extractApiErrorMessage(data, "Failed to update provider"));
+    }
+    return Array.isArray(data.blockedProviders) ? (data.blockedProviders as string[]) : sent;
+  };
+
+  const updateBlocked = async (targetIds: string[], enable: boolean) => {
     const previous = blockedProviders;
-    const next = previous.filter((p) => !keysToRemove.has(p));
-    onBlockedChange(next);
+    onBlockedChange(computeNextBlockedProviders(previous, targetIds, enable));
+    // The last list the server confirmed: a failure part-way through Enable all shows that one.
+    let confirmed = previous;
     try {
-      const response = await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+      if (enable) {
         // Enable names the provider: the list alone never switches a keyless provider on.
-        body: JSON.stringify({ blockedProviders: next, enableNoAuthProvider: providerId }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(data?.error?.message || data?.error || "Failed to update provider");
+        // Enable all therefore saves once per provider, one after another (each save reads the last).
+        for (const providerId of targetIds) {
+          const next = computeNextBlockedProviders(confirmed, [providerId], true);
+          confirmed = await saveBlocked(
+            { blockedProviders: next, enableNoAuthProvider: providerId },
+            next
+          );
+        }
+      } else {
+        const next = computeNextBlockedProviders(previous, targetIds, false);
+        confirmed = await saveBlocked({ blockedProviders: next }, next);
       }
-      onBlockedChange(Array.isArray(data.blockedProviders) ? data.blockedProviders : next);
+      onBlockedChange(confirmed);
     } catch (error) {
-      onBlockedChange(previous);
+      onBlockedChange(confirmed);
       onError(error instanceof Error ? error.message : t("repairEnvFailed"));
     }
   };
 
+  /** Flip the given entries on/off: connection rows via onToggleProvider, plus the block list. */
+  const setEntriesActive = (entries: NoAuthEntry[], active: boolean) => {
+    for (const { providerId, toggleAuthType } of entries) {
+      onToggleProvider(providerId, toggleAuthType, active);
+    }
+    return updateBlocked(
+      entries.map((entry) => entry.providerId),
+      active
+    );
+  };
+
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-xl font-semibold flex items-center gap-2 flex-1 min-w-0">
-          {t("noAuthProviders")}{" "}
-          <span className="size-2.5 rounded-full bg-stone-500" title={t("noAuthLabel")} />
-          <ProviderCountBadge {...count} />
-        </h2>
-        <button
-          hidden={!showTestAll}
-          onClick={() => onBatchTest("no-auth")}
-          disabled={!!testingMode}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
-            testingMode === "no-auth"
-              ? "bg-primary/20 border-primary/40 text-primary animate-pulse"
-              : "bg-bg-subtle border-border text-text-muted hover:text-text-primary hover:border-primary/40"
-          }`}
-          title={t("testAll")}
-        >
-          <span
-            className={`material-symbols-outlined text-[14px]${testingMode === "no-auth" ? " animate-spin" : ""}`}
-          >
-            play_arrow
+      <SectionHeader
+        title={
+          <span className="flex items-center gap-2">
+            {t("noAuthProviders")}{" "}
+            <CategoryDot category="no-auth" size="md" label={t("noAuthLabel")} />
+            <ProviderCountBadge {...count} />
           </span>
-          {testingMode === "no-auth" ? t("testing") : t("testAll")}
-        </button>
-      </div>
-      <p className="text-sm text-text-muted -mt-2">{t("noAuthProvidersDesc")}</p>
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-4 gap-3">
-        {visibleEntries.map(({ providerId, provider, stats, toggleAuthType }) => (
+        }
+        description={t("noAuthProvidersDesc")}
+        actions={
+          <>
+            <Button
+              size="sm"
+              variant="outline"
+              icon="play_arrow"
+              loading={testingMode === "no-auth"}
+              onClick={() => onBatchTest("no-auth")}
+              disabled={!!testingMode}
+              title={t("testAll")}
+            >
+              {testingMode === "no-auth" ? t("testing") : t("testAll")}
+            </Button>
+            <BulkToggleButtons
+              canDisable={visibleEntries.length > 0}
+              canEnable={blockedEntries.length > 0}
+              onDisableAll={() => setEntriesActive(visibleEntries, false)}
+              onEnableAll={() => setEntriesActive(blockedEntries, true)}
+            />
+          </>
+        }
+      />
+      <ProviderCardGrid>
+        {visibleEntries.map((entry) => (
           <ProviderCard
-            key={providerId}
-            providerId={providerId}
-            provider={provider}
-            stats={stats}
+            key={entry.providerId}
+            providerId={entry.providerId}
+            provider={entry.provider}
+            stats={entry.stats}
             authType="no-auth"
-            onToggle={(active) => onToggleProvider(providerId, toggleAuthType, active)}
+            onToggle={(active) => setEntriesActive([entry], active)}
           />
         ))}
-      </div>
+      </ProviderCardGrid>
       {blockedEntries.length > 0 && (
         <div className="flex flex-col gap-2">
-          <p className="text-xs font-medium uppercase tracking-wide text-text-muted">
+          <p className="ci-eyebrow" data-weight="medium">
             {t("disabled")}
           </p>
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-4 gap-3">
-            {blockedEntries.map(({ providerId, provider }) => (
+          <ProviderCardGrid>
+            {blockedEntries.map((entry) => (
               <div
-                key={providerId}
-                className="flex items-center justify-between gap-2 rounded-card border border-border bg-bg-subtle px-3 py-2.5 opacity-80"
+                key={entry.providerId}
+                className="flex items-center justify-between gap-2 rounded-xl border border-border bg-bg-subtle px-3 py-2.5 opacity-80"
               >
                 <div className="flex min-w-0 flex-col">
                   <span className="truncate text-sm font-medium text-text-main">
-                    {provider.name}
+                    {entry.provider.name}
                   </span>
-                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-error">
-                    <span className="size-1.5 rounded-full bg-error" />
+                  <Badge variant="error" size="sm" dot className="self-start uppercase">
                     {t("disabled")}
-                  </span>
+                  </Badge>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleUnblock(providerId)}
-                  className="shrink-0 rounded-md border border-border px-2 py-1 text-xs font-medium text-text-muted transition-colors hover:border-primary/40 hover:text-text-primary"
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setEntriesActive([entry], true)}
+                  className="shrink-0"
                   title={t("enableProvider")}
                 >
                   {t("enableProvider")}
-                </button>
+                </Button>
               </div>
             ))}
-          </div>
+          </ProviderCardGrid>
         </div>
       )}
     </div>
+  );
+}
+
+interface BulkToggleButtonsProps {
+  canDisable: boolean;
+  canEnable: boolean;
+  onDisableAll: () => void;
+  onEnableAll: () => void;
+}
+
+/** "Disable all" (visible cards) / "Enable all" (disabled cards) section actions. */
+function BulkToggleButtons({
+  canDisable,
+  canEnable,
+  onDisableAll,
+  onEnableAll,
+}: BulkToggleButtonsProps) {
+  const tc = useTranslations("common");
+  return (
+    <>
+      {canDisable && (
+        <Button
+          size="sm"
+          variant="outline"
+          icon="block"
+          onClick={onDisableAll}
+          title={`${tc("disable")} ${tc("all")}`}
+        >
+          {tc("disable")} {tc("all")}
+        </Button>
+      )}
+      {canEnable && (
+        <Button
+          size="sm"
+          variant="outline"
+          icon="check_circle"
+          onClick={onEnableAll}
+          title={`${tc("enable")} ${tc("all")}`}
+        >
+          {tc("enable")} {tc("all")}
+        </Button>
+      )}
+    </>
   );
 }

@@ -1,8 +1,15 @@
 "use client";
 
-import { useState, useMemo, useCallback, useRef, useEffect } from "react";
+import { useState, useMemo, useCallback } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import Card from "../Card";
+import Icon from "../Icon";
+import Input from "../Input";
+import Tooltip from "../Tooltip";
+import { HeatCell, heatLevel } from "@trouteai/ui-kit/heat-cell";
+import { ActivityCalendar } from "./ActivityCalendar";
+import { useDisplayTimeZone } from "@/shared/hooks/useDisplayTimeZone";
+import { dateKeyInTimeZone, shiftDateKey } from "@/shared/utils/displayTimeZone";
 import { PROVIDER_COLORS } from "./chartColors";
 import {
   fmtCompact as fmt,
@@ -15,6 +22,15 @@ import {
   translateCostText,
   type TranslationFn,
 } from "@/shared/utils/serviceTierLabels";
+import { SortableTableHead, type DataTableSortDirection } from "@trouteai/ui-kit/data-table-shell";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
 
 function createDateFormatter(locale: string, options: Intl.DateTimeFormatOptions) {
   try {
@@ -24,73 +40,69 @@ function createDateFormatter(locale: string, options: Intl.DateTimeFormatOptions
   }
 }
 
-// ── Sort Indicator (shared by tables) ──────────────────────────────────────
-
-export function SortIndicator({ active, sortOrder }: { active: boolean; sortOrder: string }) {
-  if (!active) {
-    return (
-      <span className="material-symbols-outlined text-[12px] opacity-0 group-hover:opacity-30">
-        unfold_more
-      </span>
-    );
-  }
-  return (
-    <span className="material-symbols-outlined text-[12px] text-primary-text">
-      {sortOrder === "asc" ? "expand_less" : "expand_more"}
-    </span>
-  );
-}
-
 // ── StatCard (primary KPI) ─────────────────────────────────────────────────
-
-/**
- * Values are neutral by default. Only semantic colors (success / warning /
- * error / primary link) are honored; decorative palette colors fall back to
- * text-text-main so numbers never carry color without meaning.
- */
-const SEMANTIC_VALUE_CLASSES = new Set([
-  "text-success",
-  "text-warning",
-  "text-error",
-  "text-primary-text",
-  "text-text-main",
-  "text-text-muted",
-]);
-
-function semanticValueClass(color?: string) {
-  return color && SEMANTIC_VALUE_CLASSES.has(color) ? color : "text-text-main";
-}
 
 export function StatCard({
   icon,
   label,
   value,
   subValue,
+  tooltip,
   color = "text-text-main",
 }: {
   icon: any;
   label: any;
   value: any;
   subValue?: any;
+  tooltip?: string;
   color?: string;
 }) {
+  const isCost = String(label).toLowerCase().includes("cost");
+  const tooltipText = tooltip
+    ? String(tooltip).includes(":")
+      ? tooltip
+      : isCost
+        ? `cost : ${String(tooltip).startsWith("$") ? tooltip : `$${tooltip}`}`
+        : `tokens : ${tooltip} tokens`
+    : null;
+
+  const valueElement = (
+    <span
+      className={`text-2xl font-semibold ${color} truncate cursor-default`}
+      data-tooltip={tooltip}
+      title={
+        tooltip || (typeof value !== "string" && typeof value !== "number")
+          ? undefined
+          : String(value)
+      }
+    >
+      {value}
+    </span>
+  );
+
   return (
-    <Card padding="sm" className="flex flex-col min-w-0">
-      <div className="flex items-center gap-1.5 text-xs font-medium text-text-muted min-w-0">
-        <span className="material-symbols-outlined text-[18px] shrink-0" aria-hidden="true">
-          {icon}
-        </span>
-        <span className="truncate" title={typeof label === "string" ? label : undefined}>
-          {label}
-        </span>
+    <Card className="px-4 py-3 flex flex-col gap-1 min-w-0">
+      <div className="flex items-center gap-1.5 text-text-muted text-2xs uppercase font-semibold tracking-wide min-w-0">
+        <Icon name={icon} size={14} />
+        <span className="truncate">{label}</span>
       </div>
-      <span
-        className={`mt-1 text-2xl font-semibold tracking-tight tabular-nums truncate ${semanticValueClass(color)}`}
-        title={String(value)}
-      >
-        {value}
-      </span>
-      {subValue && <span className="mt-0.5 text-xs text-text-muted truncate">{subValue}</span>}
+      {tooltipText ? (
+        <Tooltip
+          content={
+            <div className="flex flex-col gap-0.5 text-left py-0.5 min-w-[140px]">
+              <div className="font-semibold text-xs">{label}</div>
+              <div className="font-mono text-xs tracking-wide opacity-80">{tooltipText}</div>
+            </div>
+          }
+          className="w-fit max-w-full"
+          delayMs={150}
+        >
+          {valueElement}
+        </Tooltip>
+      ) : (
+        valueElement
+      )}
+      {subValue && <span className="text-xs text-text-muted truncate">{subValue}</span>}
     </Card>
   );
 }
@@ -99,7 +111,10 @@ export function StatCard({
 
 export type CompactStatSection = {
   title: string;
-  items: Array<{ icon: string; label: string; value: any; color?: string }>;
+  /** One plain sentence under the title saying what the figures count. */
+  description?: string;
+  testId?: string;
+  items: Array<{ icon: string; label: string; value: any; tooltip?: string; color?: string }>;
   /** On mobile use 1 column instead of 2 — useful when values can be long (model names, etc.) */
   wideValues?: boolean;
 };
@@ -109,9 +124,14 @@ export function CompactStatGrid({ sections }: { sections: CompactStatSection[] }
     <Card className="px-5 py-4">
       <div className="flex flex-col gap-3">
         {sections.map((section, si) => (
-          <div key={si}>
+          <div key={si} data-testid={section.testId}>
             {si > 0 && <div className="border-t border-border mb-3" />}
-            <div className="text-sm font-semibold text-text-main mb-2">{section.title}</div>
+            <div className="text-3xs uppercase font-semibold tracking-widest text-text-muted mb-2">
+              {section.title}
+            </div>
+            {section.description && (
+              <p className="text-xs text-text-muted -mt-1 mb-2">{section.description}</p>
+            )}
             <div
               className={
                 section.wideValues
@@ -119,32 +139,52 @@ export function CompactStatGrid({ sections }: { sections: CompactStatSection[] }
                   : "grid grid-cols-2 md:grid-cols-4 gap-x-5 gap-y-2"
               }
             >
-              {section.items.map((stat, i) => (
-                <div key={i} className="flex items-center justify-between gap-2 min-w-0 py-0.5">
-                  <div
-                    className={`flex items-center gap-1.5 ${section.wideValues ? "shrink-0" : "min-w-0"}`}
-                  >
-                    <span
-                      className="material-symbols-outlined text-[16px] text-text-muted shrink-0"
-                      aria-hidden="true"
-                    >
-                      {stat.icon}
-                    </span>
-                    <span
-                      className={`text-xs font-medium text-text-muted ${section.wideValues ? "whitespace-nowrap" : "truncate"}`}
-                      title={stat.label}
-                    >
-                      {stat.label}
-                    </span>
-                  </div>
+              {section.items.map((stat, i) => {
+                const statValueEl = (
                   <span
-                    className={`text-sm font-semibold tabular-nums text-right ${section.wideValues ? "truncate min-w-0" : "shrink-0"} ${semanticValueClass(stat.color)}`}
-                    title={String(stat.value)}
+                    className={`text-sm font-semibold text-right cursor-default ${section.wideValues ? "truncate min-w-0" : "shrink-0"} ${stat.color || "text-text-main"}`}
+                    data-tooltip={stat.tooltip}
+                    title={stat.tooltip ? undefined : String(stat.value)}
                   >
                     {stat.value}
                   </span>
-                </div>
-              ))}
+                );
+
+                return (
+                  <div key={i} className="flex items-center justify-between gap-2 min-w-0 py-0.5">
+                    <div
+                      className={`flex items-center gap-1.5 ${section.wideValues ? "shrink-0" : "min-w-0"}`}
+                    >
+                      <Icon name={stat.icon} size={14} className="text-text-muted" />
+                      <span
+                        className={`text-2xs uppercase font-semibold tracking-wide text-text-muted ${section.wideValues ? "whitespace-nowrap" : "truncate"}`}
+                      >
+                        {stat.label}
+                      </span>
+                    </div>
+                    {stat.tooltip ? (
+                      <Tooltip
+                        content={
+                          <div className="flex flex-col gap-0.5 text-left py-0.5 min-w-[120px]">
+                            <div className="font-semibold text-xs">{stat.label}</div>
+                            <div className="font-mono text-xs tracking-wide opacity-80">
+                              {String(stat.tooltip).includes(":")
+                                ? stat.tooltip
+                                : `${stat.label.toLowerCase().includes("cost") ? "cost" : "tokens"} : ${stat.tooltip}`}
+                            </div>
+                          </div>
+                        }
+                        className={section.wideValues ? "truncate min-w-0" : "shrink-0"}
+                        delayMs={150}
+                      >
+                        {statValueEl}
+                      </Tooltip>
+                    ) : (
+                      statValueEl
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         ))}
@@ -155,93 +195,14 @@ export function CompactStatGrid({ sections }: { sections: CompactStatSection[] }
 
 // ── ActivityHeatmap ────────────────────────────────────────────────────────
 
-export function ActivityHeatmap({ activityMap }) {
+export function ActivityHeatmap({ activityMap }: { activityMap?: Record<string, number> }) {
   const t = useTranslations("analytics");
   const locale = useLocale();
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const monthFormatter = useMemo(() => createDateFormatter(locale, { month: "short" }), [locale]);
-  const weekdayFormatter = useMemo(
-    () => createDateFormatter(locale, { weekday: "short" }),
-    [locale]
-  );
-
-  const cells = useMemo(() => {
-    const today = new Date();
-    const days = [];
-    let maxVal = 0;
-
-    for (let i = 364; i >= 0; i--) {
-      const d = new Date(today);
-      d.setDate(d.getDate() - i);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-      const val = activityMap?.[key] || 0;
-      if (val > maxVal) maxVal = val;
-      days.push({ date: key, value: val, dayOfWeek: d.getDay() });
-    }
-
-    return { days, maxVal };
-  }, [activityMap]);
-
-  const weeks = useMemo(() => {
-    const w = [];
-    let current = [];
-    const firstDay = cells.days[0]?.dayOfWeek || 0;
-    for (let i = 0; i < firstDay; i++) {
-      current.push(null);
-    }
-    for (const day of cells.days) {
-      current.push(day);
-      if (current.length === 7) {
-        w.push(current);
-        current = [];
-      }
-    }
-    if (current.length > 0) w.push(current);
-    return w;
-  }, [cells]);
-
-  // Auto-scroll to the right edge so the current date is visible
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
-    }
-  }, [weeks]);
-  const monthLabels = useMemo(() => {
-    const labels = [];
-    let lastMonth = -1;
-    weeks.forEach((week, weekIdx) => {
-      const firstDay = week.find((d) => d !== null);
-      if (firstDay) {
-        // The key is a local "YYYY-MM-DD"; new Date(key) would read it as UTC midnight,
-        // which is the day before west of UTC.
-        const m = Number(firstDay.date.slice(5, 7)) - 1;
-        if (m !== lastMonth) {
-          labels.push({ weekIdx, label: monthFormatter.format(new Date(2024, m, 1)) });
-          lastMonth = m;
-        }
-      }
-    });
-    return labels;
-  }, [monthFormatter, weeks]);
-
-  const weekdayLabels = useMemo(
-    () => [1, 3, 5].map((day) => weekdayFormatter.format(new Date(2024, 0, 7 + day))),
-    [weekdayFormatter]
-  );
-
-  function getCellColor(value) {
-    if (!value || value === 0) return "bg-surface-2";
-    const intensity = Math.min(value / (cells.maxVal || 1), 1);
-    if (intensity < 0.25) return "bg-primary/20";
-    if (intensity < 0.5) return "bg-primary/40";
-    if (intensity < 0.75) return "bg-primary/60";
-    return "bg-primary/90";
-  }
 
   return (
     <Card className="p-4 h-full min-w-0 overflow-hidden">
       <div className="flex items-center justify-between mb-3">
-        <h3 className="text-sm font-semibold text-text-main">{t("overview")}</h3>
+        <h3 className="text-sm text-text-muted uppercase">{t("overview")}</h3>
         <span className="text-xs text-text-muted">
           {t("activitySummary", {
             active: Object.keys(activityMap || {}).length,
@@ -253,72 +214,30 @@ export function ActivityHeatmap({ activityMap }) {
         </span>
       </div>
 
-      <div ref={scrollRef} className="overflow-x-auto">
-        <div className="w-max">
-          <div className="flex gap-[3px] mb-1 ml-6" style={{ fontSize: "10px" }}>
-            {monthLabels.map((m, i) => (
-              <span
-                key={i}
-                className="text-text-muted"
-                style={{
-                  position: "relative",
-                  left: `${m.weekIdx * 13}px`,
-                  marginLeft: i === 0 ? 0 : "-20px",
-                }}
-              >
-                {m.label}
-              </span>
-            ))}
-          </div>
-
-          <div className="flex gap-[3px]">
-            <div className="flex flex-col gap-[3px] shrink-0 text-[10px] text-text-muted pr-1 sticky left-0 z-10 bg-surface">
-              <span className="h-[10px]"></span>
-              <span className="h-[10px] leading-[10px]">{weekdayLabels[0]}</span>
-              <span className="h-[10px]"></span>
-              <span className="h-[10px] leading-[10px]">{weekdayLabels[1]}</span>
-              <span className="h-[10px]"></span>
-              <span className="h-[10px] leading-[10px]">{weekdayLabels[2]}</span>
-              <span className="h-[10px]"></span>
-            </div>
-
-            {weeks.map((week, wi) => (
-              <div key={wi} className="flex flex-col gap-[3px]">
-                {week.map((day, di) => (
-                  <div
-                    key={di}
-                    title={
-                      day
-                        ? t("activityCellTitle", { date: day.date, tokens: fmtFull(day.value) })
-                        : ""
-                    }
-                    className={`w-[10px] h-[10px] rounded-[2px] ${day ? getCellColor(day.value) : "bg-transparent"}`}
-                  />
-                ))}
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      <div className="flex items-center gap-1 mt-2 ml-6 text-[10px] text-text-muted">
-        <span>{t("activityLess")}</span>
-        <div className="w-[10px] h-[10px] rounded-[2px] bg-surface-2" />
-        <div className="w-[10px] h-[10px] rounded-[2px] bg-primary/20" />
-        <div className="w-[10px] h-[10px] rounded-[2px] bg-primary/40" />
-        <div className="w-[10px] h-[10px] rounded-[2px] bg-primary/60" />
-        <div className="w-[10px] h-[10px] rounded-[2px] bg-primary/90" />
-        <span>{t("activityMore")}</span>
-      </div>
+      <ActivityCalendar
+        ariaLabel={t("overview")}
+        activityMap={activityMap}
+        lessLabel={t("activityLess")}
+        moreLabel={t("activityMore")}
+        locale={locale}
+        valueFormatter={(value) => `${fmtFull(value)} ${t("tokens")}`}
+      />
     </Card>
   );
 }
 
-export function ApiKeyTable({ byApiKey }) {
+export function ApiKeyTable({
+  byApiKey,
+  displayMode = "compact",
+}: {
+  byApiKey: any;
+  displayMode?: "compact" | "exact";
+}) {
   const t = useTranslations("analytics");
+  const locale = useLocale();
   const [query, setQuery] = useState("");
   const [sortBy, setSortBy] = useState("totalTokens");
-  const [sortOrder, setSortOrder] = useState("desc");
+  const [sortOrder, setSortOrder] = useState<DataTableSortDirection>("desc");
 
   const data = useMemo(() => byApiKey || [], [byApiKey]);
 
@@ -345,24 +264,19 @@ export function ApiKeyTable({ byApiKey }) {
     return arr;
   }, [filtered, sortBy, sortOrder]);
 
-  const toggleSort = useCallback(
-    (field) => {
-      if (sortBy === field) {
-        setSortOrder((prev) => (prev === "asc" ? "desc" : "asc"));
-        return;
-      }
-      setSortBy(field);
-      setSortOrder("desc");
-    },
-    [sortBy]
-  );
+  // The kit's SortableTableHead computes the next direction (flip on the active column,
+  // "desc" on a new one) — the same rule the legacy header click applied.
+  const toggleSort = useCallback((field: string, direction: DataTableSortDirection) => {
+    setSortBy(field);
+    setSortOrder(direction);
+  }, []);
 
   const hasData = data.length > 0;
 
   if (!hasData) {
     return (
       <Card className="p-4 flex-1">
-        <h3 className="text-sm font-semibold text-text-main mb-3">{t("chartApiKeyBreakdown")}</h3>
+        <h3 className="text-sm text-text-muted uppercase mb-3">{t("chartApiKeyBreakdown")}</h3>
         <div className="text-center text-text-muted text-sm py-8">{t("chartNoData")}</div>
       </Card>
     );
@@ -371,100 +285,121 @@ export function ApiKeyTable({ byApiKey }) {
   return (
     <Card className="overflow-hidden">
       <div className="p-4 border-b border-border flex items-center justify-between gap-3">
-        <h3 className="text-sm font-semibold text-text-main">{t("chartApiKeyBreakdown")}</h3>
-        <input
-          type="text"
+        <h3 className="text-sm text-text-muted uppercase">{t("chartApiKeyBreakdown")}</h3>
+        <Input
+          type="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder={t("filterSearchKeys")}
-          className="w-full max-w-[220px] h-8 px-3 rounded-control bg-surface border border-border text-xs text-text-main placeholder:text-text-muted focus:outline-none focus:border-primary"
+          aria-label={t("filterSearchKeys")}
+          icon="search"
+          className="w-full max-w-[220px]"
         />
       </div>
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead className="text-xs font-medium text-text-muted bg-surface-2/60">
-            <tr>
-              <th
-                className="px-4 py-2.5 text-left cursor-pointer group"
-                onClick={() => toggleSort("apiKeyName")}
+      <Table
+        containerClassName="rounded-none border-0"
+        className="text-sm"
+        scrollbarLabel={t("chartApiKeyBreakdown")}
+        scrollLabel={t("chartApiKeyBreakdown")}
+      >
+        <TableHeader>
+          <TableRow>
+            <SortableTableHead
+              direction={sortBy === "apiKeyName" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("apiKeyName", direction)}
+            >
+              {t("chartApiKey")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "requests" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("requests", direction)}
+            >
+              {t("chartRequests")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "promptTokens" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("promptTokens", direction)}
+            >
+              {t("chartInput")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "completionTokens" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("completionTokens", direction)}
+            >
+              {t("chartOutput")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "totalTokens" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("totalTokens", direction)}
+            >
+              {t("chartTotal")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "cost" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("cost", direction)}
+            >
+              {t("chartCost")}
+            </SortableTableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {sorted.map((row, i) => (
+            <TableRow key={`${row.apiKeyId || row.apiKeyName || "key"}-${i}`}>
+              <TableCell className="px-4 py-2.5">
+                <span className="font-medium" title={row.apiKeyName || row.apiKeyId || "unknown"}>
+                  {maskApiKeyLabel(row.apiKeyName, row.apiKeyId)}
+                </span>
+              </TableCell>
+              <TableCell className="px-4 py-2.5 text-right font-mono text-text-muted">
+                {fmtFull(row.requests)}
+              </TableCell>
+              <TableCell
+                className="px-4 py-2.5 text-right font-mono text-primary"
+                title={
+                  displayMode === "exact" ? `~${fmt(row.promptTokens)}` : fmtFull(row.promptTokens)
+                }
               >
-                {t("chartApiKey")}{" "}
-                <SortIndicator active={sortBy === "apiKeyName"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("requests")}
+                {displayMode === "exact" ? fmtFull(row.promptTokens) : fmt(row.promptTokens)}
+              </TableCell>
+              <TableCell
+                className="px-4 py-2.5 text-right font-mono text-success"
+                title={
+                  displayMode === "exact"
+                    ? `~${fmt(row.completionTokens)}`
+                    : fmtFull(row.completionTokens)
+                }
               >
-                {t("chartRequests")}{" "}
-                <SortIndicator active={sortBy === "requests"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("promptTokens")}
+                {displayMode === "exact"
+                  ? fmtFull(row.completionTokens)
+                  : fmt(row.completionTokens)}
+              </TableCell>
+              <TableCell
+                className="px-4 py-2.5 text-right font-mono"
+                title={
+                  displayMode === "exact" ? `~${fmt(row.totalTokens)}` : fmtFull(row.totalTokens)
+                }
               >
-                {t("chartInput")}{" "}
-                <SortIndicator active={sortBy === "promptTokens"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("completionTokens")}
-              >
-                {t("chartOutput")}{" "}
-                <SortIndicator active={sortBy === "completionTokens"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("totalTokens")}
-              >
-                {t("chartTotal")}{" "}
-                <SortIndicator active={sortBy === "totalTokens"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("cost")}
-              >
-                {t("chartCost")} <SortIndicator active={sortBy === "cost"} sortOrder={sortOrder} />
-              </th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border">
-            {sorted.map((row, i) => (
-              <tr
-                key={`${row.apiKeyId || row.apiKeyName || "key"}-${i}`}
-                className="hover:bg-surface-2/60 transition-colors"
-              >
-                <td className="px-4 py-2.5">
-                  <span className="font-medium" title={row.apiKeyName || row.apiKeyId || "unknown"}>
-                    {maskApiKeyLabel(row.apiKeyName, row.apiKeyId)}
-                  </span>
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-muted">
-                  {fmtFull(row.requests)}
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-main">
-                  {fmt(row.promptTokens)}
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-main">
-                  {fmt(row.completionTokens)}
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-text-main">
-                  {fmt(row.totalTokens)}
-                </td>
-                <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-main">
-                  {fmtCost(row.cost)}
-                </td>
-              </tr>
-            ))}
-            {sorted.length === 0 && (
-              <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-text-muted">
-                  {t("filterNoKeysMatch")}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+                {displayMode === "exact" ? fmtFull(row.totalTokens) : fmt(row.totalTokens)}
+              </TableCell>
+              <TableCell className="px-4 py-2.5 text-right font-mono text-warning">
+                {fmtCost(row.cost, locale)}
+              </TableCell>
+            </TableRow>
+          ))}
+          {sorted.length === 0 && (
+            <TableRow>
+              <TableCell colSpan={6} className="px-4 py-8 text-center text-text-muted">
+                {t("filterNoKeysMatch")}
+              </TableCell>
+            </TableRow>
+          )}
+        </TableBody>
+      </Table>
     </Card>
   );
 }
@@ -472,24 +407,23 @@ export function ApiKeyTable({ byApiKey }) {
 export function MostActiveDay7d({ activityMap }) {
   const t = useTranslations("analytics");
   const locale = useLocale();
+  const timeZone = useDisplayTimeZone();
+  const today = dateKeyInTimeZone(new Date(), timeZone);
   const weekdayFormatter = useMemo(
-    () => createDateFormatter(locale, { weekday: "long" }),
+    () => createDateFormatter(locale, { weekday: "long", timeZone: "UTC" }),
     [locale]
   );
   const dateFormatter = useMemo(
-    () => createDateFormatter(locale, { month: "short", day: "numeric" }),
+    () => createDateFormatter(locale, { month: "short", day: "numeric", timeZone: "UTC" }),
     [locale]
   );
   const data = useMemo(() => {
     if (!activityMap) return null;
-    const today = new Date();
     let peakKey = null;
     let peakVal = 0;
 
     for (let i = 0; i < 7; i++) {
-      const d = new Date(today);
-      d.setDate(d.getDate() - i);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const key = shiftDateKey(today, -i);
       const val = activityMap[key] || 0;
       if (val > peakVal) {
         peakVal = val;
@@ -498,28 +432,44 @@ export function MostActiveDay7d({ activityMap }) {
     }
     if (!peakKey || peakVal === 0) return null;
 
-    const peakDate = new Date(peakKey + "T12:00:00");
+    const peakDate = new Date(`${peakKey}T00:00:00Z`);
     return {
       weekday: weekdayFormatter.format(peakDate),
       label: dateFormatter.format(peakDate),
       tokens: peakVal,
     };
-  }, [activityMap, dateFormatter, weekdayFormatter]);
+  }, [activityMap, dateFormatter, today, weekdayFormatter]);
 
   return (
     <Card className="p-4 flex flex-col justify-center" style={{ flex: 1, minHeight: 0 }}>
-      <h3 className="text-sm font-semibold text-text-main mb-2">{t("mostActiveDay")}</h3>
+      <h3 className="text-xs uppercase mb-2" style={{ color: "var(--color-text-muted)" }}>
+        {t("mostActiveDay")}
+      </h3>
       {data ? (
         <>
-          <span
-            className="text-xl font-semibold tracking-tight text-text-main capitalize"
-            style={{ lineHeight: 1.2 }}
-          >
+          <span className="text-xl font-semibold capitalize" style={{ lineHeight: 1.2 }}>
             {data.weekday}
           </span>
-          <span className="text-xs mt-1" style={{ color: "var(--color-text-muted)" }}>
-            {t("datedTokenCount", { date: data.label, tokens: fmt(data.tokens) })}
-          </span>
+          <Tooltip
+            content={
+              <div className="flex flex-col gap-0.5 text-left py-0.5 min-w-[140px]">
+                <div className="font-semibold text-xs">{data.weekday}</div>
+                <div className="font-mono text-xs tracking-wide opacity-80">
+                  tokens : {fmtFull(data.tokens)} tokens
+                </div>
+              </div>
+            }
+            className="w-fit max-w-full"
+            delayMs={150}
+          >
+            <span
+              className="text-xs mt-1 cursor-default"
+              style={{ color: "var(--color-text-muted)" }}
+              data-tooltip={fmtFull(data.tokens)}
+            >
+              {t("datedTokenCount", { date: data.label, tokens: fmt(data.tokens) })}
+            </span>
+          </Tooltip>
         </>
       ) : (
         <span className="text-xs" style={{ color: "var(--color-text-muted)" }}>
@@ -532,76 +482,60 @@ export function MostActiveDay7d({ activityMap }) {
 
 // ── WeeklySquares7d ────────────────────────────────────────────────────────
 
+/** Days the activity calendar shows (see ActivityCalendar). */
+const CALENDAR_DAYS = 365;
+
 export function WeeklySquares7d({ activityMap }) {
   const t = useTranslations("analytics");
   const locale = useLocale();
+  const timeZone = useDisplayTimeZone();
+  const today = dateKeyInTimeZone(new Date(), timeZone);
   const weekdayFormatter = useMemo(
-    () => createDateFormatter(locale, { weekday: "short" }),
+    () => createDateFormatter(locale, { weekday: "short", timeZone: "UTC" }),
     [locale]
   );
   const dateFormatter = useMemo(
-    () => createDateFormatter(locale, { month: "short", day: "numeric" }),
+    () => createDateFormatter(locale, { month: "short", day: "numeric", timeZone: "UTC" }),
     [locale]
   );
   const days = useMemo(() => {
     if (!activityMap) return [];
-    const today = new Date();
-    const result = [];
-    let maxVal = 0;
+    // The scale is the peak of the year the calendar beside this strip shows, not of the seven
+    // days, so a day sits on the same step in both.
+    let yearMax = 0;
+    for (let i = 0; i < CALENDAR_DAYS; i++) {
+      yearMax = Math.max(yearMax, activityMap[shiftDateKey(today, -i)] || 0);
+    }
 
+    const result = [];
     for (let i = 6; i >= 0; i--) {
-      const d = new Date(today);
-      d.setDate(d.getDate() - i);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const key = shiftDateKey(today, -i);
+      const date = new Date(`${key}T00:00:00Z`);
       const val = activityMap[key] || 0;
-      if (val > maxVal) maxVal = val;
       result.push({
         key,
         val,
-        label: weekdayFormatter.format(d),
-        dateLabel: dateFormatter.format(d),
+        level: heatLevel(val, yearMax),
+        label: weekdayFormatter.format(date),
+        dateLabel: dateFormatter.format(date),
       });
     }
-    return result.map((d) => ({ ...d, intensity: maxVal > 0 ? d.val / maxVal : 0 }));
-  }, [activityMap, dateFormatter, weekdayFormatter]);
-
-  function getSquareStyle(intensity) {
-    if (intensity === 0) return { background: "var(--color-surface-2)" };
-    const pct = Math.round((0.15 + intensity * 0.75) * 100);
-    return {
-      background: `color-mix(in srgb, var(--color-primary) ${pct}%, transparent)`,
-    };
-  }
+    return result;
+  }, [activityMap, dateFormatter, today, weekdayFormatter]);
 
   return (
-    <Card className="p-4 flex flex-col justify-center" style={{ flex: 1, minHeight: 0 }}>
-      <h3 className="text-sm font-semibold text-text-main mb-3">{t("chartWeekly")}</h3>
-      <div style={{ display: "flex", alignItems: "flex-end", gap: 6, justifyContent: "center" }}>
-        {days.map((d, i) => (
-          <div
-            key={d.key}
-            style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}
-          >
-            <div
+    <Card className="flex min-h-0 flex-1 flex-col justify-center p-4">
+      <h3 className="mb-3 text-xs uppercase text-text-muted">{t("chartWeekly")}</h3>
+      <div className="flex items-end justify-center gap-1.5">
+        {days.map((d) => (
+          <div key={d.key} className="flex flex-col items-center gap-1">
+            <HeatCell
+              size="lg"
+              level={d.level}
+              label={t("activityCellTitle", { date: d.dateLabel, tokens: fmtFull(d.val) })}
               title={t("activityCellTitle", { date: d.dateLabel, tokens: fmtFull(d.val) })}
-              style={{
-                width: 36,
-                height: 36,
-                borderRadius: 6,
-                ...getSquareStyle(d.intensity),
-                transition: "all 0.2s",
-                cursor: "default",
-              }}
             />
-            <span
-              style={{
-                fontSize: 9,
-                fontWeight: 500,
-                color: "var(--color-text-muted)",
-              }}
-            >
-              {d.label}
-            </span>
+            <span className="text-3xs text-text-muted">{d.label}</span>
           </div>
         ))}
       </div>
@@ -620,25 +554,25 @@ function getServiceTierIcon(serviceTier) {
 }
 
 function getServiceTierIconClass(serviceTier) {
-  if (serviceTier === "priority") return "text-primary-text";
+  if (serviceTier === "priority") return "text-info";
   if (serviceTier === "flex") return "text-success";
   return "text-text-muted";
 }
 
 function getServiceTierBarClass(serviceTier) {
-  if (serviceTier === "priority") return "bg-primary";
+  if (serviceTier === "priority") return "bg-info";
   if (serviceTier === "flex") return "bg-success";
   return "bg-text-muted/50";
 }
 
 function getServiceTierCostClass(serviceTier) {
-  // Savings (flex) is a good outcome; everything else is a plain value.
-  return serviceTier === "flex" ? "text-success" : "text-text-main";
+  return serviceTier === "flex" ? "text-success" : "text-warning";
 }
 
 export function ServiceTierBreakdown({ byServiceTier, summary }) {
   const t = useTranslations("costs") as TranslationFn;
   const tAnalytics = useTranslations("analytics");
+  const locale = useLocale();
   const data = useMemo(() => byServiceTier || [], [byServiceTier]);
   const totalRequests = Number(summary?.totalRequests || 0);
   const totalCost = Number(summary?.totalCost || 0);
@@ -648,12 +582,12 @@ export function ServiceTierBreakdown({ byServiceTier, summary }) {
   }
 
   return (
-    <Card padding="none" className="overflow-hidden">
+    <Card className="overflow-hidden">
       <div className="p-4 border-b border-border flex items-center justify-between gap-3">
-        <h3 className="text-sm font-semibold text-text-main">
+        <h3 className="text-sm text-text-muted uppercase">
           {translateCostText(t, "serviceTierBreakdownTitle", "Service Tier")}
         </h3>
-        <span className="text-xs text-text-muted">
+        <span className="text-2xs text-text-muted">
           {translateCostText(t, "serviceTierBreakdownSubtitle", "Fast / Flex / Standard split")}
         </span>
       </div>
@@ -679,20 +613,18 @@ export function ServiceTierBreakdown({ byServiceTier, summary }) {
               : "";
           const costDetailText =
             isFlex && costSavings > 0
-              ? `${fmtCost(costSavings)} ${translateCostText(t, "serviceTierCostSaved", "saved")}`
+              ? `${fmtCost(costSavings, locale)} ${translateCostText(t, "serviceTierCostSaved", "saved")}`
               : `${costPct}% ${translateCostText(t, "serviceTierCostShareSuffix", "of cost")}`;
 
           return (
             <div key={tier.serviceTier} className="p-4 flex flex-col gap-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
-                  <span
-                    className={`material-symbols-outlined text-[18px] ${getServiceTierIconClass(
-                      tier.serviceTier
-                    )}`}
-                  >
-                    {getServiceTierIcon(tier.serviceTier)}
-                  </span>
+                  <Icon
+                    name={getServiceTierIcon(tier.serviceTier)}
+                    size={18}
+                    className={getServiceTierIconClass(tier.serviceTier)}
+                  />
                   <div>
                     <div className="text-sm font-semibold text-text-main">{tierLabel}</div>
                     <div className="text-xs text-text-muted">
@@ -706,16 +638,23 @@ export function ServiceTierBreakdown({ byServiceTier, summary }) {
                 </div>
                 <div className="text-right">
                   <div
-                    className={`font-mono tabular-nums text-sm font-semibold ${getServiceTierCostClass(
+                    className={`font-mono text-sm font-semibold ${getServiceTierCostClass(
                       tier.serviceTier
                     )}`}
                   >
-                    {fmtCost(tier.cost)}
+                    {fmtCost(tier.cost, locale)}
                   </div>
                   <div className="text-xs text-text-muted">{costDetailText}</div>
                 </div>
               </div>
-              <div className="h-1.5 rounded-full bg-surface-2 overflow-hidden">
+              <div
+                role="progressbar"
+                aria-label={tierLabel}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Number(requestPct)}
+                className="h-1.5 rounded-full bg-surface-2 overflow-hidden"
+              >
                 <div
                   className={`h-full rounded-full ${getServiceTierBarClass(tier.serviceTier)}`}
                   style={{ width: `${requestPct}%` }}
@@ -729,27 +668,54 @@ export function ServiceTierBreakdown({ byServiceTier, summary }) {
   );
 }
 
+// ── UsageDetail ────────────────────────────────────────────────────────────
+
+export function UsageDetail({ summary }) {
+  const t = useTranslations("analytics");
+  const items = [
+    { label: t("chartInput"), value: summary?.promptTokens, color: "text-primary" },
+    { label: t("chartCacheRead"), value: 0, color: "text-text-muted" },
+    { label: t("chartOutput"), value: summary?.completionTokens, color: "text-success" },
+  ];
+
+  return (
+    <Card className="p-4 flex-1">
+      <h3 className="text-sm text-text-muted uppercase mb-3">{t("chartUsageDetail")}</h3>
+      <div className="flex flex-col gap-2">
+        {items.map((item, i) => (
+          <div key={i} className="flex items-center justify-between">
+            <span className={`text-sm ${item.color}`}>{item.label}</span>
+            <span className="font-mono font-medium text-sm">{fmtFull(item.value)}</span>
+          </div>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
 // ── ProviderTable ──────────────────────────────────────────────────────────
 
-export function ProviderTable({ byProvider }) {
+export function ProviderTable({
+  byProvider,
+  displayMode = "compact",
+}: {
+  byProvider: any;
+  displayMode?: "compact" | "exact";
+}) {
   const t = useTranslations("analytics");
+  const locale = useLocale();
   const [sortBy, setSortBy] = useState("totalTokens");
-  const [sortOrder, setSortOrder] = useState("desc");
+  const [sortOrder, setSortOrder] = useState<DataTableSortDirection>("desc");
 
   const data = useMemo(() => byProvider || [], [byProvider]);
   const totalTokens = useMemo(() => data.reduce((acc, p) => acc + p.totalTokens, 0), [data]);
 
-  const toggleSort = useCallback(
-    (field) => {
-      if (sortBy === field) {
-        setSortOrder((prev) => (prev === "asc" ? "desc" : "asc"));
-      } else {
-        setSortBy(field);
-        setSortOrder("desc");
-      }
-    },
-    [sortBy]
-  );
+  // The kit's SortableTableHead computes the next direction (flip on the active column,
+  // "desc" on a new one) — the same rule the legacy header click applied.
+  const toggleSort = useCallback((field: string, direction: DataTableSortDirection) => {
+    setSortBy(field);
+    setSortOrder(direction);
+  }, []);
 
   const sorted = useMemo(() => {
     const arr = [...data];
@@ -766,7 +732,7 @@ export function ProviderTable({ byProvider }) {
   if (!data.length) {
     return (
       <Card className="p-4">
-        <h3 className="text-sm font-semibold text-text-main mb-3">{t("chartProviderBreakdown")}</h3>
+        <h3 className="text-sm text-text-muted uppercase mb-3">{t("chartProviderBreakdown")}</h3>
         <div className="text-center text-text-muted text-sm py-8">{t("chartNoData")}</div>
       </Card>
     );
@@ -775,107 +741,134 @@ export function ProviderTable({ byProvider }) {
   return (
     <Card className="overflow-hidden">
       <div className="p-4 border-b border-border">
-        <h3 className="text-sm font-semibold text-text-main">{t("chartProviderBreakdown")}</h3>
+        <h3 className="text-sm text-text-muted uppercase">{t("chartProviderBreakdown")}</h3>
       </div>
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead className="text-xs font-medium text-text-muted bg-surface-2/60">
-            <tr>
-              <th
-                className="px-4 py-2.5 text-left cursor-pointer group"
-                onClick={() => toggleSort("provider")}
-              >
-                {t("chartProvider")}{" "}
-                <SortIndicator active={sortBy === "provider"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("requests")}
-              >
-                {t("chartRequests")}{" "}
-                <SortIndicator active={sortBy === "requests"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("promptTokens")}
-              >
-                {t("chartInput")}{" "}
-                <SortIndicator active={sortBy === "promptTokens"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("completionTokens")}
-              >
-                {t("chartOutput")}{" "}
-                <SortIndicator active={sortBy === "completionTokens"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("totalTokens")}
-              >
-                {t("chartTotal")}{" "}
-                <SortIndicator active={sortBy === "totalTokens"} sortOrder={sortOrder} />
-              </th>
-              <th
-                className="px-4 py-2.5 text-right cursor-pointer group"
-                onClick={() => toggleSort("cost")}
-              >
-                {t("chartCost")} <SortIndicator active={sortBy === "cost"} sortOrder={sortOrder} />
-              </th>
-              <th className="px-4 py-2.5 text-right w-36">{t("chartShare")}</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border">
-            {sorted.map((p, i) => {
-              const pct = totalTokens > 0 ? ((p.totalTokens / totalTokens) * 100).toFixed(1) : "0";
-              return (
-                <tr key={`${p.provider}-${i}`} className="hover:bg-surface-2/60 transition-colors">
-                  <td className="px-4 py-2.5">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="w-2 h-2 rounded-full shrink-0"
-                        style={{ backgroundColor: PROVIDER_COLORS[i % PROVIDER_COLORS.length] }}
+      <Table
+        containerClassName="rounded-none border-0"
+        className="text-sm"
+        scrollbarLabel={t("chartProviderBreakdown")}
+        scrollLabel={t("chartProviderBreakdown")}
+      >
+        <TableHeader>
+          <TableRow>
+            <SortableTableHead
+              direction={sortBy === "provider" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("provider", direction)}
+            >
+              {t("chartProvider")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "requests" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("requests", direction)}
+            >
+              {t("chartRequests")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "promptTokens" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("promptTokens", direction)}
+            >
+              {t("chartInput")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "completionTokens" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("completionTokens", direction)}
+            >
+              {t("chartOutput")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "totalTokens" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("totalTokens", direction)}
+            >
+              {t("chartTotal")}
+            </SortableTableHead>
+            <SortableTableHead
+              align="right"
+              direction={sortBy === "cost" ? sortOrder : undefined}
+              onDirectionChange={(direction) => toggleSort("cost", direction)}
+            >
+              {t("chartCost")}
+            </SortableTableHead>
+            <TableHead className="px-4 py-2.5 text-right w-36">{t("chartShare")}</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {sorted.map((p, i) => {
+            const pct = totalTokens > 0 ? ((p.totalTokens / totalTokens) * 100).toFixed(1) : "0";
+            return (
+              <TableRow key={`${p.provider}-${i}`}>
+                <TableCell className="px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: PROVIDER_COLORS[i % PROVIDER_COLORS.length] }}
+                    />
+                    <span className="font-medium capitalize">{p.provider}</span>
+                  </div>
+                </TableCell>
+                <TableCell className="px-4 py-2.5 text-right font-mono text-text-muted">
+                  {fmtFull(p.requests)}
+                </TableCell>
+                <TableCell
+                  className="px-4 py-2.5 text-right font-mono text-primary"
+                  title={
+                    displayMode === "exact" ? `~${fmt(p.promptTokens)}` : fmtFull(p.promptTokens)
+                  }
+                >
+                  {displayMode === "exact" ? fmtFull(p.promptTokens) : fmt(p.promptTokens)}
+                </TableCell>
+                <TableCell
+                  className="px-4 py-2.5 text-right font-mono text-success"
+                  title={
+                    displayMode === "exact"
+                      ? `~${fmt(p.completionTokens)}`
+                      : fmtFull(p.completionTokens)
+                  }
+                >
+                  {displayMode === "exact" ? fmtFull(p.completionTokens) : fmt(p.completionTokens)}
+                </TableCell>
+                <TableCell
+                  className="px-4 py-2.5 text-right font-mono"
+                  title={
+                    displayMode === "exact" ? `~${fmt(p.totalTokens)}` : fmtFull(p.totalTokens)
+                  }
+                >
+                  {displayMode === "exact" ? fmtFull(p.totalTokens) : fmt(p.totalTokens)}
+                </TableCell>
+                <TableCell className="px-4 py-2.5 text-right font-mono text-warning">
+                  {fmtCost(p.cost, locale)}
+                </TableCell>
+                <TableCell className="px-4 py-2.5 text-right">
+                  <div className="flex items-center gap-2 justify-end">
+                    <div
+                      role="progressbar"
+                      aria-label={p.provider}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Number(pct)}
+                      className="w-16 h-1.5 rounded-full bg-surface-2 overflow-hidden"
+                    >
+                      <div
+                        className="h-full rounded-full transition-all"
+                        style={{
+                          width: `${pct}%`,
+                          backgroundColor: PROVIDER_COLORS[i % PROVIDER_COLORS.length],
+                        }}
                       />
-                      <span className="font-medium capitalize">{p.provider}</span>
                     </div>
-                  </td>
-                  <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-muted">
-                    {fmtFull(p.requests)}
-                  </td>
-                  <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-main">
-                    {fmt(p.promptTokens)}
-                  </td>
-                  <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-main">
-                    {fmt(p.completionTokens)}
-                  </td>
-                  <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-text-main">
-                    {fmt(p.totalTokens)}
-                  </td>
-                  <td className="px-4 py-2.5 text-right font-mono tabular-nums text-text-main">
-                    {fmtCost(p.cost)}
-                  </td>
-                  <td className="px-4 py-2.5 text-right">
-                    <div className="flex items-center gap-2 justify-end">
-                      <div className="w-16 h-1.5 rounded-full bg-surface-2 overflow-hidden">
-                        <div
-                          className="h-full rounded-full transition-all"
-                          style={{
-                            width: `${pct}%`,
-                            backgroundColor: PROVIDER_COLORS[i % PROVIDER_COLORS.length],
-                          }}
-                        />
-                      </div>
-                      <span className="text-xs font-mono text-text-muted w-10 text-right">
-                        {pct}%
-                      </span>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+                    <span className="text-xs font-mono text-text-muted w-10 text-right">
+                      {pct}%
+                    </span>
+                  </div>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
     </Card>
   );
 }

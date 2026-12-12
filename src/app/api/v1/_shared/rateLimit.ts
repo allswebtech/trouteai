@@ -1,8 +1,14 @@
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import { unavailableResponse } from "@trouteai/open-sse/utils/error.ts";
 
+/**
+ * The verdict credential selection gives when every account is rate limited or held back
+ * (peak hours, quota preflight). Some of its builders return the flag as a widened boolean,
+ * always set to true, so the type takes boolean: a route that refused this verdict then sees
+ * only accounts and the other verdicts.
+ */
 export type RateLimitedCredentials = {
-  allRateLimited: true;
+  allRateLimited: boolean;
   retryAfter?: string | number | Date | null;
   retryAfterHuman?: string;
 };

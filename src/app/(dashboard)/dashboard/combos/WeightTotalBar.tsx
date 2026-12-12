@@ -1,6 +1,7 @@
 "use client";
 
 import { useTranslations } from "next-intl";
+import { Progress } from "@trouteai/ui-kit/progress";
 
 type ModelEntry = {
   weight?: number;
@@ -11,19 +12,13 @@ type WeightTotalBarProps = {
   models: ModelEntry[];
 };
 
-const WEIGHT_COLORS = [
-  "bg-primary",
-  "bg-primary/70",
-  "bg-primary/45",
-  "bg-text-muted/60",
-  "bg-primary/85",
-  "bg-primary/55",
-  "bg-primary/30",
-  "bg-text-muted/35",
-];
+// Data colours (one per target) come from the kit chart palette (--ci-chart-1..5): the class
+// paints the legend dot, the variable paints the same target's part of the bar.
+const WEIGHT_COLORS = ["bg-chart-1", "bg-chart-2", "bg-chart-3", "bg-chart-4", "bg-chart-5"];
+const WEIGHT_COLOR_VARS = WEIGHT_COLORS.map((_, i) => `var(--color-chart-${i + 1})`);
 
 /**
- * Effective routing share of a weighted target.
+ * effective routing share of a weighted target.
  *
  * The per-target `weight` values do not have to sum to 100; at routing time each
  * target is picked with probability `weight / Σweights`. So a raw weight of 30
@@ -43,32 +38,31 @@ export default function WeightTotalBar({ models }: WeightTotalBarProps) {
 
   return (
     <div className="mt-1.5">
-      {/* Visual bar */}
-      <div className="h-1.5 rounded-full bg-black/5 dark:bg-white/5 overflow-hidden flex">
-        {models.map((m, i) => {
-          if (!m.weight) return null;
-          return (
-            <div
-              key={i}
-              className={`${WEIGHT_COLORS[i % WEIGHT_COLORS.length]} transition-all duration-300`}
-              style={{ width: `${Math.min(m.weight, 100)}%` }}
-            />
-          );
-        })}
-      </div>
+      {/* Visual bar: one segment per weighted target; the spoken value is the weight total. */}
+      <Progress
+        size="sm"
+        animate={false}
+        max={100}
+        aria-label={t("weightPercent")}
+        aria-valuetext={`${total}%`}
+        segments={models.map((m, i) => ({
+          value: Math.min(Math.max(m.weight || 0, 0), 100),
+          color: WEIGHT_COLOR_VARS[i % WEIGHT_COLOR_VARS.length],
+        }))}
+      />
       <div className="flex items-center justify-between mt-0.5">
         <div className="flex gap-1">
           {models.map(
             (m, i) =>
               m.weight > 0 && (
-                <span key={i} className="flex items-center gap-0.5 text-[11px] text-text-muted">
+                <span key={i} className="flex items-center gap-0.5 text-3xs text-text-muted">
                   <span
                     className={`inline-block w-1.5 h-1.5 rounded-full ${WEIGHT_COLORS[i % WEIGHT_COLORS.length]}`}
                   />
                   {m.weight}%
-                  {/* Show the *effective* routing share when weights don't sum to 100 */}
+                  {/* show the *effective* routing share when weights don't sum to 100 */}
                   {total > 0 && total !== 100 && (
-                    <span className="text-text-muted" title={t("effectiveRoutingShare")}>
+                    <span className="text-text-muted/70" title={t("effectiveRoutingShare")}>
                       {" → "}
                       {Math.round(effectiveSharePercent(m.weight, total))}%
                     </span>
@@ -78,8 +72,8 @@ export default function WeightTotalBar({ models }: WeightTotalBarProps) {
           )}
         </div>
         <span
-          className={`text-[10px] font-medium ${
-            isValid ? "text-emerald-500" : total > 100 ? "text-red-500" : "text-amber-500"
+          className={`text-3xs font-medium ${
+            isValid ? "text-success" : total > 100 ? "text-error" : "text-warning"
           }`}
         >
           {total}%{!isValid && total > 0 && " ≠ 100%"}

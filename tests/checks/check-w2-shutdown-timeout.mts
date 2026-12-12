@@ -10,6 +10,21 @@ import { fileURLToPath } from "node:url";
 process.on("warning", () => {});
 
 if (process.env.SHUTDOWN_CHECK_CHILD === "1") {
+  // A running server has the database open and the modules the stop uses loaded (its start loads
+  // the database, the spend writer and the webhook worker; its first requests the logger and the
+  // call logs). Here the stop would load them itself, and on a busy two-core CI runner that load
+  // held the event loop past the 1 s drain: the drain ended before the open request could.
+  const { getDbInstance } = await import("../../src/lib/db/core.ts");
+  getDbInstance();
+  await Promise.all([
+    import("../../src/lib/providers/connectionFollowUps.ts"),
+    import("../../src/lib/webhooks/webhookQueue.ts"),
+    import("../../src/lib/spend/batchWriter.ts"),
+    import("../../src/lib/logRotation.ts"),
+    import("../../src/shared/utils/loggerResource.ts"),
+    import("../../src/lib/usage/callLogs.ts"),
+    import("../../src/lib/db/proxyTraffic.ts"),
+  ]);
   const { initGracefulShutdown, trackRequest } = await import("../../src/lib/gracefulShutdown.ts");
   initGracefulShutdown();
   const done = trackRequest();

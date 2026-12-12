@@ -545,7 +545,12 @@ if (mockUrl) {
           model: "kiro-accounts",
           max_tokens: 200,
           stream,
-          messages: [{ role: "user", content: `Answer please. MOCK-HTTP-TOOLONG-c${stream ? "s" : "n"}${run}` }],
+          messages: [
+            {
+              role: "user",
+              content: `Answer please. MOCK-HTTP-TOOLONG-c${stream ? "s" : "n"}${run}`,
+            },
+          ],
         }),
       });
       const raw = await r.text();
@@ -575,7 +580,16 @@ if (mockUrl) {
           const state = (list) =>
             list
               .map((a) =>
-                [a.id, a.testStatus, a.isActive, a.backoffLevel ?? 0, a.rateLimitedUntil ?? "", a.errorCode ?? "", a.lastError ?? "", a.lastErrorAt ?? ""].join("|")
+                [
+                  a.id,
+                  a.testStatus,
+                  a.isActive,
+                  a.backoffLevel ?? 0,
+                  a.rateLimitedUntil ?? "",
+                  a.errorCode ?? "",
+                  a.lastError ?? "",
+                  a.lastErrorAt ?? "",
+                ].join("|")
               )
               .sort()
               .join("\n");
@@ -637,5 +651,333 @@ if (mockUrl) {
     );
   }
 }
+// 10. One account that Kiro refuses on every request (the fake Kiro's "-refuses" token), in a
+// round-robin combo of pinned accounts. a) Claude non-stream, with an Idempotency-Key and
+// without: every answer comes from another account (a refusal is never replayed to the next
+// account), the refusing account is asked at most 3 times, and its third refusal that another
+// account answered puts the model in the request-rejected cooldown: the server log line, the
+// health lockout, the account's last error. b) The same over the other client shapes, 6 at once:
+// no refusal reaches the client and the cooldown stays. c) A true refusal (every account
+// refuses) is refused after 2 accounts, in the Messages API's own refusal shape. d) True
+// refusals cool no account down. e) The refusal count line is still logged. The seed adds the
+// refusing account and kiro-third switched off: they are switched on here, with every Kiro account
+// fresh (no cooldown left by the parts before), and switched off again at the end.
+if (mockUrl) {
+  let manage = null;
+  try {
+    const token = readFileSync(join(process.env.DATA_DIR || "", "cli-token"), "utf8").trim();
+    manage = { "x-trouteai-cli-token": token, "content-type": "application/json" };
+  } catch {}
+  const appLog = () => {
+    try {
+      return readFileSync(join(process.env.DATA_DIR || "", "app.log"), "utf8");
+    } catch {
+      return "";
+    }
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const kiroAccounts = async () => {
+    const r = await fetch(`${base}/api/providers`, { headers: manage || {} });
+    const list = r.ok ? (await r.json()).connections || [] : [];
+    return list.filter((c) => c.provider === "kiro");
+  };
+  const byName = Object.fromEntries((await kiroAccounts()).map((a) => [a.name, a]));
+  const refuses = byName["kiro-refuses"];
+  // Every lockout the health page lists, polled while its 30 s cache may still be older.
+  const healthLockouts = async () => {
+    const r = await fetch(`${base}/api/monitoring/health`, { headers: manage || {} });
+    return r.ok ? (await r.json()).lockouts || [] : [];
+  };
+  // The model lockouts as they are now (the health page caches its answer for 30 s).
+  const liveLockouts = async () => {
+    const r = await fetch(`${base}/api/rate-limits`, { headers: manage || {} });
+    return r.ok ? (await r.json()).lockouts || [] : [];
+  };
+  const refusesLocked = async (waitMs = 35_000) => {
+    const until = Date.now() + waitMs;
+    for (;;) {
+      const lock = (await healthLockouts()).find(
+        (l) => l.connectionId === refuses?.id && l.reason === "request_rejected"
+      );
+      if (lock || Date.now() > until) return lock || null;
+      await sleep(2_000);
+    }
+  };
+  const waitForLog = async (pattern, waitMs = 5_000) => {
+    const until = Date.now() + waitMs;
+    while (!pattern.test(appLog()) && Date.now() < until) await sleep(200);
+    return pattern.test(appLog());
+  };
+  const tokenOf = (s) => s.tokenEnd;
+  const REFUSES_END = "-refuses";
+
+  // One request in a client shape; what came back: status, text, stop.
+  const ask = async (shape, comboModel, content, { stream = false, headers = {} } = {}) => {
+    const common = { "content-type": "application/json", ...headers };
+    let r;
+    if (shape === "claude") {
+      r = await fetch(`${base}/v1/messages`, {
+        method: "POST",
+        headers: { ...common, "x-api-key": key, "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({
+          model: comboModel,
+          max_tokens: 200,
+          stream,
+          messages: [{ role: "user", content }],
+        }),
+      });
+    } else if (shape === "chat") {
+      r = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { ...common, authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model: comboModel, stream, messages: [{ role: "user", content }] }),
+      });
+    } else {
+      r = await fetch(`${base}/v1/responses`, {
+        method: "POST",
+        headers: { ...common, authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model: comboModel, stream, input: content }),
+      });
+    }
+    const raw = await r.text();
+    const out = { shape, stream, status: r.status, text: "", stop: "", details: null };
+    const datas = stream
+      ? raw
+          .split("\n")
+          .filter((l) => l.startsWith("data: {"))
+          .map((l) => {
+            try {
+              return JSON.parse(l.slice(6));
+            } catch {
+              return {};
+            }
+          })
+      : [];
+    let json = null;
+    if (!stream) {
+      try {
+        json = JSON.parse(raw);
+      } catch {}
+    }
+    if (shape === "claude") {
+      if (stream) {
+        out.text = datas
+          .filter((d) => d.delta?.type === "text_delta")
+          .map((d) => d.delta.text)
+          .join("");
+        const delta = datas.find((d) => d.type === "message_delta")?.delta;
+        out.stop = delta?.stop_reason ?? "";
+        out.details = delta?.stop_details ?? null;
+        out.blocks = datas.filter((d) => d.type === "content_block_start").length;
+      } else {
+        out.text = textOf(json);
+        out.stop = json?.stop_reason ?? "";
+        out.details = json?.stop_details ?? null;
+        out.blocks = (json?.content || []).length;
+      }
+    } else if (shape === "chat") {
+      if (stream) {
+        out.text = datas.map((d) => d.choices?.[0]?.delta?.content || "").join("");
+        out.stop =
+          datas
+            .map((d) => d.choices?.[0]?.finish_reason)
+            .filter(Boolean)
+            .pop() ?? "";
+      } else {
+        out.text = json?.choices?.[0]?.message?.content || "";
+        out.stop = json?.choices?.[0]?.finish_reason ?? "";
+      }
+    } else if (stream) {
+      out.text = datas
+        .filter((d) => d.type === "response.output_text.delta")
+        .map((d) => d.delta)
+        .join("");
+      const final = datas.filter((d) => d.response?.status).pop()?.response;
+      out.stop =
+        final?.status === "incomplete"
+          ? final?.incomplete_details?.reason || "incomplete"
+          : final?.status || "";
+    } else {
+      out.text = (json?.output || [])
+        .flatMap((o) => o.content || [])
+        .filter((c) => c.type === "output_text")
+        .map((c) => c.text)
+        .join("");
+      out.stop =
+        json?.status === "incomplete"
+          ? json?.incomplete_details?.reason || "incomplete"
+          : json?.status || "";
+    }
+    return out;
+  };
+  const answered = (a) =>
+    a.status === 200 &&
+    a.text.length > 0 &&
+    !["refusal", "content_filter", "incomplete"].includes(a.stop);
+  const brief = (a) =>
+    `${a.shape}${a.stream ? "/s" : ""} ${a.status} ${a.stop || "-"} ${JSON.stringify(a.text.slice(0, 30))}`;
+
+  // rateLimitedUntil null also forgets the account's cooldowns and model locks kept in memory.
+  const setAccount = async (account, isActive) => {
+    const r = await fetch(`${base}/api/providers/${account.id}`, {
+      method: "PUT",
+      headers: manage,
+      body: JSON.stringify({ testStatus: "active", isActive, rateLimitedUntil: null }),
+    });
+    return r.ok;
+  };
+  const SWITCHED_OFF = ["kiro-refuses", "kiro-third"];
+  let fresh = !!manage;
+  if (manage) {
+    for (const account of Object.values(byName)) {
+      fresh = (await setAccount(account, true)) && fresh;
+    }
+  }
+  if (!manage || !refuses || !byName["kiro-third"] || !fresh) {
+    check(
+      "refusing account: the command token and the seeded accounts kiro-refuses and kiro-third (run through kiro-mock.sh with KIRO_SEED_ACCOUNTS=1)",
+      false,
+      `token ${manage ? "read" : "missing"}, accounts ${Object.keys(byName).join(",")}`
+    );
+  } else {
+    // a)
+    {
+      const before = (await received()).length;
+      const results = [];
+      for (let i = 0; i < 12; i++) {
+        const headers = i < 9 ? { "idempotency-key": `refusing-${run}-${i}` } : {};
+        results.push(
+          await ask("claude", "kiro-refusing", `Say hello, request ${i} ${run}.`, { headers })
+        );
+      }
+      const sent = (await received()).slice(before);
+      const refusedAsks = sent.filter((s) => tokenOf(s) === REFUSES_END).length;
+      check(
+        "a) combo with an account that refuses everything, 9 Claude non-stream requests with an Idempotency-Key and 3 without: every answer has text and no refusal",
+        results.every(answered),
+        results
+          .filter((a) => !answered(a))
+          .map(brief)
+          .join("; ") || `${results.length} answered`
+      );
+      check(
+        "a) the refusing account is asked at most 3 times, then not while it cools down",
+        refusedAsks >= 1 && refusedAsks <= 3,
+        `${refusedAsks} of ${sent.length} Kiro requests on the refusing account`
+      );
+      const logged = await waitForLog(
+        /request refused by upstream \(200\) for model claude-sonnet-5 — model out of rotation for 300s/
+      );
+      const lock = await refusesLocked();
+      const row = (await kiroAccounts()).find((x) => x.id === refuses.id);
+      check(
+        "a) after 3 refusals that other accounts answered: the server log has the cooldown line, the health page lists a request_rejected lockout for the refusing account, its row has lastErrorType request_rejected and the message",
+        logged &&
+          !!lock &&
+          row?.lastErrorType === "request_rejected" &&
+          /Refused 3 requests in 10 minutes that another account answered/.test(
+            row?.lastError || ""
+          ),
+        `log ${logged}, lock ${lock ? `${lock.model} ${Math.round(lock.remainingMs / 1000)}s` : "none"}, row ${row?.lastErrorType ?? "-"}: ${String(row?.lastError ?? "-").slice(0, 80)}`
+      );
+    }
+    // b)
+    {
+      const before = (await received()).length;
+      const plan = [
+        ["claude", true],
+        ["claude", false],
+        ["chat", true],
+        ["chat", false],
+        ["responses", true],
+        ["responses", false],
+      ];
+      const results = await Promise.all(
+        plan.map(([shape, stream], i) =>
+          ask(shape, "kiro-refusing", `Say hello, shape ${i} ${run}.`, { stream })
+        )
+      );
+      const sent = (await received()).slice(before);
+      check(
+        "b) Claude stream, OpenAI Chat stream and non-stream, Responses stream and non-stream, 6 at once: every answer has text, no refusal, no content_filter, no incomplete",
+        results.every(answered),
+        results.map(brief).join("; ")
+      );
+      const lock = await refusesLocked(5_000);
+      const row = (await kiroAccounts()).find((x) => x.id === refuses.id);
+      check(
+        "b) after them the cooldown and the account's last error are still there, and the refusing account was not asked",
+        !!lock &&
+          row?.lastErrorType === "request_rejected" &&
+          sent.every((s) => tokenOf(s) !== REFUSES_END),
+        `lock ${lock ? "yes" : "none"}, row ${row?.lastErrorType ?? "-"}, ${sent.filter((s) => tokenOf(s) === REFUSES_END).length} asks on it`
+      );
+    }
+    // c)
+    for (const stream of [false, true]) {
+      const marker = `MOCK-REFUSAL-c${stream ? "s" : "n"}${run}`;
+      const a = await ask("claude", "kiro-three", `Answer please. ${marker}`, { stream });
+      const sent = (await received()).filter((s) => s.marker === marker);
+      check(
+        `c) a true refusal on kiro-three (${stream ? "stream" : "non-stream"}): HTTP 200, stop_reason refusal, stop_details.type refusal, no content, after exactly 2 Kiro requests on 2 accounts`,
+        a.status === 200 &&
+          a.stop === "refusal" &&
+          a.details?.type === "refusal" &&
+          a.blocks === 0 &&
+          sent.length === 2 &&
+          new Set(sent.map(tokenOf)).size === 2,
+        `${brief(a)} details=${JSON.stringify(a.details)} kiro=${sent.length} on ${new Set(sent.map(tokenOf)).size} accounts`
+      );
+      const refusedLine = await waitForLog(
+        /kiro\/claude-sonnet-5 refused on 2 accounts of this request: the request is refused; the refusal is the answer/,
+        2_000
+      );
+      if (!stream)
+        check("c) the server log says the request is refused on 2 accounts", refusedLine);
+    }
+    // d)
+    {
+      const results = [];
+      for (let i = 0; i < 3; i++) {
+        results.push(await ask("claude", "kiro-three", `Answer please. MOCK-REFUSAL-d${i}${run}`));
+      }
+      const three = ["kiro-test", "kiro-second", "kiro-third"].map((n) => byName[n]?.id);
+      const locks = (await liveLockouts()).filter((l) => three.includes(l.connectionId));
+      const rows = (await kiroAccounts()).filter((x) => three.includes(x.id));
+      check(
+        "d) 3 true refusals on kiro-three: every one refused, no lockout for any of its accounts, no lastErrorType request_rejected",
+        results.every((a) => a.status === 200 && a.stop === "refusal") &&
+          locks.length === 0 &&
+          rows.length === 3 &&
+          rows.every((x) => x.lastErrorType !== "request_rejected"),
+        `${results.map(brief).join("; ")}; locks ${locks.length}; rows ${rows.map((x) => `${x.name}:${x.lastErrorType ?? "-"}`).join(" ")}`
+      );
+    }
+    // e)
+    {
+      const pattern = new RegExp(
+        `\\[Kiro\\] refusal content filtered on account ${refuses.id.slice(0, 8)}, request under 50k: \\d+`
+      );
+      check(
+        "e) the server log still counts the refusing account's refusals",
+        pattern.test(appLog())
+      );
+    }
+  }
+  // As the seed left them: the two accounts off, every other account without a cooldown.
+  if (manage) {
+    let back = true;
+    for (const account of Object.values(byName)) {
+      back = (await setAccount(account, !SWITCHED_OFF.includes(account.name))) && back;
+    }
+    const p = await claude("pong", false);
+    check(
+      "after the refusing-account part the two accounts are off again and the model answers",
+      back && p.status === 200 && textOf(p.json) === "pong",
+      `${p.status} ${p.raw.slice(0, 100)}`
+    );
+  }
+}
+
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

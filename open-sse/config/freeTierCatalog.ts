@@ -6,32 +6,52 @@
  * (explicit daily/monthly token cap, or documented RPD × ~800 tokens × 30).
  *
  * Deliberately EXCLUDED (rate-limit-only, no published token cap — theoretical,
- * not granted): tencent, siliconflow, nvidia, baidu, publicai, sparkdesk.
+ * not granted): tencent, siliconflow, nvidia, baidu, publicai, sparkdesk,
+ * gemini (no per-model limits published since 2025-12). Ollama Cloud ended its
+ * free tier on 2026-11-09.
  * One-time signup credits and discontinued tiers are excluded (do not recur).
+ *
+ * 2026-11-23 re-audit: each value is the pool-deduped recurring quota of the provider's
+ * ungated rows in the per-model catalog (`freeModelCatalog.data.ts`), so the two catalogs
+ * agree. Ended offers (mistral, llm7, bluesminds, arcee-ai, huggingchat,
+ * huggingface) and doubao (no recurring quota in the per-model catalog) left this map.
+ * The restored Nara and Navy quotas require Telegram and Discord, respectively, and stay outside this map.
  */
 export type TosVerdict = "ok" | "caution" | "ambiguous" | "avoid" | "unknown";
 
 export const FREE_TIER_BUDGETS: Record<string, number> = {
-  mistral: 1_000_000_000,
-  "cloudflare-ai": 122_000_000,
-  gemini: 60_000_000,
-  doubao: 60_000_000,
-  cerebras: 30_000_000,
-  "api-airforce": 24_000_000,
-  "ollama-cloud": 20_000_000,
-  "github-models": 18_000_000,
-  groq: 15_000_000,
-  bluesminds: 7_200_000,
-  sambanova: 6_000_000,
-  "arcee-ai": 4_800_000,
-  llm7: 4_300_000,
-  bazaarlink: 3_600_000,
+  groq: 24_000_000,
+  "cloudflare-ai": 22_700_000,
+  xkiro: 15_000_000,
+  bazaarlink: 1_440_000,
   openrouter: 1_200_000,
   cohere: 800_000,
-  huggingchat: 500_000,
-  morph: 400_000,
-  huggingface: 200_000,
+  sambanova: 480_000,
+  morph: 160_000,
   kiro: 25_000,
+  "zylo-api": 6_000_000,
+  requesty: 4_800_000,
+  routeway: 4_800_000,
+  gitlawb: 3_600_000,
+  onomeo: 3_456_000,
+  dgrid: 2_400_000,
+  "naga-ac": 2_400_000,
+  "meganova-ai": 1_200_000,
+  "free-ai": 800_000,
+  kenari: 1_200_000,
+  kiosapi: 1_200_000,
+  plugsky: 7_500_000,
+  septor: 1_200_000,
+  meldport: 3_000_000,
+  lucidity: 1_920_000,
+  synap: 1_500_000,
+  "bee-heossi": 2_000_000,
+  miapi: 80_000,
+  hanzo: 1_200_000,
+  inferbase: 1_200_000,
+  jamaibase: 3_000_000,
+  dreamprompting: 15_000_000,
+  rewind: 150_000,
 };
 
 /**
@@ -39,15 +59,31 @@ export const FREE_TIER_BUDGETS: Record<string, number> = {
  * non-personal use.
  */
 export const FREE_TIER_TOS: Record<string, TosVerdict> = {
-  opencode: "avoid",
+  // https://cheapllm.shop/terms (2026-11-27): free inference cannot be shared through a router.
+  "cheapllm-shop": "avoid",
+  // https://www.neosantara.xyz/en/terms (2026-12-04): the service includes the API and bars automated access.
+  neosantara: "avoid",
+  // https://literouter.com/terms (2026-12-04): free and credit-based models prohibit scripted pipelines and sharing access.
+  literouter: "avoid",
+  // https://doc.closeai-asia.com/tutorial/introduction.html (2026-12-07): forwards requests through paid official accounts.
+  "closeai-proxy": "avoid",
+  // https://doc.dmxapi.cn/jichu.html (2026-12-07): model accounts are shared across all users.
+  dmxapi: "avoid",
   "duckduckgo-web": "avoid",
-  "felo-web": "avoid",
+  // https://github.com/bilibili/Index-Translate#option-1-free-online-api-zero-gpu-setup (2026-12-07)
+  // Bilibili documents free public access without publishing API-specific terms.
+  "bilibili-index-translate": "caution",
+  // Section 8.2 authorizes training with client data unless the user opts out (2026-12-02).
+  // https://wiki.agnes-ai.com/en/docs/terms-of-service.md
+  // https://wiki.agnes-ai.cn/zh-Hans/docs/terms-of-service.md
+  agnes: "caution",
+  "agnes-cn": "caution",
   agy: "avoid",
+  antigravity: "avoid", // Both registered IDs use the same Antigravity integration.
   kiro: "avoid",
   "amazon-q": "avoid",
   "muse-spark-web": "avoid",
   "t3-web": "avoid",
-  "qwen-web": "avoid",
   modal: "avoid",
   nlpcloud: "avoid",
   blackbox: "avoid",
@@ -58,6 +94,37 @@ export const FREE_TIER_TOS: Record<string, TosVerdict> = {
   ai21: "avoid",
   iflytek: "avoid",
   coze: "avoid",
+  // GitHub Copilot: TRouteAI uses api.githubcopilot.com endpoints that are not
+  // published as a general third-party inference API. Personal use via a self-hosted
+  // proxy is neither expressly permitted nor expressly forbidden in GitHub's terms
+  // (GitHub Terms for Additional Products and Features — GitHub Copilot section,
+  // effective 2026-04-27). Classified "ambiguous" pending explicit authorization.
+  // Source: github.com/customer-terms/github-copilot-product-specific-terms
+  // and docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features
+  // (accessed 2026-09-02).
+  github: "ambiguous",
+  "ghe-copilot": "ambiguous",
+  // The provider forwards prompts to the model provider for processing.
+  // https://www.jamaibase.com/privacy (2026-12-06), section 4.
+  jamaibase: "ambiguous",
+  wallaby: "caution",
+  impossibl: "caution",
+  gonkarouter: "caution",
+  vectoree: "caution",
+  routerplex: "caution",
+  standardcompute: "ok",
+  "hpc-ai": "caution",
+  "the-grid": "caution",
+  "reflection-ai": "caution",
+  cometapi: "caution",
+  "edenai-run": "caution",
+  crusoecloud: "caution",
+  "gmi-serving": "caution",
+  aiand: "caution",
+  coralbricks: "caution",
+  cortecs: "ok",
+  tensormesh: "caution",
+  runanywhere: "caution",
 };
 
 export interface FreeTierTotals {
@@ -77,8 +144,8 @@ function billions(n: number): string {
  *
  * @deprecated Superseded by the per-MODEL catalog. Use
  * `computeFreeModelTotals()` from `./freeModelCatalog.ts` — it is the canonical
- * source behind `/api/free-tier/summary` (~1.94B steady vs this per-provider
- * ~1.54B). This per-provider aggregator is retained only for reference; the
+ * source behind `/api/free-tier/summary`. This per-provider aggregator is retained
+ * only for reference; the
  * `FREE_TIER_TOS` map below is still used as the ToS source of truth.
  */
 export function computeFreeTierTotals(opts: { excludeTosAvoid?: boolean } = {}): FreeTierTotals {

@@ -3,9 +3,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
 
+import Icon from "@/shared/components/Icon";
+import IconChip from "@/shared/components/IconChip";
+
 import Badge from "@/shared/components/Badge";
-import { Stat } from "@/shared/components/easy";
+import Button from "@/shared/components/Button";
+import Input from "@/shared/components/Input";
+import Select from "@/shared/components/Select";
+import Card from "@/shared/components/Card";
 import { useProviderNodeMap, resolveProviderName } from "@/lib/display/useProviderNodeMap";
+import { startVisiblePolling } from "@/shared/utils/visiblePolling";
 import { cn } from "@/shared/utils/cn";
 
 type HealthState = "healthy" | "degraded" | "down";
@@ -40,6 +47,7 @@ type HealthMatrixAccount = {
   errorCode: string | null;
   backoffLevel: number;
   modelCount: number;
+  omittedIdleModelCount: number;
   issueCount: number;
   models: HealthMatrixModel[];
 };
@@ -139,15 +147,13 @@ function modelVariant(status: ModelStatus) {
   return "default" as const;
 }
 
-function Metric({
-  label,
-  value,
-}: {
-  label: string;
-  value: string | number;
-  compact?: boolean;
-}) {
-  return <Stat label={label} value={value} />;
+function Metric({ label, value }: { label: string; value: string | number }) {
+  return (
+    <Card.Section>
+      <p className="ci-eyebrow">{label}</p>
+      <p className="mt-1 text-sm font-semibold text-text-main">{value}</p>
+    </Card.Section>
+  );
 }
 
 function ModelPill({ model }: { model: HealthMatrixModel }) {
@@ -157,12 +163,12 @@ function ModelPill({ model }: { model: HealthMatrixModel }) {
   return (
     <div
       className={cn(
-        "rounded-control border px-3 py-2 text-xs",
-        model.status === "healthy" && "border-border bg-surface",
-        (model.status === "degraded" || model.status === "locked") &&
-          "border-warning/20 bg-warning/5",
+        "rounded-lg border px-3 py-2 text-xs",
+        model.status === "healthy" && "border-success/20 bg-success/5",
+        model.status === "degraded" && "border-warning/20 bg-warning/5",
+        model.status === "locked" && "border-warning/20 bg-warning/5",
         model.status === "error" && "border-error/20 bg-error/5",
-        model.status === "idle" && "border-border bg-surface-2/50"
+        model.status === "idle" && "border-border bg-bg-subtle/60"
       )}
     >
       <div className="flex items-start justify-between gap-2">
@@ -202,13 +208,14 @@ function ModelPill({ model }: { model: HealthMatrixModel }) {
 function AccountRow({ account }: { account: HealthMatrixAccount }) {
   const t = useTranslations("health");
   const visibleModels = account.models.slice(0, 8);
-  const hiddenCount = Math.max(0, account.models.length - visibleModels.length);
+  const omittedIdleModels = account.omittedIdleModelCount ?? 0;
+  const hiddenCount = omittedIdleModels + Math.max(0, account.models.length - visibleModels.length);
   const additionalModelsLabel = t.has("additionalModels")
     ? t("additionalModels", { count: hiddenCount })
     : `+${hiddenCount} more models`;
 
   return (
-    <div className="rounded-control bg-surface-2/60 p-3">
+    <Card.Section>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
@@ -227,7 +234,9 @@ function AccountRow({ account }: { account: HealthMatrixAccount }) {
             ) : null}
           </div>
           <p className="mt-1 text-xs text-text-muted">
-            {healthText(t, "accountModelCount", "{count} models", {
+            {healthText(t, "accountModelSummary", "{connectionId} · {count} models", {
+              connectionId:
+                account.connectionId || healthText(t, "noConnectionId", "no connection id"),
               count: account.modelCount,
             })}
           </p>
@@ -246,7 +255,7 @@ function AccountRow({ account }: { account: HealthMatrixAccount }) {
           {account.state}
         </Badge>
       </div>
-      {visibleModels.length > 0 ? (
+      {visibleModels.length > 0 || omittedIdleModels > 0 ? (
         <div className="mt-3 grid gap-2 lg:grid-cols-2">
           {visibleModels.map((model) => (
             <ModelPill key={`${account.connectionId || "none"}-${model.model}`} model={model} />
@@ -262,11 +271,11 @@ function AccountRow({ account }: { account: HealthMatrixAccount }) {
           {healthText(t, "noSyncedModelsOrTraffic", "No synced models or recent traffic yet.")}
         </p>
       )}
-    </div>
+    </Card.Section>
   );
 }
 
-export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKey?: number }) {
+export default function ProviderHealthMatrixCard() {
   const t = useTranslations("health");
   const nodeMap = useProviderNodeMap();
   const [data, setData] = useState<HealthMatrixResponse | null>(null);
@@ -301,70 +310,82 @@ export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKe
   }, [onlyIssues, providerFilter, range]);
 
   useEffect(() => {
-    fetchMatrix();
-    const id = setInterval(fetchMatrix, 30000);
-    return () => clearInterval(id);
-  }, [fetchMatrix, refreshKey]);
+    // Skips ticks while the tab is hidden and catches up on return.
+    return startVisiblePolling(fetchMatrix, 30000);
+  }, [fetchMatrix]);
 
   const providers = useMemo(() => data?.providers ?? [], [data?.providers]);
   const providerOptions = useMemo(() => providers.map((entry) => entry.provider), [providers]);
 
-  const controlClass =
-    "min-h-[var(--tap)] rounded-control border border-border bg-surface px-3 text-sm text-text-main";
   return (
-    <div>
-      <h3 className="text-[15px] font-[650] text-text-main">
-        {healthText(t, "providerHealthMatrixTitle", "Provider Health Matrix")}
-      </h3>
-      <p className="mt-0.5 text-[12.5px] leading-snug text-text-muted">
-        {healthText(
-          t,
-          "providerHealthMatrixDescription",
-          "Provider × account × model states from breakers, cooldowns, lockouts and logs."
-        )}
-      </p>
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <select
-          value={range}
-          onChange={(event) => setRange(event.target.value as RangeValue)}
-          className={controlClass}
-          aria-label={healthText(t, "healthMatrixRange", "Health matrix range")}
-        >
-          <option value="1h">1h</option>
-          <option value="24h">24h</option>
-          <option value="7d">7d</option>
-          <option value="30d">30d</option>
-        </select>
-        <input
-          value={providerFilter}
-          onChange={(event) => setProviderFilter(event.target.value)}
-          list="provider-health-matrix-providers"
-          placeholder={healthText(t, "providerFilter", "Provider filter")}
-          className={cn(controlClass, "min-w-0 flex-1 wide:w-44 wide:flex-none")}
-        />
-        <datalist id="provider-health-matrix-providers">
-          {providerOptions.map((provider) => (
-            <option key={provider} value={provider} />
-          ))}
-        </datalist>
-        <button
-          type="button"
-          onClick={() => setOnlyIssues((value) => !value)}
-          aria-pressed={onlyIssues}
-          className={cn(
-            controlClass,
-            "cursor-pointer transition-colors",
-            onlyIssues
-              ? "border-primary/30 bg-primary/10 text-primary-text"
-              : "text-text-muted hover:text-text-main"
-          )}
-        >
-          {healthText(t, "onlyIssues", "Only issues")}
-        </button>
+    <Card className="p-5">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+        <div>
+          <div className="flex items-center gap-3">
+            <IconChip tone="accent">
+              <Icon name="grid_view" size={18} />
+            </IconChip>
+            <div>
+              <h2 className="ci-heading" data-size="lg">
+                {healthText(t, "providerHealthMatrixTitle", "Provider Health Matrix")}
+              </h2>
+              <p className="text-sm text-text-muted">
+                {healthText(
+                  t,
+                  "providerHealthMatrixDescription",
+                  "Provider × account × model states from breakers, cooldowns, lockouts and logs."
+                )}
+              </p>
+            </div>
+          </div>
+          {data ? (
+            <p className="mt-2 text-xs text-text-muted">
+              {healthText(t, "updatedAt", "Updated {time}", {
+                time: formatDate(data.checkedAt, t),
+              })}
+            </p>
+          ) : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            value={range}
+            onChange={(event) => setRange(event.target.value as RangeValue)}
+            aria-label={healthText(t, "healthMatrixRange", "Health matrix range")}
+            className="w-24"
+          >
+            <option value="1h">1h</option>
+            <option value="24h">24h</option>
+            <option value="7d">7d</option>
+            <option value="30d">30d</option>
+          </Select>
+          <Input
+            value={providerFilter}
+            onChange={(event) => setProviderFilter(event.target.value)}
+            list="provider-health-matrix-providers"
+            placeholder={healthText(t, "providerFilter", "Provider filter")}
+            aria-label={healthText(t, "providerFilter", "Provider filter")}
+            className="w-44"
+          />
+          <datalist id="provider-health-matrix-providers">
+            {providerOptions.map((provider) => (
+              <option key={provider} value={provider} />
+            ))}
+          </datalist>
+          <Button
+            variant={onlyIssues ? "warning" : "outline"}
+            aria-pressed={onlyIssues}
+            onClick={() => setOnlyIssues((value) => !value)}
+          >
+            {healthText(t, "onlyIssues", "Only issues")}
+          </Button>
+          <Button variant="secondary" onClick={fetchMatrix} disabled={loading}>
+            {healthText(t, "refresh", "Refresh")}
+          </Button>
+        </div>
       </div>
 
       {data ? (
-        <div className="mt-3 grid grid-cols-2 gap-2.5 wide:grid-cols-6">
+        <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-6">
           <Metric
             label={healthText(t, "providers", "Providers")}
             value={data.summary.providerCount}
@@ -384,13 +405,13 @@ export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKe
       ) : null}
 
       {loading && !data ? (
-        <div className="mt-6 rounded-card border border-border bg-surface-2/50 p-8 text-center text-sm text-text-muted">
+        <div className="mt-6 rounded-xl border border-border bg-bg-subtle p-8 text-center text-text-muted">
           {healthText(t, "loadingProviderHealthMatrix", "Loading provider health matrix...")}
         </div>
       ) : null}
 
       {error ? (
-        <div className="mt-4 rounded-card border border-error/30 bg-error/10 p-4 text-sm text-error">
+        <div className="mt-4 rounded-xl border border-error/30 bg-error/10 p-4 text-sm text-error">
           {healthText(
             t,
             "failedProviderHealthMatrix",
@@ -403,7 +424,7 @@ export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKe
       ) : null}
 
       {!loading && !error && providers.length === 0 ? (
-        <div className="mt-6 rounded-card border border-border bg-surface-2/50 p-8 text-center text-sm text-text-muted">
+        <div className="mt-6 rounded-xl border border-border bg-bg-subtle p-8 text-center text-text-muted">
           {healthText(t, "noProvidersMatchedFilters", "No providers matched the current filters.")}
         </div>
       ) : null}
@@ -412,17 +433,19 @@ export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKe
         {providers.map((provider) => {
           const isExpanded = expanded === provider.provider;
           return (
-            <div key={provider.provider} className="rounded-card border border-border bg-surface">
-              <button
-                type="button"
+            <div key={provider.provider} className="rounded-xl border border-border bg-surface/50">
+              <Button
+                variant="ghost"
+                aria-expanded={isExpanded}
                 onClick={() => setExpanded(isExpanded ? null : provider.provider)}
-                className="flex w-full flex-col gap-3 p-4 text-left lg:flex-row lg:items-center lg:justify-between"
+                className="h-auto min-h-0 w-full flex-col items-stretch justify-start gap-3 whitespace-normal p-4 text-left lg:flex-row lg:items-center lg:justify-between"
               >
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate text-sm font-semibold text-text-main">
                       {resolveProviderName(provider.provider, nodeMap)}
                     </span>
+                    <span className="font-mono text-xs text-text-muted">{provider.provider}</span>
                     <Badge variant={stateVariant(provider.state)} size="sm" dot>
                       {provider.state}
                     </Badge>
@@ -437,14 +460,7 @@ export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKe
                         }
                         size="sm"
                       >
-                        {(() => {
-                          const state = String(provider.circuitBreaker.state).toUpperCase();
-                          return state === "OPEN"
-                            ? healthText(t, "breakerPaused", "Paused")
-                            : state === "HALF_OPEN"
-                              ? healthText(t, "breakerTesting", "Testing again")
-                              : healthText(t, "breakerNotPaused", "Not paused");
-                        })()}
+                        CB {provider.circuitBreaker.state}
                       </Badge>
                     ) : null}
                   </div>
@@ -488,31 +504,29 @@ export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKe
                       })}
                     </Badge>
                   ) : null}
-                  <span className="material-symbols-outlined text-[18px] text-text-muted">
-                    {isExpanded ? "expand_less" : "expand_more"}
-                  </span>
+                  <Icon
+                    name={isExpanded ? "expand_less" : "expand_more"}
+                    size={18}
+                    className="text-text-muted"
+                  />
                 </div>
-              </button>
+              </Button>
               {isExpanded ? (
                 <div className="border-t border-border p-4 pt-3">
-                  <div className="grid grid-cols-2 gap-2.5 wide:grid-cols-4">
+                  <div className="grid gap-3 lg:grid-cols-4">
                     <Metric
-                      compact
                       label={healthText(t, "score", "Score")}
                       value={`${Math.round(provider.score * 100)}%`}
                     />
                     <Metric
-                      compact
                       label={healthText(t, "lastRequest", "Last request")}
                       value={formatDate(provider.lastRequestAt, t)}
                     />
                     <Metric
-                      compact
                       label={healthText(t, "lastError", "Last error")}
                       value={formatDate(provider.lastErrorAt, t)}
                     />
                     <Metric
-                      compact
                       label={healthText(t, "inactive", "Inactive")}
                       value={provider.connections.inactive}
                     />
@@ -531,6 +545,6 @@ export default function ProviderHealthMatrixCard({ refreshKey = 0 }: { refreshKe
           );
         })}
       </div>
-    </div>
+    </Card>
   );
 }

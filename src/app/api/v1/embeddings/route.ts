@@ -1,12 +1,17 @@
 import { errorResponse } from "@trouteai/open-sse/utils/error.ts";
+import { getRequestedModelEndpointMismatch } from "@/lib/providerModels/modelEndpointGuard";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
 import * as log from "@/sse/utils/logger";
 import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
-import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
+import {
+  createComboTargetKeyGate,
+  resolveKeyConnectionScope,
+} from "@/sse/services/keyConnectionScope";
 import { v1EmbeddingsSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 
 import { createEmbeddingResponse, type EmbeddingHandlerOptions } from "@/lib/embeddings/service";
+import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
 import { withInjectionGuard } from "@/middleware/promptInjectionGuard";
 import { getSpecialtyModelsResponse } from "@/app/api/v1/_shared/specialtyCatalog";
 
@@ -53,13 +58,22 @@ async function postHandler(request, context) {
   }
   const body = validation.data;
 
-  // A valid key, or the dashboard session (the Media page card), as the other client APIs.
-  const authRejection = await enforceClientApiRouteAuth(request);
-  if (authRejection) return authRejection;
+  // Route-level auth, the same rule clientApiPolicy applies: a valid key or a
+  // signed-in dashboard session passes; with REQUIRE_API_KEY=false an invalid
+  // key degrades to anonymous.
+  const authError = await enforceClientApiRouteAuth(request);
+  if (authError) return authError;
 
   // Enforce API key policies (model restrictions + budget limits)
   const policy = await enforceApiKeyPolicy(request, body.model);
   if (policy.rejection) return policy.rejection;
+  // GHSA-3w2r: credential selection (direct and per combo target) stays inside
+  // the key's connection scope, the same scope chat applies.
+  const scope = await resolveKeyConnectionScope(policy.apiKeyInfo);
+  if (scope.rejection) return scope.rejection;
+  // Respect the authenticated API key's credential scope before checking model capabilities.
+  const endpointMismatch = await getRequestedModelEndpointMismatch(body.model, "embeddings");
+  if (endpointMismatch) return errorResponse(HTTP_STATUS.BAD_REQUEST, endpointMismatch);
 
   // Extract API key info for logging
   const apiKeyMeta = policy.apiKeyInfo;
@@ -76,6 +90,8 @@ async function postHandler(request, context) {
     apiKeyId: apiKeyMeta?.id || null,
     apiKeyName: apiKeyMeta?.name || null,
     connectionId: null,
+    allowedConnections: scope.allowedConnections,
+    isComboTargetAllowed: createComboTargetKeyGate(policy, body.model),
   });
 }
 

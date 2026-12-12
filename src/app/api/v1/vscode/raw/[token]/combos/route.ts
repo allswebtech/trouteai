@@ -6,7 +6,7 @@
  * so we re-export /api/version, /api/tags, etc. from the [token] parent route.
  */
 import { getCombos } from "@/lib/db/combos";
-import { projectCombo, type PublicCombo } from "@/app/api/v1/combos/projectCombo";
+import { projectComboCollectionWithCapabilities } from "@/app/api/v1/combos/projectCombo";
 
 // Re-export Ollama-compatible endpoints from the parent [token] route
 // so VS Code can validate the server version and list models normally
@@ -22,10 +22,8 @@ export async function GET(request: Request) {
   // Default: return combos metadata
   try {
     const combos = await getCombos();
-    const data = (Array.isArray(combos) ? combos : [])
-      // Advertise resolved capabilities so importing clients enable them
-      .map((combo) => projectCombo(combo as Record<string, unknown>, { includeCapabilities: true }))
-      .filter((combo): combo is PublicCombo => combo !== null);
+    const allCombos = Array.isArray(combos) ? combos : [];
+    const data = projectComboCollectionWithCapabilities(allCombos);
 
     return new Response(JSON.stringify({ object: "list", data, combos: data }), {
       headers: {
@@ -33,7 +31,7 @@ export async function GET(request: Request) {
         "Cache-Control": "no-store",
       },
     });
-  } catch (error) {
+  } catch {
     return new Response(JSON.stringify({ error: "Failed to fetch combos" }), {
       status: 500,
       headers: { "Content-Type": "application/json" },

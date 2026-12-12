@@ -53,7 +53,8 @@ async function saveWith(baseCooldownMs: number) {
   await settle();
   tree = page.render();
   const field = find(tree, (el) => el.props.label === words.modelLockoutBaseCooldown);
-  field?.props.onChange(baseCooldownMs);
+  // The card's NumberInput takes the number through onValueChange.
+  field?.props.onValueChange(baseCooldownMs);
   tree = page.render();
   const save = find(
     tree,

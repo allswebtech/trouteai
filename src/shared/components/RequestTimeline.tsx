@@ -4,145 +4,45 @@ import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { copyToClipboard } from "@/shared/utils/clipboard";
+import { formatApiKeyLabel } from "@/shared/utils/formatting";
 import RequestLoggerDetail from "@/shared/components/RequestLoggerDetail";
+import Badge from "@/shared/components/Badge";
+import Button from "@/shared/components/Button";
+import Input from "@/shared/components/Input";
+import Select from "@/shared/components/Select";
+import useEmailPrivacyStore from "@/store/emailPrivacyStore";
+import {
+  type TimelineLog,
+  type ViewMode,
+  VISIBLE_WINDOW_MS,
+  BAR_HEIGHT,
+  LANE_GAP,
+  LANE_HEIGHT,
+  HEADER_HEIGHT,
+  AXIS_HEIGHT,
+  MIN_BAR_WIDTH,
+  DEFAULT_LIST_POLL_SECONDS,
+  TIMELINE_LIST_POLL_STORAGE_KEY,
+  FOLLOW_LINE_X,
+  LIVE_LINE_FRACTION,
+  DRAG_THRESHOLD_PX,
+  computeBarRange,
+  MODE_META,
+  formatTimeAxis,
+  CONVERSATION_LANE_REUSE_STORAGE_KEY,
+  allocateLanes,
+  truncateModel,
+  formatDateLabel,
+  loadTimelineLogs,
+  mergeApiKeyOptions,
+  rememberApiKeysFromPoll,
+  nextTimelineLogs,
+  getTimelineBarColor,
+  TIMELINE_BAR_COLORS,
+} from "@/shared/components/RequestTimeline.utils";
 
-interface TimelineLog {
-  id: string;
-  timestamp: string;
-  status: number;
-  model: string | null;
-  provider: string | null;
-  account: string | null;
-  duration: number;
-  tokens: { in: number; out: number };
-  active?: boolean;
-  completed?: boolean;
-  error?: string | null;
-  path?: string | null;
-}
-
-interface Lane {
-  startMs: number;
-  endMs: number;
-}
-
-type ViewMode = "follow" | "live" | "pan";
-
-const VISIBLE_WINDOW_MS = 5 * 60 * 1000;
-const BAR_HEIGHT = 28;
-const LANE_GAP = 4;
-const LANE_HEIGHT = BAR_HEIGHT + LANE_GAP;
-const AXIS_HEIGHT = 32;
-const MIN_BAR_WIDTH = 3;
-const POLL_INTERVAL_MS = 2000;
-const FOLLOW_LINE_X = 0.75;
-const LIVE_LINE_FRACTION = 0.9;
-
-function computeBarRange(log: TimelineLog, nowMs: number): { startMs: number; endMs: number } {
-  const ts = new Date(log.timestamp).getTime();
-  if (log.active) return { startMs: ts, endMs: nowMs };
-  if (log.completed) return { startMs: ts, endMs: ts + (log.duration || 0) };
-  return { startMs: ts - (log.duration || 0), endMs: ts };
-}
-
-const MODE_META: Record<ViewMode, { label: string; description: string }> = {
-  follow: {
-    label: "Follow live",
-    description: "The time scrolls left and the live line stays near the right",
-  },
-  live: {
-    label: "Now",
-    description: "Jump to the current time; the live line goes back to the middle",
-  },
-  pan: {
-    label: "Look around",
-    description: "Drag to look at other times; the view stands still",
-  },
-};
-
-function formatTimeAxis(ms: number): string {
-  const d = new Date(ms);
-  const h = d.getHours().toString().padStart(2, "0");
-  const m = d.getMinutes().toString().padStart(2, "0");
-  const s = d.getSeconds().toString().padStart(2, "0");
-  return `${h}:${m}:${s}`;
-}
-
-// Same mapping as before (active / 2xx / 4xx / 5xx / pending / other), now on theme tokens.
-const TIMELINE_COLORS = {
-  active: "var(--color-primary)",
-  success: "var(--color-success)",
-  warning: "var(--color-warning)",
-  error: "var(--color-error)",
-  pending: "color-mix(in srgb, var(--color-primary) 55%, var(--color-text-muted))",
-  other: "var(--color-text-muted)",
-} as const;
-
-function getStatusColor(status: number, active: boolean | undefined): string {
-  if (active) return TIMELINE_COLORS.active;
-  if (status >= 200 && status < 300) return TIMELINE_COLORS.success;
-  if (status >= 400 && status < 500) return TIMELINE_COLORS.warning;
-  if (status >= 500) return TIMELINE_COLORS.error;
-  if (status === 0) return TIMELINE_COLORS.pending;
-  return TIMELINE_COLORS.other;
-}
-
-function allocateLanes(items: TimelineLog[], nowMs: number): Map<string, number> {
-  const lanes: Lane[] = [];
-  const laneMap = new Map<string, number>();
-
-  const sorted = [...items].sort((a, b) => {
-    const aStart = new Date(a.timestamp).getTime();
-    const bStart = new Date(b.timestamp).getTime();
-    return aStart - bStart;
-  });
-
-  for (const item of sorted) {
-    const { startMs, endMs } = computeBarRange(item, nowMs);
-
-    let placed = false;
-    for (let i = 0; i < lanes.length; i++) {
-      if (lanes[i].endMs < startMs) {
-        lanes[i] = { startMs, endMs };
-        laneMap.set(item.id, i);
-        placed = true;
-        break;
-      }
-    }
-    if (!placed) {
-      laneMap.set(item.id, lanes.length);
-      lanes.push({ startMs, endMs });
-    }
-  }
-
-  return laneMap;
-}
-
-function truncateModel(model: string | null): string {
-  if (!model) return "";
-  const parts = model.split("/");
-  const short = parts[parts.length - 1];
-  return short.length > 16 ? short.slice(0, 15) + "\u2026" : short;
-}
-
-function formatDateLabel(ms: number): string {
-  const d = new Date(ms);
-  const months = [
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-  ];
-  return `${months[d.getMonth()]} ${d.getDate()}`;
-}
+export type { TimelineLog } from "@/shared/components/RequestTimeline.utils";
+export { allocateLanes } from "@/shared/components/RequestTimeline.utils";
 
 export default function RequestTimeline({
   initialSelectedId,
@@ -150,9 +50,8 @@ export default function RequestTimeline({
   initialSelectedId?: string | null;
 } = {}) {
   const router = useRouter();
-  const tu = useTranslations("usageTabs");
+  const t = useTranslations("requestTimeline");
   const [logs, setLogs] = useState<TimelineLog[]>([]);
-  const [loaded, setLoaded] = useState(false);
   const [mode, setMode] = useState<ViewMode>("follow");
   const [zoom, setZoom] = useState(1);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -163,11 +62,35 @@ export default function RequestTimeline({
   const [panFrozenMs, setPanFrozenMs] = useState(0);
   const [liveBaseMs, setLiveBaseMs] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
-  const [dragStartX, setDragStartX] = useState(0);
-  const [dragStartOffset, setDragStartOffset] = useState(0);
+  const { emailsVisible } = useEmailPrivacyStore();
   const [selectedLog, setSelectedLog] = useState<TimelineLog | null>(null);
   const [detailData, setDetailData] = useState<any>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailLoggingEnabled, setDetailLoggingEnabled] = useState(false);
+  const [conversationLaneReuseMinutes, setConversationLaneReuseMinutes] = useState(() => {
+    if (globalThis.window === undefined) return 2;
+    try {
+      const saved = localStorage.getItem(CONVERSATION_LANE_REUSE_STORAGE_KEY);
+      const parsed = saved ? Number(saved) : 2;
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 2;
+    } catch {
+      return 2;
+    }
+  });
+  const [listPollSeconds, setListPollSeconds] = useState(() => {
+    if (globalThis.window === undefined) return DEFAULT_LIST_POLL_SECONDS;
+    try {
+      const saved = localStorage.getItem(TIMELINE_LIST_POLL_STORAGE_KEY);
+      const parsed = saved ? Number(saved) : DEFAULT_LIST_POLL_SECONDS;
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_LIST_POLL_SECONDS;
+    } catch {
+      return DEFAULT_LIST_POLL_SECONDS;
+    }
+  });
+  const [selectedApiKey, setSelectedApiKey] = useState("");
+  const [seenApiKeyOptions, setSeenApiKeyOptions] = useState<string[]>([]);
+  const knownApiKeyIdsRef = useRef<string[]>([]);
+  const seenApiKeyOptionsRef = useRef<string[]>([]);
   const canvasRef = useRef<HTMLDivElement>(null);
   const animRef = useRef<number>(0);
   // Guards the ?id= deep-link mount effect below. Also armed by any manual
@@ -178,30 +101,47 @@ export default function RequestTimeline({
   const initialOpenedRef = useRef(false);
 
   useEffect(() => {
-    let cancelled = false;
-    fetch("/api/usage/call-logs?limit=200")
-      .then((res) => (res.ok ? res.json() : []))
+    fetch("/api/logs/detail?limit=1")
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (cancelled) return;
-        setLogs(data);
-        setLoaded(true);
+        if (!data) return;
+        setDetailLoggingEnabled(data.enabled === true);
       })
       .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = () => {
+      void loadTimelineLogs(fetch, selectedApiKey).then((data) => {
+        if (cancelled) return;
+        const remembered = rememberApiKeysFromPoll(
+          knownApiKeyIdsRef.current,
+          seenApiKeyOptionsRef.current,
+          data,
+          selectedApiKey
+        );
+        knownApiKeyIdsRef.current = remembered.knownIds;
+        seenApiKeyOptionsRef.current = remembered.seenOptions;
+        setSeenApiKeyOptions(remembered.seenOptions);
+        setLogs((current) => nextTimelineLogs(current, data));
+      });
+    };
+    refresh();
     const id = setInterval(() => {
-      // Skip the poll while the tab is backgrounded (Page Visibility
-      // API), matching the pause-when-hidden pattern in RequestLoggerV2 and
-      // UsageStats so a background tab doesn't keep hammering the API.
       if (document.visibilityState !== "visible") return;
-      fetch("/api/usage/call-logs?limit=200")
-        .then((res) => (res.ok ? res.json() : []))
-        .then((data) => setLogs(data))
-        .catch(() => {});
-    }, POLL_INTERVAL_MS);
+      refresh();
+    }, listPollSeconds * 1000);
     return () => {
       cancelled = true;
       clearInterval(id);
     };
-  }, []);
+  }, [listPollSeconds, selectedApiKey]);
+
+  const apiKeyOptions = useMemo(
+    () => mergeApiKeyOptions(seenApiKeyOptions, logs, selectedApiKey),
+    [seenApiKeyOptions, logs, selectedApiKey]
+  );
 
   useEffect(() => {
     if (!canvasRef.current) return undefined;
@@ -267,7 +207,10 @@ export default function RequestTimeline({
     });
   }, [logs, timeStart, timeEnd, nowMs]);
 
-  const laneMap = useMemo(() => allocateLanes(logs, nowMs), [logs, nowMs]);
+  const laneMap = useMemo(
+    () => allocateLanes(logs, nowMs, conversationLaneReuseMinutes * 60 * 1000),
+    [logs, nowMs, conversationLaneReuseMinutes]
+  );
   const maxLane = useMemo(() => (laneMap.size > 0 ? Math.max(...laneMap.values()) : 0), [laneMap]);
 
   const barElements = useMemo(() => {
@@ -281,14 +224,52 @@ export default function RequestTimeline({
 
       const lane = laneMap.get(log.id) ?? 0;
       const topPx = lane * LANE_HEIGHT;
-      const color = getStatusColor(log.status, log.active);
+      const color = getTimelineBarColor(log);
       const opacity = log.active ? 0.9 : 0.7;
 
       return { log, leftPct, widthPct, topPx, color, opacity };
     });
   }, [visibleLogs, timeStart, timeEnd, nowMs, laneMap, canvasWidth]);
 
+  // One connector per consecutive pair of bars sharing a conversation id AND
+  // lane (i.e. allocateLanes actually treated them as one continuous
+  // conversation, not two bars that just happen to be adjacent).
+  const connectorElements = useMemo(() => {
+    const byConversation = new Map<string, typeof barElements>();
+    for (const el of barElements) {
+      const cid = el.log.sessionTag;
+      if (!cid) continue;
+      const list = byConversation.get(cid);
+      if (list) list.push(el);
+      else byConversation.set(cid, [el]);
+    }
+
+    const connectors: { id: string; x1: number; x2: number; y: number }[] = [];
+    for (const els of byConversation.values()) {
+      const sorted = [...els].sort(
+        (a, b) => new Date(a.log.timestamp).getTime() - new Date(b.log.timestamp).getTime()
+      );
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const a = sorted[i];
+        const b = sorted[i + 1];
+        if (a.topPx !== b.topPx) continue; // different lanes — reuse window lapsed
+        connectors.push({
+          id: `${a.log.id}-${b.log.id}`,
+          x1: a.leftPct + a.widthPct,
+          x2: b.leftPct,
+          y: a.topPx + BAR_HEIGHT / 2,
+        });
+      }
+    }
+    return connectors;
+  }, [barElements]);
+
+  const clockRead = nowMs !== 0;
   const axisTicks = useMemo(() => {
+    // Before the first frame reads the clock (nowMs 0, also the server render) there is no
+    // time to label: local-time labels of 1970 would differ between the server's and the
+    // browser's time zone and break hydration.
+    if (!clockRead) return [];
     const totalMs = timeEnd - timeStart;
     if (totalMs <= 0) return [];
 
@@ -346,7 +327,7 @@ export default function RequestTimeline({
     }
 
     return ticks;
-  }, [timeStart, timeEnd]);
+  }, [clockRead, timeStart, timeEnd]);
 
   const contentHeight = Math.max((maxLane + 1) * LANE_HEIGHT + 20, 200);
 
@@ -389,34 +370,43 @@ export default function RequestTimeline({
 
   // Deep-link support: open the request from ?id= on mount without waiting for
   // it to show up in the polled `logs` list (mirrors RequestLoggerV2's openDetail).
-  const openById = useCallback(async (id: string) => {
-    setDetailLoading(true);
-    try {
-      // The id comes from ?id= in a link: keep it one path segment.
-      const res = await fetch(`/api/logs/${encodeURIComponent(id)}`, { cache: "no-store" });
-      const data = res.ok ? await res.json() : null;
-      if (data) {
-        setSelectedLog({
-          id: data.id ?? id,
-          timestamp: data.timestamp,
-          status: data.status ?? 0,
-          model: data.model ?? null,
-          provider: data.provider ?? null,
-          account: data.account ?? null,
-          duration: data.duration ?? 0,
-          tokens: data.tokens ?? { in: 0, out: 0 },
-          active: data.active,
-          error: data.error ?? null,
-          path: data.path ?? null,
-        });
-        setDetailData(data);
+  const openById = useCallback(
+    async (id: string) => {
+      try {
+        const url = new URL(globalThis.location.href);
+        url.searchParams.set("id", id);
+        router.replace(url.pathname + url.search);
+      } catch {
+        // ignore navigation errors
       }
-    } catch {
-      // ignore fetch errors
-    } finally {
-      setDetailLoading(false);
-    }
-  }, []);
+      setDetailLoading(true);
+      try {
+        const res = await fetch(`/api/logs/${encodeURIComponent(id)}`, { cache: "no-store" });
+        const data = res.ok ? await res.json() : null;
+        if (data) {
+          setSelectedLog({
+            id: data.id ?? id,
+            timestamp: data.timestamp,
+            status: data.status ?? 0,
+            model: data.model ?? null,
+            provider: data.provider ?? null,
+            account: data.account ?? null,
+            duration: data.duration ?? 0,
+            tokens: data.tokens ?? { in: 0, out: 0 },
+            active: data.active,
+            error: data.error ?? null,
+            path: data.path ?? null,
+          });
+          setDetailData(data);
+        }
+      } catch {
+        // ignore fetch errors
+      } finally {
+        setDetailLoading(false);
+      }
+    },
+    [router]
+  );
 
   useEffect(() => {
     if (!initialSelectedId || initialOpenedRef.current) return;
@@ -451,29 +441,44 @@ export default function RequestTimeline({
     [nowMs]
   );
 
+  // Mouse panning mirrors the touch path below: a plain click must NOT steal the
+  // user out of "follow" into "pan" — only a deliberate drag switches mode. A
+  // click with no movement falls through to the bar's onClick (detail modal).
+  const mouseDragRef = useRef<{ x: number; offset: number; moved: boolean } | null>(null);
+
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
-    if (mode !== "pan") {
-      setMode("pan");
-      setPanFrozenMs(nowMs);
-      setLiveBaseMs(nowMs);
-    }
+    mouseDragRef.current = {
+      x: e.clientX,
+      offset: mode === "pan" ? panOffsetMs : 0,
+      // Already panning: any movement pans. From follow/live: wait for the threshold.
+      moved: mode === "pan",
+    };
     setIsDragging(true);
-    setDragStartX(e.clientX);
-    setDragStartOffset(mode === "pan" ? panOffsetMs : 0);
   };
 
   const handleMouseMove = useCallback(
     (e: React.MouseEvent) => {
-      if (!isDragging) return;
-      const dx = e.clientX - dragStartX;
+      const start = mouseDragRef.current;
+      if (!start) return;
+      const dx = e.clientX - start.x;
+      if (!start.moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return;
+      if (!start.moved) {
+        start.moved = true;
+        if (mode !== "pan") {
+          setMode("pan");
+          setPanFrozenMs(nowMs);
+          setLiveBaseMs(nowMs);
+        }
+      }
       const msPerPx = windowMs / canvasWidth;
-      setPanOffsetMs(dragStartOffset - dx * msPerPx);
+      setPanOffsetMs(start.offset - dx * msPerPx);
     },
-    [isDragging, dragStartX, dragStartOffset, windowMs, canvasWidth]
+    [mode, nowMs, windowMs, canvasWidth]
   );
 
   const handleMouseUp = useCallback(() => {
+    mouseDragRef.current = null;
     setIsDragging(false);
   }, []);
 
@@ -554,63 +559,138 @@ export default function RequestTimeline({
 
   const hoveredLog = hoveredId ? logs.find((l) => l.id === hoveredId) : null;
 
-  if (loaded && logs.length === 0) {
-    return <p className="py-6 text-center text-sm text-text-muted">{tu("noRequestsYet")}</p>;
-  }
-
   return (
     <div className="flex flex-col h-full min-h-0 select-none">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-2 border-b border-border shrink-0">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3">
-          <h2 className="sr-only">Request Timeline</h2>
-          <span className="text-xs text-text-muted tabular-nums">
-            {visibleLogs.length} visible / {logs.length} total
+      {/* Header — HEADER_HEIGHT is a minimum, not a fixed height: below ~1100 px the controls
+          wrap to a second row instead of being clipped (390 px, F4). Nothing in the canvas
+          maths reads the header height (the canvas is the flex-1 sibling). */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-2 border-b border-border shrink-0"
+        style={{ minHeight: HEADER_HEIGHT }}
+      >
+        <div className="flex items-center gap-3">
+          <h2 className="text-sm text-text-main">{t("title")}</h2>
+          <span className="text-3xs text-text-muted font-mono">
+            {t("visibleCount", { visible: visibleLogs.length, total: logs.length })}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {/* Mode selector */}
-          <div className="inline-flex items-center gap-0.5 rounded-control border border-border bg-surface-2 p-0.5">
+          <div role="group" aria-label={t("modeLabel")} className="flex items-center gap-0.5">
             {(["follow", "live", "pan"] as ViewMode[]).map((m) => (
-              <button
+              <Button
                 key={m}
-                onClick={() => handleModeChange(m)}
-                title={MODE_META[m].description}
+                data-testid={`timeline-mode-${m}`}
+                variant={mode === m ? "primary" : "ghost"}
+                size="sm"
                 aria-pressed={mode === m}
-                className={`h-6 rounded-md border px-2.5 text-xs font-medium transition-colors ${
-                  mode === m
-                    ? "border-border bg-surface text-text-main shadow-none"
-                    : "border-transparent text-text-muted hover:text-text-main"
-                }`}
+                onClick={() => handleModeChange(m)}
+                title={t(`modes.${MODE_META[m].descriptionKey}`)}
+                className="h-7 min-h-7 px-2.5 text-2xs"
               >
-                {MODE_META[m].label}
-              </button>
+                {t(`modes.${MODE_META[m].labelKey}`)}
+              </Button>
             ))}
           </div>
-          <button
+          <Button
+            variant="outline"
+            size="sm"
             onClick={handleReset}
-            title="Jump to the current time"
-            className="h-7 rounded-control border border-border bg-surface px-2.5 text-xs font-medium text-text-main transition-colors hover:bg-surface-2"
+            title={t("jumpToNow", { position: Math.round(nowLineX) })}
+            className="h-7 min-h-7 px-2 text-2xs"
           >
-            Reset
-          </button>
+            {t("reset")}
+          </Button>
+          <Select
+            value={selectedApiKey}
+            onChange={(e) => setSelectedApiKey(e.target.value)}
+            aria-label={t("apiKey")}
+            compact
+            className="w-auto"
+            data-testid="timeline-api-key-filter"
+          >
+            <option value="">{t("allApiKeys")}</option>
+            {apiKeyOptions.map((value) => {
+              const matched = logs.find((row) => (row.apiKeyId || row.apiKeyName) === value);
+              return (
+                <option key={value} value={value}>
+                  {formatApiKeyLabel(matched?.apiKeyName, matched?.apiKeyId || value)}
+                </option>
+              );
+            })}
+          </Select>
+          {/* Conversation lane-reuse window: how long a lane stays reserved
+              for its conversation before falling back to normal packing. */}
+          <div
+            className="flex items-center gap-1 whitespace-nowrap text-2xs text-text-muted"
+            title={t("laneReuseHint")}
+          >
+            <span aria-hidden="true">{t("laneReuse")}</span>
+            <Input
+              type="number"
+              min={1}
+              step={1}
+              aria-label={t("laneReuseLabel")}
+              value={conversationLaneReuseMinutes}
+              onChange={(e) => {
+                const next = Math.max(1, Number(e.target.value) || 1);
+                setConversationLaneReuseMinutes(next);
+                try {
+                  localStorage.setItem(CONVERSATION_LANE_REUSE_STORAGE_KEY, String(next));
+                } catch {}
+              }}
+              className="w-auto min-w-0 shrink-0"
+              inputClassName="h-7 min-h-7 w-12 px-1 text-center font-mono text-2xs"
+            />
+            <span aria-hidden="true">{t("laneReuseUnit")}</span>
+          </div>
+          {/* How often the timeline re-polls /api/usage/call-logs for new rows. */}
+          <div
+            className="flex items-center gap-1 whitespace-nowrap text-2xs text-text-muted"
+            title={t("autoRefreshHint")}
+          >
+            <span aria-hidden="true">{t("autoRefresh")}</span>
+            <Input
+              type="number"
+              min={1}
+              step={1}
+              aria-label={t("autoRefreshLabel")}
+              value={listPollSeconds}
+              onChange={(e) => {
+                const next = Math.max(1, Number(e.target.value) || 1);
+                setListPollSeconds(next);
+                try {
+                  localStorage.setItem(TIMELINE_LIST_POLL_STORAGE_KEY, String(next));
+                } catch {}
+              }}
+              className="w-auto min-w-0 shrink-0"
+              inputClassName="h-7 min-h-7 w-12 px-1 text-center font-mono text-2xs"
+            />
+            <span aria-hidden="true">{t("autoRefreshUnit")}</span>
+          </div>
           {/* Zoom */}
-          <div className="flex h-7 items-center overflow-hidden rounded-control border border-border bg-surface">
-            <button
+          <div className="flex items-center gap-0.5">
+            <Button
+              variant="ghost"
+              size="icon-sm"
               onClick={() => setZoom((z) => Math.max(0.001, z * 0.5))}
-              className="h-full px-2 text-xs text-text-muted transition-colors hover:bg-surface-2 hover:text-text-main"
+              aria-label={t("zoomOut")}
+              title={t("zoomOut")}
             >
-              -
-            </button>
-            <span className="min-w-[36px] px-1 text-center text-xs tabular-nums text-text-main">
+              <span aria-hidden="true">-</span>
+            </Button>
+            <span className="min-w-[36px] px-1 text-center font-mono text-3xs text-text-muted">
               {zoom >= 1 ? `${zoom}x` : `${zoom * 100}%`}
             </span>
-            <button
+            <Button
+              variant="ghost"
+              size="icon-sm"
               onClick={() => setZoom((z) => Math.min(8, z * 2))}
-              className="h-full px-2 text-xs text-text-muted transition-colors hover:bg-surface-2 hover:text-text-main"
+              aria-label={t("zoomIn")}
+              title={t("zoomIn")}
             >
-              +
-            </button>
+              <span aria-hidden="true">+</span>
+            </Button>
           </div>
         </div>
       </div>
@@ -618,6 +698,7 @@ export default function RequestTimeline({
       {/* Canvas */}
       <div
         ref={canvasRef}
+        data-testid="timeline-canvas"
         className={`flex-1 min-h-0 overflow-hidden relative bg-surface ${
           isDragging ? "cursor-grabbing" : mode === "pan" ? "cursor-grab" : ""
         }`}
@@ -642,7 +723,7 @@ export default function RequestTimeline({
             {axisTicks.map((axisTick, i) => (
               <div key={i} className="absolute" style={{ left: `${axisTick.pct}%`, top: 0 }}>
                 <div className="w-px h-3 bg-border -translate-x-1/2" />
-                <span className="block text-[10px] text-text-muted tabular-nums mt-0.5 whitespace-nowrap -translate-x-1/2 text-center">
+                <span className="block text-3xs text-text-muted font-mono mt-0.5 whitespace-nowrap -translate-x-1/2 text-center">
                   {axisTick.label}
                 </span>
               </div>
@@ -663,7 +744,7 @@ export default function RequestTimeline({
             <div
               key={log.id}
               data-testid={`timeline-bar-${log.id}`}
-              className="absolute rounded-sm cursor-pointer transition-opacity duration-100"
+              className="absolute cursor-pointer rounded-sm transition-opacity duration-100"
               style={{
                 left: `${leftPct}%`,
                 width: `${widthPct}%`,
@@ -680,12 +761,55 @@ export default function RequestTimeline({
               onMouseLeave={handleBarLeave}
             >
               <div className="w-full h-full flex items-center px-1.5 overflow-hidden">
-                <span className="text-[11px] font-mono text-white/90 truncate whitespace-nowrap">
+                {/* text-bg inverts with the theme: light ink on the deep light-mode fills, dark ink
+                    on the pastel dark-mode fills (white on the pastels is ~1.5:1). */}
+                <span className="text-2xs font-mono text-bg truncate whitespace-nowrap">
                   {truncateModel(log.model)}
                 </span>
               </div>
             </div>
           ))}
+
+          {/* Conversation connectors — one arrow per consecutive same-conversation
+              bar pair sharing a lane. */}
+          <svg
+            className="absolute left-0 right-0 pointer-events-none text-primary/60"
+            style={{
+              top: AXIS_HEIGHT,
+              height: (maxLane + 1) * LANE_HEIGHT,
+              width: "100%",
+              zIndex: 1,
+            }}
+            viewBox={`0 0 100 ${(maxLane + 1) * LANE_HEIGHT}`}
+            preserveAspectRatio="none"
+          >
+            <defs>
+              <marker
+                id="conversation-connector-arrow"
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="5"
+                markerHeight="5"
+                orient="auto-start-reverse"
+              >
+                <path d="M0,0 L10,5 L0,10 z" fill="currentColor" />
+              </marker>
+            </defs>
+            {connectorElements.map(({ id, x1, x2, y }) => (
+              <line
+                key={id}
+                x1={x1}
+                y1={y}
+                x2={x2}
+                y2={y}
+                stroke="currentColor"
+                strokeWidth={2}
+                vectorEffect="non-scaling-stroke"
+                markerEnd="url(#conversation-connector-arrow)"
+              />
+            ))}
+          </svg>
         </div>
 
         {/* NOW line — full height of the canvas, outside content div */}
@@ -697,8 +821,8 @@ export default function RequestTimeline({
             bottom: 0,
           }}
         >
-          <div className="w-px h-full bg-error -translate-x-1/2" />
-          <div className="absolute top-[2px] -translate-x-1/2 rounded-b-sm bg-error px-1.5 py-0.5 text-[11px] font-medium text-on-primary">
+          <div className="w-px h-full bg-error shadow-[0_0_8px_var(--color-error)] -translate-x-1/2" />
+          <div className="absolute top-[2px] -translate-x-1/2 bg-error text-bg text-3xs font-mono px-1.5 py-0.5 rounded-b-sm font-semibold tracking-wider">
             NOW
           </div>
         </div>
@@ -713,10 +837,10 @@ export default function RequestTimeline({
               width: axisTick.kind === "day" ? 2 : 1,
               backgroundColor:
                 axisTick.kind === "day"
-                  ? "color-mix(in srgb, var(--color-primary) 50%, transparent)"
+                  ? "color-mix(in srgb, var(--color-chart-3) 50%, transparent)"
                   : axisTick.kind === "hour"
-                    ? "rgba(148,163,184,0.45)"
-                    : "rgba(148,163,184,0.15)",
+                    ? "color-mix(in srgb, var(--color-text-muted) 45%, transparent)"
+                    : "color-mix(in srgb, var(--color-text-muted) 15%, transparent)",
               zIndex: 1,
             }}
           />
@@ -726,7 +850,7 @@ export default function RequestTimeline({
       {/* Tooltip */}
       {hoveredLog && tooltipPos && (
         <div
-          className="fixed z-50 pointer-events-none bg-surface border border-border rounded-control shadow-elevated p-3 max-w-[280px]"
+          className="fixed z-50 pointer-events-none bg-surface border border-border rounded-lg shadow-elevated p-3 max-w-[280px]"
           style={{
             left: tooltipPos.x + 12,
             top: tooltipPos.y - 8,
@@ -735,20 +859,23 @@ export default function RequestTimeline({
           <div className="flex items-center gap-2 mb-1.5">
             <div
               className="w-2.5 h-2.5 rounded-full"
-              style={{ backgroundColor: getStatusColor(hoveredLog.status, hoveredLog.active) }}
+              style={{ backgroundColor: getTimelineBarColor(hoveredLog) }}
             />
-            <span className="text-[11px] font-semibold text-text-main">
-              {hoveredLog.model || "unknown"}
+            <span className="text-2xs font-semibold text-text-main">
+              {hoveredLog.model || t("unknownModel")}
             </span>
             {hoveredLog.active && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-primary/10 text-primary-text font-medium">
-                active
-              </span>
+              <Badge
+                size="sm"
+                className="border-chart-3/30 bg-chart-3/20 text-3xs text-chart-3-ink"
+              >
+                {t("active")}
+              </Badge>
             )}
           </div>
-          <div className="space-y-0.5 text-[11px] text-text-muted tabular-nums">
+          <div className="space-y-0.5 text-3xs text-text-muted font-mono">
             <div className="flex justify-between gap-4">
-              <span>Started</span>
+              <span>{t("started")}</span>
               <span>
                 {(() => {
                   const ts = new Date(hoveredLog.timestamp).getTime();
@@ -762,7 +889,7 @@ export default function RequestTimeline({
             </div>
             {!hoveredLog.active && (
               <div className="flex justify-between gap-4">
-                <span>Ended</span>
+                <span>{t("ended")}</span>
                 <span>
                   {new Date(
                     hoveredLog.completed
@@ -773,7 +900,7 @@ export default function RequestTimeline({
               </div>
             )}
             <div className="flex justify-between gap-4">
-              <span>Duration</span>
+              <span>{t("duration")}</span>
               <span>
                 {hoveredLog.active
                   ? `~${Math.round((nowMs - computeBarRange(hoveredLog, nowMs).startMs) / 1000).toLocaleString()}s`
@@ -781,75 +908,79 @@ export default function RequestTimeline({
               </span>
             </div>
             <div className="flex justify-between gap-4">
-              <span>Status</span>
-              <span>{hoveredLog.status || "pending"}</span>
+              <span>{t("status")}</span>
+              <span>{hoveredLog.status || t("pending")}</span>
             </div>
             {hoveredLog.provider && (
               <div className="flex justify-between gap-4">
-                <span>Provider</span>
+                <span>{t("provider")}</span>
                 <span>{hoveredLog.provider}</span>
               </div>
             )}
             <div className="flex justify-between gap-4">
-              <span>Tokens</span>
+              <span>{t("tokens")}</span>
               <span>
-                {hoveredLog.tokens.in.toLocaleString()} / {hoveredLog.tokens.out.toLocaleString()}
+                {hoveredLog.tokens.in.toLocaleString()} /{" "}
+                {hoveredLog.tokens.out.toLocaleString()}
               </span>
             </div>
             {hoveredLog.error && (
-              <div className="mt-1 text-error text-[11px] break-all">{hoveredLog.error}</div>
+              <div className="mt-1 text-error text-3xs break-all">{hoveredLog.error}</div>
             )}
           </div>
         </div>
       )}
 
       {/* Legend */}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 border-t border-border text-[10px] shrink-0">
+      <div className="flex items-center gap-3 px-4 py-1.5 border-t border-border text-3xs shrink-0">
         <div className="flex items-center gap-1">
           <div
             className="w-2.5 h-2.5 rounded-sm"
-            style={{ backgroundColor: TIMELINE_COLORS.success }}
+            style={{ backgroundColor: TIMELINE_BAR_COLORS.success }}
           />
           <span className="text-text-muted">2xx</span>
         </div>
         <div className="flex items-center gap-1">
           <div
             className="w-2.5 h-2.5 rounded-sm"
-            style={{ backgroundColor: TIMELINE_COLORS.warning }}
+            style={{ backgroundColor: TIMELINE_BAR_COLORS.warning }}
           />
           <span className="text-text-muted">4xx</span>
         </div>
         <div className="flex items-center gap-1">
           <div
             className="w-2.5 h-2.5 rounded-sm"
-            style={{ backgroundColor: TIMELINE_COLORS.error }}
+            style={{ backgroundColor: TIMELINE_BAR_COLORS.error }}
           />
           <span className="text-text-muted">5xx</span>
         </div>
         <div className="flex items-center gap-1">
           <div
             className="w-2.5 h-2.5 rounded-sm"
-            style={{ backgroundColor: TIMELINE_COLORS.active }}
+            style={{ backgroundColor: TIMELINE_BAR_COLORS.active }}
           />
-          <span className="text-text-muted">Active</span>
+          <span className="text-text-muted">{t("active")}</span>
         </div>
         <div className="flex items-center gap-1">
           <div
             className="w-2.5 h-2.5 rounded-sm"
-            style={{ backgroundColor: TIMELINE_COLORS.other }}
+            style={{ backgroundColor: TIMELINE_BAR_COLORS.other }}
           />
-          <span className="text-text-muted">Other</span>
+          <span className="text-text-muted">{t("other")}</span>
         </div>
-        <div className="flex items-center gap-1.5 text-text-muted sm:ml-4">
-          <div className="w-3 border-t border-dashed border-border" />
-          <span>10min</span>
-          <div className="w-3 border-t border-border ml-2" />
-          <span>hour</span>
-          <div className="w-3 border-t-2 border-primary/50 ml-2" />
-          <span>day</span>
+        <div className="ml-4 flex items-center gap-1.5 text-text-muted">
+          <div className="w-3 border-t border-dashed border-text-muted/40" />
+          <span>{t("tenMinutes")}</span>
+          <div className="w-3 border-t border-text-muted/60 ml-2" />
+          <span>{t("hour")}</span>
+          <div className="w-3 border-t-2 border-chart-3/50 ml-2" />
+          <span>{t("day")}</span>
         </div>
-        <div className="text-text-muted sm:ml-auto" title={MODE_META[mode].description}>
-          {MODE_META[mode].description}
+        <div
+          className="ml-auto text-text-muted italic"
+          title={t(`modes.${MODE_META[mode].descriptionKey}`)}
+        >
+          {t(`modes.${MODE_META[mode].descriptionKey}`)}
         </div>
       </div>
 
@@ -858,8 +989,8 @@ export default function RequestTimeline({
           log={selectedLog as any}
           detail={detailData}
           loading={detailLoading}
-          debugEnabled={false}
-          emailsVisible={false}
+          debugEnabled={selectedLog?.active ? true : detailLoggingEnabled}
+          emailsVisible={emailsVisible}
           onClose={closeDetail}
           onCopy={copyToClipboard}
           onPrevious={undefined}

@@ -1,3 +1,5 @@
+import { thrownErrorMessage } from "./errorSanitization.ts";
+
 export type JsonObject = Record<string, unknown>;
 
 export type KieTaskState = "success" | "failed" | "pending";
@@ -117,13 +119,5 @@ export function getKieErrorStatus(error: unknown, fallback = 502): number {
 }
 
 export function getKieErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-
-  if (isJsonObject(error) && typeof error.message === "string" && error.message.length > 0) {
-    return error.message;
-  }
-
-  return typeof error === "string" && error.length > 0 ? error : fallback;
+  return thrownErrorMessage(error, fallback);
 }

@@ -1,5 +1,11 @@
 "use client";
 
+import Input from "@/shared/components/Input";
+import Textarea from "@/shared/components/Textarea";
+import Button from "@/shared/components/Button";
+import GuardedAction from "@/shared/components/GuardedAction";
+import Icon from "@/shared/components/Icon";
+
 // src/app/(dashboard)/dashboard/playground/components/tabs/CompareTab.tsx
 
 import { useEffect, useRef, useState } from "react";
@@ -7,12 +13,14 @@ import { useTranslations } from "next-intl";
 import CompareColumn, { type CompareColumnData, type ColumnStatus } from "../CompareColumn";
 import type { ConfigState } from "../StudioConfigPane";
 import type { StreamMetrics } from "@/shared/schemas/playground";
+import { resolveGenerationMs } from "@/shared/utils/logTps";
+import { readStreamError } from "./chatTabEndpointRequest";
 
 interface CompareTabProps {
   configState: ConfigState;
 }
 
-const MAX_COLUMNS = 4; // Cap at 4 columns
+const MAX_COLUMNS = 4; // D10: cap at 4 columns
 
 interface ColumnState {
   id: string;
@@ -83,14 +91,19 @@ class ColumnMetricsTracker {
     const { startedAt, firstChunkAt, finishedAt, tokensOut, tokensIn } = this;
     const ttftMs = startedAt != null && firstChunkAt != null ? firstChunkAt - startedAt : null;
     const totalMs = startedAt != null && finishedAt != null ? finishedAt - startedAt : null;
+    // generation throughput — exclude the wait for the first chunk
+    // (TTFT) when it is known; fall back to the full window otherwise.
+    const generationMs = resolveGenerationMs(totalMs, ttftMs);
     const tps =
-      totalMs != null && totalMs > 0 && tokensOut > 0 ? (tokensOut / totalMs) * 1000 : null;
+      generationMs != null && generationMs > 0 && tokensOut > 0
+        ? (tokensOut / generationMs) * 1000
+        : null;
     return { ttftMs, totalMs, tokensIn, tokensOut, tps, costUsd: null };
   }
 }
 
 /**
- * CompareTab — up to 4 parallel streaming columns.
+ * CompareTab — up to 4 parallel streaming columns (D10 + D19 + D22).
  *
  * Streaming uses native fetch + ReadableStream (not EventSource).
  * Each column has its own AbortController.
@@ -124,7 +137,7 @@ export default function CompareTab({ configState }: CompareTabProps) {
   const [newModel, setNewModel] = useState("");
   const addInputRef = useRef<HTMLInputElement>(null);
 
-  // Cmd+K / Ctrl+K shortcut to focus model input
+  // Cmd+K / Ctrl+K shortcut to focus model input (D10)
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
@@ -200,7 +213,7 @@ export default function CompareTab({ configState }: CompareTabProps) {
   }
 
   /**
-   * Stream a single column's SSE request.
+   * Stream a single column's SSE request (D19).
    */
   async function streamColumn(col: ColumnState): Promise<void> {
     const tracker = getOrCreateTracker(col.id);
@@ -275,6 +288,11 @@ export default function CompareTab({ configState }: CompareTabProps) {
             continue;
           }
 
+          // a failure sent inside the 200 stream fails the column instead of
+          // finishing it as an empty "done".
+          const streamError = readStreamError(parsed);
+          if (streamError) throw new Error(streamError.message ?? t("streamFailed"));
+
           const choices = (parsed["choices"] as Array<Record<string, unknown>> | undefined) ?? [];
           const delta = choices[0]?.["delta"] as Record<string, unknown> | undefined;
           const content = delta?.["content"];
@@ -325,7 +343,7 @@ export default function CompareTab({ configState }: CompareTabProps) {
   }
 
   /**
-   * Run all columns in parallel.
+   * Run all columns in parallel (D10).
    */
   async function runAll() {
     cancelAll();
@@ -348,13 +366,13 @@ export default function CompareTab({ configState }: CompareTabProps) {
     <div className="flex flex-col h-full">
       {/* Prompt input area */}
       <div className="px-4 pt-3 pb-2 border-b border-border bg-bg-alt shrink-0">
-        <textarea
+        <Textarea
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           placeholder={t("comparePromptPlaceholder")}
           rows={3}
-          className="w-full text-sm bg-surface border border-border rounded px-3 py-2 focus:outline-none focus:ring-1 focus:ring-primary text-text-main resize-y"
           aria-label={t("userPrompt")}
+          className="text-sm resize-y w-full"
         />
       </div>
 
@@ -362,29 +380,31 @@ export default function CompareTab({ configState }: CompareTabProps) {
       <div className="flex items-center gap-2 px-4 py-2 border-b border-border bg-bg-alt shrink-0">
         {/* Run / Cancel all */}
         {isAnyStreaming ? (
-          <button
+          <Button
+            variant="outline"
+            size="sm"
+            icon="stop"
             onClick={cancelAll}
-            className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded bg-destructive/10 text-destructive border border-destructive/30 hover:bg-destructive/20 transition-colors"
+            className="border-error/30 text-error hover:bg-error/10"
             aria-label={t("cancelAllStreams")}
           >
-            <span className="material-symbols-outlined text-[14px]">stop</span>
             {t("cancelAll")}
-          </button>
+          </Button>
         ) : (
-          <button
+          <Button
+            size="sm"
+            icon="play_arrow"
             onClick={() => void runAll()}
             disabled={columns.length === 0 || !prompt.trim()}
-            className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded bg-primary text-on-primary hover:bg-primary-hover transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
             aria-label={t("runAllColumns")}
           >
-            <span className="material-symbols-outlined text-[14px]">play_arrow</span>
             {t("runAll")}
-          </button>
+          </Button>
         )}
 
         {/* Add column */}
         <div className="flex items-center gap-1.5 ml-2">
-          <input
+          <Input
             ref={addInputRef}
             type="text"
             value={newModel}
@@ -394,30 +414,33 @@ export default function CompareTab({ configState }: CompareTabProps) {
             }}
             placeholder={t("modelPlaceholderCompare")}
             disabled={atColumnLimit}
-            className="text-xs bg-surface border border-border rounded px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary text-text-main w-40 disabled:opacity-40"
             aria-label={t("newColumnModelName")}
+            size="xs"
+            className="w-40 min-w-0"
           />
-          <button
+          <GuardedAction
+            variant="outline"
+            size="sm"
+            icon="add"
             onClick={addColumn}
-            disabled={atColumnLimit}
-            className="flex items-center gap-1 text-xs px-2.5 py-1.5 rounded border border-border text-text-muted hover:text-text-main hover:bg-black/5 dark:hover:bg-white/5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-            title={atColumnLimit ? t("maxColumnsReached", { max: MAX_COLUMNS }) : t("addColumn")}
+            reason={atColumnLimit ? t("maxColumnsReached", { max: MAX_COLUMNS }) : undefined}
+            tone="muted"
+            title={t("addColumn")}
             aria-label={t("addModelColumn")}
           >
-            <span className="material-symbols-outlined text-[14px]">add</span>
             {t("addModel")}
-          </button>
+          </GuardedAction>
         </div>
 
         {/* Column count indicator */}
-        <span className="ml-auto text-[11px] text-text-muted">
+        <span className="ml-auto text-2xs text-text-muted">
           {t("columnCount", { count: columns.length, max: MAX_COLUMNS })}
         </span>
       </div>
 
       {/* Columns area */}
       <div
-        className="flex-1 grid overflow-hidden"
+        className="flex-1 grid overflow-x-hidden min-h-0"
         style={{
           gridTemplateColumns: `repeat(${Math.max(columns.length, 1)}, minmax(0, 1fr))`,
         }}
@@ -434,11 +457,9 @@ export default function CompareTab({ configState }: CompareTabProps) {
         {columns.length === 0 && (
           <div className="flex items-center justify-center h-full text-text-muted col-span-4">
             <div className="text-center space-y-2">
-              <span className="material-symbols-outlined text-[48px] text-text-muted/30">
-                compare
-              </span>
+              <Icon name="compare" size={48} className="text-text-muted/30" />
               <p className="text-sm">{t("addModelToCompare")}</p>
-              <p className="text-xs text-text-muted">
+              <p className="text-xs text-text-muted/60">
                 {t("modelsSimultaneously", { max: MAX_COLUMNS })}
               </p>
             </div>

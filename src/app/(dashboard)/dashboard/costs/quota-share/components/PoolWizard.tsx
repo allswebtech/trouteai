@@ -12,14 +12,25 @@
  *   2. PUT  /api/quota/plans/[connId]  → only when user edited dimensions
  *   3. PATCH /api/quota/pools/[id]     → allocations + exclusive flag
  *
- * Visually mirrors BuildWizard's Stepper from the Playground.
+ * Rendered with the kit Wizard (progress, per-step heading and the Back/Next actions).
  *
  * Phase C1 — Quota Share Redesign.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslations } from "next-intl";
 import { Button, Modal } from "@/shared/components";
+import ModalWizard, { MODAL_WIZARD_BODY_CLASS } from "@/shared/components/ModalWizard";
+import Badge from "@/shared/components/Badge";
+import Checkbox from "@/shared/components/Checkbox";
+import Input from "@/shared/components/Input";
+import NumberInput from "@/shared/components/NumberInput";
+
+import SegmentedControl from "@/shared/components/SegmentedControl";
+import Select from "@/shared/components/Select";
+import { getSeriesColor } from "@/shared/components/analytics/chartColors";
+import Icon from "@/shared/components/Icon";
+import MemberBreakdownField from "./MemberBreakdownField";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { maskEmailLikeValue } from "@/shared/utils/maskEmail";
 import { getKnownPlan } from "@/lib/quota/planRegistry";
@@ -28,11 +39,11 @@ import type {
   Policy,
   PoolAllocation,
   QuotaDimension,
+  QuotaPool,
   QuotaUnit,
   QuotaWindow,
 } from "@/lib/quota/dimensions";
-import type { QuotaPool } from "@/lib/db/quotaPools";
-import { CHART_SERIES_PALETTE } from "@/shared/constants/chartPalette";
+import Card from "@/shared/components/Card";
 
 // ────────────────────────────────────────────────────────────────────────────
 // Types (mirror what CreatePoolModal/EditAllocationsModal expect)
@@ -76,6 +87,8 @@ export interface PoolWizardProps {
   editPool?: QuotaPool;
   /** Whether the pool being edited is currently exclusive. Used to pre-fill the exclusive checkbox in edit mode. */
   editPoolExclusive?: boolean;
+  /** Whether the pool being edited shows member usage bars. Pre-fills that checkbox in edit mode. */
+  editPoolMemberBreakdown?: boolean;
   /** connectionId → name of the pool it already belongs to, for the "already used" hint. */
   connectionPoolName?: Record<string, string>;
 }
@@ -86,8 +99,6 @@ export interface PoolWizardProps {
 
 const UNIT_OPTIONS: QuotaUnit[] = ["percent", "requests", "tokens", "usd"];
 const WINDOW_OPTIONS: QuotaWindow[] = ["5h", "hourly", "daily", "weekly", "monthly"];
-
-const SLICE_PALETTE = CHART_SERIES_PALETTE;
 
 /** A few representative model names to show in the preview. */
 const PREVIEW_MODELS_BY_PROVIDER: Record<string, string[]> = {
@@ -107,62 +118,139 @@ function getPreviewModels(provider: string): string[] {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Stepper header (mirrors BuildWizard's Stepper)
-// ────────────────────────────────────────────────────────────────────────────
-
-function Stepper({ currentStep }: { currentStep: 1 | 2 | 3 }) {
-  const t = useTranslations("quotaShare");
-
-  const steps: Array<{ num: 1 | 2 | 3; label: string }> = [
-    { num: 1, label: t("wizardStep1Label") },
-    { num: 2, label: t("wizardStep2Label") },
-    { num: 3, label: t("wizardStep3Label") },
-  ];
-
-  return (
-    <div className="flex items-center gap-0 px-4 py-3 border-b border-border bg-bg-alt shrink-0">
-      {steps.map((step, idx) => (
-        <div key={step.num} className="flex items-center">
-          {idx > 0 && (
-            <div
-              className={`h-px w-8 mx-2 transition-colors ${
-                currentStep > step.num ? "bg-primary" : "bg-border"
-              }`}
-            />
-          )}
-          <div className="flex items-center gap-1.5">
-            <span
-              className={`flex items-center justify-center w-5 h-5 rounded-full text-[11px] font-semibold transition-colors ${
-                currentStep === step.num
-                  ? "bg-primary text-on-primary"
-                  : currentStep > step.num
-                    ? "bg-primary/10 text-primary-text"
-                    : "bg-border text-text-muted"
-              }`}
-            >
-              {currentStep > step.num ? (
-                <span className="material-symbols-outlined text-[12px]">check</span>
-              ) : (
-                step.num
-              )}
-            </span>
-            <span
-              className={`text-xs font-medium transition-colors ${
-                currentStep === step.num ? "text-text-main" : "text-text-muted"
-              }`}
-            >
-              {step.label}
-            </span>
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-// ────────────────────────────────────────────────────────────────────────────
 // Main component
 // ────────────────────────────────────────────────────────────────────────────
+
+// Pure helpers hoisted out of the component to keep its cognitive budget flat
+// (check:cognitive-complexity new-code mode).
+function pickWizardDimensions(
+  primaryConnectionId: string | undefined,
+  plans: Record<string, { dimensions: QuotaDimension[] } | undefined>,
+  catalogDimensions: QuotaDimension[] | null
+): QuotaDimension[] {
+  if (!primaryConnectionId) return [];
+  const existingPlan = plans[primaryConnectionId];
+  if (existingPlan && existingPlan.dimensions.length > 0) return [...existingPlan.dimensions];
+  return catalogDimensions ? [...catalogDimensions] : [];
+}
+
+// Pure predicate hoisted out of the component to keep its cognitive budget flat
+// (check:cognitive-complexity new-code mode): snap the group Select to a real,
+// selectable option in create mode once groups load.
+function poolWizardNeedsGroupSnap(
+  open: boolean,
+  isEditing: boolean,
+  groups: Array<{ id: string }>,
+  groupId: string
+): boolean {
+  if (!open || isEditing || groups.length === 0) return false;
+  return groupId === "all" || !groups.some((g) => g.id === groupId);
+}
+
+type WizardSetters = {
+  setStep: Dispatch<SetStateAction<1 | 2 | 3>>;
+  setConnectionIds: Dispatch<SetStateAction<string[]>>;
+  setPoolName: Dispatch<SetStateAction<string>>;
+  setDefaultPolicy: Dispatch<SetStateAction<Policy>>;
+  setEditDimensions: Dispatch<SetStateAction<QuotaDimension[]>>;
+  setDimensionsEdited: Dispatch<SetStateAction<boolean>>;
+  setAllocations: Dispatch<SetStateAction<PoolAllocation[]>>;
+  setExclusive: Dispatch<SetStateAction<boolean>>;
+  setMemberBreakdown: Dispatch<SetStateAction<boolean>>;
+  setError: Dispatch<SetStateAction<string | null>>;
+  setSaving: Dispatch<SetStateAction<boolean>>;
+  setGroupId: Dispatch<SetStateAction<string>>;
+};
+
+// Render-time state adjustment (react-hooks/set-state-in-effect): reload the editable
+// dimensions when the primary connection changes. Lives in a hook so the component's
+// complexity budget stays flat (check:complexity new-code mode).
+function useWizardDimensionsAdjustment({
+  primaryConnectionId,
+  selectedProvider,
+  plans,
+  setEditDimensions,
+  setDimensionsEdited,
+}: {
+  primaryConnectionId: string | undefined;
+  selectedProvider: string | undefined;
+  plans: Record<string, { dimensions: QuotaDimension[] } | undefined>;
+} & Pick<WizardSetters, "setEditDimensions" | "setDimensionsEdited">) {
+  const [prevPrimaryConnectionId, setPrevPrimaryConnectionId] = useState(primaryConnectionId);
+  if (primaryConnectionId !== prevPrimaryConnectionId) {
+    setPrevPrimaryConnectionId(primaryConnectionId);
+    const catalogPlan = selectedProvider ? getKnownPlan(selectedProvider) : null;
+    setEditDimensions(
+      pickWizardDimensions(primaryConnectionId, plans, catalogPlan?.dimensions ?? null)
+    );
+    setDimensionsEdited(false);
+  }
+}
+
+// Render-time state adjustment keyed on the (open, editPool) pair — reset on close,
+// pre-fill on edit open — mirroring the old effect's deps (react-hooks/set-state-in-effect).
+function useWizardOpenCloseAdjustment({
+  open,
+  editPool,
+  editPoolExclusive,
+  editPoolMemberBreakdown,
+  initialGroupId,
+  plans,
+  ...set
+}: {
+  open: boolean;
+  editPool?: QuotaPool;
+  editPoolExclusive?: boolean;
+  editPoolMemberBreakdown?: boolean;
+  initialGroupId: string;
+  plans: Record<string, { dimensions: QuotaDimension[] } | undefined>;
+} & WizardSetters) {
+  const [prevWizardKey, setPrevWizardKey] = useState<{ open: boolean; editPool?: QuotaPool }>({
+    open,
+    editPool,
+  });
+  const changed = prevWizardKey.open !== open || prevWizardKey.editPool !== editPool;
+  if (changed) setPrevWizardKey({ open, editPool });
+  if (changed && !open) {
+    // Closing: always reset to defaults.
+    set.setStep(1);
+    set.setConnectionIds([]);
+    set.setPoolName("");
+    set.setDefaultPolicy("hard");
+    set.setEditDimensions([]);
+    set.setDimensionsEdited(false);
+    set.setAllocations([]);
+    set.setExclusive(false);
+    set.setMemberBreakdown(false);
+    set.setError(null);
+    set.setSaving(false);
+    set.setGroupId(initialGroupId);
+  }
+  if (changed && open && editPool) {
+    // Opening in edit mode: pre-fill from the existing pool. Preserves the pool's
+    // exclusivity so editing an exclusive pool does not silently un-exclusive it;
+    // dimensionsEdited stays false so the PUT is skipped unless the user edits.
+    const ids =
+      Array.isArray(editPool.connectionIds) && editPool.connectionIds.length > 0
+        ? editPool.connectionIds
+        : [editPool.connectionId];
+    const existingPlan = plans[ids[0]];
+    set.setConnectionIds(ids);
+    set.setPoolName(editPool.name);
+    set.setGroupId(editPool.groupId ?? initialGroupId);
+    set.setAllocations(editPool.allocations ?? []);
+    set.setExclusive(editPoolExclusive ?? false);
+    set.setMemberBreakdown(editPoolMemberBreakdown === true);
+    set.setEditDimensions(
+      existingPlan && existingPlan.dimensions.length > 0 ? [...existingPlan.dimensions] : []
+    );
+    set.setDimensionsEdited(false);
+    set.setError(null);
+    set.setSaving(false);
+    set.setStep(1);
+  }
+  // When open && !editPool (create mode): the close-reset above already restored defaults.
+}
 
 export default function PoolWizard({
   open,
@@ -176,6 +264,7 @@ export default function PoolWizard({
   selectedGroupId: initialGroupId = "group-demo",
   editPool,
   editPoolExclusive,
+  editPoolMemberBreakdown,
   connectionPoolName = {},
 }: PoolWizardProps) {
   const t = useTranslations("quotaShare");
@@ -198,6 +287,7 @@ export default function PoolWizard({
   // ── Step 3 state ──────────────────────────────────────────────────────────
   const [allocations, setAllocations] = useState<PoolAllocation[]>([]);
   const [exclusive, setExclusive] = useState(false);
+  const [memberBreakdown, setMemberBreakdown] = useState(false);
 
   // ── Group selection ───────────────────────────────────────────────────────
   const [groupId, setGroupId] = useState<string>(initialGroupId);
@@ -240,83 +330,38 @@ export default function PoolWizard({
     [connections, existingPoolConnectionIds, lockedProvider]
   );
 
-  // ── Load dimensions when primary connection changes ───────────────────────
-
-  useEffect(() => {
-    if (!primaryConnectionId) {
-      setEditDimensions([]);
-      setDimensionsEdited(false);
-      return;
-    }
-    const existingPlan = plans[primaryConnectionId];
-    if (existingPlan && existingPlan.dimensions.length > 0) {
-      setEditDimensions([...existingPlan.dimensions]);
-    } else {
-      const catalogPlan = selectedConn ? getKnownPlan(selectedConn.provider) : null;
-      setEditDimensions(catalogPlan ? [...catalogPlan.dimensions] : []);
-    }
-    setDimensionsEdited(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [primaryConnectionId]);
-
-  // ── Reset wizard on open/close ────────────────────────────────────────────
-
-  useEffect(() => {
-    if (!open) {
-      // Closing: always reset to defaults.
-      setStep(1);
-      setConnectionIds([]);
-      setPoolName("");
-      setDefaultPolicy("hard");
-      setEditDimensions([]);
-      setDimensionsEdited(false);
-      setAllocations([]);
-      setExclusive(false);
-      setError(null);
-      setSaving(false);
-      setGroupId(initialGroupId);
-    } else if (editPool) {
-      // Opening in edit mode: pre-fill from the existing pool.
-      const ids =
-        Array.isArray(editPool.connectionIds) && editPool.connectionIds.length > 0
-          ? editPool.connectionIds
-          : [editPool.connectionId];
-      setConnectionIds(ids);
-      setPoolName(editPool.name);
-      setGroupId(editPool.groupId ?? initialGroupId);
-      setAllocations(editPool.allocations ?? []);
-      // Preserve the pool's current exclusivity state so editing an exclusive pool
-      // doesn't silently un-exclusive it. Falls back to false only when not provided.
-      setExclusive(editPoolExclusive ?? false);
-      // Pre-load plan dimensions for the primary connection (same as create path).
-      // dimensionsEdited stays false so the PUT is skipped unless the user actively edits.
-      const primaryId = ids[0];
-      const existingPlan = plans[primaryId];
-      if (existingPlan && existingPlan.dimensions.length > 0) {
-        setEditDimensions([...existingPlan.dimensions]);
-      } else {
-        setEditDimensions([]);
-      }
-      setDimensionsEdited(false);
-      setError(null);
-      setSaving(false);
-      setStep(1);
-    }
-    // When open && !editPool (create mode): the existing create-reset on close handles defaults.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, editPool, initialGroupId]);
-
-  // Keep the group <select> on a real, selectable option: if the inherited page
-  // filter was "all" (or an unknown id), snap to the first real group once groups
-  // load. Prevents persisting groupId="all" (which renders under no group).
-  useEffect(() => {
-    if (!open || editPool) return;
-    if (groups.length === 0) return;
-    if (groupId === "all" || !groups.some((g) => g.id === groupId)) {
-      setGroupId(groups[0].id);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, editPool, groups]);
+  useWizardDimensionsAdjustment({
+    primaryConnectionId,
+    selectedProvider: selectedConn?.provider,
+    plans,
+    setEditDimensions,
+    setDimensionsEdited,
+  });
+  useWizardOpenCloseAdjustment({
+    open,
+    editPool,
+    editPoolExclusive,
+    editPoolMemberBreakdown,
+    initialGroupId,
+    plans,
+    setStep,
+    setConnectionIds,
+    setPoolName,
+    setDefaultPolicy,
+    setEditDimensions,
+    setDimensionsEdited,
+    setAllocations,
+    setExclusive,
+    setMemberBreakdown,
+    setError,
+    setSaving,
+    setGroupId,
+  });
+  // Keep the group Select on a real, selectable option (create mode) — self-
+  // extinguishing state adjustment during render (react-hooks/set-state-in-effect).
+  if (poolWizardNeedsGroupSnap(open, Boolean(editPool), groups, groupId)) {
+    setGroupId(groups[0].id);
+  }
 
   // ── Step 2 — dimension editors ────────────────────────────────────────────
 
@@ -391,6 +436,9 @@ export default function PoolWizard({
     const name = poolName.trim();
     if (connectionIds.length === 0 || !name) return [];
 
+    const group = groups.find((g) => g.id === groupId);
+    const effectiveGroupName = group?.name || name;
+
     const MAX_PER_PROVIDER = 3;
     return connectionIds
       .map((cid) => {
@@ -399,11 +447,11 @@ export default function PoolWizard({
         const allModels = getPreviewModels(conn.provider);
         const names = allModels
           .slice(0, MAX_PER_PROVIDER)
-          .map((m) => quotaModelName(name, conn.provider, m));
+          .map((m) => quotaModelName(effectiveGroupName, conn.provider, m));
         return { provider: conn.provider, names, totalModels: allModels.length };
       })
       .filter(Boolean) as Array<{ provider: string; names: string[]; totalModels: number }>;
-  }, [connectionIds, connections, poolName]);
+  }, [connectionIds, connections, poolName, groupId, groups]);
 
   // Flat list (for legacy single-provider path, kept for step-3 rendering simplicity)
   const previewNames = useMemo(
@@ -468,11 +516,11 @@ export default function PoolWizard({
           }
         }
 
-        // 3. PATCH /api/quota/pools/[id] — allocations + exclusive flag
+        // 3. PATCH /api/quota/pools/[id] — allocations, exclusive flag and member breakdown
         const patchRes = await fetch(`/api/quota/pools/${newPoolId}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ allocations, exclusive }),
+          body: JSON.stringify({ allocations, exclusive, memberBreakdown }),
         });
         if (!patchRes.ok) {
           const errBody = await patchRes.json().catch(() => null);
@@ -494,6 +542,7 @@ export default function PoolWizard({
             connectionIds,
             allocations,
             exclusive,
+            memberBreakdown,
           }),
         });
         if (!editPatchRes.ok) {
@@ -532,110 +581,140 @@ export default function PoolWizard({
 
   if (!open) return null;
 
+  const dialogTitle = editPool ? t("editPoolTitle") : t("wizardTitle");
+  const stepHeading = {
+    1: { title: t("wizardStep1Title"), subtitle: t("wizardStep1Subtitle") },
+    2: { title: t("wizardStep2Title"), subtitle: t("wizardStep2Subtitle") },
+    3: { title: t("wizardStep3Title"), subtitle: t("wizardStep3Subtitle") },
+  }[step];
+  const nextBlocked = step === 1 ? connectionIds.length === 0 : step === 3 && totalWeight > 100;
+  const createLabel = editPool ? t("saveChanges") : t("wizardCreatePool");
+  const finishLabel = step === 3 ? createLabel : undefined;
+  const handleNext = () => {
+    if (step === 3) void handleFinish();
+    else setStep(step === 1 ? 2 : 3);
+  };
+
   return (
     <Modal
       isOpen
       onClose={onClose}
-      title={editPool ? t("editPoolTitle") : t("wizardTitle")}
+      title={dialogTitle}
       size="lg"
+      bodyClassName={MODAL_WIZARD_BODY_CLASS}
     >
-      <div className="flex flex-col" style={{ minHeight: 420 }}>
-        <Stepper currentStep={step} />
-
+      <ModalWizard
+        steps={[
+          { id: "account", title: t("wizardStep1Label") },
+          { id: "limit", title: t("wizardStep2Label") },
+          { id: "keys", title: t("wizardStep3Label") },
+        ]}
+        activeStep={step - 1}
+        completedSteps={["account", "limit", "keys"].slice(0, step - 1)}
+        title={stepHeading.title}
+        description={stepHeading.subtitle}
+        busy={saving}
+        error={error ?? undefined}
+        onBack={() => setStep((current) => (current === 3 ? 2 : 1))}
+        allowBack={step > 1}
+        onNext={handleNext}
+        nextBlocked={nextBlocked}
+        nextLabel={finishLabel}
+        labels={{
+          progress: dialogTitle,
+          back: t("wizardBack"),
+          next: t("wizardNext"),
+          saving: t("loading"),
+        }}
+      >
         {/* ── Step 1: Conta ───────────────────────────────────────────── */}
         {step === 1 && (
-          <div className="flex-1 p-4 space-y-4 overflow-y-auto">
-            <div>
-              <h2 className="text-sm font-semibold text-text-main mb-0.5">
-                {t("wizardStep1Title")}
-              </h2>
-              <p className="text-[11px] text-text-muted">{t("wizardStep1Subtitle")}</p>
-            </div>
-
+          <div className="space-y-4">
             {/* Connection multi-select (checkboxes) */}
             <div>
-              <label className="text-xs font-medium text-text-muted block mb-1">
+              <span
+                id="pool-wizard-connections-label"
+                className="ci-eyebrow mb-1 block"
+                data-size="2xs"
+                data-weight="medium"
+              >
                 {t("wizardConnectionsLabel")}
-              </label>
+              </span>
               {lockedProvider && (
-                <p className="text-[10px] text-warning mb-1.5">
+                <p className="text-xs text-warning mb-1.5">
                   {t("wizardSingleProviderNote")} ({lockedProvider})
                 </p>
               )}
-              <div className="space-y-1.5 rounded border border-border bg-bg-base px-3 py-2 max-h-48 overflow-y-auto">
+              <div
+                role="group"
+                aria-labelledby="pool-wizard-connections-label"
+                className="max-h-48 space-y-1.5 overflow-y-auto rounded border border-border bg-bg px-3 py-2"
+              >
                 {availableConnections.map((c) => {
                   const checked = connectionIds.includes(c.id);
                   const isPrimary = connectionIds[0] === c.id;
                   return (
-                    <label
+                    <Checkbox
                       key={c.id}
-                      className="flex items-center gap-2 cursor-pointer select-none py-0.5"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => {
-                          setConnectionIds((prev) => {
-                            if (prev.includes(c.id)) {
-                              const next = prev.filter((id) => id !== c.id);
-                              if (next.length === 0) setPoolName("");
-                              return next;
-                            } else {
-                              return [...prev, c.id];
-                            }
-                          });
-                        }}
-                        className="accent-primary w-3.5 h-3.5 shrink-0"
-                      />
-                      <span className="text-sm truncate">{connLabel(c)}</span>
-                      {isPrimary && (
-                        <span className="text-[10px] font-semibold text-primary-text bg-primary/10 px-1.5 py-0.5 rounded shrink-0">
-                          {t("wizardPrimaryBadge")}
+                      checked={checked}
+                      onChange={() => {
+                        setConnectionIds((prev) => {
+                          if (prev.includes(c.id)) {
+                            const next = prev.filter((id) => id !== c.id);
+                            if (next.length === 0) setPoolName("");
+                            return next;
+                          } else {
+                            return [...prev, c.id];
+                          }
+                        });
+                      }}
+                      label={
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-sm">{connLabel(c)}</span>
+                          {isPrimary && (
+                            <Badge size="sm" variant="primary" className="shrink-0">
+                              {t("wizardPrimaryBadge")}
+                            </Badge>
+                          )}
                         </span>
-                      )}
-                    </label>
+                      }
+                    />
                   );
                 })}
                 {connections
                   .filter((c) => existingPoolConnectionIds.has(c.id))
                   .map((c) => (
-                    <label
+                    <Checkbox
                       key={c.id}
-                      className="flex items-center gap-2 cursor-not-allowed select-none py-0.5 opacity-40"
-                    >
-                      <input
-                        type="checkbox"
-                        disabled
-                        checked={false}
-                        readOnly
-                        className="w-3.5 h-3.5 shrink-0"
-                      />
-                      <span className="text-sm truncate">
-                        {connLabel(c)} {t("alreadyUsedSuffix")}
-                        {connectionPoolName[c.id] ? ` — ${connectionPoolName[c.id]}` : ""}
-                      </span>
-                    </label>
+                      disabled
+                      checked={false}
+                      readOnly
+                      className="opacity-60"
+                      label={
+                        <span className="truncate text-sm">
+                          {connLabel(c)} {t("alreadyUsedSuffix")}
+                          {connectionPoolName[c.id] ? ` — ${connectionPoolName[c.id]}` : ""}
+                        </span>
+                      }
+                    />
                   ))}
               </div>
               {connections.length === 0 && (
-                <p className="text-[10px] text-warning mt-1">{t("noEligibleConnections")}</p>
+                <p className="text-xs text-warning mt-1">{t("noEligibleConnections")}</p>
               )}
             </div>
 
             {/* Pool name */}
             {connectionIds.length > 0 && (
               <div>
-                <label className="text-xs font-medium text-text-muted block mb-1">
-                  {t("wizardPoolNameLabel")}
-                </label>
-                <input
+                <Input
                   type="text"
+                  label={t("wizardPoolNameLabel")}
                   value={poolName}
                   onChange={(e) => setPoolName(e.target.value)}
                   placeholder={
                     selectedConn ? selectedConn.provider : t("wizardPoolNamePlaceholder")
                   }
-                  className="w-full px-3 py-2 rounded border border-border bg-bg-base text-sm"
                 />
               </div>
             )}
@@ -643,93 +722,63 @@ export default function PoolWizard({
             {/* Group picker */}
             {connectionIds.length > 0 && groups.length > 0 && (
               <div>
-                <label className="text-xs font-medium text-text-muted block mb-1">
-                  {t("wizardGroupLabel")}
-                </label>
-                <select
+                <Select
+                  label={t("wizardGroupLabel")}
                   value={groupId}
                   onChange={(e) => setGroupId(e.target.value)}
-                  className="w-full px-3 py-2 rounded border border-border bg-bg-base text-sm"
                 >
                   {groups.map((g) => (
                     <option key={g.id} value={g.id}>
                       {g.name}
                     </option>
                   ))}
-                </select>
+                </Select>
               </div>
             )}
 
             {/* Default policy */}
             {connectionIds.length > 0 && (
               <div>
-                <label className="text-xs font-medium text-text-muted block mb-1">
+                <span className="ci-eyebrow mb-1 block" data-size="2xs" data-weight="medium">
                   {t("policyLabel")}
-                </label>
-                <div className="flex gap-1">
-                  {(["hard", "soft", "burst"] as Policy[]).map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => setDefaultPolicy(p)}
-                      className={`px-3 py-1.5 rounded-md border text-xs cursor-pointer transition-colors ${
-                        defaultPolicy === p
-                          ? "bg-primary/10 border-primary/30 text-primary-text font-semibold"
-                          : "border-border text-text-muted hover:text-text-main"
-                      }`}
-                    >
-                      {p === "hard"
+                </span>
+                <SegmentedControl
+                  semantics="radio"
+                  aria-label={t("policyLabel")}
+                  size="sm"
+                  value={defaultPolicy}
+                  onChange={(value) => setDefaultPolicy(value as Policy)}
+                  options={(["hard", "soft", "burst"] as Policy[]).map((p) => ({
+                    value: p,
+                    label:
+                      p === "hard"
                         ? t("policyHard")
                         : p === "soft"
                           ? t("policySoft")
-                          : t("policyBurst")}
-                    </button>
-                  ))}
-                </div>
+                          : t("policyBurst"),
+                  }))}
+                />
               </div>
             )}
-
-            <div className="flex justify-end pt-2">
-              <button
-                onClick={() => setStep(2)}
-                disabled={connectionIds.length === 0}
-                className="flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg bg-primary text-on-primary hover:bg-primary/90 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                {t("wizardNext")}
-                <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
-              </button>
-            </div>
           </div>
         )}
 
         {/* ── Step 2: Limite ──────────────────────────────────────────── */}
         {step === 2 && (
-          <div className="flex-1 p-4 space-y-4 overflow-y-auto">
-            <div>
-              <h2 className="text-sm font-semibold text-text-main mb-0.5">
-                {t("wizardStep2Title")}
-              </h2>
-              <p className="text-[11px] text-text-muted">{t("wizardStep2Subtitle")}</p>
-            </div>
-
+          <div className="space-y-4">
             {/* Dimensions editor (ported from ProviderPlanConfigClient) */}
-            <div className="rounded-lg border border-border/40 bg-bg-subtle/10 p-3">
+            <Card.Section>
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-medium text-text-muted">
+                <span className="ci-eyebrow" data-size="2xs" data-weight="medium">
                   {tPlans("dimensionLabel")}
                 </span>
-                <button
-                  type="button"
-                  onClick={addDimension}
-                  className="text-[11px] text-primary-text hover:underline cursor-pointer flex items-center gap-1"
-                >
-                  <span className="material-symbols-outlined text-[14px]">add</span>
+                <Button variant="ghost" size="sm" icon="add" onClick={addDimension}>
                   {tPlans("addDimension")}
-                </button>
+                </Button>
               </div>
 
               {editDimensions.length === 0 && (
-                <div className="text-[11px] text-text-muted italic py-3 text-center">
+                <div className="text-xs text-text-muted italic py-3 text-center">
                   {tPlans("unconfiguredLabel")} — {tPlans("addDimension")}
                 </div>
               )}
@@ -741,99 +790,84 @@ export default function PoolWizard({
                     className="grid items-center gap-2"
                     style={{ gridTemplateColumns: "1fr 1fr 90px 24px" }}
                   >
-                    <select
+                    <Select
+                      aria-label={tPlans("dimensionLabel")}
                       value={dim.unit}
                       onChange={(e) => updateDimension(i, { unit: e.target.value as QuotaUnit })}
-                      className="px-2 py-1.5 rounded border border-border bg-bg-base text-xs"
+                      nativeSize="sm"
+                      selectClassName="text-xs"
                     >
                       {UNIT_OPTIONS.map((u) => (
                         <option key={u} value={u}>
                           {tPlans(`unitOptions.${u}`)}
                         </option>
                       ))}
-                    </select>
-                    <select
+                    </Select>
+                    <Select
+                      aria-label={tPlans(`windowOptions.${dim.window}`)}
                       value={dim.window}
                       onChange={(e) =>
                         updateDimension(i, { window: e.target.value as QuotaWindow })
                       }
-                      className="px-2 py-1.5 rounded border border-border bg-bg-base text-xs"
+                      nativeSize="sm"
+                      selectClassName="text-xs"
                     >
                       {WINDOW_OPTIONS.map((w) => (
                         <option key={w} value={w}>
                           {tPlans(`windowOptions.${w}`)}
                         </option>
                       ))}
-                    </select>
-                    <input
-                      type="number"
+                    </Select>
+                    <NumberInput
+                      size="xs"
                       min={0}
+                      precision={6}
+                      aria-label={tPlans("limitLabel")}
                       value={dim.limit}
-                      onChange={(e) => updateDimension(i, { limit: Number(e.target.value) })}
+                      onValueChange={(limit) => updateDimension(i, { limit: limit ?? 0 })}
                       placeholder={tPlans("limitLabel")}
-                      className="px-2 py-1.5 rounded border border-border bg-bg-base text-xs tabular-nums text-right"
+                      inputClassName="text-right"
                     />
-                    <button
-                      type="button"
+                    <Button
+                      variant="ghost"
+                      size="icon-2xs"
+                      tone="muted"
                       onClick={() => removeDimension(i)}
-                      className="p-0.5 rounded hover:bg-error/10 text-text-muted hover:text-error cursor-pointer"
+                      aria-label={t("wizardRemoveDimension")}
+                      className="hover:bg-error/10 hover:text-error"
                     >
-                      <span className="material-symbols-outlined text-[16px]">close</span>
-                    </button>
+                      <Icon name="close" size={16} />
+                    </Button>
                   </div>
                 ))}
               </div>
-            </div>
+            </Card.Section>
 
             {dimensionsEdited && (
-              <p className="text-[10px] text-warning">{t("wizardDimensionsEditedNotice")}</p>
+              <p className="text-xs text-warning">{t("wizardDimensionsEditedNotice")}</p>
             )}
 
             {/* Helper note when pool has multiple connections */}
             {connectionIds.length > 1 && (
-              <p className="text-[10px] text-text-muted bg-bg-subtle/40 px-3 py-2 rounded border border-border/40">
+              <p className="rounded border border-border bg-bg-subtle px-3 py-2 text-xs text-text-muted">
                 {t("wizardAdditionalConnectionsNote")}
               </p>
             )}
-
-            <div className="flex items-center justify-between pt-2">
-              <button
-                onClick={() => setStep(1)}
-                className="flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg border border-border text-text-muted hover:text-text-main hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-              >
-                <span className="material-symbols-outlined text-[16px]">arrow_back</span>
-                {t("wizardBack")}
-              </button>
-              <button
-                onClick={() => setStep(3)}
-                className="flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg bg-primary text-on-primary hover:bg-primary/90 transition-colors"
-              >
-                {t("wizardNext")}
-                <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
-              </button>
-            </div>
           </div>
         )}
 
         {/* ── Step 3: Chaves ──────────────────────────────────────────── */}
         {step === 3 && (
-          <div className="flex-1 p-4 space-y-4 overflow-y-auto">
-            <div>
-              <h2 className="text-sm font-semibold text-text-main mb-0.5">
-                {t("wizardStep3Title")}
-              </h2>
-              <p className="text-[11px] text-text-muted">{t("wizardStep3Subtitle")}</p>
-            </div>
-
+          <div className="space-y-4">
             {/* Allocation rows (ported from EditAllocationsModal) */}
             {allocations.length === 0 ? (
-              <div className="text-[12px] text-text-muted italic py-4 text-center bg-bg-subtle/40 rounded-md">
+              <div className="rounded-md bg-bg-subtle py-4 text-center text-[12px] italic text-text-muted">
                 {t("noKeysAdded")}
               </div>
             ) : (
               <div className="space-y-2">
                 {allocations.map((a, i) => {
-                  const color = SLICE_PALETTE[i % SLICE_PALETTE.length];
+                  const color = getSeriesColor(i);
                   return (
                     <div
                       key={a.apiKeyId}
@@ -845,47 +879,50 @@ export default function PoolWizard({
                         style={{ background: color }}
                       />
                       <span className="text-[12px] font-mono truncate">{keyLabel(a.apiKeyId)}</span>
-                      <input
-                        type="number"
+                      <NumberInput
+                        size="xs"
                         min={0}
                         max={100}
+                        precision={6}
                         value={a.weight}
-                        onChange={(e) => updateWeight(a.apiKeyId, Number(e.target.value))}
-                        className="px-2 py-1 rounded border border-border bg-bg-base text-sm text-right tabular-nums"
+                        onValueChange={(weight) => updateWeight(a.apiKeyId, weight ?? 0)}
+                        inputClassName="text-right"
                         title={t("weightPercent")}
+                        aria-label={t("weightPercent")}
                       />
-                      <input
-                        type="number"
+                      <NumberInput
+                        size="xs"
                         min={0}
-                        value={a.capValue ?? ""}
-                        onChange={(e) =>
-                          updateCapValue(
-                            a.apiKeyId,
-                            e.target.value ? Number(e.target.value) : undefined
-                          )
-                        }
+                        precision={6}
+                        value={a.capValue ?? null}
+                        onValueChange={(cap) => updateCapValue(a.apiKeyId, cap ?? undefined)}
                         placeholder={t("policyCapAbsolutePlaceholder")}
-                        className="px-2 py-1 rounded border border-border bg-bg-base text-xs tabular-nums"
                         title={t("policyCapAbsoluteLabel")}
+                        aria-label={t("policyCapAbsoluteLabel")}
                       />
-                      <select
+                      <Select
+                        aria-label={t("policyLabel")}
                         value={a.policy}
                         onChange={(e) =>
                           updateAllocationPolicy(a.apiKeyId, e.target.value as Policy)
                         }
-                        className="px-1 py-1 rounded border border-border bg-bg-base text-xs"
+                        nativeSize="sm"
+                        selectClassName="text-xs"
                       >
                         <option value="hard">{t("policyHard")}</option>
                         <option value="soft">{t("policySoft")}</option>
                         <option value="burst">{t("policyBurst")}</option>
-                      </select>
-                      <button
-                        type="button"
+                      </Select>
+                      <Button
+                        variant="ghost"
+                        size="icon-2xs"
+                        tone="muted"
                         onClick={() => removeAllocation(a.apiKeyId)}
-                        className="p-0.5 rounded hover:bg-error/10 text-text-muted hover:text-error cursor-pointer"
+                        aria-label={t("wizardRemoveKey")}
+                        className="hover:bg-error/10 hover:text-error"
                       >
-                        <span className="material-symbols-outlined text-[16px]">close</span>
-                      </button>
+                        <Icon name="close" size={16} />
+                      </Button>
                     </div>
                   );
                 })}
@@ -893,9 +930,9 @@ export default function PoolWizard({
             )}
 
             {/* Add key + equal split controls */}
-            <div className="flex items-center justify-between text-[11px] pt-1 border-t border-border/40">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-1 text-2xs">
               <span
-                className={`font-bold tabular-nums ${
+                className={`font-semibold tabular-nums ${
                   totalWeight === 100
                     ? "text-success"
                     : totalWeight > 100
@@ -908,10 +945,12 @@ export default function PoolWizard({
               </span>
               <div className="flex items-center gap-2">
                 {availableKeys.length > 0 && (
-                  <select
+                  <Select
+                    aria-label={t("addKey")}
                     value=""
                     onChange={(e) => e.target.value && addKey(e.target.value)}
-                    className="px-2 py-1 rounded border border-border bg-bg-base text-xs"
+                    nativeSize="sm"
+                    selectClassName="text-xs"
                   >
                     <option value="">{t("addKey")}</option>
                     {availableKeys.map((k) => (
@@ -919,7 +958,7 @@ export default function PoolWizard({
                         {k.name || k.id.slice(0, 12) + "…"}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 )}
                 <Button
                   variant="secondary"
@@ -933,25 +972,33 @@ export default function PoolWizard({
             </div>
 
             {/* Exclusive checkbox */}
-            <label className="flex items-start gap-2 cursor-pointer select-none pt-1 border-t border-border/40">
-              <input
-                type="checkbox"
+            <div className="border-t border-border pt-2">
+              <Checkbox
                 checked={exclusive}
                 onChange={(e) => setExclusive(e.target.checked)}
-                className="mt-0.5 accent-primary w-4 h-4"
+                label={
+                  <span className="flex flex-col">
+                    <span className="text-sm font-semibold text-text-main">
+                      {t("wizardExclusiveLabel")}
+                    </span>
+                    <span className="mt-0.5 text-2xs text-text-muted">
+                      {t("wizardExclusiveHint")}
+                    </span>
+                  </span>
+                }
               />
-              <div>
-                <span className="text-sm font-semibold text-text-main">
-                  {t("wizardExclusiveLabel")}
-                </span>
-                <p className="text-[11px] text-text-muted mt-0.5">{t("wizardExclusiveHint")}</p>
-              </div>
-            </label>
+            </div>
+
+            <MemberBreakdownField
+              checked={memberBreakdown}
+              onChange={setMemberBreakdown}
+              keyCount={allocations.length}
+            />
 
             {/* quotaModelName preview — grouped by provider */}
             {previewByProvider.length > 0 && (
-              <div className="rounded-md border border-border/40 bg-bg-subtle/30 p-3 text-[11px]">
-                <div className="font-medium text-text-muted mb-1.5 text-xs">
+              <Card.Section className="text-2xs">
+                <div className="ci-eyebrow mb-1.5" data-size="3xs" data-weight="medium">
                   {t("wizardPreviewLabel")}
                 </div>
                 <div className="space-y-2">
@@ -960,7 +1007,7 @@ export default function PoolWizard({
                     return (
                       <div key={provider}>
                         {previewByProvider.length > 1 && (
-                          <div className="text-xs font-medium text-text-muted mb-0.5">
+                          <div className="ci-eyebrow mb-0.5" data-size="3xs" data-weight="medium">
                             {provider}
                           </div>
                         )}
@@ -980,34 +1027,11 @@ export default function PoolWizard({
                     );
                   })}
                 </div>
-              </div>
+              </Card.Section>
             )}
-
-            {error && (
-              <p className="text-[11px] text-error bg-error/10 px-3 py-2 rounded">{error}</p>
-            )}
-
-            <div className="flex items-center justify-between pt-2 border-t border-border/40">
-              <button
-                onClick={() => setStep(2)}
-                disabled={saving}
-                className="flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg border border-border text-text-muted hover:text-text-main hover:bg-black/5 dark:hover:bg-white/5 transition-colors disabled:opacity-40"
-              >
-                <span className="material-symbols-outlined text-[16px]">arrow_back</span>
-                {t("wizardBack")}
-              </button>
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => void handleFinish()}
-                disabled={totalWeight > 100 || saving}
-              >
-                {saving ? t("loading") : editPool ? t("saveChanges") : t("wizardCreatePool")}
-              </Button>
-            </div>
           </div>
         )}
-      </div>
+      </ModalWizard>
     </Modal>
   );
 }

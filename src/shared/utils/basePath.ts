@@ -18,10 +18,15 @@ export function normalizeBasePath(value?: string | null): string {
  * Deploy basePath as seen by the client bundle.
  * Set via next.config `env.NEXT_PUBLIC_TROUTEAI_BASE_PATH` from `TROUTEAI_BASE_PATH`.
  */
-export function getDeployBasePath(
-  env: NodeJS.ProcessEnv = typeof process !== "undefined" ? process.env : ({} as NodeJS.ProcessEnv)
-): string {
-  return normalizeBasePath(env.NEXT_PUBLIC_TROUTEAI_BASE_PATH || env.TROUTEAI_BASE_PATH || "");
+export function getDeployBasePath(env?: Record<string, string | undefined>): string {
+  if (env) {
+    return normalizeBasePath(env.NEXT_PUBLIC_TROUTEAI_BASE_PATH || env.TROUTEAI_BASE_PATH || "");
+  }
+  // Direct member access so Next.js can inline the value into client bundles
+  // (a bare `process.env` object is the browser polyfill and carries nothing).
+  return normalizeBasePath(
+    process.env.NEXT_PUBLIC_TROUTEAI_BASE_PATH || process.env.TROUTEAI_BASE_PATH || ""
+  );
 }
 
 /**

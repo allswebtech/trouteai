@@ -25,6 +25,18 @@ class FakeSocket {
     this.handlers.set(event, list);
     return this;
   }
+  // The turn transport (m365Turn.ts) also takes its handlers off again and may end the socket.
+  readyState = 1;
+  off(event: string, fn: (...args: unknown[]) => void) {
+    this.handlers.set(
+      event,
+      (this.handlers.get(event) ?? []).filter((h) => h !== fn)
+    );
+    return this;
+  }
+  terminate() {
+    this.readyState = 3;
+  }
   private emit(event: string, ...args: unknown[]) {
     for (const fn of this.handlers.get(event) ?? []) fn(...args);
   }
@@ -53,6 +65,7 @@ class FakeSocket {
     }
   }
   close() {
+    this.readyState = 3;
     setTimeout(() => this.emit("close"), 0);
   }
 }
@@ -108,10 +121,11 @@ scenario = "answer";
   );
 }
 
+// The answer names the kind of failure; the upstream's own text stays out of it.
 for (const [name, expected] of [
-  ["handshake-error", "handshake refused"],
+  ["handshake-error", "m365_handshake_error"],
   ["empty", "no content"],
-  ["socket-error", "socket refused by the fake"],
+  ["socket-error", "m365_socket_error"],
 ] as const) {
   scenario = name;
   const { response } = await run(false);
@@ -121,7 +135,11 @@ for (const [name, expected] of [
     response.status >= 400 && !text.includes("(empty response)"),
     `${response.status} ${text.slice(0, 160)}`
   );
-  check(`${name}: the error answer carries the message`, text.includes(expected), text.slice(0, 160));
+  check(`${name}: the error answer names the failure`, text.includes(expected), text.slice(0, 160));
+  check(
+    `${name}: the upstream's own text is not passed on`,
+    !text.includes("handshake refused") && !text.includes("socket refused by the fake")
+  );
 }
 
 check("every request used the fake socket", socketsMade === 5, `${socketsMade} sockets`);

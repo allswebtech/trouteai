@@ -5,21 +5,26 @@
 export const APIKEY_PROVIDERS_SPECIALTY = {
   nlpcloud: {
     id: "nlpcloud",
+    serviceKinds: ["llm"],
     alias: "nlpc",
     name: "NLP Cloud",
     icon: "psychology",
     color: "#2196F3",
     textIcon: "NLPC",
     website: "https://docs.nlpcloud.com",
+    subscriptionRisk: true,
+    riskNoticeVariant: "unofficial-service",
     authHint:
       "Use your NLP Cloud API key in Authorization: Token <key>. TRouteAI targets the chatbot endpoint on https://api.nlpcloud.io/v1/gpu/<model>/chatbot by default.",
     apiHint:
       "NLP Cloud uses a proprietary chatbot API instead of OpenAI chat/completions. TRouteAI adapts OpenAI messages to input/context/history and exposes a local catalog of supported chatbot models.",
     hasFree: true,
-    freeNote: "Trial credits for new accounts",
+    freeNote:
+      "The Free plan has limited throughput and new accounts are on a waitlist. Pay-as-you-go includes $15 in starter credit and requires a card.",
   },
   runwayml: {
     id: "runwayml",
+    serviceKinds: [],
     alias: "runway",
     name: "Runway",
     icon: "movie",
@@ -33,28 +38,35 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   kie: {
     id: "kie",
+    serviceKinds: [],
     alias: "kie",
     name: "KIE.AI",
     icon: "hub",
     color: "#2563EB",
     textIcon: "KIE",
     website: "https://kie.ai",
+    hasFree: true,
+    freeNote:
+      "New users receive 80 free credits for testing models and workflows, once (https://kie.ai FAQ, checked 2026-12-07).",
   },
   pollinations: {
     id: "pollinations",
+    serviceKinds: ["llm"],
     alias: "pol",
     name: "Pollinations AI",
     icon: "local_florist",
     color: "#4CAF50",
     textIcon: "PO",
     website: "https://pollinations.ai",
-    hasFree: true,
-    anonymousFallback: true,
-    freeNote:
-      "Free keyless tier: openai, openai-fast, openai-large, qwen-coder, mistral, deepseek, grok, gemini-flash-lite-3.1, perplexity-fast, perplexity-reasoning. Premium models (claude, gemini, midijourney) require a Pollinations API key from enter.pollinations.ai.",
+    hasFree: false,
+    anonymousFallback: false,
+    authHint: "Create a secret API key at enter.pollinations.ai to generate content.",
+    freeNote: "Generation on the Pollinations gateway requires a secret API key.",
+    apiHint: "Create a secret API key at enter.pollinations.ai to generate content.",
   },
   haiper: {
     id: "haiper",
+    serviceKinds: [],
     alias: "hp",
     name: "Haiper",
     icon: "videocam",
@@ -65,6 +77,7 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   leonardo: {
     id: "leonardo",
+    serviceKinds: [],
     alias: "leo",
     name: "Leonardo AI",
     icon: "palette",
@@ -75,6 +88,7 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   ideogram: {
     id: "ideogram",
+    serviceKinds: [],
     alias: "ideo",
     name: "Ideogram",
     icon: "image",
@@ -83,30 +97,23 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
     website: "https://ideogram.ai",
     authHint: "Get API key at ideogram.ai/docs/api",
   },
-  freepik: {
-    id: "freepik",
-    alias: "fpk",
-    name: "Freepik (Mystic)",
+  magnific: {
+    id: "magnific",
+    serviceKinds: [],
+    alias: "freepik",
+    name: "Magnific",
     icon: "image",
     color: "#1B9E7F",
-    textIcon: "FP",
-    website: "https://freepik.com",
-    authHint: "Get API key at freepik.com/developers (Mystic image endpoint)",
+    textIcon: "MG",
+    website: "https://www.magnific.com",
+    authHint:
+      "Get an API key at magnific.com/user/api-keys (header x-magnific-api-key). Legacy Freepik developer keys still work.",
     hasFree: true,
     freeNote: "One-time ~€5 API credit for new accounts; pay-per-use afterward.",
   },
-  suno: {
-    id: "suno",
-    alias: "suno",
-    name: "Suno",
-    icon: "music_note",
-    color: "#F59E0B",
-    textIcon: "SU",
-    website: "https://suno.ai",
-    authHint: "Paste session cookie from suno.ai (Clerk auth)",
-  },
   udio: {
     id: "udio",
+    serviceKinds: [],
     alias: "udio",
     name: "Udio",
     icon: "music_note",
@@ -117,6 +124,7 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   "v0-vercel": {
     id: "v0-vercel",
+    serviceKinds: ["llm"],
     alias: "v0",
     name: "v0 (Vercel)",
     icon: "code_blocks",
@@ -126,17 +134,21 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   gitlab: {
     id: "gitlab",
+    serviceKinds: ["llm"],
     alias: "gitlab",
     name: "GitLab Duo PAT",
     icon: "hub",
     color: "#FC6D26",
     textIcon: "GL",
     website: "https://docs.gitlab.com/user/duo_agent_platform/code_suggestions/",
+    freeNote:
+      "The 30-day GitLab Ultimate trial includes 16 GitLab Credits per user for GitLab Duo Agent Platform.",
     authHint:
       "GitLab personal access token for the public Code Suggestions API. Configure a self-hosted base URL when not using gitlab.com.",
   },
   "voyage-ai": {
     id: "voyage-ai",
+    serviceKinds: [],
     alias: "voyage",
     name: "Voyage AI",
     icon: "blur_on",
@@ -145,22 +157,38 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
     website: "https://www.voyageai.com",
     authHint: "Bearer API key for Voyage AI embeddings and rerank APIs.",
     hasFree: true,
-    freeNote: "200M free tokens for embeddings and reranking",
+    freeNote:
+      "Eligible embedding and rerank models include up to 200M free tokens per account (50M on some specialized models), once (https://docs.voyageai.com/docs/pricing, checked 2026-12-07).",
   },
   "jina-ai": {
     id: "jina-ai",
+    serviceKinds: [],
     alias: "jina",
-    name: "Jina AI",
+    name: "Jina AI (Foundation API)",
     icon: "sort",
     color: "#2563EB",
     textIcon: "JA",
     website: "https://jina.ai",
-    authHint: "Bearer API key for the Jina AI rerank API.",
+    authHint:
+      "Bearer API key for api.jina.ai — embeddings, rerank, classify, segment, and search. Dashboard keys take precedence over JINA_AI_API_KEY. This is not the Reader / r.jina.ai card and does not fetch URLs.",
     hasFree: true,
-    freeNote: "10M free tokens on signup (non-commercial), no credit card required",
+    freeNote:
+      "Each new API key includes 10M free tokens, once, for non-commercial use (https://jina.ai/reader/, checked 2026-12-07).",
+  },
+  subq: {
+    id: "subq",
+    serviceKinds: [],
+    alias: "subq",
+    name: "SubQ (Decisions API)",
+    icon: "psychology",
+    color: "#0834BC",
+    textIcon: "SQ",
+    website: "https://subq.ai",
+    notice: { apiKeyUrl: "https://console.subq.ai" },
   },
   "fal-ai": {
     id: "fal-ai",
+    serviceKinds: [],
     alias: "fal",
     name: "Fal.ai",
     icon: "image",
@@ -170,15 +198,20 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   "stability-ai": {
     id: "stability-ai",
+    serviceKinds: [],
     alias: "stability",
     name: "Stability AI",
     icon: "image",
     color: "#8B5CF6",
     textIcon: "SA",
     website: "https://stability.ai",
+    hasFree: true,
+    freeNote:
+      "New accounts receive 25 free credits for initial testing and evaluation, once (Stability AI help center, checked 2026-12-07).",
   },
   "black-forest-labs": {
     id: "black-forest-labs",
+    serviceKinds: [],
     alias: "bfl",
     name: "Black Forest Labs",
     icon: "image",
@@ -188,6 +221,7 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   recraft: {
     id: "recraft",
+    serviceKinds: [],
     alias: "recraft",
     name: "Recraft",
     icon: "image",
@@ -197,6 +231,7 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   topaz: {
     id: "topaz",
+    serviceKinds: [],
     alias: "topaz",
     name: "Topaz",
     icon: "image",
@@ -206,6 +241,7 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   segmind: {
     id: "segmind",
+    serviceKinds: [],
     alias: "segmind",
     name: "Segmind",
     icon: "image",
@@ -216,11 +252,13 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
       "Use your Segmind API key in the x-api-key header. TRouteAI targets https://api.segmind.com/v1/<model> and returns the generated image/video bytes directly.",
     apiHint:
       "Segmind exposes 200+ hosted image and video models (Flux, SDXL, SD3, Kandinsky, Wan, Hunyuan, LTX, Kling, ...) under a single POST /v1/<model> REST call per model. TRouteAI ships a curated starter subset for each modality; more models can be routed by using their Segmind slug as the model id.",
-    hasFree: true,
-    freeNote: "Free trial credits on signup, no credit card required (per Segmind's public docs).",
+    hasFree: false,
+    freeNote:
+      'No signup credit (Segmind blog, checked 2026-12-07: "There is no automatic signup credit on Segmind"); API calls need a $10 minimum top-up.',
   },
   dify: {
     id: "dify",
+    serviceKinds: ["llm"],
     alias: "dify",
     name: "Dify",
     icon: "smart_toy",
@@ -228,12 +266,14 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
     textIcon: "DF",
     website: "https://dify.ai",
     hasFree: true,
-    freeNote: "Free open-source AI app builder + RAG platform.",
+    freeNote:
+      "Dify Cloud Sandbox includes 200 message credits, once, with no monthly reset (https://dify.ai/pricing/dify-cloud, checked 2026-12-07).",
     passthroughModels: true,
     authHint: "Get API key from your Dify instance.",
   },
   nomic: {
     id: "nomic",
+    serviceKinds: [],
     alias: "nomic",
     name: "Nomic",
     icon: "hub",
@@ -247,6 +287,7 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
   },
   mixedbread: {
     id: "mixedbread",
+    serviceKinds: [],
     alias: "mxbai",
     name: "Mixedbread AI",
     icon: "hub",
@@ -254,20 +295,23 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
     textIcon: "MB",
     website: "https://www.mixedbread.com",
     hasFree: true,
-    freeNote: "Free-tier API key via signup, no credit card required.",
+    freeNote:
+      "Starter includes $5 in one-time credits with no card required; the direct embedding and rerank APIs are legacy (https://www.mixedbread.com/pricing, checked 2026-12-07).",
     authHint: "Bearer API key for the Mixedbread embeddings API.",
   },
   "jina-reader": {
     id: "jina-reader",
     alias: "jr",
-    name: "Jina Reader",
+    name: "Jina Reader (r.jina.ai)",
     icon: "menu_book",
     color: "#0EA5E9",
     textIcon: "JR",
     website: "https://jina.ai/reader",
+    authHint:
+      "Bearer API key for r.jina.ai URL-to-markdown (/v1/web/fetch only). Does not serve /v1/embeddings or /v1/rerank. The same Jina token as Foundation API works; TRouteAI reuses a jina-ai dashboard key or JINA_AI_API_KEY when this card is empty.",
     hasFree: true,
     notice: {
-      text: "Free tier: 1M fetches/month.",
+      text: "Reader / r.jina.ai only — not embeddings or rerank. Free tier: 1M fetches/month.",
       apiKeyUrl: "https://jina.ai/api-dashboard",
     },
     serviceKinds: ["webFetch"],
@@ -286,5 +330,50 @@ export const APIKEY_PROVIDERS_SPECIALTY = {
     },
     authHint: "X-API-Key from agent.tinyfish.ai/api-keys",
     serviceKinds: ["webFetch"],
+  },
+  deepai: {
+    id: "deepai",
+    serviceKinds: [],
+    alias: "deepai",
+    name: "DeepAI",
+    icon: "psychology",
+    color: "#4A90D9",
+    textIcon: "DA",
+    website: "https://deepai.org",
+    authHint:
+      "Use your DeepAI API key. Get one at deepai.org — requires a Pro subscription ($9.99/mo).",
+    apiHint:
+      "DeepAI uses per-endpoint REST calls (e.g. /api/text2img) instead of OpenAI chat/completions. TRouteAI adapts OpenAI image generation requests to DeepAI's /api/{slug} endpoints.",
+  },
+  deapi: {
+    id: "deapi",
+    serviceKinds: [],
+    alias: "deapi",
+    name: "deAPI",
+    icon: "image",
+    color: "#18181B",
+    textIcon: "DE",
+    website: "https://deapi.ai",
+    freeNote: "New accounts receive $5 in API credits at sign-up with no credit card required.",
+    authHint:
+      "Use your deAPI API key (sk-dp-<id>-<secret>) from deapi.ai. TRouteAI sends it as Authorization: Bearer <key>.",
+    apiHint:
+      "deAPI serves images, video, text-to-speech, transcription and embeddings through its OpenAI-compatible gateway at https://oai.deapi.ai/v1 (no chat/completions). Model ids are deAPI's native ids (Flux1schnell, Ltx2_3_22B_Dist_INT8, Kokoro, WhisperLargeV3, Bge_M3_FP16, ...) — there are no dall-e-3 / tts-1 / whisper-1 aliases.",
+  },
+  "cursor-api": {
+    id: "cursor-api",
+    serviceKinds: ["llm"],
+    alias: "cua",
+    name: "Cursor API",
+    icon: "edit_note",
+    color: "#00D4AA",
+    textIcon: "CA",
+    website: "https://cursor.com/dashboard/api",
+    subscriptionRisk: true,
+    riskNoticeVariant: "oauth",
+    authHint:
+      "Paste a Cursor user API key (crsr_... or grok_...) from cursor.com/dashboard/api. TRouteAI exchanges it for a session token on demand; no IDE or cursor-agent install is needed. Usage bills to the Cursor plan that owns the key.",
+    apiHint:
+      "Same agent protocol and model catalog as the Cursor IDE provider. The Cursor CLI can also be pointed at /api/cursor-cli on this instance and authenticated with an TRouteAI API key.",
   },
 };

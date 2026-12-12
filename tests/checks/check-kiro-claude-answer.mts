@@ -1268,6 +1268,34 @@ const kiroId = (tail: string) => `tooluse_${tail.padEnd(22, "x").slice(0, 22)}`;
     }
   );
 }
+// Only the exact name "Read" is Claude Code's Read: another client's lowercase `read` (OpenCode
+// writes `filePath`, pi writes `path`) gets its input as Kiro sent it, never moved into file_path.
+for (const [client, input] of [
+  ["OpenCode", { filePath: "/a.txt" }],
+  ["pi", { path: "/a.txt" }],
+] as const) {
+  const id = kiroId(`lowread${client}`);
+  addEdge(
+    `a lowercase read tool (${client}) keeps its own path field`,
+    [K.tool(id, "read", input), K.stop(id, "read"), ...end("TOOL_USE")],
+    {
+      want: { inputs: [input], json: [JSON.stringify(input)], toolNames: ["read"] },
+      oldDiffers: "it names the tool Read and moves the path into file_path, as for Claude Code",
+    }
+  );
+}
+{
+  const id = kiroId("readlimit");
+  addEdge(
+    "Claude Code's Read keeps file_path and limit",
+    [
+      K.tool(id, "Read", { file_path: "/a.txt", limit: 10 }),
+      K.stop(id, "Read"),
+      ...end("TOOL_USE"),
+    ],
+    { want: { inputs: [{ file_path: "/a.txt", limit: 10 }], toolNames: ["Read"] } }
+  );
+}
 {
   const id = kiroId("nostop");
   addEdge(

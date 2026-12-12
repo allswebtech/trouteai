@@ -23,15 +23,16 @@ let _config = {
 // lazily loaded on first access. better-sqlite3 is synchronous, so both the load
 // and the save stay in the sync hot path without extra startup wiring. tempBans
 // are intentionally NOT persisted — they are ephemeral, TTL-swept runtime state.
+//
+// D2: the _loaded one-shot gate was removed so a config persisted by the
+// dashboard settings route (a separate module instance, since @trouteai/open-sse
+// is bundled per-entry via transpilePackages) propagates to the proxy runtime
+// without a restart. A DB failure still degrades to the in-memory defaults, and
+// tempBans remain in-memory-only as before.
 const IP_FILTER_NAMESPACE = "ipFilter";
 const IP_FILTER_KEY = "config";
-let _loaded = false;
 
 function ensureLoaded() {
-  if (_loaded) return;
-  // Mark loaded up-front so a DB failure (build phase / cloud / migration not yet
-  // run) degrades to in-memory only instead of retrying on every request.
-  _loaded = true;
   try {
     const row = getDbInstance()
       .prepare("SELECT value FROM key_value WHERE namespace = ? AND key = ?")
@@ -68,8 +69,6 @@ function persist() {
   }
 }
 
-// Pauses while the server is idle: entries are only added by requests, and the next request
-// runs the sweep again.
 setIdleAwareInterval(
   "ipFilter-sweep",
   () => {
@@ -136,7 +135,13 @@ export function checkIP(ip) {
 
   switch (_config.mode) {
     case "whitelist":
-      // Only whitelisted IPs allowed
+      // Only whitelisted IPs allowed — but if the whitelist is empty the admin
+      // has just switched to this mode and has not added IPs yet.  Allow the
+      // request through so the admin can still reach the dashboard to populate
+      // the list.  Once at least one entry exists, enforcement kicks in.
+      if (_config.whitelist.size === 0) {
+        return { allowed: true };
+      }
       if (!matchesAny(normalizedIP, _config.whitelist)) {
         return { allowed: false, reason: "IP not in whitelist" };
       }
@@ -238,27 +243,18 @@ export function createIPFilterMiddleware() {
 }
 
 /**
- * For Next.js App Router — check IP from a request object.
+ * For Next.js App Router — check IP from request object
  *
- * SECURITY: the operator IP allow/block filter must be evaluated against an
- * unspoofable client IP. On a direct public deployment the forwarding headers
- * (CF-Connecting-IP / X-Forwarded-For / X-Real-IP) are fully client-controlled,
- * so a blocked attacker could set an allowed value and bypass the filter. The
- * authz pipeline therefore resolves a trusted client IP from the token-stamped
- * TCP peer and passes it here as `trustedIp`; when present it is authoritative
- * and the request headers are never consulted. The header fallback remains only
- * for callers that cannot supply a trusted IP (e.g. socket-less edge paths),
- * where no better signal exists.
- *
- * @param {object} request - Next.js request (headers.get, .ip)
- * @param {string|null} [trustedIp] - Pre-resolved, unspoofable client IP
+ * D1: accepts an optional trustedPeerIp (resolved from the authenticated
+ * peer stamp, available on direct connections where the proxy runtime has no
+ * socket). When provided, it is checked FIRST before falling through to the
+ * forwarding headers, so a blacklisted IP on a direct connection (no XFF, no
+ * socket) is blocked. When behind a reverse proxy (via-proxy marker set), the
+ * caller passes null so the XFF path continues to work.
  */
-export function checkRequestIP(request, trustedIp = null) {
-  if (trustedIp) {
-    const normalized = normalizeIP(trustedIp);
-    if (normalized && isIP(normalized) !== 0) return checkIP(normalized);
-  }
+export function checkRequestIP(request, trustedPeerIp) {
   const ip =
+    pickFirstValidIp(trustedPeerIp || null) ||
     pickFirstValidIp(request.headers?.get?.("cf-connecting-ip")) ||
     pickFirstValidIp(request.headers?.get?.("x-forwarded-for")) ||
     pickFirstValidIp(request.headers?.get?.("x-real-ip")) ||
@@ -350,7 +346,6 @@ function extractClientIP(req) {
  * Reset config (for testing)
  */
 export function resetIPFilter() {
-  _loaded = false;
   _config = {
     enabled: false,
     mode: "blacklist",

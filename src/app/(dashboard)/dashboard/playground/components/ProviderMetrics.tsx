@@ -29,15 +29,15 @@ function formatCost(usd: number | null): string {
 /**
  * ProviderMetrics — displays TTFT, TPS, token counts, and estimated cost.
  *
- * All metrics are client-perceived: measured from the first SSE chunk
- * to the last. Labeled "(estimated)".
+ * All metrics are client-perceived (D12): measured from the first SSE chunk
+ * to the last. Labeled "(estimated)" as required by D13.
  */
 export default function ProviderMetrics({ metrics }: ProviderMetricsProps) {
   const t = useTranslations("playground");
   const { ttftMs, tps, tokensIn, tokensOut, costUsd } = metrics;
 
   return (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-text-muted font-mono tabular-nums">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-text-muted font-mono">
       {/* TTFT */}
       <span title={t("ttftTitle")}>TTFT {formatMs(ttftMs)}</span>
 

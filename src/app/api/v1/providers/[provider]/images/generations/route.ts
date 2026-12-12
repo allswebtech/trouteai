@@ -1,19 +1,51 @@
+import { getFalCompatibilityPreparer } from "@/lib/fal/compatibility";
 import { handleImageGeneration } from "@trouteai/open-sse/handlers/imageGeneration.ts";
-import { errorResponse, unavailableResponse } from "@trouteai/open-sse/utils/error.ts";
+import { errorResponse } from "@trouteai/open-sse/utils/error.ts";
 import { HTTP_STATUS } from "@trouteai/open-sse/config/constants.ts";
+import { QODER_IMAGE_PAT_REQUIRED } from "@trouteai/open-sse/services/qoderCapabilities.ts";
 import {
   getProviderCredentialsWithQuotaPreflight,
   clearRecoveredProviderState,
 } from "@/sse/services/auth";
-import { getImageProvider } from "@trouteai/open-sse/config/imageRegistry.ts";
+import { getImageProvider, parseImageModel } from "@trouteai/open-sse/config/imageRegistry.ts";
 import * as log from "@/sse/utils/logger";
 import { toJsonErrorPayload } from "@/shared/utils/upstreamError";
-import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
-import { keyAllowedConnections } from "@/app/api/v1/_helpers/apiKeyScope";
+import {
+  enforceApiKeyPolicyWithScope,
+  unusableCredentialsResponse,
+} from "@/app/api/v1/_shared/keyScopedRoute";
 import { v1ImageGenerationSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
-import { runWithCallLogApiKeyContext } from "@/lib/usage/callLogApiKeyContext";
+import { runImageRequestWithAccounting } from "@/lib/usage/imageRequestAccounting";
+import { executeImageWithCredentialFallback } from "@/sse/services/imageCredentialRetry";
+import { imageQuotaPreflightOptions } from "@/sse/services/imageQuotaSelectionPolicy";
+import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
+import { getImageLongJobOptions } from "@/lib/images/imageGenerationLongJobs";
+
+function providerImagePolicy(rawProvider: string, providerId: string) {
+  if (providerId === "qoder") {
+    return {
+      provider: providerId,
+      selection: imageQuotaPreflightOptions(providerId),
+      missingStatus: HTTP_STATUS.FORBIDDEN,
+      missingMessage: QODER_IMAGE_PAT_REQUIRED,
+      forwardSignal: true,
+    };
+  }
+  return {
+    provider: rawProvider,
+    selection: { serviceKind: "image" as const },
+    missingStatus: HTTP_STATUS.BAD_REQUEST,
+    missingMessage: `No credentials for image provider: ${rawProvider}`,
+    forwardSignal: false,
+  };
+}
+
+function imageJobOptions(request: Request, forwardSignal: boolean) {
+  const longJobs = getImageLongJobOptions();
+  return forwardSignal || longJobs ? { signal: request.signal, longJobs } : {};
+}
 
 /**
  * Handle CORS preflight
@@ -32,6 +64,8 @@ export async function OPTIONS() {
  */
 export async function POST(request, { params }) {
   const { provider: rawProvider } = await params;
+  const retirementResponse = rejectRetiredCommonChatGptWebProvider(rawProvider);
+  if (retirementResponse) return retirementResponse;
 
   // Verify this is a valid image provider
   const imageProvider = getImageProvider(rawProvider);
@@ -50,6 +84,7 @@ export async function POST(request, { params }) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, validation.error.message);
   }
   const body = validation.data;
+  const startTime = Date.now();
 
   // Ensure model has provider prefix
   if (!body.model.includes("/")) {
@@ -59,9 +94,11 @@ export async function POST(request, { params }) {
   const authRejection = await enforceClientApiRouteAuth(request);
   if (authRejection) return authRejection;
 
-  // Enforce API key policies (model restrictions + budget limits)
-  const policy = await enforceApiKeyPolicy(request, body.model);
-  if (policy.rejection) return policy.rejection;
+  // Enforce API key policies (model restrictions + budget limits). GHSA-3w2r:
+  // credential selection stays inside the key's connection scope, as in chat.
+  const scope = await enforceApiKeyPolicyWithScope(request, body.model);
+  if (scope.rejection) return scope.rejection;
+  const { policy } = scope;
 
   // Validate provider match
   const modelProvider = body.model.split("/")[0];
@@ -72,33 +109,60 @@ export async function POST(request, { params }) {
     );
   }
 
-  const credentials = await getProviderCredentialsWithQuotaPreflight(
-    rawProvider,
-    null,
-    keyAllowedConnections(policy.apiKeyInfo)
-  );
-  if (!credentials) {
+  // Use the handler's registry resolution for accounting, without rewriting the
+  // request or changing credential selection/retry. Never dispatch an alias that
+  // resolves outside the provider whose credentials this scoped route selects.
+  const parsedModel = parseImageModel(body.model);
+  if (parsedModel.provider !== imageProvider.id) {
     return errorResponse(
       HTTP_STATUS.BAD_REQUEST,
-      `No credentials for image provider: ${rawProvider}`
+      `Model "${body.model}" does not belong to image provider "${rawProvider}"`
     );
   }
-  if (credentials.allRateLimited) {
-    return unavailableResponse(
-      HTTP_STATUS.RATE_LIMITED,
-      `[${rawProvider}] All accounts rate limited`,
-      credentials.retryAfter,
-      credentials.retryAfterHuman
-    );
-  }
-
-  const result = await runWithCallLogApiKeyContext(
-    {
-      apiKeyId: policy.apiKeyInfo?.id ?? null,
-      apiKeyName: policy.apiKeyInfo?.name ?? null,
-    },
-    () => handleImageGeneration({ body, credentials, log })
+  const requestedModel = body.model.slice(rawProvider.length + 1);
+  const imagePolicy = providerImagePolicy(rawProvider, imageProvider.id);
+  let credentials = await getProviderCredentialsWithQuotaPreflight(
+    imagePolicy.provider,
+    null,
+    scope.allowedConnections,
+    requestedModel,
+    imagePolicy.selection
   );
+  if (!credentials) {
+    return errorResponse(imagePolicy.missingStatus, imagePolicy.missingMessage);
+  }
+  const unusable = unusableCredentialsResponse(rawProvider, credentials);
+  if (unusable) return unusable;
+
+  // IMAGE_GENERATION_LONG_JOBS (default off): caller cancellation + connection timeout.
+  const jobOptions = imageJobOptions(request, imagePolicy.forwardSignal);
+  const execution = await executeImageWithCredentialFallback({
+    provider: imagePolicy.provider,
+    requestedModel,
+    credentials,
+    allowedConnections: scope.allowedConnections,
+    execute: (attemptCredentials) =>
+      runImageRequestWithAccounting(
+        {
+          endpoint: "/v1/images/generations",
+          provider: parsedModel.provider,
+          model: parsedModel.model,
+          apiKeyInfo: policy.apiKeyInfo,
+          credentials: attemptCredentials,
+          startTime,
+        },
+        () =>
+          handleImageGeneration({
+            prepareFalInput: getFalCompatibilityPreparer(),
+            body,
+            credentials: attemptCredentials,
+            log,
+            ...jobOptions,
+          })
+      ),
+  });
+  credentials = execution.credentials;
+  const result = execution.result;
 
   if (result.success) {
     await clearRecoveredProviderState(credentials);
@@ -109,8 +173,9 @@ export async function POST(request, { params }) {
   }
 
   const errorPayload = toJsonErrorPayload((result as any).error, "Image generation provider error");
-  return new Response(JSON.stringify(errorPayload), {
-    status: (result as any).status,
-    headers: { "Content-Type": "application/json" },
-  });
+  const message =
+    typeof errorPayload?.error?.message === "string"
+      ? errorPayload.error.message
+      : "Image generation provider error";
+  return errorResponse((result as any).status, message);
 }

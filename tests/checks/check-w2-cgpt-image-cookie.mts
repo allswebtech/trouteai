@@ -1,13 +1,11 @@
-// ChatGPT Web images: the ChatGPT session cookie and access token go only to chatgpt.com.
-// The image download address comes from ChatGPT's answer (download_url); before, the cookie and
-// the bearer token were sent to whatever host it named. A chatgpt.com download address still
-// gets them, and the image still comes back as a cached image link.
+// ChatGPT Web: the ChatGPT session cookie goes only to ChatGPT's own hosts. The executor now runs
+// each turn in a browser seeded with the connection's storage state (images included, so there
+// is no separate image download with the cookie any more); the guard is on that state: a cookie
+// for another domain, a look-alike domain, or a local-storage origin elsewhere or over plain
+// http is refused before any browser starts. A chatgpt.com or openai.com cookie still reaches it.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-cgpt-image-cookie.mts
-const { ChatGptWebExecutor, __resetChatGptWebCachesForTesting } =
-  await import("../../open-sse/executors/chatgpt-web.ts");
-const { __setTlsFetchOverrideForTesting } =
-  await import("../../open-sse/services/chatgptTlsClient.ts");
+const { ChatGptWebExecutor } = await import("../../open-sse/executors/chatgpt-web.ts");
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -16,105 +14,96 @@ const check = (name: string, ok: boolean, detail = "") => {
 };
 
 const COOKIE = "made-up-" + "session-cookie";
-const ACCESS = "made-up-" + "access-value";
-const PNG_DATA_URL =
-  "data:image/png;base64," +
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]).toString("base64");
+type Rec = Record<string, unknown>;
 
-async function run(downloadUrl: string) {
-  __resetChatGptWebCachesForTesting();
-  const seen = new Map<string, Record<string, string>>();
-  __setTlsFetchOverrideForTesting(async (url: string, options) => {
-    seen.set(url, { ...(options?.headers || {}) });
-    const reply = (status: number, text: string) => ({
-      status,
-      headers: new Headers(),
-      text,
-      body: null,
-    });
-    if (url.endsWith("/api/auth/session")) {
-      return reply(
-        200,
-        JSON.stringify({
-          accessToken: ACCESS,
-          expires: new Date(Date.now() + 3_600_000).toISOString(),
-          user: { id: "user-example" },
-        })
-      );
-    }
-    if (url.endsWith("/backend-api/f/conversation")) {
-      const event = {
-        message: {
-          id: "m1",
-          author: { role: "assistant" },
-          content: {
-            content_type: "multimodal_text",
-            parts: [
-              { content_type: "image_asset_pointer", asset_pointer: "file-service://file-abc" },
-            ],
-          },
-          status: "finished_successfully",
-        },
-        conversation_id: "conv-example",
-      };
-      return reply(200, `data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
-    }
-    if (url.endsWith("/backend-api/files/file-abc/download")) {
-      return reply(200, JSON.stringify({ download_url: downloadUrl }));
-    }
-    if (url === downloadUrl) return reply(200, PNG_DATA_URL);
-    if (url === "https://chatgpt.com/") return reply(200, "<html></html>");
-    return reply(200, "{}");
+const cookie = (domain: string, name = "__Secure-next-auth.session-token") => ({
+  name,
+  value: COOKIE,
+  domain,
+  path: "/",
+  expires: -1,
+  httpOnly: true,
+  secure: true,
+  sameSite: "Lax",
+});
+
+async function run(state: Rec) {
+  let sessionInput: Rec | null = null;
+  const executor = new ChatGptWebExecutor({
+    createSession: async (input) => {
+      sessionInput = input as unknown as Rec;
+      return {} as never;
+    },
+    runTurn: async () => ({
+      conversationId: "conv-example",
+      turnExchangeId: "turn-example",
+      text: "ok",
+      status: "finished_successfully",
+      endTurn: true,
+    }),
   });
-  const executor = new ChatGptWebExecutor();
-  const { response } = await executor.execute({
+  const result = await executor.execute({
     model: "gpt-5.5",
     body: { messages: [{ role: "user", content: "draw a cat" }] },
     stream: false,
-    credentials: { apiKey: COOKIE },
+    credentials: { apiKey: JSON.stringify(state), connectionId: "conn-example" },
     signal: new AbortController().signal,
     log: null,
     clientHeaders: {},
   } as never);
-  const json = await response.json();
-  __setTlsFetchOverrideForTesting(null);
-  return { seen, content: String(json?.choices?.[0]?.message?.content ?? "") };
+  // A turn that ran comes back as the Response itself; a refused one as an executor result.
+  const response: Response = result instanceof Response ? result : result.response;
+  return { status: response.status, body: await response.text(), sessionInput };
 }
 
-const hasCredential = (headers: Record<string, string> | undefined) =>
-  !!headers &&
-  Object.entries(headers).some(
-    ([k, v]) =>
-      (k.toLowerCase() === "cookie" && v.includes(COOKIE)) ||
-      (k.toLowerCase() === "authorization" && v.includes(ACCESS)) ||
-      k.toLowerCase() === "chatgpt-account-id"
-  );
+for (const [label, domain] of [
+  ["another domain", ".images.example.net"],
+  ["look-alike domain", ".chatgpt.com.example.net"],
+  ["name ending in chatgpt.com", "evilchatgpt.com"],
+] as const) {
+  const r = await run({ cookies: [cookie(".chatgpt.com"), cookie(domain, "extra")], origins: [] });
+  check(`${label}: refused before a browser starts`, r.sessionInput === null);
+  check(`${label}: answered 401`, r.status === 401, `status ${r.status}`);
+  check(`${label}: says why`, r.body.includes("foreign cookie domain"), r.body.slice(0, 200));
+  check(`${label}: the cookie value is not echoed`, !r.body.includes(COOKIE));
+}
+
+for (const [label, origin] of [
+  ["another origin", "https://images.example.net"],
+  ["look-alike origin", "https://chatgpt.com.example.net"],
+  ["plain http origin", "http://chatgpt.com"],
+] as const) {
+  const r = await run({ cookies: [cookie(".chatgpt.com")], origins: [{ origin, localStorage: [] }] });
+  check(`${label}: refused before a browser starts`, r.sessionInput === null);
+  check(`${label}: answered 401`, r.status === 401, `status ${r.status}`);
+  check(`${label}: says why`, r.body.includes("foreign origin"), r.body.slice(0, 200));
+}
 
 {
-  const foreign = "https://images.example.net/x.png?sig=example";
-  const { seen, content } = await run(foreign);
-  check("another host: the download was requested", seen.has(foreign));
+  const r = await run({
+    cookies: [cookie(".chatgpt.com"), cookie("auth.openai.com", "oai-auth")],
+    origins: [{ origin: "https://chatgpt.com", localStorage: [{ name: "k", value: "v" }] }],
+  });
+  const state = (r.sessionInput as Rec | null)?.storageState as
+    | { cookies: Array<{ domain: string; value: string }> }
+    | undefined;
+  check("ChatGPT's own hosts: the turn runs", r.status === 200, `status ${r.status}`);
   check(
-    "another host: no ChatGPT cookie, token or account id sent",
-    !hasCredential(seen.get(foreign)),
-    JSON.stringify(Object.keys(seen.get(foreign) || {}))
+    "ChatGPT's own hosts: the browser gets the cookies as given",
+    state?.cookies.length === 2 && state.cookies.every((c) => c.value === COOKIE),
+    JSON.stringify(state?.cookies.map((c) => c.domain))
   );
-  check("another host: the image still comes back", content.includes("/v1/chatgpt-web/image/"));
 }
 
 {
-  const estuary = "https://chatgpt.com/backend-api/estuary/content?id=file-abc&sig=example";
-  const { seen, content } = await run(estuary);
-  const headers = seen.get(estuary) || {};
-  check("chatgpt.com: the cookie is sent as before", (headers.Cookie || "").includes(COOKIE));
-  check("chatgpt.com: the token is sent as before", headers.Authorization === `Bearer ${ACCESS}`);
-  check("chatgpt.com: the image comes back", content.includes("/v1/chatgpt-web/image/"));
-}
-
-{
-  const lookalike = "https://chatgpt.com.example.net/x.png";
-  const { seen } = await run(lookalike);
-  check("look-alike host: no credentials sent", !hasCredential(seen.get(lookalike)));
+  const r = await run({ cookies: [cookie(".chatgpt.com", "__Host-example")], origins: [] });
+  const c = ((r.sessionInput as Rec | null)?.storageState as { cookies: Rec[] } | undefined)
+    ?.cookies[0];
+  check(
+    "a __Host- cookie stays host-only on chatgpt.com",
+    c?.domain === "chatgpt.com" && c?.path === "/" && c?.secure === true,
+    JSON.stringify(c)
+  );
 }
 
 console.log(failed === 0 ? "cgpt image cookie: all passed" : `cgpt image cookie: ${failed} failed`);

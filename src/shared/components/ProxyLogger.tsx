@@ -1,31 +1,48 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { useTranslations } from "next-intl";
-import Card from "./Card";
+import Icon from "@/shared/components/Icon";
+
+import { useState, useEffect, useCallback, useId, useMemo, useRef } from "react";
+import { useLocale, useTranslations } from "next-intl";
+import { useDisplayTimeZone } from "@/shared/hooks/useDisplayTimeZone";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
+import { DataTableShell } from "@trouteai/ui-kit/data-table-shell";
+import { TableLoadingState } from "@trouteai/ui-kit/table-loading";
+import { cn } from "@/shared/utils/cn";
+import Badge from "./Badge";
+import Button from "./Button";
 import ColumnToggle from "./ColumnToggle";
+import EmptyState from "./EmptyState";
+import Input from "./Input";
+import Select from "./Select";
 import ProxyLogDetail from "./ProxyLogDetail";
 import {
   TYPE_COLORS,
   LEVEL_COLORS,
   PROVIDER_COLORS,
-  getProxyStatusStyle as getStatusStyle,
+  neutralBadge,
 } from "@/shared/constants/colors";
 import {
-  formatTime,
+  formatLogTimestamp,
+  formatLogTimestampTitle,
   formatDuration as formatLatency,
+  maskAccount,
+  maskSegment,
   truncateUrl,
 } from "@/shared/utils/formatting";
-import { getProviderDisplayLabel } from "@/shared/utils/providerDisplayLabel";
 import {
-  LOG_TABLE_CLASS,
-  LOG_TABLE_HEAD_CLASS,
-  LOG_TABLE_HEADER_BG_STYLE,
-  LOG_TABLE_HEADER_CELL_CLASS,
-  LOG_TABLE_HEADER_CELL_RIGHT_CLASS,
-  LOG_TABLE_ROW_CLASS,
-} from "./logTableStyles";
-import { ScrollX } from "./easy";
+  EGRESS_FAMILY_LABEL_ARGUMENT,
+  observedEgressAddresses,
+} from "@/shared/network/egressAddress";
+import useEmailPrivacyStore from "@/store/emailPrivacyStore";
+import { getProviderDisplayLabel } from "@/shared/utils/providerDisplayLabel";
 
 const PROXY_COLUMN_KEYS = [
   "status",
@@ -34,26 +51,54 @@ const PROXY_COLUMN_KEYS = [
   "type",
   "level",
   "provider",
+  "upstream",
+  "egress",
+  "correlation",
+  "servedBy",
   "target",
   "latency",
   "ip",
   "time",
 ];
 
-const DEFAULT_VISIBLE = Object.fromEntries(PROXY_COLUMN_KEYS.map((key) => [key, true]));
+/**
+ * A proxy log row is a connection test when the writer marked it as such:
+ * the `provider-test` level fallback (no proxy resolved) or the
+ * `/connection-test` target suffix (a proxy was resolved, so `level` carries
+ * the real level). Both markers are written by the connection-test route.
+ */
+function isProviderTestLog(log) {
+  if (!log) return false;
+  if (log.level === "provider-test") return true;
+  return typeof log.targetUrl === "string" && log.targetUrl.endsWith("/connection-test");
+}
 
-const SELECT_CLASS =
-  "h-8 max-w-[220px] cursor-pointer truncate rounded-control border border-border bg-surface px-3 text-sm text-text-main focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20";
+// Proxy status string → kit Badge tone.
+function proxyStatusTone(status: unknown) {
+  if (status === "success") return "success" as const;
+  if (status === "error") return "error" as const;
+  if (status === "timeout") return "warning" as const;
+  return "default" as const;
+}
+
+const DEFAULT_VISIBLE = Object.fromEntries(PROXY_COLUMN_KEYS.map((key) => [key, true]));
 
 export default function ProxyLogger() {
   const t = useTranslations("proxyLogger");
-  const tc = useTranslations("common");
-  const [showFilters, setShowFilters] = useState(false);
+  const tCommon = useTranslations("common");
+  // The family of an egress address is labelled in the proxyLog namespace, the
+  // one the line detail uses too.
+  const tProxyLog = useTranslations("proxyLog");
+  const locale = useLocale();
+  const timeZone = useDisplayTimeZone();
+  const { emailsVisible } = useEmailPrivacyStore();
+  const rowKeysHintId = useId();
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [recording, setRecording] = useState(true);
   const [search, setSearch] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
+  const [sourceFilter, setSourceFilter] = useState("all");
   const [selectedType, setSelectedType] = useState("");
   const [selectedProvider, setSelectedProvider] = useState("");
   const [selectedLevel, setSelectedLevel] = useState("");
@@ -76,6 +121,15 @@ export default function ProxyLogger() {
     [t]
   );
 
+  const sourceFilters = useMemo(
+    () => [
+      { key: "all", label: t("filterAll") },
+      { key: "traffic", label: t("filterTraffic") },
+      { key: "tests", label: t("filterTests") },
+    ],
+    [t]
+  );
+
   const columns = useMemo(
     () => [
       { key: "status", label: t("colStatus") },
@@ -84,6 +138,10 @@ export default function ProxyLogger() {
       { key: "type", label: t("colType") },
       { key: "level", label: t("colLevel") },
       { key: "provider", label: t("colProvider") },
+      { key: "upstream", label: t("colUpstream") },
+      { key: "egress", label: t("colEgress") },
+      { key: "correlation", label: t("colCorrelation") },
+      { key: "servedBy", label: t("colServedBy") },
       { key: "target", label: t("colTarget") },
       { key: "latency", label: t("colLatency") },
       { key: "ip", label: t("colClientIp") },
@@ -171,7 +229,13 @@ export default function ProxyLogger() {
 
   const sortedLogs = useMemo(() => {
     const arr = [...logs];
-    arr.sort((a, b) => {
+    const filtered =
+      sourceFilter === "tests"
+        ? arr.filter(isProviderTestLog)
+        : sourceFilter === "traffic"
+          ? arr.filter((l) => !isProviderTestLog(l))
+          : arr;
+    filtered.sort((a, b) => {
       switch (sortBy) {
         case "oldest":
           return new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime();
@@ -184,8 +248,8 @@ export default function ProxyLogger() {
           return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime();
       }
     });
-    return arr;
-  }, [logs, sortBy]);
+    return filtered;
+  }, [logs, sortBy, sourceFilter]);
 
   const uniqueProviders = [...new Set(logs.map((l) => l.provider).filter(Boolean))].sort();
   const uniqueTypes = [...new Set(logs.map((l) => l.proxy?.type).filter(Boolean))].sort();
@@ -197,114 +261,119 @@ export default function ProxyLogger() {
   const timeoutCount = logs.filter((l) => l.status === "timeout").length;
   const directCount = logs.filter((l) => l.level === "direct").length;
   const tlsCount = logs.filter((l) => l.tlsFingerprint).length;
+  const testsCount = logs.filter(isProviderTestLog).length;
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Toolbar: Recording, search, status choices, Filters, Columns, refresh */}
+      {/* Header Bar */}
       <div className="flex flex-wrap items-center gap-2">
-        <button
+        {/* Recording Toggle */}
+        <Button
+          variant="outline"
+          size="sm"
+          aria-pressed={recording}
           onClick={() => setRecording(!recording)}
-          className={`inline-flex h-8 items-center gap-2 rounded-control border px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 ${
-            recording
-              ? "border-error/30 bg-error/10 text-error"
-              : "border-border bg-surface text-text-muted hover:bg-surface-2 hover:text-text-main"
-          }`}
+          className={cn(
+            "rounded-full",
+            recording ? "border-error/30 bg-error/10 text-error" : "text-text-muted"
+          )}
         >
           <span
-            className={`size-2 rounded-full ${recording ? "bg-error animate-pulse" : "bg-text-muted"}`}
             aria-hidden="true"
+            className={cn(
+              "size-2 rounded-full",
+              recording ? "bg-error animate-pulse" : "bg-text-muted"
+            )}
           />
           {recording ? t("recording") : t("paused")}
-        </button>
+        </Button>
 
-        <div className="relative min-w-[200px] basis-full flex-1 sm:basis-0">
-          <span
-            className="material-symbols-outlined pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-[18px] text-text-muted"
-            aria-hidden="true"
-          >
-            search
-          </span>
-          <input
-            type="text"
-            placeholder={t("searchPlaceholder")}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="h-8 w-full rounded-control border border-border bg-surface ps-9 pe-3 text-sm text-text-main placeholder:text-text-muted focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
-          />
+        {/* Stats */}
+        <div className="flex flex-wrap items-center gap-1.5 font-mono">
+          <Badge size="sm">
+            {totalCount} {t("total")}
+          </Badge>
+          <Badge size="sm" variant="success">
+            {okCount} {t("ok")}
+          </Badge>
+          {errorCount > 0 && (
+            <Badge size="sm" variant="error">
+              {errorCount} {t("err")}
+            </Badge>
+          )}
+          {timeoutCount > 0 && (
+            <Badge size="sm" variant="warning">
+              {timeoutCount} {t("timeoutShort")}
+            </Badge>
+          )}
+          {directCount > 0 && (
+            <Badge size="sm">
+              {directCount} {t("direct")}
+            </Badge>
+          )}
+          {tlsCount > 0 && (
+            <Badge size="sm" variant="info">
+              🔒 {tlsCount} TLS
+            </Badge>
+          )}
+          {testsCount > 0 && (
+            <Badge size="sm" className="border-chart-3/30 bg-chart-3/10 text-chart-3-ink">
+              {testsCount} {t("filterTests")}
+            </Badge>
+          )}
         </div>
 
-        <div className="inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-control border border-border bg-surface-2 p-0.5">
-          {statusFilters.map((f) => (
-            <button
-              key={f.key}
-              onClick={() => setActiveFilter(activeFilter === f.key ? "all" : f.key)}
-              className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 ${
-                activeFilter === f.key
-                  ? "border-border bg-surface text-text-main"
-                  : "border-transparent text-text-muted hover:text-text-main"
-              }`}
-            >
-              {f.icon && (
-                <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
-                  {f.icon}
-                </span>
-              )}
-              {f.label}
-            </button>
-          ))}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setShowFilters((v) => !v)}
-          aria-expanded={showFilters}
-          className={`inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-control border px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30 ${
-            showFilters || selectedType || selectedLevel || selectedProvider || sortBy !== "newest"
-              ? "border-primary/30 bg-primary/10 text-primary-text"
-              : "border-border bg-surface text-text-main hover:bg-surface-2"
-          }`}
-        >
-          <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-            tune
-          </span>
-          {tc("filters")}
-        </button>
-
-        <ColumnToggle columns={columns} visible={visibleColumns} onToggle={toggleColumn} />
-
-        <button
+        {/* Refresh */}
+        <Button
+          variant="ghost"
+          size="icon"
+          className="ms-auto"
           onClick={() => fetchLogs(false)}
-          className="inline-flex size-8 items-center justify-center rounded-control border border-border bg-surface text-text-muted transition-colors hover:bg-surface-2 hover:text-text-main focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30"
           title={t("refresh")}
           aria-label={t("refresh")}
         >
-          <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-            refresh
-          </span>
-        </button>
+          <Icon name="refresh" size={18} />
+        </Button>
       </div>
 
-      {showFilters && (
-        <div className="flex flex-col gap-3 rounded-card border border-border bg-surface p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <select
+      <DataTableShell
+        filterAlignment="end"
+        filters={
+          <>
+            {/* Search */}
+            <Input
+              type="text"
+              icon="search"
+              placeholder={t("searchPlaceholder")}
+              aria-label={t("searchPlaceholder")}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full sm:w-72"
+            />
+
+            {/* Type Dropdown */}
+            <Select
+              className="w-auto"
               value={selectedType}
               onChange={(e) => setSelectedType(e.target.value)}
-              className={SELECT_CLASS}
-              aria-label={t("allTypes")}
+              aria-label={t("colType")}
+              selectClassName="min-w-[120px]"
             >
               <option value="">{t("allTypes")}</option>
-              {uniqueTypes.map((ty) => (
-                <option key={ty} value={ty}>
-                  {(TYPE_COLORS[ty]?.label || ty).toUpperCase()}
+              {uniqueTypes.map((type) => (
+                <option key={type} value={type}>
+                  {(TYPE_COLORS[type]?.label || type).toUpperCase()}
                 </option>
               ))}
-            </select>
-            <select
+            </Select>
+
+            {/* Level Dropdown */}
+            <Select
+              className="w-auto"
               value={selectedLevel}
               onChange={(e) => setSelectedLevel(e.target.value)}
-              className={SELECT_CLASS}
-              aria-label={t("allLevels")}
+              aria-label={t("colLevel")}
+              selectClassName="min-w-[120px]"
             >
               <option value="">{t("allLevels")}</option>
               {uniqueLevels.map((l) => (
@@ -312,307 +381,366 @@ export default function ProxyLogger() {
                   {LEVEL_COLORS[l]?.label || l}
                 </option>
               ))}
-            </select>
-            <select
+            </Select>
+
+            {/* Provider Dropdown */}
+            <Select
+              className="w-auto"
               value={selectedProvider}
               onChange={(e) => setSelectedProvider(e.target.value)}
-              className={SELECT_CLASS}
-              aria-label={t("allProviders")}
+              aria-label={t("colProvider")}
+              selectClassName="min-w-[140px]"
             >
               <option value="">{t("allProviders")}</option>
-              {uniqueProviders.map((p) => (
-                <option key={p} value={p}>
-                  {PROVIDER_COLORS[p]?.label ||
-                    getProviderDisplayLabel(p, providerNodes) ||
-                    p.toUpperCase()}
-                </option>
-              ))}
-            </select>
-            <select
+              {uniqueProviders.map((p) => {
+                const pc = PROVIDER_COLORS[p];
+                return (
+                  <option key={p} value={p}>
+                    {pc?.label || p.toUpperCase()}
+                  </option>
+                );
+              })}
+            </Select>
+
+            {/* Sort */}
+            <Select
+              className="w-auto"
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value)}
-              className={SELECT_CLASS}
-              aria-label={t("newest")}
+              aria-label={t("sortLogs")}
+              selectClassName="min-w-[140px]"
             >
               <option value="newest">{t("newest")}</option>
               <option value="oldest">{t("oldest")}</option>
               <option value="latency_desc">{t("latencyDesc")}</option>
               <option value="latency_asc">{t("latencyAsc")}</option>
-            </select>
-          </div>
+            </Select>
+
+            {/* Column visibility — kit DropdownMenu checkbox items via the adapter. */}
+            <ColumnToggle columns={columns} visible={visibleColumns} onToggle={toggleColumn} />
+          </>
+        }
+      >
+        {/* Quick Filters */}
+        <div
+          role="group"
+          aria-label={tCommon("filters")}
+          className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2.5"
+        >
+          {statusFilters.map((f) => (
+            <Button
+              key={f.key}
+              variant="outline"
+              size="sm"
+              aria-pressed={activeFilter === f.key}
+              onClick={() => setActiveFilter(activeFilter === f.key ? "all" : f.key)}
+              className={cn(
+                "h-7 min-h-7 rounded-full px-3 text-xs",
+                activeFilter === f.key
+                  ? f.key === "error"
+                    ? "bg-error/20 text-error border-error/40"
+                    : f.key === "ok"
+                      ? "bg-success/20 text-success border-success/40"
+                      : f.key === "timeout"
+                        ? "bg-warning/20 text-warning border-warning/40"
+                        : "bg-primary text-accent-foreground border-primary"
+                  : "text-text-muted"
+              )}
+            >
+              {f.icon && <Icon name={f.icon} size={14} />}
+              {f.label}
+            </Button>
+          ))}
+
+          {uniqueProviders.length > 0 && (
+            <span aria-hidden="true" className="mx-1 h-5 w-px bg-border" />
+          )}
+
+          <span className="mr-1 text-3xs uppercase tracking-wider text-text-muted">
+            {t("filterSource")}
+          </span>
+          {sourceFilters.map((f) => (
+            <Button
+              key={`source-${f.key}`}
+              variant="outline"
+              size="sm"
+              aria-pressed={sourceFilter === f.key}
+              onClick={() => setSourceFilter(sourceFilter === f.key ? "all" : f.key)}
+              className={cn(
+                "h-7 min-h-7 rounded-full px-3 text-xs",
+                sourceFilter === f.key
+                  ? "bg-primary text-accent-foreground border-primary"
+                  : "text-text-muted"
+              )}
+            >
+              {f.label}
+            </Button>
+          ))}
+
+          {uniqueProviders.length > 0 && (
+            <span aria-hidden="true" className="mx-1 h-5 w-px bg-border" />
+          )}
+
+          {uniqueProviders.map((p) => {
+            // Provider identity tones (kit chart tokens in constants/colors), not status tones.
+            const pc = PROVIDER_COLORS[p] || neutralBadge(p.toUpperCase());
+            const isActive = selectedProvider === p;
+            return (
+              <Button
+                key={p}
+                variant="ghost"
+                size="sm"
+                aria-pressed={isActive}
+                onClick={() => setSelectedProvider(isActive ? "" : p)}
+                className={cn(
+                  "h-7 min-h-7 rounded-full border px-3 text-xs uppercase",
+                  isActive
+                    ? "border-border-strong ring-1 ring-border-strong"
+                    : "border-transparent hover:bg-bg-subtle"
+                )}
+                // Active: tint + ink + hue border; inactive: the ink alone (AA on the page).
+                style={{
+                  backgroundColor: isActive ? pc.bg : undefined,
+                  borderColor: isActive ? pc.border : undefined,
+                  color: pc.text,
+                }}
+              >
+                {pc.label}
+              </Button>
+            );
+          })}
         </div>
-      )}
 
-      {/* The counts in one plain line */}
-      <p className="text-xs text-text-muted">
-        <span className="font-semibold text-text-main">{totalCount}</span> {t("total")}
-        {" · "}
-        <span className="font-semibold text-text-main">{okCount}</span> {t("ok")}
-        {errorCount > 0 && (
-          <>
-            {" · "}
-            <span className="font-semibold text-error">{errorCount}</span> {t("err")}
-          </>
-        )}
-        {timeoutCount > 0 && (
-          <>
-            {" · "}
-            <span className="font-semibold text-text-main">{timeoutCount}</span> {t("timeoutShort")}
-          </>
-        )}
-        {directCount > 0 && (
-          <>
-            {" · "}
-            <span className="font-semibold text-text-main">{directCount}</span> {t("direct")}
-          </>
-        )}
-        {tlsCount > 0 && (
-          <>
-            {" · "}
-            <span className="font-semibold text-text-main">{tlsCount}</span> TLS
-          </>
-        )}
-      </p>
+        {/* Table */}
+        {loading && logs.length === 0 ? (
+          <TableLoadingState label={t("loadingProxyLogs")} />
+        ) : logs.length === 0 ? (
+          <EmptyState icon="vpn_lock" title={t("noProxyLogs")} />
+        ) : sortedLogs.length === 0 ? (
+          <EmptyState icon="search_off" title={t("noMatchingLogs")} />
+        ) : (
+          <Table
+            scrollbarLabel={t("tableLabel")}
+            // Opaque bg-surface viewport; the kit cap scrolls both axes under a pinned
+            // header and makes the viewport a named tab stop (kit 0.0.116).
+            containerClassName="rounded-none border-0 bg-surface"
+            maxHeight="calc(100vh - 320px)"
+            scrollLabel={t("tableLabel")}
+            // One tab stop for the rows; the arrow keys move between them (the hint below says so).
+            rowFocus="roving"
+            aria-describedby={rowKeysHintId}
+            className="text-left text-xs"
+          >
+            <TableHeader>
+              <TableRow>
+                {visibleColumns.status && <TableHead className="px-3">{t("colStatus")}</TableHead>}
+                {visibleColumns.proxy && <TableHead className="px-3">{t("colProxy")}</TableHead>}
+                {visibleColumns.tls && <TableHead className="px-3">{t("colTls")}</TableHead>}
+                {visibleColumns.type && <TableHead className="px-3">{t("colType")}</TableHead>}
+                {visibleColumns.level && <TableHead className="px-3">{t("colLevel")}</TableHead>}
+                {visibleColumns.provider && (
+                  <TableHead className="px-3">{t("colProvider")}</TableHead>
+                )}
+                {visibleColumns.upstream && (
+                  <TableHead className="ci-table__head--numeric px-3">{t("colUpstream")}</TableHead>
+                )}
+                {visibleColumns.egress && <TableHead className="px-3">{t("colEgress")}</TableHead>}
+                {visibleColumns.correlation && (
+                  <TableHead className="px-3">{t("colCorrelation")}</TableHead>
+                )}
+                {visibleColumns.servedBy && (
+                  <TableHead className="px-3">{t("colServedBy")}</TableHead>
+                )}
+                {visibleColumns.target && <TableHead className="px-3">{t("colTarget")}</TableHead>}
+                {visibleColumns.latency && (
+                  <TableHead className="ci-table__head--numeric px-3">{t("colLatency")}</TableHead>
+                )}
+                {visibleColumns.ip && <TableHead className="px-3">{t("colClientIp")}</TableHead>}
+                {visibleColumns.time && (
+                  <TableHead className="ci-table__head--numeric px-3">{t("colTime")}</TableHead>
+                )}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {sortedLogs.map((log) => {
+                // Proxy type / level badges are kit tones (constants/colors).
+                const typeColor =
+                  TYPE_COLORS[log.proxy?.type] || neutralBadge(log.proxy?.type || "-");
+                const levelColor = LEVEL_COLORS[log.level] || LEVEL_COLORS.direct;
+                const resolvedProviderLabel =
+                  getProviderDisplayLabel(log.provider, providerNodes) ||
+                  (log.provider || "-").toUpperCase();
+                const providerColor =
+                  PROVIDER_COLORS[log.provider] || neutralBadge(resolvedProviderLabel);
+                const isError = log.status === "error" || log.status === "timeout";
+                const egressAddress =
+                  observedEgressAddresses({
+                    primary: log.egressIp ?? null,
+                    ipv4: log.egressIpv4 ?? null,
+                    ipv6: log.egressIpv6 ?? null,
+                  })[0] ?? null;
 
-      {/* Table */}
-      <Card className="overflow-hidden bg-surface p-0">
-        <ScrollX className="p-0 sm:max-h-[calc(100vh-320px)] sm:overflow-y-auto">
-          {loading && logs.length === 0 ? (
-            <div className="p-8 text-center text-text-muted">{t("loadingProxyLogs")}</div>
-          ) : logs.length === 0 ? (
-            <div className="p-8 text-center text-text-muted">
-              <span className="material-symbols-outlined text-[48px] mb-2 block opacity-40">
-                vpn_lock
-              </span>
-              {t("noProxyLogs")}
-            </div>
-          ) : sortedLogs.length === 0 ? (
-            <div className="p-8 text-center text-text-muted">{t("noMatchingLogs")}</div>
-          ) : (
-            <>
-              <div className="sm:hidden [&>*+*]:border-t [&>*+*]:border-border" data-easy="loglist">
-                {sortedLogs.map((log) => {
-                  const statusStyle = getStatusStyle(log.status);
-                  const levelColor = LEVEL_COLORS[log.level] || LEVEL_COLORS.direct;
-                  const typeLabel = TYPE_COLORS[log.proxy?.type]?.label || log.proxy?.type;
-                  const providerLabel =
-                    PROVIDER_COLORS[log.provider]?.label ||
-                    getProviderDisplayLabel(log.provider, providerNodes) ||
-                    (log.provider || "-").toUpperCase();
-                  const isError = log.status === "error" || log.status === "timeout";
-                  const meta = [
-                    visibleColumns.type ? typeLabel : null,
-                    visibleColumns.level ? levelColor.label : null,
-                    visibleColumns.proxy && log.proxy
-                      ? `${log.proxy.host}:${log.proxy.port}`
-                      : null,
-                    visibleColumns.tls && log.tlsFingerprint ? "TLS" : null,
-                    visibleColumns.ip ? log.clientIp : null,
-                  ].filter(Boolean);
-                  return (
-                    <button
-                      key={log.id}
-                      type="button"
-                      onClick={() => setSelectedLog(selectedLog?.id === log.id ? null : log)}
-                      className={`block min-h-14 w-full cursor-pointer px-4 py-2.5 text-start hover:bg-surface-2 ${isError ? "bg-error-soft" : ""}`}
-                    >
-                      <span className="flex items-center gap-2">
-                        {visibleColumns.status && (
-                          <span
-                            className="inline-block min-w-[50px] rounded px-2 py-0.5 text-center text-[10px] font-bold uppercase"
-                            style={{ backgroundColor: statusStyle.bg, color: statusStyle.text }}
-                          >
-                            {log.status}
-                          </span>
-                        )}
-                        {visibleColumns.provider && (
-                          <span className="min-w-0 flex-1 break-words text-[13.5px] font-[550] text-text-main">
-                            {log.provider ? providerLabel : "—"}
-                          </span>
-                        )}
-                        {visibleColumns.latency && (
-                          <span className="ms-auto font-mono text-xs text-text-muted">
-                            {formatLatency(log.latencyMs)}
-                          </span>
-                        )}
-                      </span>
-                      {visibleColumns.target && log.targetUrl && (
-                        <span className="mt-0.5 block break-all font-mono text-[11px] text-text-muted">
-                          {truncateUrl(log.targetUrl)}
-                        </span>
-                      )}
-                      <span className="mt-0.5 block break-words text-[11.5px] text-text-muted">
-                        {[visibleColumns.time ? formatTime(log.timestamp) : null, ...meta]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              <table className={`hidden sm:table ${LOG_TABLE_CLASS}`}>
-                <thead className={LOG_TABLE_HEAD_CLASS} style={LOG_TABLE_HEADER_BG_STYLE}>
-                  <tr className={LOG_TABLE_ROW_CLASS} style={LOG_TABLE_HEADER_BG_STYLE}>
+                return (
+                  <TableRow
+                    key={log.id}
+                    onActivate={() => setSelectedLog(selectedLog?.id === log.id ? null : log)}
+                    selected={selectedLog?.id === log.id}
+                    className={cn(
+                      "cursor-pointer hover:bg-info/10 transition-colors",
+                      isError && "bg-error/5"
+                    )}
+                  >
                     {visibleColumns.status && (
-                      <th className={LOG_TABLE_HEADER_CELL_CLASS}>{t("colStatus")}</th>
+                      <TableCell className="px-3 py-2">
+                        <Badge
+                          size="sm"
+                          variant={proxyStatusTone(log.status)}
+                          className="min-w-[50px] justify-center font-semibold uppercase"
+                        >
+                          {log.status}
+                        </Badge>
+                      </TableCell>
                     )}
                     {visibleColumns.proxy && (
-                      <th className={LOG_TABLE_HEADER_CELL_CLASS}>{t("colProxy")}</th>
+                      <TableCell className="px-3 py-2 font-mono text-2xs text-primary">
+                        {log.proxy ? log.proxy.name || `${log.proxy.host}:${log.proxy.port}` : "—"}
+                      </TableCell>
                     )}
                     {visibleColumns.tls && (
-                      <th className={LOG_TABLE_HEADER_CELL_CLASS}>{t("colTls")}</th>
+                      <TableCell className="px-3 py-2">
+                        {log.tlsFingerprint ? (
+                          <Badge
+                            size="sm"
+                            variant="info"
+                            className="text-3xs font-semibold uppercase"
+                            title={t("tlsFingerprint")}
+                          >
+                            <span aria-hidden="true">🔒</span> TLS
+                          </Badge>
+                        ) : (
+                          <span className="text-3xs text-text-muted">—</span>
+                        )}
+                      </TableCell>
                     )}
                     {visibleColumns.type && (
-                      <th className={LOG_TABLE_HEADER_CELL_CLASS}>{t("colType")}</th>
+                      <TableCell className="px-3 py-2">
+                        <span
+                          className="inline-block rounded px-2 py-0.5 text-3xs font-semibold uppercase"
+                          style={{ backgroundColor: typeColor.bg, color: typeColor.text }}
+                        >
+                          {typeColor.label}
+                        </span>
+                      </TableCell>
                     )}
                     {visibleColumns.level && (
-                      <th className={LOG_TABLE_HEADER_CELL_CLASS}>{t("colLevel")}</th>
+                      <TableCell className="px-3 py-2">
+                        <span
+                          className="inline-block rounded px-2 py-0.5 text-3xs font-semibold uppercase"
+                          style={{ backgroundColor: levelColor.bg, color: levelColor.text }}
+                        >
+                          {levelColor.label}
+                        </span>
+                      </TableCell>
                     )}
                     {visibleColumns.provider && (
-                      <th className={LOG_TABLE_HEADER_CELL_CLASS}>{t("colProvider")}</th>
+                      <TableCell className="px-3 py-2">
+                        {log.provider ? (
+                          <span
+                            className="inline-block rounded px-2 py-0.5 text-3xs font-semibold uppercase"
+                            style={{
+                              backgroundColor: providerColor.bg,
+                              color: providerColor.text,
+                            }}
+                          >
+                            {providerColor.label}
+                          </span>
+                        ) : (
+                          <span className="text-3xs text-text-muted">—</span>
+                        )}
+                      </TableCell>
+                    )}
+                    {visibleColumns.upstream && (
+                      <TableCell className="px-3 py-2 text-right font-mono text-text-muted">
+                        {typeof log.upstreamStatus === "number" ? String(log.upstreamStatus) : "—"}
+                      </TableCell>
+                    )}
+                    {visibleColumns.egress && (
+                      <TableCell className="px-3 py-2 font-mono text-2xs text-success">
+                        {egressAddress ? (
+                          <>
+                            {maskSegment(egressAddress.address)}
+                            {egressAddress.family ? (
+                              <span className="ml-1 text-text-muted">
+                                {tProxyLog("egressIpFamily", {
+                                  version: EGRESS_FAMILY_LABEL_ARGUMENT[egressAddress.family],
+                                })}
+                              </span>
+                            ) : null}
+                          </>
+                        ) : (
+                          "—"
+                        )}
+                      </TableCell>
+                    )}
+                    {visibleColumns.correlation && (
+                      <TableCell className="px-3 py-2 font-mono text-2xs">
+                        {log.correlationId ? (
+                          <a
+                            href={`/dashboard/logs?correlationId=${encodeURIComponent(log.correlationId)}`}
+                            onClick={(e) => e.stopPropagation()}
+                            title={log.correlationId}
+                            className="text-primary hover:underline"
+                          >
+                            {log.correlationId.slice(0, 12)}…
+                          </a>
+                        ) : (
+                          <span className="text-3xs text-text-muted">—</span>
+                        )}
+                      </TableCell>
+                    )}
+                    {visibleColumns.servedBy && (
+                      <TableCell className="px-3 py-2 font-mono text-2xs text-text-muted">
+                        {maskAccount(log.rotationAccount ?? log.account, emailsVisible) || "—"}
+                      </TableCell>
                     )}
                     {visibleColumns.target && (
-                      <th className={LOG_TABLE_HEADER_CELL_CLASS}>{t("colTarget")}</th>
+                      <TableCell
+                        className="max-w-[200px] truncate px-3 py-2 font-mono text-3xs text-text-muted"
+                        title={log.targetUrl}
+                      >
+                        {truncateUrl(log.targetUrl)}
+                      </TableCell>
                     )}
                     {visibleColumns.latency && (
-                      <th className={LOG_TABLE_HEADER_CELL_RIGHT_CLASS}>{t("colLatency")}</th>
+                      <TableCell className="px-3 py-2 text-right font-mono text-text-muted">
+                        {formatLatency(log.latencyMs)}
+                      </TableCell>
                     )}
                     {visibleColumns.ip && (
-                      <th className={LOG_TABLE_HEADER_CELL_CLASS}>{t("colClientIp")}</th>
+                      <TableCell className="px-3 py-2 font-mono text-2xs text-success">
+                        {log.clientIp || "—"}
+                      </TableCell>
                     )}
                     {visibleColumns.time && (
-                      <th className={LOG_TABLE_HEADER_CELL_RIGHT_CLASS}>{t("colTime")}</th>
-                    )}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/30">
-                  {sortedLogs.map((log) => {
-                    const statusStyle = getStatusStyle(log.status);
-                    const typeColor = TYPE_COLORS[log.proxy?.type] || {
-                      bg: "#6B7280",
-                      text: "#fff",
-                      label: log.proxy?.type || "-",
-                    };
-                    const levelColor = LEVEL_COLORS[log.level] || LEVEL_COLORS.direct;
-                    const resolvedProviderLabel =
-                      getProviderDisplayLabel(log.provider, providerNodes) ||
-                      (log.provider || "-").toUpperCase();
-                    const providerColor = PROVIDER_COLORS[log.provider] || {
-                      bg: "#374151",
-                      text: "#fff",
-                      label: resolvedProviderLabel,
-                    };
-                    const isError = log.status === "error" || log.status === "timeout";
-
-                    return (
-                      <tr
-                        key={log.id}
-                        onClick={() => setSelectedLog(selectedLog?.id === log.id ? null : log)}
-                        className={`cursor-pointer hover:bg-sky-500/10 dark:hover:bg-sky-400/10 transition-colors ${isError ? "bg-red-500/5" : ""}`}
+                      <TableCell
+                        className="px-3 py-2 text-right text-text-muted"
+                        title={formatLogTimestampTitle(log.timestamp, locale, timeZone)}
                       >
-                        {visibleColumns.status && (
-                          <td className="px-3 py-2">
-                            <span
-                              className="inline-block px-2 py-0.5 rounded text-[10px] font-bold min-w-[50px] text-center uppercase"
-                              style={{ backgroundColor: statusStyle.bg, color: statusStyle.text }}
-                            >
-                              {log.status}
-                            </span>
-                          </td>
-                        )}
-                        {visibleColumns.proxy && (
-                          <td className="px-3 py-2 font-mono text-[11px] text-primary">
-                            {log.proxy ? `${log.proxy.host}:${log.proxy.port}` : "—"}
-                          </td>
-                        )}
-                        {visibleColumns.tls && (
-                          <td className="px-3 py-2">
-                            {log.tlsFingerprint ? (
-                              <span
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase"
-                                style={{
-                                  backgroundColor: "rgba(6, 182, 212, 0.15)",
-                                  color: "light-dark(#0e7490, #22d3ee)",
-                                }}
-                                title={t("tlsFingerprint")}
-                              >
-                                <span style={{ fontSize: "10px" }}>🔒</span> TLS
-                              </span>
-                            ) : (
-                              <span className="text-text-muted text-[10px]">—</span>
-                            )}
-                          </td>
-                        )}
-                        {visibleColumns.type && (
-                          <td className="px-3 py-2">
-                            <span
-                              className="inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase"
-                              style={{ backgroundColor: typeColor.bg, color: typeColor.text }}
-                            >
-                              {typeColor.label}
-                            </span>
-                          </td>
-                        )}
-                        {visibleColumns.level && (
-                          <td className="px-3 py-2">
-                            <span
-                              className="inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase"
-                              style={{ backgroundColor: levelColor.bg, color: levelColor.text }}
-                            >
-                              {levelColor.label}
-                            </span>
-                          </td>
-                        )}
-                        {visibleColumns.provider && (
-                          <td className="px-3 py-2">
-                            {log.provider ? (
-                              <span
-                                className="inline-block px-2 py-0.5 rounded text-[10px] font-bold uppercase"
-                                style={{
-                                  backgroundColor: providerColor.bg,
-                                  color: providerColor.text,
-                                }}
-                              >
-                                {providerColor.label}
-                              </span>
-                            ) : (
-                              <span className="text-text-muted text-[10px]">—</span>
-                            )}
-                          </td>
-                        )}
-                        {visibleColumns.target && (
-                          <td
-                            className="px-3 py-2 text-text-muted truncate max-w-[200px] font-mono text-[10px]"
-                            title={log.targetUrl}
-                          >
-                            {truncateUrl(log.targetUrl)}
-                          </td>
-                        )}
-                        {visibleColumns.latency && (
-                          <td className="px-3 py-2 text-right text-text-muted font-mono">
-                            {formatLatency(log.latencyMs)}
-                          </td>
-                        )}
-                        {visibleColumns.ip && (
-                          <td className="px-3 py-2 font-mono text-[11px] text-emerald-400">
-                            {log.clientIp || "—"}
-                          </td>
-                        )}
-                        {visibleColumns.time && (
-                          <td className="px-3 py-2 text-right text-text-muted">
-                            {formatTime(log.timestamp)}
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </>
-          )}
-        </ScrollX>
-      </Card>
-
+                        {formatLogTimestamp(log.timestamp, new Date(), locale, timeZone)}
+                      </TableCell>
+                    )}
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        )}
+      </DataTableShell>
+      {sortedLogs.length > 0 && (
+        <p id={rowKeysHintId} className="text-xs text-text-muted">
+          {tCommon("tableRowKeysHint")}
+        </p>
+      )}
       {/* Detail Panel */}
       {selectedLog && <ProxyLogDetail log={selectedLog} onClose={() => setSelectedLog(null)} />}
     </div>

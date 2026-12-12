@@ -5,8 +5,7 @@
  * When a model is at max concurrency, requests wait in a queue instead of failing.
  * When a model hits rate-limits, it's temporarily paused and queued requests wait.
  *
- * All state is in-memory — resets on server restart (by design, since rate-limit
- * windows are typically short-lived).
+ * All state is in-memory — resets on server restart.
  */
 
 interface QueueItem {
@@ -20,6 +19,8 @@ interface ModelGate {
   max: number;
   queue: QueueItem[];
   rateLimitedUntil: number | null;
+  /** Pending cooldown drain timeouts, tracked so resetAll() can clear them. */
+  cooldownTimers?: ReturnType<typeof setTimeout>[];
 }
 
 interface AcquireOptions {
@@ -58,6 +59,7 @@ function getGate(modelStr: string, maxConcurrency = 3): ModelGate {
       max: maxConcurrency,
       queue: [],
       rateLimitedUntil: null,
+      cooldownTimers: [],
     });
   }
   const gate = gates.get(modelStr)!;
@@ -238,31 +240,47 @@ export function acquire(
  * Mark a model as rate-limited for a given duration.
  * Existing running requests continue, but new acquisitions are blocked
  * until the cooldown expires. After expiry, the queue drains automatically.
+ * If the model is already cooling, the limit extends to the later expiry —
+ * a shorter cooldown never shortens it.
  *
  * @param {string} modelStr - The model identifier
  * @param {number} cooldownMs - How long to block (milliseconds)
  */
 export function markRateLimited(modelStr: string, cooldownMs: number): void {
-  const gate = getGate(modelStr);
-  gate.rateLimitedUntil = Date.now() + cooldownMs;
+  // Keep the limit the gate was acquired with. getGate() writes its argument into
+  // gate.max, so the bare default here would reset a configured limit to 3 and the
+  // post-cooldown drain would release that many queued requests at once.
+  const gate = getGate(modelStr, gates.get(modelStr)?.max);
+  // A shorter cooldown must not shorten an active limit — keep the later expiry.
+  gate.rateLimitedUntil = Math.max(gate.rateLimitedUntil ?? 0, Date.now() + cooldownMs);
 
-  // Schedule drain after cooldown expires
-  setTimeout(() => {
+  // Schedule drain after cooldown expires and track timer for cleanup
+  const timer = setTimeout(() => {
     if (gate.rateLimitedUntil && Date.now() >= gate.rateLimitedUntil) {
       gate.rateLimitedUntil = null;
       drainQueue(modelStr);
       notifySlotFree(modelStr);
     }
+    // Remove from tracking after execution
+    if (gate.cooldownTimers) {
+      const idx = gate.cooldownTimers.indexOf(timer);
+      if (idx >= 0) gate.cooldownTimers.splice(idx, 1);
+    }
   }, cooldownMs + 50); // +50ms buffer
+  // A long cooldown must not keep the process alive on its own.
+  timer.unref?.();
+  gate.cooldownTimers?.push(timer);
 }
 
 /**
- * Get stats for all tracked models (for monitoring/UI)
+ * Get stats for all tracked models (for monitoring/UI).
+ * Pass a prefix to return only gates in one namespace, such as `combo:`.
  * @returns {Object} Map of modelStr → { running, queued, max, rateLimitedUntil }
  */
-export function getStats(): Record<string, RateLimitStatsEntry> {
+export function getStats(prefix?: string): Record<string, RateLimitStatsEntry> {
   const stats: Record<string, RateLimitStatsEntry> = {};
   for (const [model, gate] of gates) {
+    if (prefix && !model.startsWith(prefix)) continue;
     stats[model] = {
       running: gate.running,
       queued: gate.queue.length,
@@ -283,6 +301,12 @@ export function resetAll(): void {
     for (const item of gate.queue) {
       clearTimeout(item.timer);
       item.reject(new Error("Semaphore reset"));
+    }
+    // Clear all cooldown timers
+    if (gate.cooldownTimers) {
+      for (const timer of gate.cooldownTimers) {
+        clearTimeout(timer);
+      }
     }
   }
   gates.clear();

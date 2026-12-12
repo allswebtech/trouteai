@@ -40,6 +40,9 @@ const json = (v: unknown) => JSON.stringify(v);
 
 const schemaMap = (...names: string[]) =>
   new Map(names.map((n) => [n, { type: "object", properties: {} }]));
+/** The client request's tools[], which the non-streamed answer path reads the declared names from. */
+const clientTools = (...names: string[]) =>
+  names.map((name) => ({ name, input_schema: { type: "object", properties: {} } }));
 
 /** Stream content pieces (and optional structured tool calls) to a Claude client. */
 function claudeStream(
@@ -542,7 +545,9 @@ check("an empty name stays empty", restoreClaudeToolName("", declaredCC) === "")
     FORMATS.OPENAI,
     FORMATS.CLAUDE,
     null,
-    schemaMap("CronCreate")
+    schemaMap("CronCreate"),
+    undefined,
+    clientTools("CronCreate")
   ) as any;
   const tu = out.content.find((b: any) => b.type === "tool_use");
   check(
@@ -572,7 +577,9 @@ check("an empty name stays empty", restoreClaudeToolName("", declaredCC) === "")
     FORMATS.OPENAI,
     FORMATS.CLAUDE,
     null,
-    schemaMap("read")
+    schemaMap("read"),
+    undefined,
+    clientTools("read")
   ) as any;
   check(
     "non-streamed: a client that declared read gets read",

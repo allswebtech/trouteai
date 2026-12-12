@@ -1,8 +1,24 @@
+import { getEmptyTurnDiagnostics, hasTrustedEmptyTurn } from "./emptyTurnPolicy.ts";
+import { formatStreamStatus } from "./streamStatusColor.ts";
+import { createCompletionDrain } from "./streamCompletionDrain.ts";
+import { createClientTerminalWatcher } from "./streamTerminal.ts";
+import type { StreamControllerOptions } from "./streamControllerTypes.ts";
 import { trackPendingRequest } from "@/lib/usageDb";
-import { STREAM_IDLE_TIMEOUT_MS } from "../config/constants.ts";
+import { STREAM_ACTIVE_TIMEOUT_MS, STREAM_IDLE_TIMEOUT_MS } from "../config/constants.ts";
 import { FORMATS } from "../translator/formats.ts";
+import { buildErrorBody } from "./error.ts";
 import { PENDING_REQUEST_CLEARED_MARKER } from "./stream.ts";
+import { createCompletedResponsesToolHandoffWatcher } from "./responsesToolHandoff.ts";
 import { createStreamContentWatcher, type StreamContentWatcher } from "./streamReadiness.ts";
+import { hasOpenReasoning } from "./emptyTurnRetry.ts";
+import { createStallWatchdog } from "./streamStallWatchdog.ts";
+import { LATE_STREAM_VERDICT } from "./streamFailureFinalization.ts";
+import {
+  buildSyntheticResponsesFailureId,
+  SYNTHETIC_RESPONSES_SEQUENCE_NUMBER,
+  withResponsesFailureContext,
+  type ResponsesStreamContext,
+} from "./responsesSequence.ts";
 
 // Stream handler with disconnect detection - shared for all providers
 
@@ -14,28 +30,31 @@ import { createStreamContentWatcher, type StreamContentWatcher } from "./streamR
 // stall on the transform output false-positives on those streams, so
 // the watchdog must track upstream byte activity instead. Ported from
 const DEFAULT_STREAM_STALL_TIMEOUT_MS = STREAM_IDLE_TIMEOUT_MS;
+const SSE_EVENT_BOUNDARY = new TextEncoder().encode("\n\n");
+/** How long a withheld terminal waits for the upstream to end before it is released. */
+const HELD_TERMINAL_GRACE_MS = 1000;
+const STREAM_CONNECTION_LOSS_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ERR_HTTP2_STREAM_ERROR",
+  "ERR_HTTP2_STREAM_CANCEL",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  // undici / proxy transport failures (same set as isUpstreamNetworkError in
+  // src/shared/utils/httpClientAbortGuard.mjs, kept local so open-sse does not
+  // import that build-free .mjs).
+  "PROXY_UNREACHABLE",
+  "PROXY_REQUEST_FAILED",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EAI_AGAIN",
+]);
 
-type StreamDisconnectEvent = {
-  reason: string;
-  duration: number;
-};
-
-type StreamErrorEvent = {
-  error: unknown;
-  message: string;
-  statusCode: number;
-  duration: number;
-};
-
-type StreamControllerOptions = {
-  onDisconnect?: (event: StreamDisconnectEvent) => boolean | void;
-  onError?: (event: StreamErrorEvent) => boolean | void;
-  provider?: string;
-  model?: string;
-  connectionId?: string | null;
-  clientResponseFormat?: string | null;
-  clientAbortSignal?: AbortSignal | null;
-};
+class StreamStallError extends Error {}
 
 type StreamController = ReturnType<typeof createStreamController>;
 
@@ -126,12 +145,8 @@ function encodeSseEvent(
 
 // Get HH:MM:SS timestamp
 function getTimeString() {
-  return new Date().toLocaleTimeString("en-US", {
-    hourCycle: "h23",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
 }
 
 function isPendingRequestClearedError(error: unknown): boolean {
@@ -149,7 +164,7 @@ function isPendingRequestClearedError(error: unknown): boolean {
  * chunk into the now-closed response stream, as a "Controller is already closed"
  * TypeError. Treating any of these as an upstream error wrongly cools down the
  * account/connection, so the stream error path uses this to skip the provider
- * failover/cooldown (the chatgpt-web / codex / antigravity executors already
+ * failover/cooldown (the Codex / Antigravity executors already
  * guard client aborts the same way).
  */
 export function isClientDisconnectError(error: unknown): boolean {
@@ -167,6 +182,13 @@ function getErrorMessage(error: unknown): string {
 }
 
 function getErrorStatusCode(error: unknown): number {
+  const errorName =
+    error && typeof error === "object" && typeof (error as { name?: unknown }).name === "string"
+      ? (error as { name: string }).name
+      : "";
+  if (errorName === "TimeoutError" || errorName === "BodyTimeoutError") {
+    return 504;
+  }
   if (error && typeof error === "object" && "statusCode" in error) {
     const statusCode = Number((error as { statusCode?: unknown }).statusCode);
     if (Number.isFinite(statusCode) && statusCode >= 400 && statusCode <= 599) {
@@ -176,28 +198,37 @@ function getErrorStatusCode(error: unknown): number {
   return 502;
 }
 
-function hasClientTerminalSseMarker(text: string, clientResponseFormat?: string | null): boolean {
-  if (/(?:^|\r?\n)data:\s*\[DONE\]\s*(?:\r?\n|$)/.test(text)) {
-    return true;
-  }
+function getPublicErrorMessage(errorMsg: string, statusCode: number): string {
+  return buildErrorBody(statusCode, errorMsg).error.message;
+}
 
-  if (isResponsesClientFormat(clientResponseFormat)) {
-    return (
-      /(?:^|\r?\n)event:\s*response\.completed\s*(?:\r?\n|$)/.test(text) ||
-      /"type"\s*:\s*"response\.completed"/.test(text)
-    );
-  }
+function isDeadlineAbortReason(reason: unknown): reason is Error {
+  return (
+    reason instanceof Error &&
+    (reason.name === "TimeoutError" || reason.name === "BodyTimeoutError")
+  );
+}
 
-  if (clientResponseFormat === FORMATS.CLAUDE) {
-    // An `error` event ends a Messages stream as message_stop does: the SDK throws on it and
-    // reads no further, so nothing is added after it.
-    return (
-      /(?:^|\r?\n)event:\s*(?:message_stop|error)\s*(?:\r?\n|$)/.test(text) ||
-      /"type"\s*:\s*"message_stop"/.test(text)
-    );
-  }
+function isRetryableStreamInterruption(error: unknown, statusCode: number): boolean {
+  if (statusCode < 500 || isClientDisconnectError(error)) return false;
+  if (error instanceof StreamStallError) return true;
+  if (!error || typeof error !== "object") return false;
 
-  return false;
+  const { name, message, code, cause } = error as {
+    name?: string;
+    message?: string;
+    code?: string;
+    cause?: { code?: string };
+  };
+  // undici wraps transport failures as `TypeError: fetch failed` (before headers)
+  // or `TypeError: terminated` (after them, with the socket code on the cause).
+  if (name === "TypeError" && message === "fetch failed") return true;
+  return (
+    name === "StreamIdleTimeoutError" ||
+    name === "BodyTimeoutError" ||
+    STREAM_CONNECTION_LOSS_CODES.has(code ?? "") ||
+    STREAM_CONNECTION_LOSS_CODES.has(cause?.code ?? "")
+  );
 }
 
 /**
@@ -215,21 +246,26 @@ export function createStreamController({
   provider,
   model,
   connectionId,
+  pendingRequestId = null,
   clientResponseFormat,
   clientAbortSignal,
+  allowCompletedToolHandoffGrace = false,
+  clientDisconnectGracePeriodMs = 0,
 }: StreamControllerOptions = {}) {
   const abortController = new AbortController();
   const startTime = Date.now();
   let disconnected = false;
   let clientTerminalSeen = false;
+  let completedToolHandoffSeen = false;
+  let completedToolHandoffDrain: (() => void) | null = null;
   let pendingRequestCleared = false;
   let cleanupClientAbortSignal: (() => void) | null = null;
 
-  const logStream = (status) => {
+  const logStream = (status: string) => {
     const duration = Date.now() - startTime;
     const p = provider?.toUpperCase() || "UNKNOWN";
     console.log(
-      `[${getTimeString()}] 🌊 [STREAM] ${p} | ${model || "unknown"} | ${duration}ms | ${status}`
+      `[${getTimeString()}] 🌊 [STREAM] ${p} | ${model || "unknown"} | ${duration}ms | ${formatStreamStatus(status)}`
     );
   };
 
@@ -247,7 +283,14 @@ export function createStreamController({
     pendingRequestCleared = true;
     if (!model && !provider && !connectionId) return;
     try {
-      trackPendingRequest(model || "", provider || "", connectionId ?? null, false);
+      trackPendingRequest(
+        model || "",
+        provider || "",
+        connectionId ?? null,
+        false,
+        undefined,
+        pendingRequestId ?? undefined
+      );
     } catch (e) {
       console.error(
         `[${getTimeString()}] [streamHandler] trackPendingRequest decrement failed — counter may drift`,
@@ -260,6 +303,14 @@ export function createStreamController({
     if (!cleanupClientAbortSignal) return;
     cleanupClientAbortSignal();
     cleanupClientAbortSignal = null;
+  };
+
+  const releaseRequestCallbacks = (preserveHandoffDrain = false) => {
+    // A completed Response may outlive its request. These callbacks capture
+    // chatCore's provider wire body and multimodal input through their context.
+    onDisconnect = undefined;
+    onError = undefined;
+    if (!preserveHandoffDrain) completedToolHandoffDrain = null;
   };
 
   const getClientAbortReason = () => {
@@ -279,10 +330,14 @@ export function createStreamController({
 
     isConnected: () => !disconnected,
 
+    clearPendingRequest,
+
     // Call when client disconnects
     handleDisconnect: (reason = "client_closed") => {
       if (disconnected) return;
       if (clientTerminalSeen) {
+        // Start the drain before completion releases its registered callback.
+        if (clientDisconnectGracePeriodMs > 0) completedToolHandoffDrain?.();
         controller.handleComplete();
         return;
       }
@@ -295,13 +350,27 @@ export function createStreamController({
       // fire when the client aborts mid-stream, so we must clean up here.
       clearPendingRequest();
 
-      abortController.abort(reason);
+      const deferUpstreamAbort =
+        allowCompletedToolHandoffGrace &&
+        clientDisconnectGracePeriodMs > 0 &&
+        completedToolHandoffSeen &&
+        completedToolHandoffDrain !== null;
+      if (deferUpstreamAbort) {
+        completedToolHandoffDrain?.();
+      } else {
+        abortController.abort(reason);
+      }
 
-      onDisconnect?.({ reason, duration: Date.now() - startTime });
+      try {
+        onDisconnect?.({ reason, duration: Date.now() - startTime });
+      } finally {
+        releaseRequestCallbacks(deferUpstreamAbort);
+      }
     },
 
     // Call when stream completes normally
     handleComplete: () => {
+      releaseRequestCallbacks();
       if (disconnected) return;
       disconnected = true;
       cleanupClientAbortListener();
@@ -313,6 +382,20 @@ export function createStreamController({
       clientTerminalSeen = true;
     },
 
+    markCompletedToolHandoffSeen: () => {
+      completedToolHandoffSeen = true;
+    },
+
+    registerCompletedToolHandoffDrain: (drain: () => void) => {
+      if (!disconnected && !abortController.signal.aborted) completedToolHandoffDrain = drain;
+    },
+
+    shouldDeferCompletedToolHandoff: () =>
+      allowCompletedToolHandoffGrace &&
+      clientDisconnectGracePeriodMs > 0 &&
+      completedToolHandoffSeen &&
+      completedToolHandoffDrain !== null,
+
     // Call on error
     handleError: (error: unknown) => {
       cleanupClientAbortListener();
@@ -323,6 +406,7 @@ export function createStreamController({
       // the upstream connection unavailable.
       if (disconnected || isClientDisconnectError(error)) {
         clearPendingRequest(error);
+        releaseRequestCallbacks();
         logStream(disconnected ? "client_disconnect (post-abort)" : "client_disconnect");
         return;
       }
@@ -348,6 +432,7 @@ export function createStreamController({
       } else {
         pendingRequestCleared = true;
       }
+      releaseRequestCallbacks();
 
       if (error instanceof Error && error.name === "AbortError") {
         logStream("aborted");
@@ -355,7 +440,7 @@ export function createStreamController({
       }
 
       if (error instanceof Error) {
-        logStream(`error: ${error.message}`);
+        logStream(`error: ${getPublicErrorMessage(error.message, getErrorStatusCode(error))}`);
         return;
       }
       logStream("error: unknown");
@@ -364,12 +449,23 @@ export function createStreamController({
     abort: () => {
       cleanupClientAbortListener();
       abortController.abort();
+      releaseRequestCallbacks();
     },
     clientResponseFormat,
+    clientDisconnectGracePeriodMs,
   };
 
   if (clientAbortSignal && typeof clientAbortSignal.addEventListener === "function") {
     const handleClientAbort = () => {
+      const reason = clientAbortSignal.reason;
+      if (isDeadlineAbortReason(reason)) {
+        // An AbortSignal can represent an TRouteAI-owned deadline as well as
+        // a caller disconnect. Preserve deadline failures as 504; classifying
+        // them as client disconnects writes a misleading 499 to the call log.
+        abortController.abort(reason);
+        controller.handleError(reason);
+        return;
+      }
       controller.handleDisconnect(getClientAbortReason());
     };
     if (clientAbortSignal.aborted) {
@@ -388,33 +484,47 @@ export function createStreamController({
 export function buildStreamErrorChunks(
   errorMsg: string,
   statusCode: number,
-  clientResponseFormat?: string | null
+  clientResponseFormat?: string | null,
+  responsesContext: ResponsesStreamContext = {},
+  retryableInterruption = false
 ) {
   const statusMapping = getStreamErrorStatusMapping(statusCode);
+  const publicErrorMessage = getPublicErrorMessage(errorMsg, statusCode);
 
   if (isResponsesClientFormat(clientResponseFormat)) {
     const errorEvent = {
       type: "response.failed",
+      // synthesized response.failed frames must satisfy the Responses event
+      // union — a string `response.id` and a numeric `sequence_number`. The 3.8.51
+      // fix set both fields on the other synthetic sites but left this one as
+      // `id: null` with no sequence, so a strict decoder aborts here too.
+      sequence_number: SYNTHETIC_RESPONSES_SEQUENCE_NUMBER,
       response: {
-        id: null,
+        id: buildSyntheticResponsesFailureId(),
+        object: "response",
+        created_at: Math.floor(Date.now() / 1000),
+        model: "unknown",
+        output: [],
         status: "failed",
         error: {
-          message: errorMsg,
+          message: publicErrorMessage,
           type: statusMapping.responses.type,
           code: statusMapping.responses.code,
         },
       },
     };
 
-    return encodeSseEvent(errorEvent, { event: "response.failed" });
+    return encodeSseEvent(withResponsesFailureContext(errorEvent, responsesContext), {
+      event: "response.failed",
+    });
   }
 
   if (clientResponseFormat === FORMATS.CLAUDE) {
     const errorEvent = {
       type: "error",
       error: {
-        type: statusMapping.claude.type,
-        message: errorMsg,
+        type: retryableInterruption ? "overloaded_error" : statusMapping.claude.type,
+        message: publicErrorMessage,
       },
     };
 
@@ -433,13 +543,32 @@ export function buildStreamErrorChunks(
       },
     ],
     error: {
-      message: errorMsg,
+      message: publicErrorMessage,
       type: statusMapping.responses.type,
       code: statusMapping.responses.code,
     },
   };
 
   return encodeSseEvent(errorEvent, { includeDone: true });
+}
+
+function buildInterruptedStreamErrorChunks(
+  error: unknown,
+  clientResponseFormat: string | null | undefined,
+  responsesContext: ResponsesStreamContext
+): Uint8Array[] {
+  const statusCode = getErrorStatusCode(error);
+  // Anthropic clients can recognize a transient failure from the SSE type
+  // after response headers have already been sent.
+  const retryableInterruption =
+    clientResponseFormat === FORMATS.CLAUDE && isRetryableStreamInterruption(error, statusCode);
+  return buildStreamErrorChunks(
+    getErrorMessage(error),
+    statusCode,
+    clientResponseFormat,
+    responsesContext,
+    retryableInterruption
+  );
 }
 
 /**
@@ -450,7 +579,7 @@ export function buildStreamErrorChunks(
  * `abort()` returns `Promise<void>` to match the native
  * `WritableStreamDefaultWriter.abort()` contract — `cancel()` (and any caller
  * that awaits the writer) gets a real thenable instead of `undefined`, which
- * keeps abort/error handling clean.
+ * keeps abort/error handling clean. Ported from upstream.
  */
 export function createNoopAbortWritable(): {
   getWriter: () => { abort: () => Promise<void> };
@@ -469,106 +598,284 @@ export function createNoopAbortWritable(): {
  * - **No terminal marker.** Scoped to Claude (`/v1/messages`), which is
  *   the real scope: Anthropic's SSE spec permits a mid-stream
  *   `event: error`, and Claude clients treat a stream ending without
- *   `message_stop` as an error. For every other format (plain OpenAI chat
- *   completions included) a done-without-recognized-marker close is NOT
- *   necessarily a drop — many formats have no `[DONE]` equivalent — so
- *   synthesising an error there would be a false positive.
+ *   `message_stop` as an error: an answer cut off inside the stream stays an
+ *   error (an `event: error` frame and a recorded failure), never a normal
+ *   finish, so the caller and the fallback see the break. For every
+ *   other format (plain OpenAI chat completions included) a
+ *   done-without-recognized-marker close is NOT necessarily a drop — many
+ *   formats have no `[DONE]` equivalent — so synthesising an error there would
+ *   be a false positive.
  *
- * - **No content at all.** The stream terminated properly and carried no
+ * - **, no content at all.** The stream terminated properly and carried no
  *   model output. Unlike the marker case this is not format-dependent: a
  *   completed stream with zero content is a failure everywhere, and it is the
  *   streaming twin of the non-streaming `isEmptyContentResponse` check. Only
  *   applies to bodies that actually looked like SSE, and terminal states where
  *   emptiness is legitimate (length / tool_calls / content_filter / max_tokens /
- *   tool_use) are excluded by the watcher.
+ *   tool_use) are excluded by the watcher. If the stream already carried a
+ *   substantive SSE `error` / `response.failed` / Claude `event:error`, stand
+ *   down — same spirit as Claude `lifecycle.hasError` and readiness
+ *   (do not invent empty content on top of an actionable error).
  */
-function resolveSilentCloseReason(input: {
+type SilentCloseOutcome = { kind: "error"; reason: string };
+
+function resolveSilentCloseOutcome(input: {
   bytesWereForwarded: boolean;
   clientTerminalSeen: boolean;
-  // The stream ended with an error event: it was reported; nothing may follow it.
-  clientErrorSeen?: boolean;
   clientResponseFormat?: string | null;
   contentWatcher: StreamContentWatcher;
-}): string | null {
+  permitsEmptyTurn?: () => boolean;
+}): SilentCloseOutcome | null {
   if (!input.bytesWereForwarded) return null;
-  if (input.clientErrorSeen) return null;
 
-  if (!input.clientTerminalSeen && input.clientResponseFormat === FORMATS.CLAUDE) {
-    return "Upstream stream ended without a terminal marker";
+  if (!input.clientTerminalSeen) {
+    // A Claude stream that ends without message_stop (or an error event) was cut
+    // off, with or without content already forwarded: it ends with an error.
+    if (input.clientResponseFormat === FORMATS.CLAUDE) {
+      return { kind: "error", reason: "Upstream stream ended without a terminal marker" };
+    }
+    // every known path that produces OpenAI chat chunks emits a
+    // terminal — the response translators (gemini/claude/kiro/cursor-to-openai)
+    // all emit a finish_reason chunk, the non-standard executors (kiro, cursor,
+    // nlpcloud, poe-web, copilot-m365-web, gitlab)
+    // enqueue `data: [DONE]` themselves, and standard OpenAI-compatible
+    // upstreams end with finish_reason + [DONE] per spec. So a close that
+    // forwarded content but no terminal marker is an upstream drop, not a
+    // legitimate end. Guard on sawContent() so the empty-content
+    // verdict below keeps its more precise shape for content-free closes.
+    if (input.clientResponseFormat === FORMATS.OPENAI && input.contentWatcher.sawContent()) {
+      return { kind: "error", reason: "Upstream stream ended without a terminal marker" };
+    }
+    // Responses-format clients (Codex CLI and other /v1/responses consumers):
+    // a healthy OpenAI Responses stream ALWAYS terminates with an explicit
+    // `response.completed` event — it is the format's only terminal marker and
+    // carries the final status/usage. Content forwarded without it is an
+    // upstream drop, the for chat completions; surface a
+    // synthetic response.failed instead of a silent close so clients report
+    // the break instead of waiting on a completion event that never comes.
+    if (isResponsesClientFormat(input.clientResponseFormat) && input.contentWatcher.sawContent()) {
+      return { kind: "error", reason: "Upstream stream ended without a terminal marker" };
+    }
   }
 
   const watcher = input.contentWatcher;
+  if (watcher.sawError()) return null;
   if (watcher.sawSseFrame() && !watcher.sawContent() && !watcher.sawLegitEmptyTerminal()) {
-    return "Provider returned empty content";
+    // A translated/client stop is insufficient: the executed native protocol
+    // must also have supplied an ordinary terminal on a trusted origin.
+    if (!(input.clientTerminalSeen && input.permitsEmptyTurn?.())) {
+      return { kind: "error", reason: "Provider returned empty content" };
+    }
   }
 
   return null;
 }
 
-export function createDisconnectAwareStream(transformStream, streamController) {
+export function createDisconnectAwareStream(
+  transformStream,
+  streamController,
+  options: {
+    highWaterMark?: number;
+    permitsEmptyTurn?: () => boolean;
+    emptyTurnDiagnostics?: () => ReturnType<typeof getEmptyTurnDiagnostics>;
+  } = {}
+) {
   const reader = transformStream.readable.getReader();
   const writer = transformStream.writable.getWriter();
   const terminalDecoder = new TextDecoder();
+  const terminalWatcher = createClientTerminalWatcher(streamController.clientResponseFormat);
   const contentDecoder = new TextDecoder();
   const contentWatcher = createStreamContentWatcher();
-  let terminalTail = "";
+  const completedToolHandoffWatcher = createCompletedResponsesToolHandoffWatcher();
+  const toolHandoffDecoder = new TextDecoder();
   let clientTerminalSeen = false;
-  let clientErrorSeen = false;
   let bytesWereForwarded = false;
+  // The client terminal frame withheld while the stream has produced nothing
+  // useful. `resolveSilentCloseOutcome` can only judge the stream once the reader
+  // reports `done`, and a terminal already forwarded by then is invisible to a
+  // client that stops reading at it (`data: [DONE]` for the `openai` SDK,
+  // `event: message_stop`, `event: response.completed`). That ordering is how an
+  // empty Gemini stream reached production as a clean `finish_reason: "stop"`
+  // with the generated error frame stranded behind `[DONE]`: the client recorded
+  // an empty but successful turn and never retried. Released when the stream is
+  // judged, dropped when the verdict is a failure.
+  let heldTerminalChunk: Uint8Array | null = null;
+  const completionDrain = createCompletionDrain(reader, writer, streamController, () =>
+    clientTerminalSeen ? "terminal_stream_grace_expired" : "completed_tool_handoff_grace_expired"
+  );
+  streamController.registerCompletedToolHandoffDrain?.(completionDrain.start);
 
-  const noteClientChunk = (chunk: unknown) => {
-    if (!(chunk instanceof Uint8Array)) return;
+  /** Release the withheld terminal, if any. A dropped one is never replayed. */
+  const flushHeldTerminal = (controller: { enqueue: (chunk: Uint8Array) => void }) => {
+    const held = heldTerminalChunk;
+    if (!held) return;
+    heldTerminalChunk = null;
+    controller.enqueue(held);
+    streamController.markClientTerminalSeen?.();
+  };
+
+  /**
+   * Observe a client-bound chunk. Returns `false` when the chunk is the withheld
+   * terminal and must not be forwarded yet.
+   */
+  const noteClientChunk = (chunk: unknown): boolean => {
+    if (!(chunk instanceof Uint8Array)) return true;
     bytesWereForwarded = true;
     // Runs past clientTerminalSeen: the frame that carries the terminal marker
-    // can carry the only content too, and the no-content check needs the whole stream scanned.
-    contentWatcher.note(contentDecoder.decode(chunk, { stream: true }));
-    if (clientTerminalSeen) return;
+    // can carry the only content too, needs the whole stream scanned.
+    const decoded = contentDecoder.decode(chunk, { stream: true });
+    contentWatcher.note(decoded);
+    if (
+      isResponsesClientFormat(streamController.clientResponseFormat) &&
+      completedToolHandoffWatcher.note(toolHandoffDecoder.decode(chunk, { stream: true }))
+    ) {
+      streamController.markCompletedToolHandoffSeen?.();
+    }
+    if (clientTerminalSeen) return true;
 
-    terminalTail += terminalDecoder.decode(chunk, { stream: true });
-    if (terminalTail.length > 4096) {
-      terminalTail = terminalTail.slice(-4096);
+    const boundaryBefore = terminalWatcher.atBoundary();
+    clientTerminalSeen = terminalWatcher.note(terminalDecoder.decode(chunk, { stream: true }));
+    if (!clientTerminalSeen) return true;
+    // Hold only a self-contained event — both ends on an event boundary — so no
+    // other byte is ever delayed or reordered, and only while the stream still
+    // looks empty: content, an in-band error or a legitimate empty terminal all
+    // make the clean terminal the right answer, so it goes out untouched.
+    if (
+      boundaryBefore &&
+      terminalWatcher.atBoundary() &&
+      !contentWatcher.sawContent() &&
+      !contentWatcher.sawError() &&
+      !contentWatcher.sawLegitEmptyTerminal() &&
+      options.permitsEmptyTurn?.() !== true
+    ) {
+      heldTerminalChunk = chunk;
+      return false;
     }
-    clientTerminalSeen = hasClientTerminalSseMarker(
-      terminalTail,
-      streamController.clientResponseFormat
-    );
-    if (clientTerminalSeen) {
-      streamController.markClientTerminalSeen?.();
-      clientErrorSeen =
-        streamController.clientResponseFormat === FORMATS.CLAUDE &&
-        /(?:^|\r?\n)event:\s*error\s*(?:\r?\n|$)/.test(terminalTail);
-    }
+    // The controller learns about the terminal only once the client can see it.
+    streamController.markClientTerminalSeen?.();
+    return true;
   };
+
+  /**
+   * Read the next upstream chunk. While a terminal is withheld the upstream gets a
+   * short grace to end. One that stays open after its terminal (a keep-alive
+   * socket) gets the terminal released exactly as before this hold-back existed,
+   * so the client is never left waiting for a terminal it would already have had.
+   */
+  const readNextChunk = async (controller: {
+    enqueue: (chunk: Uint8Array) => void;
+  }): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    const read = reader.read();
+    if (!heldTerminalChunk) return read;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const graceExpired = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), HELD_TERMINAL_GRACE_MS);
+    });
+    try {
+      const first = await Promise.race([read, graceExpired]);
+      if (first) return first;
+    } finally {
+      clearTimeout(timer);
+    }
+    flushHeldTerminal(controller);
+    return read;
+  };
+
+  /** Forward a chunk unless it is the terminal being withheld. */
+  const admitClientChunk = (
+    controller: { enqueue: (chunk: Uint8Array) => void },
+    value: Uint8Array
+  ): boolean => {
+    // Anything that follows a withheld terminal must stay behind it.
+    flushHeldTerminal(controller);
+    if (!noteClientChunk(value)) return false;
+    controller.enqueue(value);
+    return true;
+  };
+
+  // One chunk ahead (chunks are counted, not bytes): a slow client holds the upstream back
+  // instead of the gateway buffering the answer in memory.
+  const highWaterMark = options.highWaterMark ?? 1;
 
   return new ReadableStream(
     {
       async pull(controller) {
         if (!streamController.isConnected()) {
+          // Closing our side alone leaves the upstream body being pulled by the
+          // transform pipe. Cancel it so the provider stops generating for a
+          // client that is gone. A completed terminal stream with a grace window
+          // hands the inner reader to the bounded drain so late usage can flush.
+          if (clientTerminalSeen && !heldTerminalChunk) {
+            if (Number(streamController.clientDisconnectGracePeriodMs) > 0) {
+              completionDrain.start();
+            }
+          } else if (streamController.shouldDeferCompletedToolHandoff?.() !== true) {
+            const reason = "client_disconnected";
+            void Promise.allSettled([reader.cancel(reason), writer.abort(reason)]);
+          }
           controller.close();
           return;
         }
 
         try {
-          const { done, value } = await reader.read();
-          if (done) {
+          // A withheld terminal enqueues nothing, and ReadableStream does not
+          // call pull() again after a pull that enqueued nothing: keep reading
+          // until a chunk is forwarded or the upstream ends.
+          let result = await readNextChunk(controller);
+          while (!result.done && !admitClientChunk(controller, result.value)) {
+            result = await readNextChunk(controller);
+          }
+          if (heldTerminalChunk && !streamController.isConnected()) {
+            // The client left while the terminal was withheld: it never saw an
+            // ending, and the upstream's end is not the provider's verdict.
+            heldTerminalChunk = null;
+            try {
+              controller.close();
+            } catch {
+              // Expected: downstream may have already closed
+            }
+            return;
+          }
+          if (result.done) {
             contentWatcher.finish();
-            const silentCloseReason = resolveSilentCloseReason({
+            const silentClose = resolveSilentCloseOutcome({
               bytesWereForwarded,
               clientTerminalSeen,
-              clientErrorSeen,
               clientResponseFormat: streamController.clientResponseFormat,
               contentWatcher,
+              permitsEmptyTurn: options.permitsEmptyTurn,
             });
 
-            if (silentCloseReason) {
+            if (silentClose) {
+              // Drop the withheld terminal instead of delivering it: handing the
+              // client the clean stop first is exactly what made this failure
+              // invisible. Every frame still ends on an event boundary, so the
+              // error frames below stand on their own.
+              heldTerminalChunk = null;
+              console.warn(
+                `[STREAM] detector=post-translation reason=${
+                  silentClose.reason === "Provider returned empty content"
+                    ? "empty-content"
+                    : "missing-terminal"
+                } native=${JSON.stringify(
+                  options.emptyTurnDiagnostics?.() ?? { nativeExecutionObserved: false }
+                )}`
+              );
               streamController.handleError(
-                Object.assign(new Error(silentCloseReason), { statusCode: 502 })
+                Object.assign(new Error(silentClose.reason), {
+                  statusCode: 502,
+                  // The flush already recorded a completion; see onPipelineStreamError.
+                  [LATE_STREAM_VERDICT]: silentClose.reason !== "Provider returned empty content",
+                })
               );
               try {
+                // Isolate generated failure from any unfinished provider data.
+                if (!terminalWatcher.atBoundary()) controller.enqueue(SSE_EVENT_BOUNDARY);
                 for (const chunk of buildStreamErrorChunks(
-                  silentCloseReason,
+                  silentClose.reason,
                   502,
-                  streamController.clientResponseFormat
+                  streamController.clientResponseFormat,
+                  terminalWatcher.responsesContext()
                 )) {
                   controller.enqueue(chunk);
                 }
@@ -576,6 +883,13 @@ export function createDisconnectAwareStream(transformStream, streamController) {
                 // downstream may have closed; original error already recorded
               }
             } else {
+              try {
+                // Content arrived after the terminal was withheld, or the empty
+                // turn is permitted: the terminal is the correct ending after all.
+                flushHeldTerminal(controller);
+              } catch {
+                // downstream may have closed; the verdict is already recorded
+              }
               streamController.handleComplete();
             }
             try {
@@ -585,10 +899,12 @@ export function createDisconnectAwareStream(transformStream, streamController) {
             }
             return;
           }
-          controller.enqueue(value);
-          noteClientChunk(value);
         } catch (error) {
           if (!streamController.isConnected()) {
+            // A pending pull can lose enqueue to cancellation after the drain takes ownership.
+            if (!completionDrain.isStarted()) {
+              reader.cancel(new Error("Downstream disconnected")).catch(() => {});
+            }
             try {
               controller.close();
             } catch {
@@ -598,7 +914,15 @@ export function createDisconnectAwareStream(transformStream, streamController) {
           }
 
           if (clientTerminalSeen) {
+            try {
+              // An error after the terminal keeps meaning a completed stream
+              // (stream-handler.test.ts): release the withheld terminal as is.
+              flushHeldTerminal(controller);
+            } catch {
+              // downstream may have closed
+            }
             streamController.handleComplete();
+            reader.cancel(new Error("Client terminal seen")).catch(() => {});
             try {
               controller.close();
             } catch {
@@ -609,16 +933,13 @@ export function createDisconnectAwareStream(transformStream, streamController) {
 
           streamController.handleError(error);
 
-          // Encapsulate mid-stream errors as SSE events instead of abruptly aborting
-          // This prevents TransferEncodingError on the client side
-          const errorMsg = getErrorMessage(error);
-          const statusCode = getErrorStatusCode(error);
-
+          // T35: Encapsulate mid-stream errors as SSE events instead of abruptly aborting
           try {
-            for (const chunk of buildStreamErrorChunks(
-              errorMsg,
-              statusCode,
-              streamController.clientResponseFormat
+            if (!terminalWatcher.atBoundary()) controller.enqueue(SSE_EVENT_BOUNDARY);
+            for (const chunk of buildInterruptedStreamErrorChunks(
+              error,
+              streamController.clientResponseFormat,
+              terminalWatcher.responsesContext()
             )) {
               controller.enqueue(chunk);
             }
@@ -636,15 +957,24 @@ export function createDisconnectAwareStream(transformStream, streamController) {
       },
 
       async cancel(reason) {
-        if (clientTerminalSeen) {
+        const deferCompletedToolHandoff =
+          streamController.shouldDeferCompletedToolHandoff?.() === true;
+        // A withheld terminal never reached the client: this is a disconnect.
+        if (clientTerminalSeen && !heldTerminalChunk) {
+          if (Number(streamController.clientDisconnectGracePeriodMs) > 0) {
+            completionDrain.start();
+            streamController.handleComplete();
+            return;
+          }
           streamController.handleComplete();
         } else {
           streamController.handleDisconnect(reason || "cancelled");
         }
+        if (deferCompletedToolHandoff) return;
         await Promise.allSettled([reader.cancel(reason), writer.abort(reason)]);
       },
     },
-    { highWaterMark: 1 }
+    { highWaterMark }
   );
 }
 
@@ -656,127 +986,340 @@ export function createDisconnectAwareStream(transformStream, streamController) {
  * output for long stretches while partial EventStream frames keep arriving;
  * measuring stall on the transform output caused false stalls. Any upstream
  * chunk resets the timer. If no bytes arrive for `stallTimeoutMs`, the
- * stream surfaces a "stream stall timeout" error and aborts.
+ * stream surfaces a "stream stall timeout" error and aborts. A separate
+ * active lifetime budget never resets on bytes and surfaces
+ * "stream active timeout" when exceeded.
  *
+ * Ported from upstream.
  *
  * @param providerResponse - Response from provider
  * @param transformStream - Transform stream for SSE
  * @param streamController - Stream controller from createStreamController
  * @param opts.stallTimeoutMs - Override the stall budget (defaults to
  *   STREAM_IDLE_TIMEOUT_MS / DEFAULT_STREAM_STALL_TIMEOUT_MS). `0` disables
- *   the watchdog.
+ *   the stall watchdog.
+ * @param opts.activeTimeoutMs - Override the total active-stream budget
+ *   (defaults to STREAM_ACTIVE_TIMEOUT_MS). `0` disables the active watchdog.
  */
 export function pipeWithDisconnect(
   providerResponse: Response,
   transformStream: TransformStream<Uint8Array, Uint8Array>,
   streamController: StreamController,
-  opts: { stallTimeoutMs?: number } = {}
+  opts: {
+    stallTimeoutMs?: number;
+    activeTimeoutMs?: number;
+    contentStallTimeoutMs?: number;
+    highWaterMark?: number;
+  } = {}
 ) {
   const stallTimeoutMs = opts.stallTimeoutMs ?? DEFAULT_STREAM_STALL_TIMEOUT_MS;
+  const activeTimeoutMs = opts.activeTimeoutMs ?? STREAM_ACTIVE_TIMEOUT_MS;
+  const stallEnabled = Number.isFinite(stallTimeoutMs) && stallTimeoutMs > 0;
+  const activeEnabled = Number.isFinite(activeTimeoutMs) && activeTimeoutMs > 0;
+  // Disabled unless a caller opts in with an explicit budget (chatCore wires
+  // the adaptive streamReadinessPolicy.timeoutMs — see its own doc comment).
+  // No blanket default here: an arbitrary constant picked at this layer,
+  // without the request's actual model/provider/payload context, would risk
+  // false-stalling the exact slow-first-content reasoning models the
+  // readiness policy already knows to grant more patience.
+  const contentStallTimeoutMs = opts.contentStallTimeoutMs ?? 0;
 
-  // Watchdog disabled — preserve legacy behavior verbatim.
-  if (!stallTimeoutMs || stallTimeoutMs <= 0) {
+  // Watchdogs disabled — preserve legacy behavior verbatim.
+  if (!stallEnabled && !activeEnabled && contentStallTimeoutMs <= 0) {
     const transformedBody = providerResponse.body.pipeThrough(transformStream);
     return createDisconnectAwareStream(
       { readable: transformedBody, writable: createNoopAbortWritable() },
-      streamController
+      streamController,
+      {
+        highWaterMark: opts.highWaterMark,
+        permitsEmptyTurn: () => hasTrustedEmptyTurn(providerResponse),
+        emptyTurnDiagnostics: () => getEmptyTurnDiagnostics(providerResponse),
+      }
     );
   }
 
-  let stallTimer: ReturnType<typeof setTimeout> | null = null;
-  // Captured on the upstream tap's `start`, used by the watchdog to error the
-  // pipeline so the downstream reader unblocks and emits a clean SSE error
-  // event. Without this, aborting the AbortController alone does not unblock
-  // a `reader.read()` already suspended on the transform pipe — the request
-  // would hang until the upstream finally closed the socket.
+  let activeTimer: ReturnType<typeof setTimeout> | null = null;
+  // Erroring the upstream tap unblocks a downstream reader suspended on the
+  // transform pipe; aborting the controller alone does not always do that.
   let upstreamTapController: TransformStreamDefaultController<Uint8Array> | null = null;
-  // Set when the watchdog fires so the downstream pull() catch (which sees
-  // the same error propagated through the pipeline) does not call
-  // handleError a second time — pending-cleanup is idempotent but onError
-  // callbacks should fire once per error.
   let stallFired = false;
+  let activeFired = false;
 
-  const clearStall = () => {
-    if (stallTimer) {
-      clearTimeout(stallTimer);
-      stallTimer = null;
+  // Per-chunk timer by default; one interval with SSE_STALL_WATCHDOG=interval.
+  const stallWatchdog = createStallWatchdog(stallEnabled ? stallTimeoutMs : 0, () =>
+    triggerWatchdog("stall")
+  );
+  const clearStall = stallWatchdog.clear;
+  const clearActive = () => {
+    if (activeTimer) clearTimeout(activeTimer);
+    activeTimer = null;
+  };
+  const clearWatchdogs = () => {
+    clearStall();
+    clearActive();
+  };
+  const triggerWatchdog = (kind: "stall" | "active") => {
+    if (stallFired || activeFired) return;
+    const error =
+      kind === "active"
+        ? new Error("stream active timeout")
+        : new StreamStallError("stream stall timeout");
+    if (kind === "active") activeFired = true;
+    else stallFired = true;
+    clearWatchdogs();
+    try {
+      streamController.handleError?.(error);
+    } catch (e) {
+      console.debug(`[STREAM-HANDLER] ${kind} watchdog handleError failed:`, e);
+    }
+    try {
+      upstreamTapController?.error(error);
+    } catch (e) {
+      console.debug(`[STREAM-HANDLER] ${kind} watchdog upstream tap error failed:`, e);
+    }
+    try {
+      streamController.abort?.();
+    } catch (e) {
+      console.debug(`[STREAM-HANDLER] ${kind} watchdog abort failed:`, e);
     }
   };
+  // No new timer once the request is aborted: a chunk still in flight must not re-arm it.
   const armStall = () => {
-    clearStall();
     if (streamController.signal?.aborted) return;
-    stallTimer = setTimeout(() => {
-      stallTimer = null;
-      stallFired = true;
-      const stallError = new Error("stream stall timeout");
-      // Notify the controller (onError callback + pending-request cleanup).
+    stallWatchdog.arm();
+  };
+  const armActive = () => {
+    if (!activeEnabled) return;
+    clearActive();
+    activeTimer = setTimeout(() => triggerWatchdog("active"), activeTimeoutMs);
+  };
+
+  // Third, independent watchdog: fires when the upstream keeps sending raw
+  // bytes (so armStall() above keeps resetting and never fires) but none of
+  // them ever carry real model output — only lifecycle/ping frames
+  // (OpenAI Responses response.in_progress/response.created, bare
+  // role-only start chunks, etc). ensureStreamReadiness's own gate already
+  // treats any one of those as "ready" and hands the connection off (see its
+  // own doc comment and kiro.ts's deliberate early role-only chunk — several
+  // providers rely on that fast handoff for UX, so tightening readiness
+  // itself would regress them). Once handed off there was previously nothing
+  // watching whether the model ever actually said anything: a stalled free
+  // OpenRouter model (e.g. minimax-m3:free under load) could stream nothing
+  // but response.in_progress pings indefinitely, relayed byte-for-byte to
+  // the client, until the CLIENT's own idle timeout eventually gave up --
+  // sometimes 120s, sometimes 900s depending on the calling task, always
+  // slower and less informative than TRouteAI failing this attempt itself
+  // with a clear error the client's own retry/fallback logic can react to
+  // immediately. Armed at stream start, never re-armed by lifecycle-only
+  // bytes (unlike armStall above), restarted by reasoning-progress frames
+  // (a model thinking for minutes before its first token is not stalled)
+  // and by Responses remote-compaction progress frames (compaction
+  // is upstream work with no visible output), and cleared permanently the
+  // first time real content is observed -- reuses the exact classifier
+  // (createStreamContentWatcher) createDisconnectAwareStream already trusts
+  // for its own end-of-stream empty-content check.
+  let contentStallTimer: ReturnType<typeof setTimeout> | null = null;
+  let contentStallFired = false;
+  const upstreamContentWatcher = createStreamContentWatcher();
+  const upstreamContentDecoder = new TextDecoder();
+  // Stall diagnostics: what the upstream had sent when the content watchdog
+  // trips. Counters live at this tap because it is the only point seeing raw
+  // upstream bytes (the sibling client-side contentWatcher in
+  // createDisconnectAwareStream observes post-transform output instead —
+  // merging the two would be a refactor, out of scope). Best-effort only:
+  // `stallTail` is a bounded sliding window, so a line split by truncation
+  // may miss a type; encrypted reasoning without an open item reads `no`
+  // (out of scope) — never content, only type names and counts.
+  const STALL_TAIL_MAX = 16 * 1024;
+  const STALL_TYPES_MAX = 50;
+  let stallBytes = 0;
+  let stallEvents = 0;
+  let stallTail = "";
+  const stallTypes = new Map<string, number>();
+
+  const bumpStallType = (name: string): void => {
+    const known = stallTypes.get(name);
+    if (known !== undefined) {
+      stallTypes.set(name, known + 1);
+      return;
+    }
+    if (stallTypes.size >= STALL_TYPES_MAX) {
+      stallTypes.set("other", (stallTypes.get("other") ?? 0) + 1);
+      return;
+    }
+    stallTypes.set(name, 1);
+  };
+
+  const noteStallLine = (trimmed: string): void => {
+    if (trimmed.startsWith("event:")) {
+      const name = trimmed.slice(6).trim().split(/\s/)[0] ?? "";
+      if (name) {
+        stallEvents += 1;
+        bumpStallType(name);
+      }
+      return;
+    }
+    if (!trimmed.startsWith("data:")) return;
+    const data = trimmed.slice(5).trim();
+    if (!data) return;
+    // A decoded chunk with no `data:` boundary at all is not SSE
+    // (plain JSON completion forwarded through the same path).
+    stallEvents += 1;
+    const match = /"type"\s*:\s*"([^"]{1,64})"/.exec(data);
+    bumpStallType(match ? match[1] : "non-sse");
+  };
+
+  const noteStallText = (text: string): void => {
+    if (!text) return;
+    stallTail += text;
+    if (stallTail.length > STALL_TAIL_MAX) {
+      stallTail = stallTail.slice(-STALL_TAIL_MAX);
+    }
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      noteStallLine(trimmed);
+    }
+  };
+
+  const formatStallSummary = (): string => {
+    const top =
+      stallTypes.size === 0
+        ? "none"
+        : [...stallTypes.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 5)
+            .map(([name, count]) => `${name}:${count}`)
+            .join(",");
+    return `bytes=${stallBytes} events=${stallEvents} top=${top} reasoning_open=${hasOpenReasoning(stallTail) ? "yes" : "no"}`;
+  };
+
+  const clearContentStall = () => {
+    if (contentStallTimer) {
+      clearTimeout(contentStallTimer);
+      contentStallTimer = null;
+    }
+  };
+  const armContentStall = () => {
+    if (contentStallTimeoutMs <= 0 || contentStallFired) return;
+    contentStallTimer = setTimeout(() => {
+      contentStallTimer = null;
+      contentStallFired = true;
+      const stallSummary = formatStallSummary();
+      const stallError = new StreamStallError(
+        `stream content stall: no model output within ${contentStallTimeoutMs}ms (${stallSummary})`
+      );
+      console.debug(`[STREAM-HANDLER] content stall: ${stallSummary}`);
       try {
         streamController.handleError?.(stallError);
       } catch (e) {
-        console.debug(`[STREAM-HANDLER] stall watchdog handleError failed:`, e);
+        console.debug(`[STREAM-HANDLER] content stall watchdog handleError failed:`, e);
       }
-      // Error the pipeline so the downstream reader unblocks. createDisconnect-
-      // AwareStream's catch block translates this into buildStreamErrorChunks
-      // (sanitized SSE error event with finish_reason:"error", per the format).
       try {
         upstreamTapController?.error(stallError);
       } catch (e) {
-        console.debug(`[STREAM-HANDLER] stall watchdog upstream tap error failed:`, e);
+        console.debug(`[STREAM-HANDLER] content stall watchdog upstream tap error failed:`, e);
       }
-      // Abort the underlying fetch so upstream releases the connection.
       try {
         streamController.abort?.();
       } catch (e) {
-        console.debug(`[STREAM-HANDLER] stall watchdog abort failed:`, e);
+        console.debug(`[STREAM-HANDLER] content stall watchdog abort failed:`, e);
       }
-    }, stallTimeoutMs);
+    }, contentStallTimeoutMs);
   };
-  // The client's abort signal reaches the inner controller's handleDisconnect, not the wrapped
-  // one below: without this the timer kept the ended stream for the whole stall budget.
-  streamController.signal?.addEventListener?.("abort", clearStall, { once: true });
 
-  // Wrap controller so every termination path clears the stall timer.
-  // Without this, abort/complete/error/disconnect paths leave the timer armed
+  // A request-signal abort calls the inner controller directly (bound in
+  // createStreamController), which skips the wrapper below. Watch the same signal so
+  // that path clears the timers too; every normal terminal path detaches the listener.
+  const abortSignal = streamController.signal;
+  const clearOnAbort = () => {
+    clearWatchdogs();
+    clearContentStall();
+  };
+  const detachAbortWatch = () => abortSignal?.removeEventListener?.("abort", clearOnAbort);
+  abortSignal?.addEventListener?.("abort", clearOnAbort, { once: true });
+
+  // Wrap controller so every termination path clears all watchdog timers.
+  // Without this, abort/complete/error/disconnect paths leave a timer armed
   // and a stale abort could fire after the request has already ended.
   const wrappedController: StreamController = {
     ...streamController,
     handleComplete: () => {
-      clearStall();
+      detachAbortWatch();
+      clearWatchdogs();
+      clearContentStall();
       streamController.handleComplete();
     },
     handleError: (e: unknown) => {
-      clearStall();
-      // Watchdog already fired its own handleError — the inner pull() catch
-      // sees the same error propagated through the pipeline; suppress the
-      // duplicate to keep onError callbacks single-fire.
-      if (stallFired) return;
+      detachAbortWatch();
+      clearWatchdogs();
+      clearContentStall();
+      // A watchdog already fired its own handleError — the inner pull()
+      // catch sees the same error propagated through the pipeline; suppress
+      // the duplicate to keep onError callbacks single-fire.
+      if (stallFired || activeFired || contentStallFired) return;
       streamController.handleError(e);
     },
     handleDisconnect: (reason?: string) => {
-      clearStall();
+      detachAbortWatch();
+      clearWatchdogs();
+      clearContentStall();
       streamController.handleDisconnect(reason);
     },
     abort: () => {
-      clearStall();
+      detachAbortWatch();
+      clearWatchdogs();
+      clearContentStall();
       streamController.abort();
     },
   };
 
-  // Inert tap that resets the stall timer on every raw upstream byte chunk.
-  // Sits between the provider body and the SSE transform so reasoning models
-  // that buffer many raw bytes into a single emitted event do not look
-  // stalled to the watchdog.
+  // Inert tap that resets the byte-stall timer on every raw upstream chunk
+  // and (independently) clears the content-stall timer the first time a
+  // chunk carries real output. Sits between the provider body and the SSE
+  // transform so reasoning models that buffer many raw bytes into a single
+  // emitted event do not look stalled to either watchdog. Reasoning frames
+  // with no visible output (Claude thinking/signature deltas, Responses
+  // reasoning items) and Responses remote-compaction progress frames
+  // restart the content-stall budget instead of clearing it:
+  // the model is still working, but a turn that stops reasoning or
+  // compacting and only sends heartbeats afterwards must still be caught.
   const upstreamTap = new TransformStream<Uint8Array, Uint8Array>({
     start(controller) {
       upstreamTapController = controller;
       armStall();
+      armActive();
+      armContentStall();
+      // The request may already be aborted: the abort event fired before the listener.
+      if (abortSignal?.aborted) clearOnAbort();
     },
     transform(chunk, controller) {
       armStall();
+      if (contentStallTimeoutMs > 0 && !upstreamContentWatcher.sawContent()) {
+        // Second pass over the already-decoded text, not a second decode:
+        // the watcher below keeps only booleans, so counting needs its own scan.
+        const decoded = upstreamContentDecoder.decode(chunk, { stream: true });
+        stallBytes += chunk.byteLength;
+        noteStallText(decoded);
+        const reasoningBefore = upstreamContentWatcher.reasoningProgress();
+        const compactionBefore = upstreamContentWatcher.compactionProgress();
+        upstreamContentWatcher.note(decoded);
+        if (upstreamContentWatcher.sawContent()) {
+          clearContentStall();
+        } else if (
+          upstreamContentWatcher.reasoningProgress() > reasoningBefore ||
+          upstreamContentWatcher.compactionProgress() > compactionBefore
+        ) {
+          clearContentStall();
+          armContentStall();
+        }
+      }
       controller.enqueue(chunk);
     },
     flush() {
-      clearStall();
+      detachAbortWatch();
+      clearWatchdogs();
+      clearContentStall();
     },
   });
 
@@ -785,6 +1328,11 @@ export function pipeWithDisconnect(
     .pipeThrough(transformStream);
   return createDisconnectAwareStream(
     { readable: transformedBody, writable: createNoopAbortWritable() },
-    wrappedController
+    wrappedController,
+    {
+      highWaterMark: opts.highWaterMark,
+      permitsEmptyTurn: () => hasTrustedEmptyTurn(providerResponse),
+      emptyTurnDiagnostics: () => getEmptyTurnDiagnostics(providerResponse),
+    }
   );
 }

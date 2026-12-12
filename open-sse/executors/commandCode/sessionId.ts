@@ -29,6 +29,7 @@ const USER_ID_SESSION_RE =
   /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
 const SESSION_HEADER_NAMES = [
+  "x-opencode-session",
   "x-session-id",
   "x-claude-code-session-id",
   "x-session-affinity",

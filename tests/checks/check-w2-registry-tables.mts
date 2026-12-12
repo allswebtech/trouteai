@@ -2,7 +2,7 @@
 // a key that differs from the entry id, a model without id or name, a model id listed
 // twice in one provider, a limit that is not a positive whole number, an input limit
 // above the context window, an alias that is another provider's id or alias, and a
-// base address that is not https or wss.
+// base address that is not https or wss (a loopback address of a local model server aside).
 import { REGISTRY } from "../../open-sse/config/providers/index.ts";
 
 let problems = 0;
@@ -24,13 +24,20 @@ for (const [key, entry] of Object.entries(REGISTRY)) {
     if (owner && owner !== key) fail(`${key}: alias ${entry.alias} also used by ${owner}`);
     aliasOwner.set(entry.alias, key);
   }
-  // devin-cli and auggie run a local program; their executors use these markers, not a network.
+  // These run a local program; their executors use these markers, not a network.
   const localMarkers: Record<string, string> = {
     "devin-cli": "devin://acp/stdio",
+    "devin-cli-agentic": "devin://acp/stdio",
     auggie: "auggie://cli/stdio",
+    "codex-app-server": "codex-app-server://cli/websocket",
+    "minimax-code": "minimax-code://gateway",
+    zcode: "zcode://app-server/stdio",
   };
+  // A local model server (MLX, an opencode server) answers on this computer's loopback address:
+  // plain http never leaves the machine there. Any other host needs https or wss.
+  const loopback = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/;
   for (const url of [entry.baseUrl, ...(entry.baseUrls || [])]) {
-    if (url && url !== localMarkers[key] && !/^(https|wss):\/\//.test(url)) {
+    if (url && url !== localMarkers[key] && !/^(https|wss):\/\//.test(url) && !loopback.test(url)) {
       fail(`${key}: base address ${url}`);
     }
   }

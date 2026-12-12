@@ -1,6 +1,7 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { getSettings } from "@/lib/db/settings";
 import { SAFE_OUTBOUND_FETCH_PRESETS, safeOutboundFetch } from "@/shared/network/safeOutboundFetch";
+import { normalizeBasePath } from "@/shared/utils/basePath";
 import { isAuthenticated } from "@/shared/utils/apiAuth";
 
 export const dynamic = "force-dynamic";
@@ -35,12 +36,17 @@ function validateImageData(base64Data: string, contentType: string): boolean {
   return true;
 }
 
-// NextResponse.redirect() throws on relative URLs, so send the Location header directly.
-function defaultFaviconRedirect() {
-  return new NextResponse(null, { status: 307, headers: { Location: "/favicon.svg" } });
+/**
+ * The bundled icon. The Location is a path, never an absolute URL built from Host or
+ * X-Forwarded-Host, which a caller controls. (NextResponse.redirect() throws on relative URLs,
+ * so the header is set directly.)
+ */
+function defaultFaviconRedirect(request: NextRequest): NextResponse {
+  const basePath = request.nextUrl?.basePath || normalizeBasePath(process.env.TROUTEAI_BASE_PATH);
+  return new NextResponse(null, { status: 307, headers: { Location: `${basePath}/favicon.svg` } });
 }
 
-export async function GET(request: Request) {
+export async function GET(request: NextRequest) {
   try {
     const settings = await getSettings();
 
@@ -60,7 +66,7 @@ export async function GET(request: Request) {
       // icon from its own address.
       return /^https:\/\/[^\s"'<>]+$/i.test(customFaviconUrl)
         ? new NextResponse(null, { status: 307, headers: { Location: customFaviconUrl } })
-        : defaultFaviconRedirect();
+        : defaultFaviconRedirect(request);
     } else if (customFaviconUrl) {
       try {
         const response = await safeOutboundFetch(customFaviconUrl, {
@@ -95,12 +101,12 @@ export async function GET(request: Request) {
     }
 
     if (!faviconData) {
-      return defaultFaviconRedirect();
+      return defaultFaviconRedirect(request);
     }
 
     const match = faviconData.match(/^data:([^;]+);base64,(.+)$/);
     if (!match) {
-      return defaultFaviconRedirect();
+      return defaultFaviconRedirect(request);
     }
 
     const contentType = match[1];
@@ -115,6 +121,6 @@ export async function GET(request: Request) {
     });
   } catch (error) {
     console.error("Favicon API error:", error);
-    return defaultFaviconRedirect();
+    return defaultFaviconRedirect(request);
   }
 }

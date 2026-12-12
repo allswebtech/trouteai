@@ -31,6 +31,7 @@ interface ComboMetricsEntry {
   totalSuccesses: number;
   totalFailures: number;
   totalFallbacks: number;
+  requestsWithFallback: number;
   totalLatencyMs: number;
   strategy: string;
   lastUsedAt: string | null;
@@ -64,6 +65,8 @@ interface ComboMetricsView extends ComboMetricsEntry {
   avgLatencyMs: number;
   successRate: number;
   fallbackRate: number;
+  skipsPerRequest: number;
+  persistedSkipBypassed: number;
   byModel: Record<string, ModelMetricsView>;
   byTarget: Record<string, ComboTargetMetricsView>;
   shadow: ComboShadowMetricsView;
@@ -113,6 +116,7 @@ function createComboEntry(strategy: string): ComboMetricsEntry {
     totalSuccesses: 0,
     totalFailures: 0,
     totalFallbacks: 0,
+    requestsWithFallback: 0,
     totalLatencyMs: 0,
     strategy,
     lastUsedAt: null,
@@ -191,6 +195,24 @@ function toMetricView<T extends ModelMetrics>(
 // In-memory store
 const metrics = new Map<string, ComboMetricsEntry>();
 const shadowMetrics = new Map<string, ComboShadowMetricsEntry>();
+
+/**
+ * Per-combo count of persisted-cooldown bypasses: targets re-served via an
+ * allow-listed rate-limited connection (transient 429 flag set, no future
+ * persisted cooldown). The flag itself is request-scoped; only this aggregate
+ * outlives the request, like the maps above. Keyed by combo name so each
+ * combo's metrics view reports only its own bypasses. Reset with the combo
+ * (resetComboMetrics) or globally (resetAllComboMetrics).
+ */
+const persistedSkipBypassed = new Map<string, number>();
+
+export function recordPersistedSkipBypass(comboName: string): void {
+  persistedSkipBypassed.set(comboName, (persistedSkipBypassed.get(comboName) ?? 0) + 1);
+}
+
+export function getPersistedSkipBypassed(comboName: string): number {
+  return persistedSkipBypassed.get(comboName) ?? 0;
+}
 const MAX_METRICS_ENTRIES = 500;
 const METRICS_TTL_MS = 60 * 60 * 1000; // 1 hour
 
@@ -226,6 +248,7 @@ const _metricsCleanupTimer = setIdleAwareInterval(
       if (now - lastUsed > METRICS_TTL_MS) {
         metrics.delete(name);
         shadowMetrics.delete(name);
+        persistedSkipBypassed.delete(name);
       }
     }
     for (const [name, entry] of shadowMetrics) {
@@ -233,6 +256,7 @@ const _metricsCleanupTimer = setIdleAwareInterval(
       if (now - lastUsed > METRICS_TTL_MS) {
         metrics.delete(name);
         shadowMetrics.delete(name);
+        persistedSkipBypassed.delete(name);
       }
     }
   },
@@ -281,6 +305,7 @@ export function recordComboRequest(
   combo.totalRequests++;
   combo.totalLatencyMs += latencyMs;
   combo.totalFallbacks += fallbackCount;
+  if (fallbackCount > 0) combo.requestsWithFallback++;
   combo.lastUsedAt = usedAt;
   combo.strategy = strategy;
 
@@ -422,12 +447,19 @@ export function getComboMetrics(comboName: string): ComboMetricsView | null {
   return {
     ...combo,
     productionTraffic: !!productionCombo && productionCombo.totalRequests > 0,
+    persistedSkipBypassed: getPersistedSkipBypassed(comboName),
     avgLatencyMs:
       combo.totalRequests > 0 ? Math.round(combo.totalLatencyMs / combo.totalRequests) : 0,
     successRate:
       combo.totalRequests > 0 ? Math.round((combo.totalSuccesses / combo.totalRequests) * 100) : 0,
     fallbackRate:
-      combo.totalRequests > 0 ? Math.round((combo.totalFallbacks / combo.totalRequests) * 100) : 0,
+      combo.totalRequests > 0
+        ? Math.round((combo.requestsWithFallback / combo.totalRequests) * 100)
+        : 0,
+    skipsPerRequest:
+      combo.totalRequests > 0
+        ? Math.round((combo.totalFallbacks / combo.totalRequests) * 10) / 10
+        : 0,
     intentCounts: { ...combo.intentCounts },
     byModel: Object.fromEntries(
       Object.entries(combo.byModel).map(([model, metric]) => [model, toMetricView(metric)])
@@ -440,6 +472,32 @@ export function getComboMetrics(comboName: string): ComboMetricsView | null {
     ),
     shadow: getComboShadowMetrics(comboName),
   };
+}
+
+/**
+ * Read one target entry without copying the whole combo view (hot routing path).
+ * Same shape as getComboMetrics(name).byTarget[executionKey]; undefined when absent.
+ */
+export function getComboTargetMetric(
+  comboName: string,
+  executionKey: string
+): ComboTargetMetricsView | undefined {
+  const byTarget = metrics.get(comboName)?.byTarget;
+  return byTarget && Object.hasOwn(byTarget, executionKey)
+    ? toMetricView(byTarget[executionKey])
+    : undefined;
+}
+
+/**
+ * Read one model entry without copying the whole combo view (hot routing path).
+ * Same shape as getComboMetrics(name).byModel[modelStr]; undefined when absent.
+ */
+export function getComboModelMetric(
+  comboName: string,
+  modelStr: string
+): ModelMetricsView | undefined {
+  const byModel = metrics.get(comboName)?.byModel;
+  return byModel && Object.hasOwn(byModel, modelStr) ? toMetricView(byModel[modelStr]) : undefined;
 }
 
 /**
@@ -477,6 +535,7 @@ export function recordComboIntent(comboName: string, intent: string): void {
 export function resetComboMetrics(comboName: string): void {
   metrics.delete(comboName);
   shadowMetrics.delete(comboName);
+  persistedSkipBypassed.delete(comboName);
 }
 
 /**
@@ -486,4 +545,5 @@ export function resetComboMetrics(comboName: string): void {
 export function resetAllComboMetrics(): void {
   metrics.clear();
   shadowMetrics.clear();
+  persistedSkipBypassed.clear();
 }

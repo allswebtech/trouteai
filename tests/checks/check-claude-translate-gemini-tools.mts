@@ -75,10 +75,8 @@ type Rec = Record<string, any>;
       const call = calls.find((c: Rec) => c.id === t.tool_call_id);
       return `${call?.function?.name}:${JSON.parse(call?.function?.arguments ?? "{}").p ?? "-"}=${t.content}`;
     });
-    const want =
-      label === "v1beta"
-        ? ['read:1="one"', 'read:3="three"']
-        : ['read:1="one"', 'read:2="two"', 'ls:-="dir"', 'read:3="three"'];
+    // v1beta now sends every functionResponse of a turn (it used to keep only the first).
+    const want = ['read:1="one"', 'read:2="two"', 'ls:-="dir"', 'read:3="three"'];
     check(
       `${label}: id-less results pair with their calls in order`,
       JSON.stringify(pairs) === JSON.stringify(want),

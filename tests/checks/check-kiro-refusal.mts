@@ -774,7 +774,7 @@ const tools = { userInputMessageContext: { tools: [{ toolSpecification: { name: 
   );
   const e2 = toAnthropicErrorBody(400, {
     error: {
-      message: "Unable to determine provider for model 'x'.",
+      message: "Model 'x' not found: no provider serves it. Use a provider/model prefix.",
       type: "invalid_request_error",
     },
   });
@@ -1600,6 +1600,28 @@ const tools = { userInputMessageContext: { tools: [{ toolSpecification: { name: 
   );
   if (saved === undefined) delete process.env.TROUTEAI_KIRO_RUNTIME_URL;
   else process.env.TROUTEAI_KIRO_RUNTIME_URL = saved;
+
+  // The same for the sign-in services of a token refresh.
+  const { kiroAuthUrl } = await import("../../open-sse/services/kiroRegion.ts");
+  const savedAuth = process.env.TROUTEAI_KIRO_AUTH_URL;
+  const OIDC = "https://oidc.eu-west-1.amazonaws.com/token";
+  const SOCIAL = "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken";
+  const authWith = (v: string | undefined, url: string) => {
+    if (v === undefined) delete process.env.TROUTEAI_KIRO_AUTH_URL;
+    else process.env.TROUTEAI_KIRO_AUTH_URL = v;
+    return kiroAuthUrl(url);
+  };
+  check(
+    "TROUTEAI_KIRO_AUTH_URL: loopback used, anything else ignored",
+    authWith("http://127.0.0.1:20995", OIDC) === "http://127.0.0.1:20995/oidc/token" &&
+      authWith("http://localhost:9/x", SOCIAL) === "http://localhost:9/social/refreshToken" &&
+      authWith("https://evil.example.com", OIDC) === OIDC &&
+      authWith("http://127.0.0.1.evil.com", SOCIAL) === SOCIAL &&
+      authWith("file:///etc/passwd", OIDC) === OIDC &&
+      authWith(undefined, SOCIAL) === SOCIAL
+  );
+  if (savedAuth === undefined) delete process.env.TROUTEAI_KIRO_AUTH_URL;
+  else process.env.TROUTEAI_KIRO_AUTH_URL = savedAuth;
 }
 
 // 16. Structured output for Kiro (an instruction) and the message_start input estimate
@@ -1637,9 +1659,14 @@ const tools = { userInputMessageContext: { tools: [{ toolSpecification: { name: 
     { _targetFormat: "openai" },
     "openai"
   ) as Record<string, any>;
+  // Other targets get the schema as OpenAI structured output (strict only for a closed schema),
+  // not Kiro's instruction.
   check(
-    "other OpenAI-format targets: no response_format added (unchanged)",
-    other.response_format === undefined
+    "other OpenAI-format targets: the schema as structured output, no instruction",
+    other.response_format?.type === "json_schema" &&
+      other.response_format.json_schema?.name === "structured_output" &&
+      other.response_format.json_schema?.schema?.properties?.title !== undefined &&
+      !JSON.stringify(other.messages).includes("matches this JSON Schema")
   );
   const plain = translateRequest(
     "claude",

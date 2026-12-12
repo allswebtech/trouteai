@@ -5,6 +5,7 @@
 // Run from the repository root:
 //   sh tests/checks/run.sh check-g8-self-stale.mts
 import { buildApiKeySelfServiceStatus } from "../../src/lib/usage/apiKeySelfService.ts";
+import { createQuotaRefreshTracker } from "../../src/lib/usage/apiKeySelfServiceAccounts.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = "") {
@@ -38,9 +39,11 @@ async function accountQuotaFor(usage: Record<string, unknown>) {
         warningThreshold: null,
       }),
       checkBudget: () => null,
-      getDbInstance: () => ({ prepare: () => ({ get: () => ({}) }) }),
+      getDbInstance: () => ({ prepare: () => ({ get: () => ({}), all: () => [] }) }),
       getProviderConnectionById: async (id: string) => ({ id, provider: "kiro", isActive: true }),
       getProviderConnections: async () => [],
+      // A fresh refresh tracker per call: the process-wide one would serve the first answer again.
+      quotaRefreshTracker: createQuotaRefreshTracker(),
       fetchAndPersistProviderLimits: async () => ({ usage }),
     }
   );

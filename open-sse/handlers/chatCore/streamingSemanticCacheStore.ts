@@ -17,6 +17,7 @@ import {
 } from "@/lib/semanticCache";
 import { isFeatureFlagEnabled as defaultIsFeatureFlagEnabled } from "@/shared/utils/featureFlags";
 import { isSmallEnoughForSemanticCache as defaultIsSmallEnough } from "../../utils/estimateSize.ts";
+import { getSemanticCacheManager } from "../../services/cache/semanticCacheManager.ts";
 import { isReusableAnswer, semanticCacheConversation } from "./semanticCacheStore.ts";
 
 type LoggerLike = { debug?: (...args: unknown[]) => void } | null | undefined;
@@ -24,8 +25,8 @@ type LoggerLike = { debug?: (...args: unknown[]) => void } | null | undefined;
 type CacheBody = {
   messages?: unknown;
   input?: unknown;
-  temperature?: unknown;
-  top_p?: unknown;
+  temperature?: number;
+  top_p?: number;
 };
 
 export interface StreamingSemanticCacheStoreDeps {
@@ -56,11 +57,14 @@ interface StreamingCacheArgs {
   body: CacheBody;
   headers: unknown;
   model: string;
-  apiKeyId?: string | number;
+  provider?: string;
+  apiKeyId?: string;
   streamUsage?: Record<string, unknown> | null;
   log?: LoggerLike;
   /** semanticCacheParams() of the request as it was at the cache read. */
   cacheParams?: string | null;
+  /** Reversible PII vault minted tokens: a cached copy would replay unresolvable tokens. */
+  piiTokensMinted?: boolean;
   /**
    * A masking transform (PII sanitization) rewrote the client's copy of the stream, so the
    * assembled body is unmasked. When not given, the same gate the streaming pipeline uses decides.
@@ -93,6 +97,18 @@ function writeStreamingCacheEntry(
       "CACHE",
       `Stored streaming response for ${args.model} (${tokensSaved} tokens)`
     );
+    getSemanticCacheManager()
+      .store({
+        body: args.body as Record<string, unknown>,
+        headers: args.headers,
+        response: cleanBody,
+        model: args.model,
+        provider: args.provider || (cleanBody.provider as string) || "",
+        apiKeyId: args.apiKeyId,
+        signature: sig,
+        tokensSaved,
+      })
+      .catch(() => {});
   } catch {
     // Cache write failed — non-critical
   }
@@ -137,6 +153,8 @@ function isStorableStream(args: StreamingCacheArgs, deps: StreamingSemanticCache
   const streamed = args.streamResponseBody;
   return (
     args.enabled &&
+    args.provider !== "muse-code" &&
+    !args.piiTokensMinted &&
     args.streamStatus === 200 &&
     !!streamed &&
     deps.isCacheableForWrite(args.body, args.headers) &&

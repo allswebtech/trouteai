@@ -7,7 +7,9 @@ import {
 import { PIIMaskerGuardrail } from "./piiMasker";
 import { PromptInjectionGuardrail } from "./promptInjection";
 import { VisionBridgeGuardrail } from "./visionBridge";
+import { AudioBridgeGuardrail } from "./audioBridge";
 import { CredentialMaskerGuardrail } from "./credentialMasker";
+import { AgentGuardGuardrail } from "./agentGuard/guardrail";
 
 /**
  * `preCall`/`postCall` may legitimately return nothing — that is the documented
@@ -89,14 +91,14 @@ export function resolveDisabledGuardrails({
     apiKeyInfo && typeof apiKeyInfo === "object"
       ? (apiKeyInfo as Record<string, unknown>).disabledGuardrails
       : undefined;
-  const headerDisabled =
-    getHeaderValue(headers, "x-trouteai-disabled-guardrails") ||
-    getHeaderValue(headers, "x-disabled-guardrails");
+  const headerDisabled = getHeaderValue(headers, "x-trouteai-disabled-guardrails");
+  const legacyHeaderDisabled = getHeaderValue(headers, "x-disabled-guardrails");
 
   return [...coerceDisabledGuardrails(apiKeyDisabled)]
     .concat(coerceDisabledGuardrails(bodyRecord?.disabledGuardrails))
     .concat(coerceDisabledGuardrails(metadata?.disabledGuardrails))
     .concat(coerceDisabledGuardrails(headerDisabled))
+    .concat(coerceDisabledGuardrails(legacyHeaderDisabled))
     .filter((value, index, list) => list.indexOf(value) === index);
 }
 
@@ -171,7 +173,7 @@ export class GuardrailRegistry {
         logger.debug?.(
           "GUARDRAIL",
           `${guardrail.name} pre-call ${execution.blocked ? "blocked" : modified ? "modified" : "passed"}`,
-          meta || undefined
+          meta ?? undefined
         );
 
         if (execution.blocked) {
@@ -184,6 +186,9 @@ export class GuardrailRegistry {
           };
         }
       } catch (error) {
+        if (context.signal?.aborted) {
+          throw new Error("Guardrail processing aborted");
+        }
         const message = error instanceof Error ? error.message : String(error);
         results.push({
           blocked: false,
@@ -244,7 +249,7 @@ export class GuardrailRegistry {
         logger.debug?.(
           "GUARDRAIL",
           `${guardrail.name} post-call ${execution.blocked ? "blocked" : modified ? "modified" : "passed"}`,
-          meta || undefined
+          meta ?? undefined
         );
 
         if (execution.blocked) {
@@ -257,6 +262,9 @@ export class GuardrailRegistry {
           };
         }
       } catch (error) {
+        if (context.signal?.aborted) {
+          throw new Error("Guardrail processing aborted");
+        }
         const message = error instanceof Error ? error.message : String(error);
         results.push({
           blocked: false,
@@ -285,7 +293,9 @@ let defaultGuardrailsRegistered = false;
 export function registerDefaultGuardrails() {
   if (defaultGuardrailsRegistered) return guardrailRegistry;
 
+  guardrailRegistry.register(new AgentGuardGuardrail());
   guardrailRegistry.register(new VisionBridgeGuardrail());
+  guardrailRegistry.register(new AudioBridgeGuardrail());
   guardrailRegistry.register(new PIIMaskerGuardrail());
   guardrailRegistry.register(new CredentialMaskerGuardrail());
   guardrailRegistry.register(new PromptInjectionGuardrail());

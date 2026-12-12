@@ -5,6 +5,7 @@
 // deployment surface differs.
 import { randomUUID } from "crypto";
 import { getDbInstance } from "./core";
+import { parseProxyUrl } from "../../../open-sse/utils/executorProxy";
 import { backupDbFile } from "./backup";
 import type {
   JsonRecord,
@@ -19,17 +20,19 @@ import type {
   ProxyRotationStrategy,
 } from "./proxies/types";
 import {
+  isScopeIdMissing,
   mapProxyRow,
   mapAssignmentRow,
   normalizeScope,
   normalizeAssignmentScopeId,
   toLegacyProxyLevel,
   coerceProxyPayload,
-  redactProxySecrets,
   isRelayProxyType,
+  redactProxySecrets,
 } from "./proxies/mappers";
 import { isGlobalProxyEnabled, PROXY_ALIVE_PREDICATE } from "./proxies/guards";
 import { bumpProxyRegistryGeneration } from "./proxies/registryGeneration";
+import { isProxyRegistryStatus } from "@/shared/constants/proxyRegistryStatus";
 export {
   hasBlockingProxyAssignment,
   hasBlockingProxyAssignmentForProvider,
@@ -45,17 +48,33 @@ import {
   clearRotationState,
   resetRotationCursor,
   normalizeRotationStrategy,
+  getScopePoolEgressRows,
   getScopeProxyPool,
   getScopeRotationStrategy,
   resolveProxyForConnectionFromRegistry,
   resolveProxyForScopeFromRegistry,
 } from "./proxies/rotation";
 export {
+  getScopePoolEgressRows,
   getScopeProxyPool,
   getScopeRotationStrategy,
   resolveProxyForConnectionFromRegistry,
   resolveProxyForScopeFromRegistry,
 };
+
+function assertSubscriptionExists(
+  db: ReturnType<typeof getDbInstance>,
+  subscriptionId: string
+): void {
+  const row = db
+    .prepare("SELECT 1 AS one FROM proxy_subscriptions WHERE id = ?")
+    .get(subscriptionId);
+  if (!row) {
+    const err = new Error("Subscription not found") as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+}
 
 // Mutate legacy proxyConfig rows directly so these writes stay inside the same
 // SQLite transaction as the proxy registry row and assignment upsert.
@@ -129,8 +148,8 @@ function insertProxyRow(
 ) {
   db.prepare(
     `INSERT INTO proxy_registry
-      (id, name, type, host, port, username, password, region, notes, status, source, family, subscription_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      (id, name, type, host, port, username, password, region, notes, status, source, family, subscription_id, rotating_egress, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     payload.name,
@@ -145,13 +164,18 @@ function insertProxyRow(
     payload.source || "manual",
     payload.family || "auto",
     payload.subscriptionId ?? null,
+    payload.rotatingEgress === true ? 1 : 0,
     now,
     now
   );
 }
 
-// The page reads relay notes with the token masked ("***", redactProxySecrets); an edit that
-// sends them back keeps the stored token instead of saving the mask.
+/**
+ * Resolve the fields an update must preserve when the caller omits them: credentials,
+ * subscription link and the rotating-egress flag.
+ */
+// A relay's token is shown masked ("***"); saving the form sends the mask back. The stored token
+// stays then, as for the username and password.
 function keepMaskedRelayAuth(type: unknown, incoming: unknown, stored: string | null): unknown {
   if (!isRelayProxyType(type) || typeof incoming !== "string" || !stored) return incoming;
   let next: unknown;
@@ -175,21 +199,13 @@ function keepMaskedRelayAuth(type: unknown, incoming: unknown, stored: string | 
   return touched ? JSON.stringify(nextRecord) : incoming;
 }
 
-function updateProxyRow(
-  db: ReturnType<typeof getDbInstance>,
-  id: string,
-  existing: ProxyRegistryRecord,
-  payload: Partial<ProxyPayload>,
-  now: string
-) {
+function mergePreservedProxyFields(existing: ProxyRegistryRecord, payload: Partial<ProxyPayload>) {
   const incomingUsername =
     typeof payload.username === "string" ? payload.username.trim() : undefined;
   const incomingPassword =
     typeof payload.password === "string" ? payload.password.trim() : undefined;
 
-  const merged = {
-    ...existing,
-    ...payload,
+  return {
     // Omitted credentials mean preserve; explicitly provided blanks clear stored auth.
     username: incomingUsername === undefined ? existing.username : incomingUsername,
     password: incomingPassword === undefined ? existing.password : incomingPassword,
@@ -197,13 +213,29 @@ function updateProxyRow(
     // otherwise preserve whatever the existing row already carries.
     subscriptionId:
       payload.subscriptionId === undefined ? existing.subscriptionId : payload.subscriptionId,
+    rotatingEgress:
+      payload.rotatingEgress === undefined ? existing.rotatingEgress : payload.rotatingEgress,
+  };
+}
+
+function updateProxyRow(
+  db: ReturnType<typeof getDbInstance>,
+  id: string,
+  existing: ProxyRegistryRecord,
+  payload: Partial<ProxyPayload>,
+  now: string
+) {
+  const merged = {
+    ...existing,
+    ...payload,
+    ...mergePreservedProxyFields(existing, payload),
     updatedAt: now,
   };
   merged.notes = keepMaskedRelayAuth(merged.type, merged.notes, existing.notes) as string | null;
 
   db.prepare(
     `UPDATE proxy_registry
-       SET name = ?, type = ?, host = ?, port = ?, username = ?, password = ?, region = ?, notes = ?, status = ?, source = ?, family = ?, subscription_id = ?, updated_at = ?
+       SET name = ?, type = ?, host = ?, port = ?, username = ?, password = ?, region = ?, notes = ?, status = ?, source = ?, family = ?, subscription_id = ?, rotating_egress = ?, updated_at = ?
      WHERE id = ?`
   ).run(
     merged.name,
@@ -218,6 +250,7 @@ function updateProxyRow(
     merged.source || "manual",
     merged.family || "auto",
     merged.subscriptionId ?? null,
+    merged.rotatingEgress === true ? 1 : 0,
     merged.updatedAt,
     id
   );
@@ -231,11 +264,12 @@ function upsertAssignmentRow(
 ) {
   const normalizedScope = normalizeScope(assignment.scope);
   const normalizedScopeId = normalizeAssignmentScopeId(normalizedScope, assignment.scopeId);
-  if (normalizedScope !== "global" && !normalizedScopeId) {
+  // Contract: normalizedScope is already normalized — the raw-scope guard applies to it directly.
+  if (isScopeIdMissing(normalizedScope, normalizedScopeId)) {
     throw new Error("scopeId is required for non-global proxy assignments");
   }
 
-  // Single-assignment (replace) semantics: since proxy pools lifted UNIQUE(scope,
+  // Single-assignment (replace) semantics: lifted UNIQUE(scope,
   // scope_id) to allow proxy POOLS, this path keeps the legacy behavior where a
   // scope resolves to exactly one proxy — clear any existing pool and set a
   // 1-element pool at position 0. Pools are built explicitly via
@@ -292,7 +326,7 @@ export async function listProxies(options?: {
   const offset = options?.offset ?? 0;
   const db = getDbInstance();
   let sql =
-    "SELECT id, name, type, host, port, username, password, region, notes, status, source, family, subscription_id, created_at, updated_at FROM proxy_registry ORDER BY datetime(updated_at) DESC, name ASC";
+    "SELECT id, name, type, host, port, username, password, region, notes, status, source, family, subscription_id, rotating_egress, created_at, updated_at FROM proxy_registry ORDER BY datetime(updated_at) DESC, name ASC";
   const params: unknown[] = [];
   if (limit !== undefined) {
     sql += " LIMIT ? OFFSET ?";
@@ -317,7 +351,7 @@ function getProxyRowById(
   const includeSecrets = options?.includeSecrets === true;
   const row = db
     .prepare(
-      "SELECT id, name, type, host, port, username, password, region, notes, status, source, family, subscription_id, created_at, updated_at FROM proxy_registry WHERE id = ?"
+      "SELECT id, name, type, host, port, username, password, region, notes, status, source, family, subscription_id, rotating_egress, created_at, updated_at FROM proxy_registry WHERE id = ?"
     )
     .get(id);
   if (!row) return null;
@@ -349,6 +383,9 @@ export async function createProxy(payload: ProxyPayload) {
   return getProxyById(id, { includeSecrets: false });
 }
 
+/** A bulk import or subscription sync row: the type may be left out. */
+type ProxyUpsertPayload = Omit<ProxyPayload, "type"> & { type?: string };
+
 /**
  * Upsert a proxy by its identity tuple (host+port+username).
  * If a proxy with the same host, port, and username already exists, update it.
@@ -359,35 +396,92 @@ export async function createProxy(payload: ProxyPayload) {
  * host+port collapsed distinct-credential imports onto the first existing row
  * (the same entry got "updated" N times instead of N entries being created).
  *
- * Password is mutable and must not be part of the identity key. Including
+ * password is mutable and must not be part of the identity key. Including
  * it caused password-only credential rotations to create duplicate entries.
+ *
+ * On an existing row the status is written only when the payload carries a valid one,
+ * so a write that omits it never revives a proxy the operator or auto-disable turned off.
+ *
+ * `claimOwnership: false` is reserved for subscription sync: a matched row whose
+ * subscription_id differs from the payload's (manual rows included), or whose source
+ * differs from the payload's (a manual row attached to the subscription by id), is not
+ * written at all and the call returns `action: "skipped"`. The sync always sends its subscriptionId:
+ * a caller that omits it would find manual rows (null === null) counted as owned.
  */
-export async function upsertProxy(payload: ProxyPayload): Promise<{
-  proxy: ProxyRegistryRecord | null;
-  action: "created" | "updated";
-}> {
+export async function upsertProxy(
+  payload: ProxyUpsertPayload
+): Promise<{ proxy: ProxyRegistryRecord | null; action: "created" | "updated" }>;
+export async function upsertProxy(
+  payload: ProxyUpsertPayload,
+  options: { claimOwnership?: boolean }
+): Promise<{ proxy: ProxyRegistryRecord | null; action: "created" | "updated" | "skipped" }>;
+export async function upsertProxy(
+  payload: ProxyUpsertPayload,
+  options: { claimOwnership?: boolean } = {}
+): Promise<{ proxy: ProxyRegistryRecord | null; action: "created" | "updated" | "skipped" }> {
   const db = getDbInstance();
   const host = (payload.host || "").trim();
   const port = Number(payload.port);
   const username = (payload.username || "").trim();
 
   const existing = db
-    .prepare("SELECT id FROM proxy_registry WHERE host = ? AND port = ? AND username = ? LIMIT 1")
-    .get(host, port, username) as { id?: string } | undefined;
+    .prepare(
+      "SELECT id, subscription_id, source FROM proxy_registry WHERE host = ? AND port = ? AND username = ? LIMIT 1"
+    )
+    .get(host, port, username) as
+    { id?: string; subscription_id?: string | null; source?: string | null } | undefined;
 
   if (existing?.id) {
-    const updated = await updateProxy(existing.id, payload);
+    const claimOwnership = options.claimOwnership ?? true;
+    const ownerChanged = (existing.subscription_id ?? null) !== (payload.subscriptionId ?? null);
+    // A manual row attached to the subscription by id shares its owner but not its
+    // source: the sync must not rewrite it into a synced row (which a later feed
+    // omission would then delete).
+    const sourceChanged =
+      payload.source !== undefined && (existing.source ?? "manual") !== payload.source;
+    if (!claimOwnership && (ownerChanged || sourceChanged)) {
+      return { proxy: null, action: "skipped" };
+    }
+    // A field left out (the status, the type) keeps its stored value.
+    const { status, type, ...rest } = payload;
+    const changes: Partial<ProxyPayload> = {
+      ...rest,
+      ...(type ? { type } : {}),
+      ...(isProxyRegistryStatus(status) ? { status } : {}),
+    };
+    // Sync and import paths delegate here with an already-proven subscription
+    // (sync checks the subscription once up front; import payloads never carry
+    // one), so the existence check is skipped on this path. Route updates go
+    // through updateProxy directly and keep the check.
+    const updated = await updateProxy(existing.id, changes, {
+      skipSubscriptionCheck: true,
+    });
     return { proxy: updated, action: "updated" };
   }
 
-  const created = await createProxy(payload);
+  // A new row without a type is an HTTP proxy, as the create route defaults it.
+  const created = await createProxy({ ...payload, type: payload.type || "http" });
   return { proxy: created, action: "created" };
 }
 
-export async function updateProxy(id: string, payload: Partial<ProxyPayload>) {
+export async function updateProxy(
+  id: string,
+  payload: Partial<ProxyPayload>,
+  options?: { skipSubscriptionCheck?: boolean }
+) {
+  // No status filtering here: callers own the status they send. Writes that must
+  // preserve the stored status filter it in upsertProxy before calling this.
   const db = getDbInstance();
   const existing = await getProxyById(id, { includeSecrets: true });
   if (!existing) return null;
+
+  if (
+    !options?.skipSubscriptionCheck &&
+    payload.subscriptionId !== undefined &&
+    payload.subscriptionId !== null
+  ) {
+    assertSubscriptionExists(db, payload.subscriptionId);
+  }
 
   updateProxyRow(db, id, existing, payload, new Date().toISOString());
 
@@ -437,6 +531,10 @@ export async function updateProxyAndAssign(
 ): Promise<ProxyMutationResult | null> {
   const db = getDbInstance();
   const now = new Date().toISOString();
+
+  if (payload.subscriptionId !== undefined && payload.subscriptionId !== null) {
+    assertSubscriptionExists(db, payload.subscriptionId);
+  }
 
   const tx = db.transaction((): ProxyTransactionResult | null => {
     const existing = getProxyRowById(db, id, { includeSecrets: true });
@@ -498,7 +596,7 @@ export async function getProxyAssignments(filters?: { proxyId?: string; scope?: 
       .map(mapAssignmentRow);
   } catch (error: unknown) {
     // Gracefully handle missing proxy_assignments table on fresh
-    // installs where migration 004 hasn't run yet.
+    // Electron installs where migration 004 hasn't run yet.
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.includes("no such table")) return [];
     throw error;
@@ -514,9 +612,51 @@ export async function getProxyWhereUsed(proxyId: string) {
     .all(proxyId)
     .map(mapAssignmentRow);
 
+  const connectionRows = db
+    .prepare("SELECT id, provider, provider_specific_data FROM provider_connections ORDER BY rowid")
+    .all() as Array<{
+    id?: string;
+    provider?: string;
+    provider_specific_data?: string | null;
+  }>;
+  const accountReferences: Array<{
+    connectionId: string;
+    provider: string;
+    accountCount: number;
+  }> = [];
+  let accountReferenceCount = 0;
+  for (const connection of connectionRows) {
+    if (typeof connection.id !== "string" || typeof connection.provider !== "string") continue;
+    let providerSpecificData: unknown;
+    try {
+      providerSpecificData = connection.provider_specific_data
+        ? JSON.parse(connection.provider_specific_data)
+        : null;
+    } catch {
+      continue;
+    }
+    if (!providerSpecificData || typeof providerSpecificData !== "object") continue;
+    const accountProxies = (providerSpecificData as { accountProxies?: unknown }).accountProxies;
+    if (!Array.isArray(accountProxies)) continue;
+    const accountCount = accountProxies.filter(
+      (entry) =>
+        !!entry && typeof entry === "object" && (entry as { proxyId?: unknown }).proxyId === proxyId
+    ).length;
+    if (accountCount === 0) continue;
+    accountReferenceCount += accountCount;
+    accountReferences.push({
+      connectionId: connection.id,
+      provider: connection.provider,
+      accountCount,
+    });
+  }
+
   return {
-    count: rows.length,
+    count: rows.length + accountReferenceCount,
+    assignmentCount: rows.length,
     assignments: rows,
+    accountReferenceCount,
+    accountReferences,
   };
 }
 
@@ -527,6 +667,10 @@ export async function assignProxyToScope(
 ): Promise<ProxyAssignmentRecord | null> {
   const normalizedScope = normalizeScope(scope);
   const normalizedScopeId = normalizeAssignmentScopeId(normalizedScope, scopeId);
+  // Contract: scope already normalized above — the raw-scope guard applies to it directly.
+  if (isScopeIdMissing(normalizedScope, normalizedScopeId)) {
+    throw new Error("scopeId is required for non-global proxy assignments");
+  }
   const db = getDbInstance();
 
   if (!proxyId) {
@@ -576,7 +720,8 @@ export async function addProxyToScopePool(
 ): Promise<ProxyAssignmentRecord | null> {
   const normalizedScope = normalizeScope(scope);
   const normalizedScopeId = normalizeAssignmentScopeId(normalizedScope, scopeId);
-  if (normalizedScope !== "global" && !normalizedScopeId) {
+  // Contract: normalizedScope is already normalized — the raw-scope guard applies to it directly.
+  if (isScopeIdMissing(normalizedScope, normalizedScopeId)) {
     throw new Error("scopeId is required for non-global proxy assignments");
   }
 
@@ -693,17 +838,22 @@ export async function deleteProxyById(id: string, options?: { force?: boolean })
 
   if (!force && usage.count > 0) {
     const err = new Error(
-      "Proxy is still assigned. Remove assignments first or use force=true"
+      "Proxy is still in use. Remove assignments or account references first, or use force=true"
     ) as Error & {
       status?: number;
       code?: string;
+      details?: unknown;
     };
     err.status = 409;
     err.code = "proxy_in_use";
+    err.details = usage;
     throw err;
   }
 
   if (force && usage.count > 0) {
+    // Account proxyId references intentionally remain as unresolved required bindings.
+    // Only an explicit account edit may unbind them; clearing them here would make
+    // the next request silently fall back to direct egress.
     db.prepare("DELETE FROM proxy_assignments WHERE proxy_id = ?").run(id);
   }
 
@@ -784,6 +934,72 @@ export async function migrateLegacyProxyConfigToRegistry(options?: { force?: boo
   return { migrated, skipped: false as const };
 }
 
+/**
+ * Upstream failure spread grouped by provider, read from the proxy log. One row
+ * per provider with real (non connection-test) requests since `since`, and per
+ * exit (distinct proxy host + port) the attempts and 5xx counts behind that
+ * provider. Providers with a null or blank name are excluded: they can never
+ * own a regime line. Only numbers leave this function.
+ */
+export type ProviderUpstreamExit = { exit: string; attempts: number; serverErrors: number };
+
+export type ProviderUpstreamRow = {
+  provider: string;
+  attempts: number;
+  measured: number;
+  serverErrors: number;
+  exits: ProviderUpstreamExit[];
+};
+
+export function getProviderUpstreamSummary(since: string): ProviderUpstreamRow[] {
+  const db = getDbInstance();
+  const rows = db
+    .prepare(
+      `SELECT
+         provider,
+         proxy_host AS exit_host,
+         proxy_port AS exit_port,
+         COUNT(*) AS attempts,
+         SUM(CASE WHEN upstream_status IS NOT NULL THEN 1 ELSE 0 END) AS measured,
+         SUM(CASE WHEN upstream_status >= 500 AND upstream_status < 600 THEN 1 ELSE 0 END) AS server_errors
+       FROM proxy_logs
+       WHERE timestamp >= ?
+         AND provider IS NOT NULL AND TRIM(provider) <> ''
+         AND (target_url NOT LIKE '%/connection-test' OR target_url IS NULL)
+       GROUP BY provider, exit_host, exit_port`
+    )
+    .all(since) as Array<{
+    provider: string;
+    exit_host: string | null;
+    exit_port: number | null;
+    attempts: number;
+    measured: number;
+    server_errors: number;
+  }>;
+
+  const byProvider = new Map<string, ProviderUpstreamRow>();
+  for (const row of rows) {
+    const provider = row.provider;
+    let entry = byProvider.get(provider);
+    if (!entry) {
+      entry = { provider, attempts: 0, measured: 0, serverErrors: 0, exits: [] };
+      byProvider.set(provider, entry);
+    }
+    const attempts = Number(row.attempts || 0);
+    const measured = Number(row.measured || 0);
+    const serverErrors = Number(row.server_errors || 0);
+    entry.attempts += attempts;
+    entry.measured += measured;
+    entry.serverErrors += serverErrors;
+    entry.exits.push({
+      exit: `${row.exit_host ?? "?"}:${row.exit_port ?? "?"}`,
+      attempts,
+      serverErrors,
+    });
+  }
+  return [...byProvider.values()].sort((a, b) => a.provider.localeCompare(b.provider));
+}
+
 export async function getProxyHealthStats(options?: { hours?: number }) {
   const db = getDbInstance();
   const hours = Math.max(1, Math.min(24 * 30, Number(options?.hours || 24)));
@@ -797,10 +1013,21 @@ export async function getProxyHealthStats(options?: { hours?: number }) {
          p.type as proxy_type,
          p.host as proxy_host,
          p.port as proxy_port,
+         p.status as proxy_status,
          COUNT(l.id) as total_requests,
          SUM(CASE WHEN l.status = 'success' THEN 1 ELSE 0 END) as success_count,
          SUM(CASE WHEN l.status = 'error' THEN 1 ELSE 0 END) as error_count,
          SUM(CASE WHEN l.status = 'timeout' THEN 1 ELSE 0 END) as timeout_count,
+         SUM(CASE WHEN l.id IS NOT NULL AND l.target_url LIKE '%/connection-test' THEN 1 ELSE 0 END) as connection_tests,
+         SUM(CASE WHEN l.id IS NOT NULL AND l.target_url LIKE '%/connection-test' AND l.status = 'success' THEN 1 ELSE 0 END) as connection_test_success,
+         SUM(CASE WHEN l.id IS NOT NULL AND (l.target_url NOT LIKE '%/connection-test' OR l.target_url IS NULL) THEN 1 ELSE 0 END) as real_requests,
+         SUM(CASE WHEN l.id IS NOT NULL AND (l.target_url NOT LIKE '%/connection-test' OR l.target_url IS NULL) AND l.upstream_status IS NOT NULL THEN 1 ELSE 0 END) as measured_requests,
+         SUM(CASE WHEN l.id IS NOT NULL AND (l.target_url NOT LIKE '%/connection-test' OR l.target_url IS NULL) AND (l.upstream_status IS NOT NULL OR l.status = 'success') THEN 1 ELSE 0 END) as transport_ok,
+         SUM(CASE WHEN l.id IS NOT NULL AND (l.target_url NOT LIKE '%/connection-test' OR l.target_url IS NULL) AND l.status IN ('error', 'timeout') AND l.upstream_status IS NULL AND NOT (COALESCE(l.attempt_issue, '') = 'abandoned' AND COALESCE(l.error, '') LIKE 'OpencodeHeadersWaitTimeout:%') AND NOT (l.attempt_issue IS NOT NULL AND COALESCE(l.error, '') LIKE '%Request aborted%') THEN 1 ELSE 0 END) as transport_failures,
+         SUM(CASE WHEN l.id IS NOT NULL AND (l.target_url NOT LIKE '%/connection-test' OR l.target_url IS NULL) AND l.status IN ('error', 'timeout') AND l.upstream_status IS NULL AND COALESCE(l.attempt_issue, '') = 'abandoned' AND COALESCE(l.error, '') LIKE 'OpencodeHeadersWaitTimeout:%' THEN 1 ELSE 0 END) as slow_abandoned,
+         SUM(CASE WHEN l.id IS NOT NULL AND (l.target_url NOT LIKE '%/connection-test' OR l.target_url IS NULL) AND l.status IN ('error', 'timeout') AND l.upstream_status IS NULL AND l.attempt_issue IS NOT NULL AND COALESCE(l.error, '') LIKE '%Request aborted%' THEN 1 ELSE 0 END) as client_aborted,
+         SUM(CASE WHEN l.id IS NOT NULL AND (l.target_url NOT LIKE '%/connection-test' OR l.target_url IS NULL) AND l.upstream_status >= 400 AND l.upstream_status < 500 THEN 1 ELSE 0 END) as upstream_4xx,
+         SUM(CASE WHEN l.id IS NOT NULL AND (l.target_url NOT LIKE '%/connection-test' OR l.target_url IS NULL) AND l.upstream_status >= 500 AND l.upstream_status < 600 THEN 1 ELSE 0 END) as upstream_5xx,
          AVG(CASE WHEN l.latency_ms IS NOT NULL THEN l.latency_ms END) as avg_latency_ms,
          MAX(l.timestamp) as last_seen_at
        FROM proxy_registry p
@@ -820,6 +1047,16 @@ export async function getProxyHealthStats(options?: { hours?: number }) {
     const error = Number(row.error_count || 0);
     const timeout = Number(row.timeout_count || 0);
     const successRate = total > 0 ? Math.round((success / total) * 10000) / 100 : null;
+    const realRequests = Number(row.real_requests || 0);
+    const transportOk = Number(row.transport_ok || 0);
+    const transportFailures = Number(row.transport_failures || 0);
+    const slowAbandoned = Number(row.slow_abandoned || 0);
+    const clientAborted = Number(row.client_aborted || 0);
+    const measuredRequests = Number(row.measured_requests || 0);
+    const transportRate =
+      !measuredRequests || transportOk + transportFailures === 0
+        ? null
+        : Math.round((transportOk / (transportOk + transportFailures)) * 10000) / 100;
 
     return {
       proxyId: String(row.proxy_id || ""),
@@ -827,11 +1064,24 @@ export async function getProxyHealthStats(options?: { hours?: number }) {
       type: String(row.proxy_type || "http"),
       host: String(row.proxy_host || ""),
       port: Number(row.proxy_port || 0),
+      status: String(row.proxy_status || "active"),
       totalRequests: total,
       successCount: success,
       errorCount: error,
       timeoutCount: timeout,
       successRate,
+      connectionTests: Number(row.connection_tests || 0),
+      connectionTestSuccess: Number(row.connection_test_success || 0),
+      realRequests,
+      measuredRequests,
+      measured: measuredRequests > 0,
+      transportOk,
+      transportFailures,
+      slowAbandoned,
+      clientAborted,
+      transportRate,
+      upstream4xx: Number(row.upstream_4xx || 0),
+      upstream5xx: Number(row.upstream_5xx || 0),
       avgLatencyMs:
         row.avg_latency_ms === null || row.avg_latency_ms === undefined
           ? null
@@ -872,6 +1122,58 @@ export async function bulkAssignProxyToScope(
   return { updated, failed };
 }
 
+type LegacyProxyRecord = {
+  type?: string;
+  host: string;
+  port?: number;
+  username?: string;
+  password?: string;
+};
+
+/**
+ * Read one legacy proxy level. `null` means the level is unset; a saved value
+ * without a host is a misconfiguration, not an absent proxy, and throws so the
+ * caller cannot connect direct behind the operator's back.
+ */
+function readLegacyProxyLevel(value: unknown, label: string): LegacyProxyRecord | null {
+  // A legacy level may hold a URL string rather than a record (the shape executorProxy already
+  // parses). Reading it here keeps a global proxy from shadowing the more specific one, and a
+  // string that cannot be parsed stays an error instead of a silent direct connection.
+  if (typeof value === "string") {
+    if (!value.trim()) return null;
+    const parsed = parseProxyUrl(value);
+    const host = String(parsed.host ?? "").trim();
+    if (!host) {
+      throw new Error(`${label} has no host; fix or remove it instead of connecting directly`);
+    }
+    return {
+      type: parsed.type ?? "http",
+      host,
+      port: parsed.port === undefined ? undefined : Number(parsed.port),
+      username: parsed.username ?? undefined,
+      password: parsed.password ?? undefined,
+    };
+  }
+  if (!value || typeof value !== "object") return null;
+  const record = value as {
+    type?: string;
+    host?: string;
+    port?: number;
+    username?: string;
+    password?: string;
+  };
+  if (!String(record.host ?? "").trim()) {
+    throw new Error(`${label} has no host; fix or remove it instead of connecting directly`);
+  }
+  return {
+    type: record.type,
+    host: String(record.host),
+    port: record.port,
+    username: record.username,
+    password: record.password,
+  };
+}
+
 /**
  * Resolve proxy for a provider (without connection ID).
  * Used during OAuth flow before connection is created.
@@ -897,30 +1199,17 @@ export async function resolveProxyForProvider(providerId: string) {
     // resolveProxyForConnection already has this fallback; mirror it here.
     // Dynamic import avoids a static cycle (settings.ts imports from proxies.ts).
     const { getProxyForLevel } = await import("./settings");
-    const legacyProvider = await getProxyForLevel("provider", providerId);
-    if (legacyProvider && typeof legacyProvider === "object" && legacyProvider.host) {
-      return {
-        type: legacyProvider.type,
-        host: legacyProvider.host,
-        port: legacyProvider.port,
-        username: legacyProvider.username,
-        password: legacyProvider.password,
-      };
-    }
+    const legacyProvider = readLegacyProxyLevel(
+      await getProxyForLevel("provider", providerId),
+      `Provider proxy for "${providerId}"`
+    );
+    if (legacyProvider) return legacyProvider;
 
     const registryGlobal = await resolveProxyForScopeFromRegistry("global");
     if (registryGlobal?.proxy) return registryGlobal.proxy;
 
-    const legacyGlobal = await getProxyForLevel("global");
-    if (legacyGlobal && typeof legacyGlobal === "object" && legacyGlobal.host) {
-      return {
-        type: legacyGlobal.type,
-        host: legacyGlobal.host,
-        port: legacyGlobal.port,
-        username: legacyGlobal.username,
-        password: legacyGlobal.password,
-      };
-    }
+    const legacyGlobal = readLegacyProxyLevel(await getProxyForLevel("global"), "Global proxy");
+    if (legacyGlobal) return legacyGlobal;
 
     return null;
   } catch (error: unknown) {

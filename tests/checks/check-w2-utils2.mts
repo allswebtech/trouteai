@@ -241,7 +241,9 @@ async function readToEnd(stream: ReadableStream<Uint8Array>) {
   logLines.length = 0;
   let sessionMade = false;
   try {
-    sessionMade = !!(await tlsClient.getSession());
+    // The default session: the environment proxy, the default scope (both private helpers).
+    const proxy = tlsClient["resolveProxy"](undefined);
+    sessionMade = !!(await tlsClient["getSession"](proxy, tlsClient["getDefaultSessionKey"]()));
   } catch (error) {
     logLines.push(`getSession threw ${(error as Error)?.message}`);
   }

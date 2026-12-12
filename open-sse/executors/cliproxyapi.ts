@@ -19,10 +19,18 @@ import {
   BaseExecutor,
   mergeUpstreamExtraHeaders,
   mergeAbortSignals,
+  type ExecutorLog,
   type ProviderCredentials,
 } from "./base.ts";
 import { HTTP_STATUS, FETCH_TIMEOUT_MS } from "../config/constants.ts";
 import { getProviderPluginManifestHeader } from "../config/providerPluginManifestUrl.ts";
+import { applyReasoningEffortRecovery } from "./base/reasoningEffortRecovery.ts";
+import { applyFieldDowngradeRecovery } from "./base/fieldDowngradeRecovery.ts";
+import { readBodyReasoningEffort, writeBodyReasoningEffort } from "./base/reasoningEffort.ts";
+import {
+  clampToLearned,
+  getLearnedReasoningEffort,
+} from "../services/learnedReasoningEffortCaps.ts";
 import { cloakThirdPartyToolNames } from "../services/claudeCodeToolRemapper.ts";
 import { sanitizeClaudeToolSchemas } from "../translator/helpers/schemaCoercion.ts";
 
@@ -35,6 +43,28 @@ const HEALTH_CHECK_TIMEOUT_MS = 5000;
 // "out of extra usage" 400. Two-underscore (mcp__X) and capitalized
 // (Mcp_X) variants pass cleanly.
 const MCP_RESERVED_PREFIX_RE = /^mcp_(?=[^_])/;
+
+/** Body copies must retain the two private response-restoration channels. */
+function preserveToolMetadata(source: unknown, target: unknown, cloneAliases = false): void {
+  if (
+    !source ||
+    !target ||
+    typeof source !== "object" ||
+    typeof target !== "object" ||
+    source === target
+  )
+    return;
+  for (const key of ["_toolNameMap", "_namespaceToolIdentityMap"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(source, key);
+    if (descriptor?.value instanceof Map) {
+      Object.defineProperty(target, key, {
+        ...descriptor,
+        value:
+          cloneAliases && key === "_toolNameMap" ? new Map(descriptor.value) : descriptor.value,
+      });
+    }
+  }
+}
 
 function rewriteMcpToolName(name: string): string | null {
   if (typeof name !== "string" || !MCP_RESERVED_PREFIX_RE.test(name)) return null;
@@ -292,6 +322,8 @@ export class CliproxyapiExecutor extends BaseExecutor {
     if (!body || typeof body !== "object") return body;
 
     const transformed = { ...(body as Record<string, unknown>) };
+    // The cloak adds aliases in place; isolate its ledger from the caller.
+    preserveToolMetadata(body, transformed, true);
     if (transformed.model !== model) {
       transformed.model = model;
     }
@@ -362,18 +394,20 @@ export class CliproxyapiExecutor extends BaseExecutor {
 
       const mcpMap = applyMcpToolNameRewrite(transformed);
 
-      const toolNameMap = new Map<string, string>(cloakMap);
-      for (const [alias, original] of mcpMap) {
-        toolNameMap.set(alias, original);
-      }
-      if (toolNameMap.size > 0) {
+      if (cloakMap.size > 0 || mcpMap.size > 0) {
+        const existing = transformed._toolNameMap instanceof Map ? transformed._toolNameMap : null;
+        const toolNameMap = new Map<string, string>(existing);
+        for (const [alias, original] of [...cloakMap, ...mcpMap]) {
+          toolNameMap.set(alias, existing?.get(original) ?? original);
+        }
         // Non-enumerable: chatCore reads this for response-side tool-name
         // restoration; the wire body must never carry it (also stripped in execute()).
         Object.defineProperty(transformed, "_toolNameMap", {
-          value: toolNameMap,
           enumerable: false,
           configurable: true,
           writable: true,
+          ...Object.getOwnPropertyDescriptor(transformed, "_toolNameMap"),
+          value: toolNameMap,
         });
       }
     }
@@ -387,7 +421,7 @@ export class CliproxyapiExecutor extends BaseExecutor {
     stream: boolean;
     credentials: ProviderCredentials;
     signal?: AbortSignal | null;
-    log?: any;
+    log?: ExecutorLog | null;
     upstreamExtraHeaders?: Record<string, string> | null;
   }) {
     // Resolve URL dynamically so settings table cliproxyapi_url is respected.
@@ -397,12 +431,22 @@ export class CliproxyapiExecutor extends BaseExecutor {
     const url = `${baseUrl}${endpoint}`;
     const shape = endpoint === "/v1/messages" ? "anthropic" : "openai";
     const headers = this.buildHeaders(input.credentials, input.stream);
-    const transformedBody = this.transformRequest(
+    let transformedBody = this.transformRequest(
       input.model,
       input.body,
       input.stream,
       input.credentials
     );
+    // CPA is a transparent backend: apply only capabilities actually learned
+    // for this provider/model, without adding static rules to an unknown first try.
+    const learned = getLearnedReasoningEffort(this.provider, input.model);
+    const effort = readBodyReasoningEffort(transformedBody);
+    const clamped = learned && effort ? clampToLearned(effort.toLowerCase(), learned) : null;
+    if (clamped !== null) {
+      const clampedBody = writeBodyReasoningEffort(transformedBody, clamped);
+      preserveToolMetadata(transformedBody, clampedBody);
+      transformedBody = clampedBody;
+    }
     mergeUpstreamExtraHeaders(headers, input.upstreamExtraHeaders);
 
     const timeoutSignal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
@@ -412,22 +456,52 @@ export class CliproxyapiExecutor extends BaseExecutor {
 
     input.log?.info?.("CPA", `CLIProxyAPI → ${url} (model: ${input.model}, shape: ${shape})`);
 
-    // _toolNameMap is an in-memory channel to chatCore for response-side
-    // tool name restoration; never send it over the wire.
-    const wireBody =
-      transformedBody && typeof transformedBody === "object"
-        ? JSON.stringify(transformedBody, (key, value) =>
-            key === "_toolNameMap" ? undefined : value
+    // _toolNameMap and _namespaceToolIdentityMap are in-memory channels to
+    // chatCore for response-side tool name restoration; never send them over
+    // the wire.
+    const serializeWire = (value: unknown) =>
+      value && typeof value === "object"
+        ? JSON.stringify(value, (key, v) =>
+            key === "_toolNameMap" || key === "_namespaceToolIdentityMap" ? undefined : v
           )
-        : JSON.stringify(transformedBody);
+        : JSON.stringify(value);
 
-    const response = await fetch(url, {
-      method: "POST",
-      headers,
-      body: wireBody,
-      signal: combinedSignal,
+    let response = await this.dispatchRequest(
+      url,
+      { method: "POST", headers, body: serializeWire(transformedBody), signal: combinedSignal },
+      input.credentials
+    );
+
+    // this override never calls super.execute(). The retry must use
+    // the same serializer so the in-memory tool maps never reach the wire.
+    const recovery = await applyReasoningEffortRecovery({
+      response,
+      url,
+      provider: this.provider,
+      model: input.model,
+      body: transformedBody,
+      fetchOptions: { method: "POST", headers, signal: combinedSignal },
+      fetchFn: (fetchUrl, fetchOpts) =>
+        this.dispatchRequest(fetchUrl, fetchOpts, input.credentials),
+      serializeBody: serializeWire,
+      log: input.log,
     });
-
+    response = recovery.response;
+    preserveToolMetadata(transformedBody, recovery.body);
+    transformedBody = recovery.body;
+    response = await applyFieldDowngradeRecovery({
+      response,
+      url,
+      provider: this.provider,
+      model: input.model,
+      body: transformedBody,
+      fetchOptions: { method: "POST", headers, signal: combinedSignal },
+      fetchFn: (fetchUrl, fetchOpts) =>
+        this.dispatchRequest(fetchUrl, fetchOpts, input.credentials),
+      serializeBody: serializeWire,
+      strippedFields: new Set(),
+      log: input.log,
+    });
     if (response.status === HTTP_STATUS.RATE_LIMITED) {
       input.log?.warn?.("CPA", `CLIProxyAPI rate limited: ${response.status}`);
     }

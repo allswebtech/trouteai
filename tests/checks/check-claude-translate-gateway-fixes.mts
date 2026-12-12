@@ -76,7 +76,7 @@ check(
 
 // ── thinking floor ───────────────────────────────────────────────────────────
 const executor = new DefaultExecutor("kilocode");
-const reasoningModel = "deepseek/deepseek-v4-pro";
+const reasoningModel = "deepseek/deepseek-v4-pro-0813";
 const floor = (body: Record<string, unknown>) =>
   executor.ensureThinkingBudget({ model: reasoningModel, ...body }, reasoningModel);
 check(
@@ -87,10 +87,16 @@ check(
   "a client max_completion_tokens below 4096 stays as sent",
   floor({ reasoning_effort: "high", max_completion_tokens: 900 }).max_completion_tokens === 900
 );
-check(
-  "a missing cap still gets the floor",
-  floor({ reasoning_effort: "high" }).max_tokens === 4096
-);
+{
+  // An absent cap is not made a 4096 ceiling: that cut long reasoning answers short. Only a
+  // zero or negative cap, which the upstream refuses, is repaired.
+  const sent = floor({ reasoning_effort: "high" });
+  check(
+    "a missing cap stays missing",
+    !("max_tokens" in sent) && !("max_completion_tokens" in sent),
+    JSON.stringify(sent)
+  );
+}
 check(
   "a zero cap still gets the floor",
   floor({ reasoning_effort: "high", max_tokens: 0 }).max_tokens === 4096

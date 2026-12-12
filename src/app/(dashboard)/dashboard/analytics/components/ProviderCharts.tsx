@@ -1,17 +1,12 @@
 "use client";
 
-import {
-  CartesianGrid,
-  Legend,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
+import { useMemo } from "react";
+import { LineChart } from "@trouteai/ui-kit/reporting-charts";
+import Card from "@/shared/components/Card";
 
 interface ProviderChartsProps {
+  /** Accessible name of the chart. */
+  ariaLabel: string;
   chartData: Array<Record<string, unknown>>;
   providers: string[];
   providerColors: Map<string, string>;
@@ -23,7 +18,13 @@ interface ProviderChartsProps {
   formatTooltipTimestamp: (value: string, _range: string) => string;
 }
 
+/**
+ * Remaining quota per provider over time: the kit LineChart on a fixed 0–100 % axis. A provider
+ * with no sample at a point has no measurement there; the line is drawn across the gap and the
+ * tooltip still reads it as unavailable.
+ */
 export default function ProviderCharts({
+  ariaLabel,
   chartData,
   providers,
   providerColors,
@@ -34,56 +35,45 @@ export default function ProviderCharts({
   formatPercent,
   formatTooltipTimestamp,
 }: ProviderChartsProps) {
+  const data = useMemo(
+    () =>
+      chartData.map((row, index) => {
+        const timestamp = String(row.timestamp ?? "");
+        return {
+          id: `${timestamp}#${index}`,
+          label: formatTimestamp(timestamp, range),
+          tooltipLabel: formatTooltipTimestamp(timestamp, range),
+          values: Object.fromEntries(
+            providers.map((provider) => {
+              const value = row[provider];
+              return [provider, typeof value === "number" ? value : null];
+            })
+          ),
+        };
+      }),
+    [chartData, providers, range, formatTimestamp, formatTooltipTimestamp]
+  );
+  const series = useMemo(
+    () =>
+      providers.map((provider) => ({
+        key: provider,
+        label: resolveProviderName(provider, nodeMap),
+        color: providerColors.get(provider),
+      })),
+    [providers, providerColors, resolveProviderName, nodeMap]
+  );
+
   return (
-    <div className="h-80 w-full rounded-card border border-border bg-surface px-3 py-4">
-      <ResponsiveContainer width="100%" height="100%">
-        <LineChart data={chartData} margin={{ top: 8, right: 16, bottom: 0, left: 0 }}>
-          <CartesianGrid stroke="var(--color-border)" strokeDasharray="3 3" vertical={false} />
-          <XAxis
-            dataKey="timestamp"
-            tickFormatter={(value) => formatTimestamp(String(value), range)}
-            tick={{ fill: "var(--color-text-muted)", fontSize: 12 }}
-            axisLine={{ stroke: "var(--color-border)" }}
-            tickLine={{ stroke: "var(--color-border)" }}
-            minTickGap={24}
-          />
-          <YAxis
-            domain={[0, 100]}
-            tickFormatter={formatPercent}
-            tick={{ fill: "var(--color-text-muted)", fontSize: 12 }}
-            axisLine={{ stroke: "var(--color-border)" }}
-            tickLine={{ stroke: "var(--color-border)" }}
-            width={44}
-          />
-          <Tooltip
-            labelFormatter={(value) => formatTooltipTimestamp(String(value), range)}
-            formatter={(value: number, name: string) => [formatPercent(value), name]}
-            contentStyle={{
-              backgroundColor: "var(--color-surface)",
-              borderColor: "var(--color-border)",
-              borderRadius: 8,
-              color: "var(--color-text-main)",
-              boxShadow: "var(--shadow-soft)",
-            }}
-            itemStyle={{ color: "var(--color-text-main)" }}
-            labelStyle={{ color: "var(--color-text-main)", fontWeight: 600 }}
-          />
-          <Legend />
-          {providers.map((provider) => (
-            <Line
-              key={provider}
-              type="monotone"
-              dataKey={provider}
-              name={resolveProviderName(provider, nodeMap)}
-              stroke={providerColors.get(provider) ?? "var(--color-primary)"}
-              strokeWidth={2.5}
-              dot={false}
-              activeDot={{ r: 4, strokeWidth: 0 }}
-              connectNulls
-            />
-          ))}
-        </LineChart>
-      </ResponsiveContainer>
-    </div>
+    <Card.Section>
+      <LineChart
+        ariaLabel={ariaLabel}
+        data={data}
+        series={series}
+        yDomain={[0, 100]}
+        connectNulls
+        valueFormatter={formatPercent}
+        height={264}
+      />
+    </Card.Section>
   );
 }

@@ -5,34 +5,38 @@ import {
   repairDisplacedToolResults,
   stripOrphanedToolResults,
 } from "./helpers/toolCallHelper.ts";
-import {
-  NON_ANTHROPIC_THINKING_PLACEHOLDER,
-  prepareClaudeRequest,
-} from "./helpers/claudeHelper.ts";
+import { NON_ANTHROPIC_THINKING_PLACEHOLDER, prepareClaudeRequest } from "./helpers/claudeHelper.ts";
 import { filterToOpenAIFormat, limitOpenAICacheBreakpoints } from "./helpers/openaiHelper.ts";
 import {
   providerAcceptsPromptCacheBreakpoint,
   providerHonorsOpenAIFormatCacheControl,
   resolveConnectionCacheOverride,
 } from "../utils/cacheControlPolicy.ts";
-import { requiresAuthenticReasoningContent } from "../utils/reasoningContentInjector.ts";
+import { isInternalReasoningPlaceholder } from "../utils/reasoningPlaceholder.ts";
 import {
   coerceToolSchemas,
   injectEmptyReasoningContentForToolCalls,
   injectOptionalEnumOmissionForTools,
+  injectOptionalStringOmissionForTools,
   sanitizeToolDescriptions,
 } from "./helpers/schemaCoercion.ts";
 import { getRequestTranslator, getResponseTranslator } from "./registry.ts";
 import { bootstrapTranslatorRegistry } from "./bootstrap.ts";
+import { scopeGeminiThoughtSignatureNamespace } from "../services/geminiThoughtSignatureStore.ts";
+import { extractResponsesWebSearchEvidence } from "./response/openai-responses/pureHelpers.ts";
 import { hasThinkingConfig, normalizeThinkingConfig } from "../services/provider.ts";
 import { INTERRUPTED_TOOL_RESULT } from "./helpers/toolResultOrder.ts";
 import { hoistSystemDirectiveEffort } from "./helpers/claudeRequestParts.ts";
 import { applyThinkingBudget } from "../services/thinkingBudget.ts";
 import { applyReasoningRuleDirective } from "@/lib/reasoningRouting/policy";
+import { getModelPreserveVideoUrl } from "@/lib/db/models/modelPreserveVideoUrl";
 import { getResolvedModelCapabilities, supportsReasoning } from "../services/modelCapabilities.ts";
 import { normalizeRoles, resolvePreserveDeveloperRole } from "../services/roleNormalizer.ts";
 import { demoteMidSystemMessages, hoistLeadingSystemMessage } from "./helpers/strictSystemHoist.ts";
+import { ensurePoeUserTurnHasText } from "./helpers/poeImageOnlyUserTurn.ts";
 import { acceptsInlineToolAdditions, hoistToolAdditions } from "./helpers/claudeDeferredTools.ts";
+import { ownMessages } from "./helpers/callerMessages.ts";
+import { isStrictResponsesToolHistoryEnabled } from "./helpers/responsesToolHistory.ts";
 import {
   buildToolCallCacheKey,
   createAssistantMessageCacheKeyer,
@@ -40,13 +44,16 @@ import {
   recordReplay,
   requiresReasoningReplay,
 } from "../services/reasoningCache.ts";
-import { isInternalReasoningPlaceholder } from "../utils/reasoningPlaceholder.ts";
-import { ownMessages } from "./helpers/callerMessages.ts";
-import { normalizeResponsesReasoningEffort } from "./request/openai-responses/helpers.ts";
+import {
+  mergeResponsesReasoningEffort,
+  REASONING_SUMMARY_OPT_OUT_MARKER,
+  RESPONSES_STORE_MARKER,
+} from "./request/openai-responses/helpers.ts";
+import { applyReasoningInputPolicy } from "../services/reasoningInputPolicy.ts";
+import { normalizeReasoningRequest } from "@/shared/reasoning/effortStandardization";
 import { newResponseId } from "../utils/responseId.ts";
 import { kiroClaudeDirectEnabled } from "../config/kiroClaudeDirect.ts";
 import { isKiroAnthropicAnswer } from "./response/kiro-to-claude.ts";
-import { scopeGeminiThoughtSignatureNamespace } from "../services/geminiThoughtSignatureStore.ts";
 
 bootstrapTranslatorRegistry();
 export { register } from "./registry.ts";
@@ -88,38 +95,51 @@ function normalizeResponsesInputItem(item) {
   return item;
 }
 
-// Promote a stray top-level Chat-Completions-shaped `reasoning_effort` into the
-// Responses-shaped `reasoning:{effort}` object, in place, removing the top-level key.
-// No-op when `reasoning` is already present (an explicit Responses-shaped value always
-// wins) or when `reasoning_effort` is absent.
-//
-// This exists for the SAME-FORMAT lane (source === target === OPENAI_RESPONSES), where
-// translateRequest's hub-and-spoke translation block is skipped entirely: a
-// caller that lands a top-level `reasoning_effort` there — e.g. applyNoThinkingAlias
-// on the OpenAI path, which runs upstream of model-format resolution and cannot know
-// yet whether the target lane is Responses-native — would otherwise reach the upstream
-// with BOTH an unrecognized top-level field AND no `reasoning.effort`, so suppression
-// silently does not take effect. The cross-format path (openai -> openai-responses)
-// already performs the equivalent promotion in toResponses.ts; this covers the lane
-// that promotion never runs on.
-function promoteStrayReasoningEffort(body) {
-  if (!body || typeof body !== "object") return body;
-  if (body.reasoning !== undefined) return body;
-  if (body.reasoning_effort === undefined) return body;
-
-  // With the model, so "max" stays "max" for a model that takes it (GPT-5.6 on Codex).
-  const effort = normalizeResponsesReasoningEffort(body.reasoning_effort, body.model);
-  if (effort) {
-    body.reasoning = { effort };
-  }
+// Fold a stray top-level Chat-Completions-shaped `reasoning_effort` into the Responses-shaped
+// `reasoning.effort`, in place, and drop the top-level key. An explicit nested effort wins; the
+// other `reasoning` fields are kept. This exists for the SAME-FORMAT lane (source === target ===
+// OPENAI_RESPONSES), where translateRequest skips the Chat-to-Responses converter.
+function promoteStrayReasoningEffort(body, model: unknown) {
+  if (!Object.hasOwn(body, "reasoning_effort")) return body;
+  const reasoning = mergeResponsesReasoningEffort(
+    body.reasoning,
+    body.reasoning_effort,
+    model ?? body.model
+  );
+  if (reasoning !== undefined) body.reasoning = reasoning;
   delete body.reasoning_effort;
   return body;
 }
 
-function normalizeOpenAIResponsesRequest(body) {
+function normalizeOpenAIResponsesRequest(body, model: unknown) {
   if (!body || typeof body !== "object") return body;
 
-  const normalized = promoteStrayReasoningEffort({ ...body });
+  const normalized = promoteStrayReasoningEffort({ ...body }, model);
+
+  // safety net: if a chat-shaped body reached Responses normalization
+  // without input, promote messages → input and map token/format fields.
+  if (normalized.input == null && Array.isArray(normalized.messages)) {
+    normalized.input = normalized.messages;
+    delete normalized.messages;
+  }
+  if (normalized.max_output_tokens == null) {
+    if (normalized.max_completion_tokens != null) {
+      normalized.max_output_tokens = normalized.max_completion_tokens;
+      delete normalized.max_completion_tokens;
+    } else if (normalized.max_tokens != null) {
+      normalized.max_output_tokens = normalized.max_tokens;
+      delete normalized.max_tokens;
+    }
+  } else {
+    delete normalized.max_tokens;
+    delete normalized.max_completion_tokens;
+  }
+  if (normalized.response_format != null && normalized.text == null) {
+    normalized.text = { format: normalized.response_format };
+    delete normalized.response_format;
+  } else if (normalized.response_format != null) {
+    delete normalized.response_format;
+  }
 
   if (typeof normalized.input === "string") {
     normalized.input = [
@@ -169,13 +189,47 @@ export function isReasoningOnlyReplayTarget(provider: unknown, model: unknown): 
     /(^|\/)deepseek/i.test(normalizedModel) ||
     normalizedProvider === "xiaomi-mimo" ||
     /(^|\/)mimo/i.test(normalizedModel) ||
-    requiresAuthenticReasoningContent(normalizedProvider, normalizedModel)
+    requiresReasoningReplay({
+      provider: normalizedProvider,
+      model: normalizedModel,
+      allowLegacyFallback: false,
+    })
   );
+}
+
+/**
+ * Projects the pivot transcript down to what `buildAssistantMessageCacheKey`
+ * digests (`role`, `name`, `content`, and `tool_calls[].{type, function.name,
+ * function.arguments}`). The caller keeps the result for the whole request, so
+ * nothing the digest ignores is retained: `reasoning_content` is dropped (the
+ * write side receives the upstream reasoning separately) and tool-call ids are
+ * dropped. `content` is shared by reference — the digest only reads it, and the
+ * Responses conversion that follows re-references content parts without mutating
+ * them.
+ */
+function snapshotReasoningReplayHistory(
+  messages: Array<Record<string, unknown>>
+): Array<Record<string, unknown>> {
+  return messages.map((message) => {
+    const record = message && typeof message === "object" ? message : {};
+    const snapshot: Record<string, unknown> = { role: record.role };
+    if (record.name !== undefined) snapshot.name = record.name;
+    if (record.content !== undefined) snapshot.content = record.content;
+    if (Array.isArray(record.tool_calls)) {
+      snapshot.tool_calls = record.tool_calls.map((toolCall) => {
+        const call = (toolCall ?? {}) as Record<string, unknown>;
+        const fn = (call.function ?? {}) as Record<string, unknown>;
+        return { type: call.type, function: { name: fn.name, arguments: fn.arguments } };
+      });
+    }
+    return snapshot;
+  });
 }
 
 type OpenAIReplayContext = {
   canReplayReasoningOnly: boolean;
-  requiresAuthenticReasoning: boolean;
+  provider: string;
+  model: string;
   reasoningCacheScope?: string | null;
   /** Key of a plain assistant turn, by its index (one keyer per pass, see below). */
   plainTurnKey: (messageIndex: number) => string;
@@ -240,10 +294,12 @@ function hasOpenAIToolCalls(msg: Record<string, unknown>): boolean {
  * needs the field) the placeholder. Edits the translator's own copy of the message.
  */
 function replayOpenAIReasoningMessage(
-  msg: Record<string, unknown>,
+  msg: Record<string, unknown> | null | undefined,
   messageIndex: number,
   ctx: OpenAIReplayContext
 ): void {
+  if (!msg || msg.role !== "assistant") return;
+
   // Moonshot `partial` messages are output prefixes, not completed prior
   // assistant turns. Never attach replayed or placeholder reasoning to them.
   if (msg.partial === true) {
@@ -273,21 +329,16 @@ function replayOpenAIReasoningMessage(
     delete msg.reasoning;
   }
 
-  const hasToolCalls = hasOpenAIToolCalls(msg);
-  // For DeepSeek replay targets, a plain (non-tool-call) assistant turn must
-  // ALSO carry reasoning_content in thinking mode, or DeepSeek V4+ returns 400:
-  // "The reasoning_content in the thinking mode must be passed back to the API."
-  // Enter the replay path when the field is MISSING or empty — not only
-  // when it is already present (the previous gate only matched messages that
-  // already had the field, so stripped-history turns from clients like Cursor
-  // were skipped and forwarded without reasoning_content).
+  const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  const hasToolCalls = toolCalls.length > 0;
+  // DeepSeek V4 and Xiaomi MiMo want reasoning back on a plain (non-tool-call) assistant turn
+  // too: enter the replay path when the field is missing or empty, not only when it is present
+  // (clients such as Cursor strip it from the history).
   const shouldReplayReasoningOnly =
     !hasToolCalls && ctx.canReplayReasoningOnly && !hasNonEmptyReasoningContent(msg);
 
   if (!hasToolCalls && !shouldReplayReasoningOnly) {
-    // Strip empty reasoning_content on non-tool-call messages we are NOT
-    // replaying (e.g. non-DeepSeek targets); an empty string has no meaningful
-    // value to send and may confuse some upstreams.
+    // Not replayed here: an empty reasoning_content carries nothing and may confuse an upstream.
     if (msg.reasoning_content === "") delete msg.reasoning_content;
     return;
   }
@@ -297,7 +348,10 @@ function replayOpenAIReasoningMessage(
 
   // Inside the request's scope (its API key and session) only: clients reuse ids such as
   // `call_0`, and another caller's reasoning must never come back.
-  const firstCall = hasToolCalls ? (msg.tool_calls as Array<{ id?: unknown }>)[0] : null;
+  const firstCall =
+    toolCalls[0] && typeof toolCalls[0] === "object" && !Array.isArray(toolCalls[0])
+      ? (toolCalls[0] as Record<string, unknown>)
+      : null;
   const cacheKey = hasToolCalls
     ? typeof firstCall?.id === "string" && firstCall.id
       ? buildToolCallCacheKey(ctx.reasoningCacheScope, firstCall.id)
@@ -312,49 +366,10 @@ function replayOpenAIReasoningMessage(
     }
   }
 
-  // Native Moonshot K3/K2.7 accepts only the real prior reasoning. If it
-  // was not supplied and the cache missed, leave it absent so upstream can
-  // enforce its contract instead of corrupting history with a placeholder.
-  if (ctx.requiresAuthenticReasoning) {
-    if (msg.reasoning_content === "") delete msg.reasoning_content;
-    return;
-  }
-
-  // Cache miss fallback — use a non-empty placeholder.
-  // Empty string causes DeepSeek V4+ to reject with 400:
-  // "reasoning_content in the thinking mode must be passed back to the API."
-  // Note: injectEmptyReasoningContentForToolCalls may have pre-set
-  // reasoning_content="" before the cache lookup, so we check for
-  // both undefined AND empty string here.
-  //
-  // Applies to tool-call messages AND to plain (non-tool-call) assistant turns
-  // on DeepSeek replay targets. Without the placeholder on plain turns,
-  // a multi-turn text conversation whose reasoning_content the client stripped
-  // is forwarded to DeepSeek without the field and rejected with 400.
-  if (!msg.reasoning_content) msg.reasoning_content = NON_ANTHROPIC_THINKING_PLACEHOLDER;
-}
-
-/**
- * What of each pivot message the replay cache keys a plain turn on (role, name, content, tool
- * names and arguments), for the caller's write side: a Responses body has no `messages`.
- */
-function snapshotReasoningReplayHistory(
-  messages: Array<Record<string, unknown>>
-): Array<Record<string, unknown>> {
-  return messages.map((message) => {
-    const record = message && typeof message === "object" ? message : {};
-    const snapshot: Record<string, unknown> = { role: record.role };
-    if (record.name !== undefined) snapshot.name = record.name;
-    if (record.content !== undefined) snapshot.content = record.content;
-    if (Array.isArray(record.tool_calls)) {
-      snapshot.tool_calls = record.tool_calls.map((toolCall) => {
-        const call = (toolCall ?? {}) as Record<string, unknown>;
-        const fn = (call.function ?? {}) as Record<string, unknown>;
-        return { type: call.type, function: { name: fn.name, arguments: fn.arguments } };
-      });
-    }
-    return snapshot;
-  });
+  // A cache miss: every replay target gets the placeholder (an empty field may be pre-set by
+  // injectEmptyReasoningContentForToolCalls). Without it a multi-turn conversation whose
+  // reasoning_content the client stripped is refused with a 400 by DeepSeek and MiMo.
+  msg.reasoning_content = NON_ANTHROPIC_THINKING_PLACEHOLDER;
 }
 
 /** @param options.normalizeToolCallId - When true, use 9-char tool call ids (e.g. Mistral); when false, leave ids as-is */
@@ -375,6 +390,16 @@ const OPENAI_INCOMPATIBLE_ECHO_FIELDS = [
   "cache_control",
 ];
 
+/** A top-level `thread` object marks a Claude message-threads delta body. */
+function carriesMessageThread(body: unknown): boolean {
+  const thread = (body as { thread?: unknown } | null)?.thread;
+  return thread !== null && typeof thread === "object" && !Array.isArray(thread);
+}
+
+/**
+ * Translate a request between protocols, applying target-specific compatibility rules and
+ * enforcing attachment preservation for CI dispatch.
+ */
 export function translateRequest(
   sourceFormat,
   targetFormat,
@@ -390,19 +415,37 @@ export function translateRequest(
     preserveCacheControl?: boolean;
     signatureNamespace?: string | null;
     preCompressionBody?: Record<string, unknown> | null;
-    /** The owner of the request's replayed reasoning (buildReasoningCacheScope): API key, session. */
     reasoningCacheScope?: string | null;
-    /**
-     * Gets the OpenAI-format pivot transcript of a request for a Responses target. A
-     * Responses body has `input`, not `messages`, so the caller cannot rebuild it, and the cache
-     * keys a plain assistant turn on exactly this transcript: the write side digests the same one.
-     */
+    /** Receives the normalized OpenAI-format transcript the reasoning replay pass
+     *  digested for a Responses-API target. A Responses body carries `input`, not
+     *  `messages`, so the caller cannot recover that transcript from the returned
+     *  body; the replay cache keys plain (non-tool-call) assistant turns on exactly
+     *  this transcript, and the write side must digest the same one. */
     onReasoningReplayHistory?: (messages: Array<Record<string, unknown>>) => void;
     /** UA-detected GitHub Copilot client. Forwarded to translators via the
      *  transient `_copilotClient` credential flag (see openai-responses → openai). */
     copilotClient?: boolean;
+    /** Per-conversation key for the Antigravity upstream sessionId (prompt-cache scope). */
+    antigravitySessionKey?: string | null;
   }
 ) {
+  if (sourceFormat === FORMATS.OPENAI_RESPONSE) sourceFormat = FORMATS.OPENAI_RESPONSES;
+  if (targetFormat === FORMATS.OPENAI_RESPONSE) targetFormat = FORMATS.OPENAI_RESPONSES;
+
+  // Only Anthropic holds message-thread state. A `thread` delta (the message-threads beta) omits
+  // the earlier turns, so a translated route would answer with no history. Refuse it with the
+  // code that makes Claude Code resend the full conversation. Same gate as the tool additions.
+  if (
+    sourceFormat === FORMATS.CLAUDE &&
+    !(targetFormat === FORMATS.CLAUDE && acceptsInlineToolAdditions(provider)) &&
+    carriesMessageThread(body)
+  ) {
+    throw Object.assign(new Error("message threads are not supported on translated routes"), {
+      statusCode: 400,
+      errorType: "invalid_request_error",
+      details: { error_code: "thread_unsupported_request" },
+    });
+  }
   // Claude Code's inline tool_addition blocks reach only Anthropic-native targets; everywhere
   // else their definitions move into tools[] (copy-on-write).
   const hoistDeferredTools =
@@ -411,29 +454,48 @@ export function translateRequest(
   // The translator edits messages in place (tool call ids, reasoning, roles); a combo shares
   // message objects between its targets, so it works on its own copies.
   let result = ownMessages(
-    hoistDeferredTools && body && typeof body === "object" ? hoistToolAdditions(body) : body
+    normalizeReasoningRequest(hoistDeferredTools ? hoistToolAdditions(body) : body, provider)
   );
   const use9CharId = options?.normalizeToolCallId === true;
   const preserveDeveloperRole = options?.preserveDeveloperRole;
   const connectionCacheOverride = resolveConnectionCacheOverride(
     (credentials as { providerSpecificData?: unknown } | null)?.providerSpecificData
   );
+  const normalizedProvider = String(provider ?? "");
+  const normalizedModel = String(model ?? "");
+  const isKimiCoding =
+    normalizedProvider === "kimi-coding" || normalizedProvider === "kimi-coding-apikey";
 
-  // A Claude request's effort for this turn can sit on the last system directive (a change made
-  // mid-conversation). The steps below read only the top-level effort, so move it there first.
-  // A "default" reasoning rule matched without seeing the directive and would overwrite it, so
-  // then the directive stays in the messages and the translator reads it from there.
+  // GLM-family upstreams (Z.AI / Zhipu console gateways) reject messages arrays
+  // with no role:"user" turn (400 [1214] "The messages parameter is illegal").
+  // Pure tool-loop continuations from coding agents produce exactly that shape
+  // after Claude→OpenAI conversion, so flag those providers to have the source→
+  // openai translator append a synthetic user turn when none survives.
+  const isGlmFamilyUpstream =
+    ["opencode-go", "opencode-zen"].includes(normalizedProvider) ||
+    /glm|zhipu|z-ai/i.test(normalizedModel);
+
+  // Claude → OpenAI shaped targets take the turn's effort from the last system directive.
+  // The steps below read only the top-level effort, so move it there first. A `default` rule
+  // was matched without seeing the directive and would overwrite it: the directive stays in
+  // the messages and the translator reads it from there.
   if (
     sourceFormat === FORMATS.CLAUDE &&
     targetFormat !== FORMATS.CLAUDE &&
+    (targetFormat === FORMATS.OPENAI || !getRequestTranslator(sourceFormat, targetFormat)) &&
     (result as { _trouteaiReasoningRule?: { effortMode?: string } })?._trouteaiReasoningRule
       ?.effortMode !== "default"
   ) {
     result = hoistSystemDirectiveEffort(result);
   }
 
-  // Phase 2: Apply thinking budget control before normalization
-  result = applyThinkingBudget(result);
+  // Phase 2: Apply thinking budget control before normalization. Gemini targets receive
+  // the model so a native thinkingLevel reaches the translator instead of a lossy budget.
+  // Claude -> Antigravity is excluded: claude-to-openai drops the level on the hub path.
+  const readsNativeGeminiLevel =
+    targetFormat === FORMATS.GEMINI ||
+    (targetFormat === FORMATS.ANTIGRAVITY && sourceFormat !== FORMATS.CLAUDE);
+  result = applyThinkingBudget(result, null, readsNativeGeminiLevel ? normalizedModel : undefined);
   // Explicit reasoning-routing policies are final. The marker is internal and is
   // consumed here before any provider translation can see it.
   result = applyReasoningRuleDirective(result);
@@ -441,23 +503,67 @@ export function translateRequest(
   // Normalize thinking config: remove if lastMessage is not user
   normalizeThinkingConfig(result);
 
+  // Resolve the replay contract before Responses input is converted: conversion
+  // must know whether reasoning items are protocol history rather than display metadata.
+  const resolvedCapabilities = getResolvedModelCapabilities({
+    provider: normalizedProvider,
+    model: normalizedModel,
+  });
+  const replayRequirements = {
+    provider: normalizedProvider,
+    model: normalizedModel,
+    thinkingEnabled: hasThinkingConfig(result),
+    supportsReasoning: supportsReasoning({
+      provider: normalizedProvider,
+      model: normalizedModel,
+    }),
+    interleavedField: resolvedCapabilities?.interleavedField ?? null,
+  };
+  const isReasoner = requiresReasoningReplay(replayRequirements);
+  const requiresExplicitReasoningReplay = requiresReasoningReplay({
+    ...replayRequirements,
+    allowLegacyFallback: false,
+  });
+  const preserveResponsesReasoning = sourceFormat === FORMATS.OPENAI_RESPONSES && isReasoner;
+  const canReplayReasoningOnly = isReasoningOnlyReplayTarget(normalizedProvider, normalizedModel);
+  // One replay context per pass: the plain-turn keys are taken from the messages of that pass.
+  const replayContextFor = (messages: Array<Record<string, unknown>>): OpenAIReplayContext => ({
+    canReplayReasoningOnly,
+    provider: normalizedProvider,
+    model: normalizedModel,
+    reasoningCacheScope: options?.reasoningCacheScope,
+    plainTurnKey: plainTurnKeys(messages, options?.reasoningCacheScope, canReplayReasoningOnly),
+  });
+
+  // In strict tool-history mode the Responses translator validates the history, so do not
+  // normalize malformed arguments or synthesize empty outputs before that boundary. Reordering
+  // a displaced tool result next to its call invents nothing, so it applies in both modes.
+  const strictResponsesHistory =
+    targetFormat === FORMATS.OPENAI_RESPONSES && isStrictResponsesToolHistoryEnabled();
+
   // Ensure tool_calls have id; optionally normalize to 9-char for providers like Mistral
-  ensureToolCallIds(result, { use9CharId });
+  if (!strictResponsesHistory) ensureToolCallIds(result, { use9CharId });
 
-  // Fix missing tool responses (insert empty tool_result if needed; for Kiro a failed result
-  // that says the call was interrupted)
-  // Results a client placed after a later message go back into their turn first.
+  // Results a client placed after a later message go back into their turn first. Then fill
+  // missing tool responses (an empty tool_result; for Kiro a failed result that says the call
+  // was interrupted).
   repairDisplacedToolResults(result);
-  fixMissingToolResponses(
-    result,
-    targetFormat === FORMATS.KIRO
-      ? { interrupted: INTERRUPTED_TOOL_RESULT, nextTurnOnly: true }
-      : {}
-  );
+  if (!strictResponsesHistory) {
+    fixMissingToolResponses(
+      result,
+      targetFormat === FORMATS.KIRO
+        ? { interrupted: INTERRUPTED_TOOL_RESULT, nextTurnOnly: true }
+        : {}
+    );
+  }
 
-  // Strip orphaned tool results (tool_result/role:tool with no matching tool_call). Kiro keeps
-  // a Claude-format orphan's content as text (its call was compacted away, its result was not).
-  stripOrphanedToolResults(result, { keepText: targetFormat === FORMATS.KIRO });
+  // Claude reconciliation preserves orphaned tool output as labelled user text.
+  // Keep the raw result carriers until the target translator can perform that
+  // lossless conversion; other target formats retain the strict orphan filter. Kiro keeps a
+  // Claude-format orphan's content as text (its call was compacted away, its result was not).
+  if (targetFormat !== FORMATS.CLAUDE && !strictResponsesHistory) {
+    stripOrphanedToolResults(result, { keepText: targetFormat === FORMATS.KIRO });
+  }
 
   // Normalize roles: developer→system unless preserved, system→user for incompatible models.
   // This handles (1) sourceFormat openai with messages containing developer → non-openai target
@@ -479,8 +585,15 @@ export function translateRequest(
   // execute — so a client-injected mid-array system message (OpenCode/Kilo Code style
   // clients) is still normalized before reaching the upstream. No-op for non-strict
   // providers and for already-compliant requests (prompt-cache prefix stability).
-  // A Claude request is left out: its system turns are demoted in place after the translation
-  // (demoteMidSystemMessages below), since hoisting the Claude array reorders the conversation.
+  //
+  // excluded when sourceFormat===CLAUDE, because claude-to-openai.ts's
+  // demoteMidSystem already enforces this same restriction, in position, for every
+  // provider on that path. Running this pre-translation hoist first relocated the
+  // mid-array system message to index 0 of the *Claude* array before translation, so
+  // the demote-in-place downstream inherited the wrong (hoisted) position instead of
+  // the original chronological one — reordering the conversation. claude-to-openai.ts
+  // is the only request translator registered for CLAUDE→OPENAI (bootstrap.ts), so no
+  // other path is left unprotected by skipping the hoist here.
   if (
     targetFormat === FORMATS.OPENAI &&
     sourceFormat !== FORMATS.CLAUDE &&
@@ -488,6 +601,26 @@ export function translateRequest(
     Array.isArray(result.messages)
   ) {
     result.messages = hoistLeadingSystemMessage(result.messages, provider);
+  }
+
+  // GLM-family upstreams (Z.AI / Zhipu console gateways) reject messages arrays
+  // with no role:"user" turn (400 [1214] "The messages parameter is illegal") —
+  // ALSO on the SAME-FORMAT (openai→openai) lane, where no source→openai
+  // translator runs to apply the _ensureUserTurn credential flag. Agent
+  // tool-loop continuations reach exactly that shape when every inbound user
+  // turn was tool_result-only and context compression evicted the original
+  // prompt (production evidence: opencode-go/glm-5.3-flash, 37× in one day).
+  // Mirrors claude-to-openai.ts's _ensureUserTurn branch: appending at the end
+  // keeps every earlier byte identical for upstream prompt caches.
+  if (
+    isGlmFamilyUpstream &&
+    targetFormat === FORMATS.OPENAI &&
+    Array.isArray(result.messages) &&
+    !result.messages.some(
+      (m) => m && typeof m === "object" && (m as Record<string, unknown>).role === "user"
+    )
+  ) {
+    result.messages.push({ role: "user", content: "(continue)" });
   }
 
   // If same format, skip translation steps
@@ -501,16 +634,31 @@ export function translateRequest(
       useDirectTranslator(sourceFormat, targetFormat)
     ) {
       // Thread the routed provider id so target translators can apply provider-specific
-      // quirks (e.g. Vertex rejects function_call.id). Kiro also takes the client's body
-      // from before compression: its first user message seeds the conversation id.
+      // quirks (e.g. Vertex rejects function_call.id).
+      // Also thread signatureNamespace so Claude→Gemini can re-attach cached
+      // thoughtSignature on tool-use history (parity with the hub path).
+      // Kiro also takes the client's body from before compression: its first user message
+      // seeds the conversation id.
+      const hasNs = options?.signatureNamespace != null;
+      const hasProvider = provider != null;
+      const agySessionKey = options?.antigravitySessionKey || null;
       const kiroPreCompression =
         targetFormat === FORMATS.KIRO && options?.preCompressionBody != null;
       const directCredentials =
-        provider != null || kiroPreCompression
+        hasNs || hasProvider || agySessionKey || kiroPreCompression
           ? {
               ...(credentials && typeof credentials === "object" ? credentials : {}),
-              ...(provider != null ? { _provider: provider } : {}),
+              ...(agySessionKey ? { _antigravitySessionKey: agySessionKey } : {}),
+              ...(hasProvider ? { _provider: provider } : {}),
               ...(kiroPreCompression ? { _preCompressionBody: options.preCompressionBody } : {}),
+              ...(hasNs
+                ? {
+                    _signatureNamespace: scopeGeminiThoughtSignatureNamespace(
+                      options.signatureNamespace,
+                      model
+                    ),
+                  }
+                : {}),
             }
           : credentials;
       result = directTranslator(model, result, stream, directCredentials);
@@ -531,17 +679,24 @@ export function translateRequest(
           const preserveCacheControl =
             options?.preserveCacheControl === true &&
             providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride, model);
-          // The routed provider lets claudeToOpenAIRequest keep service_tier only for targets
-          // that take it.
+          // Routed provider id lets claudeToOpenAIRequest keep service_tier only for
+          // targets that accept it.
           const hasStep1Provider = provider != null;
           const step1Credentials =
-            options?.copilotClient || hasTargetHint || hasStep1Provider || preserveCacheControl
+            options?.copilotClient ||
+            hasTargetHint ||
+            hasStep1Provider ||
+            preserveCacheControl ||
+            preserveResponsesReasoning ||
+            isGlmFamilyUpstream
               ? {
                   ...(credentials && typeof credentials === "object" ? credentials : {}),
                   ...(options?.copilotClient ? { _copilotClient: true } : {}),
                   ...(hasTargetHint ? { _targetFormat: targetFormat } : {}),
                   ...(hasStep1Provider ? { _provider: provider } : {}),
                   ...(preserveCacheControl ? { _preserveCacheControl: true } : {}),
+                  ...(preserveResponsesReasoning ? { _preserveReasoningContent: true } : {}),
+                  ...(isGlmFamilyUpstream ? { _ensureUserTurn: true } : {}),
                 }
               : credentials;
           result = toOpenAI(model, result, stream, step1Credentials);
@@ -566,30 +721,28 @@ export function translateRequest(
         }
       }
 
-      // A Responses target loses `messages` in step 2, so the caller gets the OpenAI pivot's
-      // transcript here, for every source format, for the write side (the replay cache keys
-      // plain turns on it). No replay on this pass: the Chat -> Responses step drops
-      // reasoning_content, so a lookup here would only count replays that never reach the
-      // upstream. Run replayOpenAIReasoningMessage here once that step sends reasoning items.
-      if (targetFormat === FORMATS.OPENAI_RESPONSES && Array.isArray(result.messages)) {
-        const pivotProvider = String(provider ?? "");
-        const pivotModel = String(model ?? "");
-        const pivotReasoner =
-          pivotProvider !== "kimi-coding" &&
-          pivotProvider !== "kimi-coding-apikey" &&
-          requiresReasoningReplay({
-            provider: pivotProvider,
-            model: pivotModel,
-            thinkingEnabled: hasThinkingConfig(result),
-            supportsReasoning: supportsReasoning({ provider: pivotProvider, model: pivotModel }),
-            interleavedField:
-              getResolvedModelCapabilities({ provider: pivotProvider, model: pivotModel })
-                ?.interleavedField ?? null,
-          });
-        if (pivotReasoner) {
-          const messages = result.messages as Array<Record<string, unknown>>;
-          options?.onReasoningReplayHistory?.(snapshotReasoningReplayHistory(messages));
-        }
+      // Reasoning replay for Responses-API targets runs on the OpenAI pivot, before
+      // the Responses conversion discards `messages`. It used to be gated on
+      // `sourceFormat === "openai"`, which left Anthropic Messages clients (Claude →
+      // OpenAI → Responses) with no replay at all: the generic pass further down only
+      // sees `result.messages`, and a Responses body has none. The pivot is the same
+      // transcript the replay cache keys plain turns on, so report it to the caller
+      // for the write side (DeepSeek requires every prior turn's reasoning
+      // once `tools` is present). Known divergence: a `_ensureUserTurn` synthetic
+      // user turn appended by step 1 is part of this transcript but not of the
+      // client's next request, so that (tool-loop-only) shape keys a plain turn
+      // the next read cannot match — it degrades to a cache miss, never a wrong hit.
+      if (
+        targetFormat === FORMATS.OPENAI_RESPONSES &&
+        isReasoner &&
+        Array.isArray(result.messages)
+      ) {
+        const messages = result.messages as Array<Record<string, unknown>>;
+        // Taken before the pass changes a turn, and handed to the write side unchanged.
+        const history = snapshotReasoningReplayHistory(messages);
+        const ctx = replayContextFor(messages);
+        messages.forEach((msg, messageIndex) => replayOpenAIReasoningMessage(msg, messageIndex, ctx));
+        options?.onReasoningReplayHistory?.(history);
       }
 
       // Step 2: openai -> target (if target is not openai)
@@ -600,18 +753,22 @@ export function translateRequest(
           const hasPreCompression = options?.preCompressionBody != null;
           const hasCopilot = options?.copilotClient === true;
           const hasProvider = provider != null;
+          const agySessionKey = options?.antigravitySessionKey || null;
           const translationCredentials =
-            hasNs || hasPreCompression || hasCopilot || hasProvider
+            hasNs || hasPreCompression || hasCopilot || hasProvider || agySessionKey
               ? {
                   ...(credentials && typeof credentials === "object" ? credentials : {}),
-                  // Scoped by model family, the same key the answer stream stores under, so a Claude
-                  // model on the same connection never replays a Gemini signature.
+                  ...(agySessionKey ? { _antigravitySessionKey: agySessionKey } : {}),
                   ...(hasNs
                     ? {
                         _signatureNamespace: scopeGeminiThoughtSignatureNamespace(
                           options.signatureNamespace,
                           model
                         ),
+                        // Raw connection id (chatCore threads the serving connection as
+                        // signatureNamespace): openai-to-claude binds the Claude signed-
+                        // thinking restore on it (signatures are org-scoped).
+                        _connectionId: options.signatureNamespace,
                       }
                     : {}),
                   ...(hasPreCompression ? { _preCompressionBody: options.preCompressionBody } : {}),
@@ -621,9 +778,11 @@ export function translateRequest(
                   ...(hasProvider ? { _provider: provider } : {}),
                 }
               : credentials;
-          // The step-2 translators build a new object, which drops the identity map step 1
-          // attached; without it namespace sub-tool calls come back flattened, and a Responses
-          // client (Codex) refuses them as an unsupported call.
+          // carry the Responses namespace identity map across the pivot.
+          // Target translators return a brand-new object (buildKiroPayload et
+          // al.), dropping the non-enumerable property step 1 attached; the
+          // seam then gets null and namespace sub-tool calls come back
+          // flattened, which Codex rejects with `unsupported call: <name>`.
           const identityMap = (result as Record<string, unknown>)?._namespaceToolIdentityMap;
           const translated = fromOpenAI(model, result, stream, translationCredentials);
           if (
@@ -645,29 +804,6 @@ export function translateRequest(
     }
   }
 
-  // Resolve reasoning-replay status up-front: it gates both the reasoning_content
-  // strip in filterToOpenAIFormat below (it must NOT strip client reasoning for
-  // replay providers) and the cache re-injection further down.
-  const normalizedProvider = String(provider ?? "");
-  const normalizedModel = String(model ?? "");
-  const isKimiCoding =
-    normalizedProvider === "kimi-coding" || normalizedProvider === "kimi-coding-apikey";
-  const requiresAuthenticReasoning = requiresAuthenticReasoningContent(
-    normalizedProvider,
-    normalizedModel
-  );
-  const resolvedCapabilities = getResolvedModelCapabilities({
-    provider: normalizedProvider,
-    model: normalizedModel,
-  });
-  const isReasoner = requiresReasoningReplay({
-    provider: normalizedProvider,
-    model: normalizedModel,
-    thinkingEnabled: hasThinkingConfig(result),
-    supportsReasoning: supportsReasoning({ provider: normalizedProvider, model: normalizedModel }),
-    interleavedField: resolvedCapabilities?.interleavedField ?? null,
-  });
-
   // Claude -> OpenAI for a provider that takes a system message only first: later system turns
   // become user turns where they are.
   if (
@@ -684,22 +820,28 @@ export function translateRequest(
     // Preserve client cache_control breakpoints only for providers that
     // honor explicit OpenAI-format markers (DashScope/alibaba, Xiaomi MiMo) when
     // requested upstream; generic/implicit-cache OpenAI providers stay stripped.
-    // The model matters for a provider that serves several vendors (OpenRouter: anthropic/* only).
     const preserveOpenAICacheControl =
       options?.preserveCacheControl === true &&
       providerHonorsOpenAIFormatCacheControl(provider, connectionCacheOverride, model);
     result = filterToOpenAIFormat(result, {
       preserveCacheControl: preserveOpenAICacheControl,
       preservePromptCacheBreakpoint: providerAcceptsPromptCacheBreakpoint(provider),
-      // Regression guard: keep client reasoning_content for replay providers.
+      // regression guard: keep client reasoning_content for replay providers.
       preserveReasoningContent: isReasoner,
-      // Moonshot's Chat API accepts its own OpenAI-compatible `video_url` block.
-      preserveVideoUrl: normalizedProvider === "moonshot" || normalizedProvider === "kimi",
-      // The same decision normalizeRoles made above; never undo it here.
+      // Per-provider/model preserveVideoUrl flag from compat overrides.
+      // Falls back to true for moonshot/kimi when unset (legacy behavior).
+      // gemini-web uploads video parts itself (open-sse/executors/gemini-web/attachments.ts).
+      preserveVideoUrl:
+        getModelPreserveVideoUrl(normalizedProvider, normalizedModel) ??
+        (normalizedProvider === "moonshot" ||
+          normalizedProvider === "kimi" ||
+          normalizedProvider === "gemini-web"),
+      // Same decision normalizeRoles made above — never undo it here.
       preserveDeveloperRole: resolvePreserveDeveloperRole(preserveDeveloperRole, provider),
     });
     // OpenRouter relays the breakpoints to Anthropic, which takes 4 at most. The Claude target
     // path caps them in prepareClaudeRequest; Bedrock's executor caps its cache points itself.
+    // Copy-on-write: the client's content blocks are shared with a combo's other targets.
     if (preserveOpenAICacheControl && normalizedProvider === "openrouter") {
       limitOpenAICacheBreakpoints(result);
     }
@@ -724,7 +866,15 @@ export function translateRequest(
 
   // Normalize openai-responses input shape for providers that require list input.
   if (targetFormat === FORMATS.OPENAI_RESPONSES) {
-    result = normalizeOpenAIResponsesRequest(result);
+    result = normalizeOpenAIResponsesRequest(result, model);
+    // Sanitize reasoning input items for Responses targets (strip plaintext content for opaque backends)
+    applyReasoningInputPolicy(result as Record<string, unknown>, "responses", {
+      provider,
+      preserveEncryptedReasoning:
+        (credentials as { providerSpecificData?: { preserveEncryptedReasoning?: boolean } } | null)
+          ?.providerSpecificData?.preserveEncryptedReasoning === true,
+      onIncompatibleReasoning: "drop",
+    });
   }
 
   // Second role normalization: only for OPENAI_RESPONSES. Here messages are built from input
@@ -746,6 +896,12 @@ export function translateRequest(
   }
 
   if (result.tools !== undefined) {
+    // Plain-string omission must run before coerceToolSchemas() strips `default`,
+    // so defaulted optional strings stay unsentinelled. Enum injection stays after
+    // coercion to preserve the pipeline.
+    if (targetFormat === FORMATS.OPENAI_RESPONSES) {
+      result.tools = injectOptionalStringOmissionForTools(result.tools);
+    }
     result.tools = coerceToolSchemas(result.tools);
     result.tools = sanitizeToolDescriptions(result.tools);
     if (targetFormat === FORMATS.OPENAI_RESPONSES) {
@@ -755,7 +911,7 @@ export function translateRequest(
 
   if (
     targetFormat === FORMATS.OPENAI &&
-    !requiresAuthenticReasoning &&
+    !requiresExplicitReasoningReplay &&
     result.messages &&
     Array.isArray(result.messages)
   ) {
@@ -781,18 +937,8 @@ export function translateRequest(
   // isReasoner / normalizedProvider / normalizedModel / resolvedCapabilities were
   // resolved up-front (before the OpenAI-format filter) so the reasoning strip
   // could honor reasoning-replay providers.
-  if (isReasoner && !isKimiCoding && result.messages && Array.isArray(result.messages)) {
-    const canReplayReasoningOnly = isReasoningOnlyReplayTarget(normalizedProvider, normalizedModel);
-    const ctx: OpenAIReplayContext = {
-      canReplayReasoningOnly,
-      requiresAuthenticReasoning: requiresAuthenticReasoning,
-      reasoningCacheScope: options?.reasoningCacheScope,
-      plainTurnKey: plainTurnKeys(
-        result.messages,
-        options?.reasoningCacheScope,
-        canReplayReasoningOnly
-      ),
-    };
+  if (isReasoner && result.messages && Array.isArray(result.messages)) {
+    const ctx = replayContextFor(result.messages);
 
     for (const [messageIndex, msg] of result.messages.entries()) {
       if (msg?.role !== "assistant") continue;
@@ -804,22 +950,30 @@ export function translateRequest(
         Array.isArray(msg.content) &&
         msg.content.some((b) => b?.type === "tool_use");
 
+      // ── OpenAI-format message (and a plain turn) ──
       if (!hasToolUseBlocks) {
         replayOpenAIReasoningMessage(msg, messageIndex, ctx);
         continue;
       }
 
       // ── Claude-format message ──
-      // Has tool_use blocks but no thinking block yet.
       // Reasoning models (Kimi K2, etc.) require a thinking block before tool_use
-      // on multi-turn or they regenerate the same tool call infinitely.
-      const hasThinkingBlock = msg.content.some(
+      // on multi-turn or they regenerate the same tool call infinitely. Kimi Code also gets
+      // an empty client thinking block filled.
+      const thinkingIdx = msg.content.findIndex(
         (b) => b?.type === "thinking" || b?.type === "redacted_thinking"
       );
-      if (hasThinkingBlock) continue;
+      const thinkingBlock = thinkingIdx === -1 ? null : msg.content[thinkingIdx];
+      const hasNonEmptyClientThinking =
+        thinkingBlock?.type === "thinking" &&
+        typeof thinkingBlock.thinking === "string" &&
+        thinkingBlock.thinking.trim().length > 0;
+      if (thinkingBlock && (!isKimiCoding || hasNonEmptyClientThinking)) continue;
 
       const firstToolUseIdx = msg.content.findIndex((b) => b?.type === "tool_use");
       const firstToolUseId = msg.content[firstToolUseIdx]?.id;
+      // Client reasoning wins above. Otherwise the cached reasoning of this call, then Kimi
+      // Code's empty protocol marker, then (where the upstream takes it) the placeholder.
       let thinking: string | null = null;
       if (typeof firstToolUseId === "string" && firstToolUseId) {
         thinking = lookupReasoning(
@@ -828,16 +982,21 @@ export function translateRequest(
         if (thinking) recordReplay();
       }
       if (!thinking) {
-        if (requiresAuthenticReasoning) continue;
-        // Fallback: inject placeholder (must be non-empty for kimi-coding)
-        thinking = NON_ANTHROPIC_THINKING_PLACEHOLDER;
+        if (isKimiCoding) thinking = "";
+        else if (requiresExplicitReasoningReplay) continue;
+        else thinking = NON_ANTHROPIC_THINKING_PLACEHOLDER;
       }
-      // A new content array: the blocks are the caller's (see ownMessages).
-      msg.content = [
-        ...msg.content.slice(0, firstToolUseIdx),
-        { type: "thinking", thinking },
-        ...msg.content.slice(firstToolUseIdx),
-      ];
+      // A new content array and block: the blocks are the caller's (see ownMessages).
+      const content = [...msg.content];
+      if (thinkingBlock) {
+        const filled = { ...thinkingBlock, type: "thinking", thinking };
+        delete filled.data;
+        delete filled.signature;
+        content[thinkingIdx] = filled;
+      } else {
+        content.splice(firstToolUseIdx, 0, { type: "thinking", thinking });
+      }
+      msg.content = content;
     }
   } else if (
     !isReasoner &&
@@ -854,7 +1013,83 @@ export function translateRequest(
     }
   }
 
+  // #<store-marker-leak>: a Responses-source request stashes the client's
+  // `store` intent under this internal marker (see the Responses -> OpenAI
+  // step above) so a later OpenAI -> Responses re-conversion can restore it
+  // as `store`. When the destination stays in Chat Completions shape (no
+  // such re-conversion happens), nothing else consumes the marker, and it
+  // was leaking verbatim into the real upstream request body — e.g. OpenAI
+  // itself rejects it with "Unknown parameter: '_trouteaiResponsesStore'".
+  // Always drop it here: any handler that still needs the client's original
+  // `store` value would have already read the marker before this point.
+  if (RESPONSES_STORE_MARKER in result) {
+    delete result[RESPONSES_STORE_MARKER];
+  }
+
+  // only the Codex executor understands the reasoning-summary opt-out
+  // marker; any other provider would forward it verbatim to its upstream.
+  if (REASONING_SUMMARY_OPT_OUT_MARKER in result && provider !== "codex") {
+    delete result[REASONING_SUMMARY_OPT_OUT_MARKER];
+  }
+
+  // the pre-translation hoist above normalizes the *source*
+  // message array, which a target translator can then undo. `claudeToOpenAI`
+  // pushes `body.system` as a fresh leading system message before appending the
+  // converted messages, so an already-hoisted system lands at index 1 again;
+  // a Responses-source request has no `messages` at all until translation, so
+  // the earlier call is a no-op for it. Re-run on the final outbound array —
+  // it is the only shape the upstream actually sees. Idempotent: same array
+  // reference for non-strict providers and already-compliant requests, so
+  // prompt-cache prefixes stay stable.
+  if (targetFormat === FORMATS.OPENAI && result.messages && Array.isArray(result.messages)) {
+    result.messages = hoistLeadingSystemMessage(result.messages, provider);
+    // Poe rejects image-only user turns (400 "invalid request error"); give them a
+    // text part. Poe-only — every other provider keeps the exact same payload.
+    result.messages = ensurePoeUserTurnHasText(result.messages, provider);
+  }
+
   return result;
+}
+
+// Shared per-stream web-search evidence record (created on first use).
+function getResponsesWebSearchEvidence(state) {
+  const existing = state._responsesWebSearchEvidence;
+  const evidence =
+    existing && typeof existing === "object" && Array.isArray(existing.calls)
+      ? existing
+      : { calls: [], citations: [] };
+  state._responsesWebSearchEvidence = evidence;
+  return evidence;
+}
+
+// Merge a call into the recorded ones: a later record for the same id fills in the
+// query / sources instead of duplicating the call.
+function mergeResponsesWebSearchCall(evidence, call) {
+  const previous = evidence.calls.find((entry) => entry.id === call.id);
+  if (!previous) {
+    evidence.calls.push(call);
+    return;
+  }
+  if (call.query) previous.query = call.query;
+  if (call.items.length > 0) previous.items = call.items;
+}
+
+// Accumulate the per-chunk web-search evidence (see extractResponsesWebSearchEvidence)
+// on the shared stream state. `output_item.added` announces a call without its action
+// and `output_item.done` carries the resolved action, so a later record for the same id
+// merges instead of duplicating the call.
+function accumulateResponsesWebSearchEvidence(state, chunk) {
+  if (!state || typeof state !== "object") return;
+  const { call, citations, revokeCallId, revokeCallIds } = extractResponsesWebSearchEvidence(chunk);
+  const revokedCallIds = revokeCallIds ?? (revokeCallId ? [revokeCallId] : []);
+  if (!call && citations.length === 0 && revokedCallIds.length === 0) return;
+  const evidence = getResponsesWebSearchEvidence(state);
+  // Drop placeholders resolved as unfinished calls or non-search actions before emitting.
+  if (revokedCallIds.length > 0) {
+    evidence.calls = evidence.calls.filter((entry) => !revokedCallIds.includes(entry.id));
+  }
+  if (call) mergeResponsesWebSearchCall(evidence, call);
+  for (const citation of citations) evidence.citations.push(citation);
 }
 
 // Translate response chunk: target -> openai -> source
@@ -868,6 +1103,19 @@ export function translateResponse(targetFormat, sourceFormat, chunk, state) {
 
   let results = [chunk];
   let openaiResults = null; // Store OpenAI intermediate results
+
+  // Claude Code WebSearch bridge, record half. A native Responses upstream (Codex)
+  // reports a server-side search as `web_search_call` items + `url_citation`
+  // annotations; accumulate them on the shared state so the OpenAI→Claude step below
+  // can emit the Anthropic server_tool_use + web_search_tool_result pair via the shared
+  // emitter. Recording is silent, so a Chat Completions client's stream is unchanged
+  // (only a CLAUDE client's output differs) and it is a no-op for every other target.
+  // Kept here (the hub entry point) rather than inside the Responses→OpenAI translator,
+  // whose size is frozen by the file-size ratchet; the extractor itself is pure and
+  // lives in that translator's leaf helpers.
+  if (targetFormat === FORMATS.OPENAI_RESPONSES) {
+    accumulateResponsesWebSearchEvidence(state, chunk);
+  }
 
   // Check for direct translation path first (e.g., Gemini → Claude, Kiro → Claude)
   const directTranslator = getResponseTranslator(targetFormat, sourceFormat);
@@ -961,6 +1209,10 @@ export function initState(sourceFormat) {
     finishReasonSent: false,
     usage: null,
     contentBlockIndex: -1,
+    // Client thinking intent threaded from the request side (claudeThinkingIntent): the
+    // response translator relays upstream reasoning as thinking blocks unless the client
+    // turned thinking off (false); undefined, it said nothing.
+    requestedThinking: undefined as boolean | undefined,
   };
 
   // Add openai-responses specific fields
@@ -983,6 +1235,7 @@ export function initState(sourceFormat) {
       inThinking: false,
       parseTextualReasoningTags: false,
       funcArgsBuf: {},
+      funcArgsEscapeState: {},
       funcNames: {},
       funcCallIds: {},
       funcArgsDone: {},

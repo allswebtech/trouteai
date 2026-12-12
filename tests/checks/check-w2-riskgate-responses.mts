@@ -27,6 +27,9 @@ const responsesBody = (output: string) => ({
     { type: "message", role: "user", content: [{ type: "input_text", text: "Show the file." }] },
     { type: "function_call", call_id: "call_1", name: "shell", arguments: '{"cmd":"cat key.txt"}' },
     { type: "function_call_output", call_id: "call_1", output },
+    // A later turn: lite keeps the tool results of the current turn whole and cuts older ones.
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] },
+    { type: "message", role: "user", content: [{ type: "input_text", text: "Thanks, go on." }] },
   ],
 });
 const config = (gate: boolean) =>

@@ -17,6 +17,12 @@ import { createProviderConnection } from "../../src/lib/db/providers.ts";
 import { createProviderNode } from "../../src/lib/db/providers/nodes.ts";
 import { initTranslators, translateRequest } from "../../open-sse/translator/index.ts";
 import { appendFileSync } from "node:fs";
+import { createApiKey } from "../../src/lib/db/apiKeys.ts";
+
+// The /v1 routes check the client's key themselves (an in-process call has no authz proxy
+// in front), so the requests carry a real key of the throwaway database.
+process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
+const CLIENT_KEY = ((await createApiKey("check client", "check-machine")) as { key: string }).key;
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -260,7 +266,7 @@ async function send(dialect: Dialect, body: any) {
   const headers: Record<string, string> = {
     "content-type": "application/json",
     accept: body.stream ? "text/event-stream" : "application/json",
-    authorization: "Bearer gateway-client-key",
+    authorization: `Bearer ${CLIENT_KEY}`,
     "user-agent": dialect === "messages" ? CLAUDE_CODE_UA : "example-client/1.0",
   };
   if (dialect === "messages") headers["anthropic-version"] = "2023-06-01";

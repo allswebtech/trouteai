@@ -1,7 +1,7 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { cn } from "@/shared/utils/cn";
+import SegmentedControl from "@/shared/components/SegmentedControl";
 import type { ServiceKind } from "@/shared/constants/providers";
 
 const KIND_ICON: Record<ServiceKind, string> = {
@@ -20,45 +20,30 @@ const KIND_ICON: Record<ServiceKind, string> = {
 
 interface ServiceKindTabsProps {
   kinds: ServiceKind[];
-  activeKind: ServiceKind;
-  onSelect: (kind: ServiceKind) => void;
   className?: string;
 }
 
 /**
  * Horizontal tab-strip for switching between provider service kinds
- * (embedding, image, tts, etc.).  Renders as compact pill-style chips,
- * consistent with the MediaProviderKindNav style.
+ * (embedding, image, tts, etc.) — the kit capsule tabs via the SegmentedControl adapter. Sits
+ * inside the `SegmentedTabs` that holds the active kind and its panel.
  */
-export function ServiceKindTabs({ kinds, activeKind, onSelect, className }: ServiceKindTabsProps) {
+export function ServiceKindTabs({ kinds, className }: ServiceKindTabsProps) {
   const t = useTranslations("media");
 
   if (kinds.length <= 1) return null;
 
   return (
-    <div className={cn("flex max-w-full flex-nowrap gap-2 overflow-x-auto overscroll-x-contain", className)}>
-      {kinds.map((kind) => {
-        const isActive = kind === activeKind;
-        const label = t(`kinds.${kind}`);
-        const icon = KIND_ICON[kind] ?? "category";
-        return (
-          <button
-            key={kind}
-            type="button"
-            onClick={() => onSelect(kind)}
-            aria-current={isActive ? "page" : undefined}
-            className={cn(
-              "inline-flex min-h-11 shrink-0 items-center gap-1.5 whitespace-nowrap px-3.5 py-1.5 rounded-full border text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/30",
-              isActive
-                ? "bg-primary/10 text-primary-text border-primary/30"
-                : "bg-surface border-border text-text-muted hover:text-text-main hover:bg-surface-2"
-            )}
-          >
-            <span className="material-symbols-outlined text-[13px] leading-none">{icon}</span>
-            {label}
-          </button>
-        );
-      })}
-    </div>
+    <SegmentedControl
+      semantics="tabs"
+      aria-label={t("serviceKindsAria")}
+      className={className}
+      size="sm"
+      options={kinds.map((kind) => ({
+        value: kind,
+        label: t(`kinds.${kind}`),
+        icon: KIND_ICON[kind] ?? "category",
+      }))}
+    />
   );
 }

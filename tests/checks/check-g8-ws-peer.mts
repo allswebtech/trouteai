@@ -58,7 +58,14 @@ async function throughPipeline(
   const res = await runAuthzPipeline(req, { enforce: true });
   if (res.headers.get("x-middleware-next")) {
     // Let through: the route itself answers; for this check a plain "ok" is enough.
-    return Response.json({ ok: true, path: "/v1/ws", wsAuth: false, authenticated: false });
+    // The route's answer carries its Origin verdict; the bridge upgrades only on originChecked.
+    return Response.json({
+      ok: true,
+      originChecked: true,
+      path: "/v1/ws",
+      wsAuth: false,
+      authenticated: false,
+    });
   }
   return res;
 }

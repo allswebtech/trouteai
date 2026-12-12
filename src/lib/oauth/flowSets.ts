@@ -4,7 +4,13 @@
  */
 
 /** Providers that use the PKCE browser callback flow (like Codex). */
-export const PKCE_CALLBACK_PROVIDERS = new Set(["codex", "xai-oauth", "grok-cli"]);
+export const PKCE_CALLBACK_PROVIDERS = new Set([
+  "codex",
+  "xai-oauth",
+  "grok-cli",
+  "openference",
+  "devin-desktop",
+]);
 
 /**
  * Providers whose device flow runs in the user's browser (auth.openai.com blocks
@@ -17,8 +23,7 @@ export const BROWSER_DEVICE_FLOW_PROVIDERS = new Set(["codex"]);
  * Providers whose PKCE flow has been retired but whose import-token path is
  * still active. Returning 410 Gone on `authorize` / `start-callback-server` /
  * `poll-callback` (instead of 400) tells callers the action is permanently
- * gone and points them at /import-token. windsurf/devin-cli were retired
- * 2026-05-29 because app.devin.ai/editor/signin returned 404 post-rebrand.
- * Phase 2 will reintroduce browser login via Firebase OAuth + RegisterUser.
+ * gone and points them at /import-token. Devin Desktop left this set when it gained the
+ * Devin CLI browser sign-in; Devin CLI owns its own login and stays import-only.
  */
-export const RETIRED_PKCE_PROVIDERS = new Set(["windsurf", "devin-cli"]);
+export const RETIRED_PKCE_PROVIDERS = new Set(["devin-cli"]);

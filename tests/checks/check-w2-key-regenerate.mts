@@ -22,9 +22,12 @@ const body = (start: string, end: string) => {
   return from >= 0 && to > from ? page.slice(from, to) : "";
 };
 
-const toggle = body("const handleToggleKeyVisibility = async", "const handleUpdatePermissions");
-const regenerate = body("const handleRegenerateKey = async", "const handleOpenPermissions");
-const okBranch = regenerate.slice(regenerate.indexOf("if (res.ok)"), regenerate.indexOf("} else {"));
+const toggle = body("const handleToggleKeyVisibility = async", "\n  if (loading) {");
+const regenerate = body("const handleRegenerateKey = async", "const handleCopyExistingKey");
+const okBranch = regenerate.slice(
+  regenerate.indexOf("if (res.ok)"),
+  regenerate.indexOf("} else {")
+);
 
 check("the page has the show and regenerate handlers", toggle !== "" && regenerate !== "");
 check(
@@ -46,7 +49,9 @@ check(
 );
 check(
   "copy still asks the server for the key each time",
-  /\/reveal`\);/.test(body("const handleCopyExistingKey = async", "const handleToggleKeyVisibility"))
+  /\/reveal`\);/.test(
+    body("const handleCopyExistingKey = async", "const handleToggleKeyVisibility")
+  )
 );
 
 process.exit(failed ? 1 : 0);

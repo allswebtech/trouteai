@@ -91,7 +91,7 @@ function sentParametersSchema(raw: JsonRecord): unknown {
   if (sentSchemaCache.has(raw)) return sentSchemaCache.get(raw);
   let sent: unknown = null;
   try {
-    sent = cleanJSONSchemaForAntigravity(toGeminiParametersSchema(raw));
+    sent = cleanJSONSchemaForAntigravity(toGeminiParametersSchema(raw), { location: "tools" });
   } catch {
     // The request already cleaned this schema; if it cannot be rebuilt here, args stay as they are.
     sent = null;

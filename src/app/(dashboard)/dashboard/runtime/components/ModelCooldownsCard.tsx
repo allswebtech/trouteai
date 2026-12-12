@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Button, Card } from "@/shared/components";
 import { useNotificationStore } from "@/store/notificationStore";
+import { formatRemaining } from "@/shared/utils/formatRemaining";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
 type CooldownItem = {
@@ -14,14 +15,7 @@ type CooldownItem = {
   unavailableSince: string;
 };
 
-function formatRemaining(ms: number): string {
-  const totalSec = Math.max(0, Math.ceil(ms / 1000));
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  return `${min}m ${sec}s`;
-}
-
-export default function ModelCooldownsCard({ hideRefresh = false }: { hideRefresh?: boolean }) {
+export default function ModelCooldownsCard() {
   const t = useTranslations("settings");
   const notify = useNotificationStore();
   const [items, setItems] = useState<CooldownItem[]>([]);
@@ -42,7 +36,9 @@ export default function ModelCooldownsCard({ hideRefresh = false }: { hideRefres
   }, [notify, t]);
 
   useEffect(() => {
-    void load();
+    void (async () => {
+      await load();
+    })();
     const timer = setInterval(() => {
       void load();
     }, 5000);
@@ -95,18 +91,18 @@ export default function ModelCooldownsCard({ hideRefresh = false }: { hideRefres
   const sorted = useMemo(() => [...items].sort((a, b) => b.remainingMs - a.remainingMs), [items]);
 
   return (
-    <Card className="p-5">
+    <Card className="p-6">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h2 className="text-sm font-semibold text-text-main">{t("modelCooldownsTitle")}</h2>
+          <h2 className="ci-heading text-text-main" data-size="lg">
+            {t("modelCooldownsTitle")}
+          </h2>
           <p className="mt-1 text-sm text-text-muted">{t("modelCooldownsDescription")}</p>
         </div>
         <div className="flex gap-2">
-          {!hideRefresh && (
-            <Button size="sm" variant="secondary" onClick={() => void load()} disabled={loading}>
-              {t("refresh")}
-            </Button>
-          )}
+          <Button size="sm" variant="secondary" onClick={() => void load()} disabled={loading}>
+            {t("refresh")}
+          </Button>
           <Button
             size="sm"
             variant="primary"
@@ -129,7 +125,7 @@ export default function ModelCooldownsCard({ hideRefresh = false }: { hideRefres
             return (
               <div
                 key={rowKey}
-                className="rounded-control border border-border bg-surface px-3 py-2 flex items-center justify-between gap-3"
+                className="rounded-lg border border-border bg-bg-subtle px-3 py-2 flex items-center justify-between gap-3"
               >
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-text-main truncate">

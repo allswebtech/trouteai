@@ -8,6 +8,7 @@ process.on("warning", () => {});
 delete process.env.TROUTEAI_ALLOW_PRIVATE_PROVIDER_URLS;
 
 const { handleAudioSpeech } = await import("../../open-sse/handlers/audioSpeech.ts");
+const { setPinnedFetchTestOverride } = await import("../../open-sse/utils/remoteMediaFetch.ts");
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -22,7 +23,7 @@ type Plan = { create: unknown; record?: unknown; download?: () => Response };
 
 function install(plan: Plan) {
   const downloads: string[] = [];
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  const stub = (async (input: string | URL | Request) => {
     const url = String(input instanceof Request ? input.url : input);
     const json = (value: unknown) =>
       new Response(JSON.stringify(value), {
@@ -36,6 +37,10 @@ function install(plan: Plan) {
       ? plan.download()
       : new Response(AUDIO, { status: 200, headers: { "content-type": "audio/mpeg" } });
   }) as typeof fetch;
+  // The audio download is pinned to the checked address and opens its own connection, past
+  // globalThis.fetch: it gets the same fake.
+  globalThis.fetch = stub;
+  setPinnedFetchTestOverride(stub);
   return downloads;
 }
 
@@ -131,6 +136,7 @@ try {
   }
 } finally {
   globalThis.fetch = realFetch;
+  setPinnedFetchTestOverride(undefined);
 }
 
 console.log(failed ? `${failed} failed` : "all passed");

@@ -2,6 +2,8 @@ import { register } from "../registry.ts";
 import { FORMATS } from "../formats.ts";
 import { adjustMaxTokens } from "../helpers/maxTokensHelper.ts";
 import { invalidRequestError } from "../helpers/claudeRequestParts.ts";
+import { SCHEMA_SIZE_LIMIT_FIELDS } from "../helpers/schemaCoercion.ts";
+import { coerceContainsCount as coerceNonNegativeIntegerString } from "../helpers/schemaValueShapes.ts";
 import { fixToolPairs } from "../../services/contextManager.ts";
 import { normalizeEffort } from "@/shared/reasoning/effortStandardization";
 import { geminiFunctionParameters } from "../helpers/geminiFunctionParameters.ts";
@@ -156,35 +158,52 @@ export function antigravityToOpenAIRequest(model, body, stream) {
   return result;
 }
 
-// Recursively convert Antigravity schema types (OBJECT, STRING, etc.) to lowercase
-// and strip unsupported fields like enumDescriptions.
-function normalizeSchemaTypes(schema: unknown): unknown {
-  if (!schema || typeof schema !== "object") return schema;
+const NESTED_SCHEMA_KEYS = [
+  "items",
+  "additionalItems",
+  "prefixItems",
+  "contains",
+  "allOf",
+  "anyOf",
+  "oneOf",
+  "not",
+  "if",
+  "then",
+  "else",
+  "unevaluatedItems",
+  "unevaluatedProperties",
+  "contentSchema",
+] as const;
 
-  const result: JsonRecord = Array.isArray(schema)
-    ? ([...(schema as unknown[])] as unknown as JsonRecord)
-    : { ...(schema as JsonRecord) };
+// ProtoJSON represents int64 constraints as strings. Preserve values that cannot
+// be represented exactly as non-negative JavaScript integers.
+function normalizeProtoJsonLimits(schema: JsonRecord): void {
+  for (const key of SCHEMA_SIZE_LIMIT_FIELDS) {
+    if (key in schema) schema[key] = coerceNonNegativeIntegerString(schema[key]);
+  }
+}
 
-  if (typeof result.type === "string") {
-    result.type = result.type.toLowerCase();
+function normalizeSchema(schema: unknown): void {
+  if (!schema || typeof schema !== "object") return;
+  if (Array.isArray(schema)) {
+    for (const child of schema) normalizeSchema(child);
+    return;
   }
 
-  // Strip enumDescriptions — not supported by upstream APIs
-  delete result.enumDescriptions;
+  const record = schema as JsonRecord;
+  if (typeof record.type === "string") record.type = record.type.toLowerCase();
+  delete record.enumDescriptions;
+  normalizeProtoJsonLimits(record);
 
-  if (result.properties && typeof result.properties === "object") {
-    const normalized: JsonRecord = {};
-    for (const [key, val] of Object.entries(result.properties as JsonRecord)) {
-      normalized[key] = normalizeSchemaTypes(val);
+  // Only visit subschemas. Defaults, examples, and enum values may contain
+  // objects whose keys happen to match schema keywords.
+  for (const key of NESTED_SCHEMA_KEYS) normalizeSchema(record[key]);
+  for (const key of ["properties", "dependentSchemas", "dependencies"]) {
+    const map = record[key];
+    if (map && typeof map === "object") {
+      for (const child of Object.values(map)) normalizeSchema(child);
     }
-    result.properties = normalized;
   }
-
-  if (result.items) {
-    result.items = normalizeSchemaTypes(result.items);
-  }
-
-  return result;
 }
 
 // Clean a JSON Schema for Antigravity while PRESERVING the `required` array at every level.
@@ -196,15 +215,15 @@ function normalizeSchemaTypes(schema: unknown): unknown {
 function cleanSchemaPreservingRequired(schema: unknown): unknown {
   if (!schema || typeof schema !== "object") return schema;
 
-  // Reuse the existing recursion to lowercase types + strip enumDescriptions, then
-  // remove draft-meta keywords and reconcile `required` against the surviving properties.
-  const normalized = normalizeSchemaTypes(structuredClone(schema));
+  const normalized = structuredClone(schema);
+  normalizeSchema(normalized);
   stripDraftMeta(normalized);
   preserveRequired(normalized);
   return normalized;
 }
 
 // Draft 2020-12 / JSON Schema meta keywords the Antigravity upstream does not accept.
+// Stripped from schema nodes only, never from the keys of a `properties` map.
 const DRAFT_META_KEYS = new Set([
   "$schema",
   "$defs",
@@ -218,8 +237,12 @@ const DRAFT_META_KEYS = new Set([
   "title",
 ]);
 
-// Stripped from schema nodes only, never from the keys of a `properties` map: those keys are
-// parameter names, so a tool parameter named `title`, `const` or `x-...` must survive.
+/**
+ * Remove `DRAFT_META_KEYS` and `x-*` keywords from every schema node, in place.
+ * The keys of a `properties` map are parameter names, so they are kept and only
+ * each child schema is cleaned.
+ * @param obj - JSON Schema node (or array of nodes) to clean; non-objects are ignored.
+ */
 function stripDraftMeta(obj: unknown): void {
   if (!obj || typeof obj !== "object") return;
   if (Array.isArray(obj)) {
@@ -234,14 +257,19 @@ function stripDraftMeta(obj: unknown): void {
   }
 }
 
+/** Delete `DRAFT_META_KEYS` and `x-*` keywords from one schema node, in place. */
 function removeDraftMetaKeys(record: JsonRecord): void {
   for (const key of Object.keys(record)) {
     if (DRAFT_META_KEYS.has(key) || key.startsWith("x-")) delete record[key];
   }
 }
 
-// Clean each child schema of a `properties` map without touching its keys. A non-map value
-// is cleaned as a node.
+/**
+ * Clean the child schemas of a `properties` map without touching its keys.
+ * The keys are parameter names, not keywords: a tool parameter named
+ * `title`, `const` or `x-...` must survive. A non-map value is cleaned as a node.
+ * @param value - the value of a schema node's `properties` keyword.
+ */
 function stripPropertiesMap(value: unknown): void {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     stripDraftMeta(value);

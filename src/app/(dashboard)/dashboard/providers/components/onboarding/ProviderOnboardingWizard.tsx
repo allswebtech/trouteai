@@ -1,6 +1,8 @@
 "use client";
 
-import { type ReactNode, useEffect, useId, useMemo, useState } from "react";
+import Icon from "@/shared/components/Icon";
+
+import { useEffect, useId, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
@@ -13,18 +15,20 @@ import {
   Input,
   KiroOAuthWrapper,
   OAuthModal,
+  Select,
+  Notice,
+  IconChip,
 } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
-import { usePageHead } from "@/shared/components/layouts/PageHeadContext";
+import ProviderTosNotice from "@/shared/components/ProviderTosNotice";
 
-import { POPULAR_PROVIDER_DESCRIPTIONS } from "../../featuredProviders";
+import ProviderOnboardingHeader from "./ProviderOnboardingHeader";
+
 import {
   buildProviderSpecificData,
   filterWizardProviderOptions,
   getWizardApiKeyProviderOptions,
   getWizardOAuthProviderOptions,
-  getWizardProviderFieldNeeds,
-  splitPopularProviderOptions,
   type WizardProviderOption,
 } from "./providerOnboardingCatalog";
 import { buildProviderDetailsHref } from "./providerOnboardingHref";
@@ -108,108 +112,41 @@ function localizeProviderOptions(
   options: WizardProviderOption[],
   t: ProviderMessageTranslator
 ): WizardProviderOption[] {
-  return options.map((option) => {
-    // Popular providers get a short plain-language line instead of the technical hint.
-    const popularDescription: { key: string; fallback: string } | undefined =
-      POPULAR_PROVIDER_DESCRIPTIONS[option.id];
-    return {
-      ...option,
-      description: popularDescription
-        ? providerText(t, popularDescription.key, popularDescription.fallback)
-        : providerText(t, `onboardingProviderDescriptions.${option.id}`, option.description, {
-            provider: option.name,
-          }),
-    };
-  });
+  return options.map((option) => ({
+    ...option,
+    description: providerText(
+      t,
+      `onboardingProviderDescriptions.${option.id}`,
+      option.description,
+      { provider: option.name }
+    ),
+  }));
 }
 
 function StepPill({ active, done, label }: { active: boolean; done: boolean; label: string }) {
   return (
-    <div
-      aria-current={active ? "step" : undefined}
-      className={`flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
-        active
-          ? "border-primary/50 bg-primary/10 text-primary"
-          : done
-            ? "border-success/30 bg-success/10 text-success"
-            : "border-border bg-bg-subtle text-text-muted"
-      }`}
+    <Badge
+      variant={active ? "primary" : done ? "success" : "default"}
+      icon={
+        <Icon
+          name={done ? "check" : active ? "radio_button_checked" : "radio_button_unchecked"}
+          size={14}
+        />
+      }
     >
-      <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-        {done ? "check" : active ? "radio_button_checked" : "radio_button_unchecked"}
-      </span>
       {label}
-    </div>
+    </Badge>
   );
 }
 
-function StepHeader({
-  title,
-  description,
-  backLabel,
-  onBack,
-}: {
-  title: string;
-  description?: string;
-  backLabel: string;
-  onBack: () => void;
-}) {
-  return (
-    <div className="flex items-start justify-between gap-4">
-      <div>
-        <h2 className="text-xl font-semibold text-text-main">{title}</h2>
-        {description && <p className="mt-1 text-sm text-text-muted">{description}</p>}
-      </div>
-      <Button variant="ghost" icon="arrow_back" onClick={onBack} className="shrink-0">
-        {backLabel}
-      </Button>
-    </div>
-  );
-}
-
-function AdvancedOptions({
-  id,
-  open,
-  onToggle,
-  label,
-  note,
-  children,
-}: {
-  id: string;
-  open: boolean;
-  onToggle: () => void;
-  label: string;
-  note: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="flex flex-col gap-4 border-t border-border pt-4">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-expanded={open}
-          aria-controls={id}
-          className="inline-flex items-center gap-1 rounded-control text-sm font-medium text-text-main transition-colors hover:text-primary"
-        >
-          <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
-            {open ? "expand_less" : "expand_more"}
-          </span>
-          {label}
-        </button>
-        <span className="text-xs text-text-muted">{note}</span>
-      </div>
-      {open && (
-        <div id={id} className="grid gap-4 md:grid-cols-2">
-          {children}
-        </div>
-      )}
-    </div>
-  );
-}
-
+// Kit chart tint + its AA ink (never white on the solid chart hue: 2.4–3.5:1 in dark).
 function getProviderIconClass(providerId: string): string {
-  const classes = ["bg-surface-2 border border-border"];
+  const classes = [
+    "bg-[var(--ci-chart-2-subtle)] text-[var(--ci-chart-2-ink)]",
+    "bg-[var(--ci-chart-3-subtle)] text-[var(--ci-chart-3-ink)]",
+    "bg-[var(--ci-chart-4-subtle)] text-[var(--ci-chart-4-ink)]",
+    "bg-[var(--ci-chart-5-subtle)] text-[var(--ci-chart-5-ink)]",
+  ];
   const index = [...providerId].reduce((sum, char) => sum + char.charCodeAt(0), 0) % classes.length;
   return classes[index];
 }
@@ -226,20 +163,18 @@ function ProviderOptionCard({
   t: ProviderMessageTranslator;
 }) {
   return (
-    <button
-      type="button"
+    <Button
+      variant="outline"
       onClick={onSelect}
       aria-pressed={selected}
-      className={`flex h-full flex-col gap-3 rounded-card border p-4 text-left transition-colors ${
-        selected
-          ? "border-primary/60 bg-primary/10"
-          : "border-border bg-bg-card hover:border-primary/40 hover:bg-bg-subtle"
+      className={`h-full w-full flex-col items-stretch justify-start gap-3 whitespace-normal rounded-xl p-4 text-left ${
+        selected ? "border-primary/60 bg-primary/10" : "hover:border-primary/40"
       }`}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-3">
           <div
-            className={`flex size-10 shrink-0 items-center justify-center rounded-control text-text-main ${getProviderIconClass(
+            className={`flex size-10 items-center justify-center rounded-lg ${getProviderIconClass(
               option.id
             )}`}
           >
@@ -251,12 +186,13 @@ function ProviderOptionCard({
               fallbackColor="currentColor"
             />
           </div>
-          <div className="font-semibold text-text-main">{option.name}</div>
+          <div>
+            <div className="font-semibold text-text-main">{option.name}</div>
+            <div className="text-xs text-text-muted">{option.id}</div>
+          </div>
         </div>
         {option.deprecated && (
-          <Badge variant="warning">
-            {providerText(t, "onboardingNotRecommended", "Not recommended")}
-          </Badge>
+          <Badge variant="warning">{providerText(t, "deprecated", "Deprecated")}</Badge>
         )}
       </div>
       <p className="line-clamp-3 text-sm text-text-muted">{option.description}</p>
@@ -265,52 +201,7 @@ function ProviderOptionCard({
           {providerText(t, "onboardingApiKeyOptional", "API key optional")}
         </span>
       )}
-    </button>
-  );
-}
-
-function ProviderOptionGrid({
-  options,
-  selectedId,
-  onSelect,
-  t,
-}: {
-  options: WizardProviderOption[];
-  selectedId: string | undefined;
-  onSelect: (option: WizardProviderOption) => void;
-  t: ProviderMessageTranslator;
-}) {
-  return (
-    <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-      {options.map((option) => (
-        <ProviderOptionCard
-          key={option.id}
-          option={option}
-          selected={selectedId === option.id}
-          onSelect={() => onSelect(option)}
-          t={t}
-        />
-      ))}
-    </div>
-  );
-}
-
-function ProviderOptionGroup({
-  id,
-  title,
-  children,
-}: {
-  id: string;
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <section aria-labelledby={id} className="flex flex-col gap-3">
-      <h3 id={id} className="text-xs font-semibold uppercase tracking-wide text-text-muted">
-        {title}
-      </h3>
-      {children}
-    </section>
+    </Button>
   );
 }
 
@@ -327,33 +218,32 @@ function ResultSummary({
 }) {
   const valid = testResult?.valid === true;
   const failed = Boolean(error || testResult?.valid === false);
-  const title = valid
-    ? providerText(t, "onboardingProviderConnected", "Provider connected")
-    : failed
-      ? connection
-        ? providerText(t, "onboardingSavedTestFailed", "Saved, but the test did not pass")
-        : providerText(t, "onboardingCouldNotConnect", "Could not connect the provider")
-      : providerText(t, "onboardingProviderAdded", "Provider added");
 
   return (
     <Card padding="lg">
       <div className="flex flex-col gap-4">
         <div className="flex items-center gap-3">
-          <div
-            className={`flex size-12 shrink-0 items-center justify-center rounded-full ${
-              valid
-                ? "bg-success/10 text-success"
-                : failed
-                  ? "bg-error/10 text-error"
-                  : "bg-primary/10 text-primary"
-            }`}
+          <IconChip
+            size="lg"
+            shape="circle"
+            tone={valid ? "success" : failed ? "danger" : "accent"}
           >
-            <span className="material-symbols-outlined text-[28px]" aria-hidden="true">
-              {valid ? "check_circle" : failed ? "error" : "dns"}
-            </span>
-          </div>
+            <Icon name={valid ? "check_circle" : failed ? "error" : "dns"} />
+          </IconChip>
           <div>
-            <h2 className="text-xl font-semibold text-text-main">{title}</h2>
+            <h2 className="text-xl text-text-main">
+              {valid
+                ? providerText(t, "onboardingProviderConnected", "Provider connected")
+                : failed && !connection
+                  ? providerText(t, "onboardingCouldNotConnect", "Could not connect the provider")
+                  : failed
+                    ? providerText(
+                        t,
+                        "onboardingProviderSavedWithWarnings",
+                        "Provider saved with warnings"
+                      )
+                  : providerText(t, "onboardingProviderFinished", "Provider onboarding finished")}
+            </h2>
             <p className="text-sm text-text-muted">
               {connection?.name ||
                 connection?.provider ||
@@ -362,14 +252,8 @@ function ResultSummary({
           </div>
         </div>
 
-        {failed && (
-          <p className="text-sm text-text-muted">
-            {providerText(t, "onboardingResultFailedHelp", "Check your details and try again.")}
-          </p>
-        )}
-
         {testResult && (
-          <div className="rounded-lg border border-border bg-bg-subtle p-3 text-sm text-text-muted">
+          <Card.Section className="text-sm text-text-muted">
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant={valid ? "success" : "error"}>
                 {valid
@@ -386,52 +270,37 @@ function ResultSummary({
                 {testResult.error || testResult.warning || testResult.diagnosis?.message}
               </p>
             )}
-          </div>
+          </Card.Section>
         )}
 
-        {error && (
-          <div className="rounded-lg border border-error/30 bg-error/10 p-3 text-sm text-error">
-            {error}
-          </div>
-        )}
+        {error && <Notice variant="critical">{error}</Notice>}
 
-        <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:flex-wrap sm:items-center">
-          {valid ? (
-            <Link
-              href="/home"
-              className="inline-flex min-h-11 items-center justify-center rounded-control bg-primary px-4 py-2 text-sm font-medium text-on-primary transition-colors hover:bg-primary/90"
-            >
-              {providerText(t, "onboardingConnectTool", "Connect a coding tool")}
-            </Link>
-          ) : (
-            <Link
-              href="/dashboard/providers"
-              className="inline-flex min-h-11 items-center justify-center rounded-control bg-primary px-4 py-2 text-sm font-medium text-on-primary transition-colors hover:bg-primary/90"
-            >
-              {providerText(t, "backToProviders", "Back to providers")}
-            </Link>
-          )}
+        <div className="flex flex-wrap gap-2">
           {(() => {
             const detailsHref = buildProviderDetailsHref(connection);
             return (
               detailsHref && (
                 <Link
                   href={detailsHref}
-                  className="inline-flex min-h-11 items-center justify-center px-2 text-sm font-medium text-primary-text hover:underline"
+                  className="inline-flex items-center justify-center rounded-lg bg-primary px-4 py-2 text-sm font-medium text-accent-foreground transition-colors hover:bg-primary/90"
                 >
                   {providerText(t, "onboardingOpenProviderDetails", "Open provider details")}
                 </Link>
               )
             );
           })()}
-          {valid && (
-            <Link
-              href="/dashboard/providers"
-              className="inline-flex min-h-11 items-center justify-center px-2 text-sm font-medium text-primary-text hover:underline"
-            >
-              {providerText(t, "backToProviders", "Back to providers")}
-            </Link>
-          )}
+          <Link
+            href="/dashboard/providers"
+            className="inline-flex items-center justify-center rounded-lg border border-border bg-bg-subtle px-4 py-2 text-sm font-medium text-text-main transition-colors hover:bg-surface"
+          >
+            {providerText(t, "backToProviders", "Back to providers")}
+          </Link>
+          <Link
+            href="/dashboard/playground"
+            className="inline-flex items-center justify-center rounded-lg px-4 py-2 text-sm font-medium text-text-muted transition-colors hover:bg-bg-subtle hover:text-text-main"
+          >
+            {providerText(t, "onboardingTryInPlayground", "Try in playground")}
+          </Link>
         </div>
       </div>
     </Card>
@@ -443,7 +312,6 @@ export default function ProviderOnboardingWizard() {
   const t = useTranslations("providers");
   const text = (key: string, fallback: string, values?: Record<string, unknown>) =>
     providerText(t, key, fallback, values);
-  usePageHead({ title: text("onboardingAddProviderTitle", "Add an account") });
   const defaultConnectionName = (provider: string) =>
     text("onboardingDefaultConnectionName", "{provider} Primary", { provider });
   const apiKeyOptions = useMemo(
@@ -454,14 +322,13 @@ export default function ProviderOnboardingWizard() {
     () => localizeProviderOptions(getWizardOAuthProviderOptions(), t),
     [t]
   );
-  const advancedOptionsId = useId();
   const [kind, setKind] = useState<WizardKind>("apikey");
   const [step, setStep] = useState<WizardStep>("type");
   const [query, setQuery] = useState("");
   const [selectedProvider, setSelectedProvider] = useState<WizardProviderOption | null>(null);
+  const providerListHeadingId = useId();
   const [apiKeyForm, setApiKeyForm] = useState<ApiKeyFormState>(EMPTY_API_KEY_FORM);
   const [customForm, setCustomForm] = useState<CustomFormState>(DEFAULT_CUSTOM_FORM);
-  const [showAdvanced, setShowAdvanced] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [createdConnection, setCreatedConnection] = useState<OnboardingConnection | null>(null);
@@ -473,13 +340,7 @@ export default function ProviderOnboardingWizard() {
 
   const providerOptions = kind === "oauth" ? oauthOptions : apiKeyOptions;
   const filteredOptions = filterWizardProviderOptions(providerOptions, query);
-  const { popular: popularOptions, others: otherOptions } =
-    splitPopularProviderOptions(filteredOptions);
-  // Group headings only for the full list; search results stay one flat list.
-  const showProviderGroups = !query.trim() && popularOptions.length > 0 && otherOptions.length > 0;
-  const stepNumber = step === "type" ? 1 : step === "provider" ? 2 : step === "result" ? 4 : 3;
   const currentStepIndex = ["type", "provider", "credentials", "oauth", "result"].indexOf(step);
-  const fieldNeeds = getWizardProviderFieldNeeds(selectedProvider?.id);
 
   useEffect(() => {
     let cancelled = false;
@@ -520,7 +381,6 @@ export default function ProviderOnboardingWizard() {
     setCreatedConnection(null);
     setApiKeyForm(EMPTY_API_KEY_FORM);
     setCustomForm(DEFAULT_CUSTOM_FORM);
-    setShowAdvanced(false);
     setStep(nextKind === "custom" ? "credentials" : "provider");
   };
 
@@ -528,7 +388,6 @@ export default function ProviderOnboardingWizard() {
     setSelectedProvider(option);
     setApiKeyForm({ ...EMPTY_API_KEY_FORM, name: defaultConnectionName(option.name) });
     setError(null);
-    setShowAdvanced(false);
     setStep(option.authKind === "oauth" ? "oauth" : "credentials");
   };
 
@@ -548,7 +407,7 @@ export default function ProviderOnboardingWizard() {
     try {
       const providerSpecificData = buildProviderSpecificData(apiKeyForm);
       if (apiKeyForm.apiKey.trim()) {
-        setStatus(text("onboardingCheckingApiKey", "Checking your API key…"));
+        setStatus(text("onboardingValidatingCredentials", "Validating credentials…"));
         await validateOnboardingApiKey({
           provider: selectedProvider.id,
           apiKey: apiKeyForm.apiKey.trim() || undefined,
@@ -573,7 +432,7 @@ export default function ProviderOnboardingWizard() {
       setError(
         submitError instanceof Error
           ? submitError.message
-          : text("onboardingSomethingWentWrong", "Something went wrong. Please try again.")
+          : text("onboardingProviderFailed", "Provider onboarding failed")
       );
       setStep("result");
     } finally {
@@ -586,13 +445,15 @@ export default function ProviderOnboardingWizard() {
     setSubmitting(true);
     setError(null);
     setTestResult(null);
-    // Set while the server exists but its account does not yet.
+    // The server made in this run until its account is added too.
     let serverWithoutAccount: string | null = null;
     try {
-      setStatus(text("onboardingAddingServer", "Adding your server…"));
+      setStatus(text("onboardingCreatingCompatibleProvider", "Creating compatible provider…"));
       const node = await createCompatibleProviderNode(customForm);
       serverWithoutAccount = node.id;
-      setStatus(text("onboardingSavingConnection", "Saving provider connection…"));
+      setStatus(
+        text("onboardingSavingCompatibleConnection", "Saving compatible provider connection…")
+      );
       const providerName =
         node.name || text("onboardingCustomProviderFallbackName", "Custom provider");
       const connection = await createOnboardingConnection({
@@ -607,14 +468,14 @@ export default function ProviderOnboardingWizard() {
       setStep("result");
     } catch (submitError) {
       // The account was not added: take the server out again, so a new try with the same
-      // Short ID is not refused as already used.
+      // prefix is not refused as already used.
       if (serverWithoutAccount) {
         await removeCompatibleProviderNode(serverWithoutAccount).catch(() => {});
       }
       setError(
         submitError instanceof Error
           ? submitError.message
-          : text("onboardingSomethingWentWrong", "Something went wrong. Please try again.")
+          : text("onboardingCustomProviderFailed", "Custom provider onboarding failed")
       );
       setStep("result");
     } finally {
@@ -637,7 +498,7 @@ export default function ProviderOnboardingWizard() {
     setSubmitting(true);
     setError(null);
     try {
-      setStatus(text("onboardingFinishingSignIn", "Finishing sign-in…"));
+      setStatus(text("onboardingLoadingOAuthConnection", "Loading OAuth connection…"));
       const connections = await fetchOnboardingConnections();
       const matchingConnections = connections.filter(
         (connection) => connection.provider === selectedProvider.id
@@ -649,8 +510,8 @@ export default function ProviderOnboardingWizard() {
       if (!connection) {
         throw new Error(
           text(
-            "onboardingSignInNoConnection",
-            "Sign-in finished, but the new connection was not found. Please try again."
+            "onboardingOAuthNoConnectionFound",
+            "OAuth finished, but no provider connection was found."
           )
         );
       }
@@ -661,7 +522,7 @@ export default function ProviderOnboardingWizard() {
       setError(
         oauthError instanceof Error
           ? oauthError.message
-          : text("onboardingSignInFailed", "Sign-in did not work. Please try again.")
+          : text("onboardingOAuthFailed", "OAuth onboarding failed")
       );
       setStep("result");
     } finally {
@@ -678,83 +539,23 @@ export default function ProviderOnboardingWizard() {
     apiKeyForm.name.trim() &&
     (selectedProvider.apiKeyOptional || apiKeyForm.apiKey.trim())
   );
-  // The connection name is required (see apiKeyReady). It lives under "Advanced options",
-  // so keep that section open while the name is empty: a required field is never hidden.
-  const apiKeyNameMissing = !apiKeyForm.name.trim();
-  const apiKeyAdvancedOpen = showAdvanced || apiKeyNameMissing;
-  const selectedProviderName = selectedProvider?.name ?? "";
-
-  const advancedLabel = text("onboardingAdvancedOptions", "Advanced options");
-  const advancedNote = text(
-    "onboardingAdvancedOptionsNote",
-    "Optional. Most people can skip this."
-  );
-  const onlyIfAskedHint = text(
-    "onboardingOnlyIfAskedHint",
-    "Only fill this in if your provider asks for it."
-  );
-  const apiKeyPlaceholder = text("onboardingApiKeyPlaceholder", "Paste your API key here");
-  const connectNote = text(
-    "onboardingConnectNote",
-    "We check your details, save them and run a quick test."
-  );
-
-  const baseUrlField = (
-    <Input
-      label={text("onboardingServerAddressLabel", "Server address (URL)")}
-      value={apiKeyForm.baseUrl}
-      onChange={(event) => setApiKeyForm({ ...apiKeyForm, baseUrl: event.target.value })}
-      placeholder="https://api.example.com/v1"
-      hint={
-        fieldNeeds.baseUrl
-          ? text(
-              "onboardingServerAddressHint",
-              "The web address for your {provider} account or server. You can find it in your {provider} settings.",
-              { provider: selectedProviderName }
-            )
-          : text("onboardingServerAddressOptionalHint", "Leave empty to use the standard address.")
-      }
-    />
-  );
-  const regionField = (
-    <Input
-      label={text("onboardingRegion", "Region")}
-      value={apiKeyForm.region}
-      onChange={(event) => setApiKeyForm({ ...apiKeyForm, region: event.target.value })}
-      placeholder="us-east-1"
-      hint={fieldNeeds.region ? undefined : onlyIfAskedHint}
-    />
-  );
-  const searchEngineIdField = (
-    <Input
-      label={text("onboardingSearchEngineIdLabel", "Search engine ID")}
-      value={apiKeyForm.cx}
-      onChange={(event) => setApiKeyForm({ ...apiKeyForm, cx: event.target.value })}
-      placeholder={text("optional", "Optional")}
-      hint={fieldNeeds.cx ? undefined : onlyIfAskedHint}
-    />
-  );
 
   return (
     <div className="mx-auto flex max-w-5xl flex-col gap-6">
-      <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-        <span />
-        <Button
-          variant="ghost"
-          onClick={() => router.push("/dashboard/providers")}
-          className="hidden md:inline-flex"
-        >
-          {text("close", "Close")}
-        </Button>
-      </div>
+      <ProviderOnboardingHeader
+        title={text("onboardingWizard", "Provider Onboarding Wizard")}
+        description={text(
+          "onboardingWizardDescription",
+          "Connect API-key, custom compatible, and OAuth providers with validation, persistence, and an immediate connection test."
+        )}
+        backLabel={text("backToProviders", "Back to providers")}
+        closeLabel={text("close", "Close")}
+        onClose={() => router.push("/dashboard/providers")}
+      />
 
-      <p className="text-sm font-medium text-text-muted sm:hidden" aria-live="polite">
-        {text("onboardingStepOfFour", `Step ${stepNumber} of 4`, { n: stepNumber })}
-      </p>
-
-      <div className="hidden flex-wrap gap-2 sm:flex">
+      <div className="flex flex-wrap gap-2">
         <StepPill
-          label={text("onboardingStepHowToConnect", "How to connect")}
+          label={text("onboardingStepType", "Type")}
           active={step === "type"}
           done={currentStepIndex > 0}
         />
@@ -764,90 +565,69 @@ export default function ProviderOnboardingWizard() {
           done={currentStepIndex > 1}
         />
         <StepPill
-          label={text("onboardingStepConnect", "Connect")}
+          label={text("onboardingStepCredentials", "Credentials")}
           active={step === "credentials" || step === "oauth"}
           done={currentStepIndex > 3}
         />
         <StepPill
-          label={text("onboardingStepFinish", "Finish")}
+          label={text("onboardingStepResult", "Result")}
           active={step === "result"}
           done={false}
         />
       </div>
 
-      {status && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="rounded-lg border border-primary/25 bg-primary/10 p-3 text-sm text-primary"
-        >
-          {status}
-        </div>
+      {status && <Notice variant="info">{status}</Notice>}
+
+      {selectedProvider && (step === "credentials" || step === "oauth") && (
+        <ProviderTosNotice providerId={selectedProvider.id} />
       )}
 
       {step === "type" && (
         <Card padding="lg">
-          <div className="flex flex-col gap-4">
-            <h2 className="text-xl font-semibold text-text-main">
-              {text("onboardingTypeQuestion", "How do you want to connect?")}
-            </h2>
-            <div className="grid gap-4 md:grid-cols-3">
-              {[
-                {
-                  id: "apikey" as const,
-                  icon: "key",
-                  recommended: true,
-                  title: text("onboardingTypeApiKeyTitleSimple", "Use an API key"),
-                  text: text(
-                    "onboardingTypeApiKeyTextSimple",
-                    "Paste a key from OpenAI, Anthropic, Google Gemini, Groq or many others. This works for most people."
-                  ),
-                },
-                {
-                  id: "oauth" as const,
-                  icon: "account_circle",
-                  recommended: false,
-                  title: text("onboardingTypeSignInTitle", "Sign in with your account"),
-                  text: text(
-                    "onboardingTypeSignInText",
-                    "Log in with an account you already have, such as Claude Code, OpenAI Codex, GitHub Copilot or Cursor."
-                  ),
-                },
-                {
-                  id: "custom" as const,
-                  icon: "dns",
-                  recommended: false,
-                  title: text("onboardingTypeCustomTitleSimple", "Custom server (advanced)"),
-                  text: text(
-                    "onboardingTypeCustomTextSimple",
-                    "For any other service that works like OpenAI or Anthropic. You need its server address (URL)."
-                  ),
-                },
-              ].map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => resetProviderSelection(item.id)}
-                  className="flex flex-col rounded-card border border-border bg-bg-card p-5 text-left transition-colors hover:border-primary/50 hover:bg-bg-subtle"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <span
-                      className="material-symbols-outlined text-[32px] text-primary"
-                      aria-hidden="true"
-                    >
-                      {item.icon}
-                    </span>
-                    {item.recommended && (
-                      <Badge variant="primary">
-                        {text("onboardingRecommended", "Recommended")}
-                      </Badge>
-                    )}
-                  </div>
-                  <h3 className="mt-3 text-lg font-semibold text-text-main">{item.title}</h3>
-                  <p className="mt-2 text-sm text-text-muted">{item.text}</p>
-                </button>
-              ))}
-            </div>
+          <div className="grid gap-4 md:grid-cols-3">
+            {[
+              {
+                id: "apikey" as const,
+                icon: "key",
+                title: text("onboardingTypeApiKeyTitle", "API-key provider"),
+                text: text(
+                  "onboardingTypeApiKeyText",
+                  "Use built-in providers such as OpenAI, Anthropic, Gemini, Groq, Azure, and more."
+                ),
+              },
+              {
+                id: "custom" as const,
+                icon: "hub",
+                title: text("onboardingTypeCustomTitle", "Custom compatible provider"),
+                text: text(
+                  "onboardingTypeCustomText",
+                  "Create an OpenAI-, Anthropic-, or Claude Code-compatible endpoint and add its key."
+                ),
+              },
+              {
+                id: "oauth" as const,
+                icon: "account_circle",
+                title: text("onboardingTypeOAuthTitle", "OAuth provider"),
+                text: text(
+                  "onboardingTypeOAuthText",
+                  "Reuse the existing OAuth, device-code, or local import flows for coding providers."
+                ),
+              },
+            ].map((item) => (
+              <Button
+                key={item.id}
+                variant="outline"
+                onClick={() => resetProviderSelection(item.id)}
+                className="h-auto w-full flex-col items-start justify-start gap-0 whitespace-normal rounded-xl p-5 text-left hover:border-primary/50"
+              >
+                {/* Wrapped: the kit sizes direct svg children of .ci-button to the icon token. */}
+                <span aria-hidden className="text-primary">
+                  <Icon name={item.icon} size={32} />
+                </span>
+                <h2 className="mt-3 text-lg text-text-main">{item.title}</h2>
+                <p className="mt-2 text-sm text-text-muted">{item.text}</p>
+              </Button>
+            ))}
           </div>
         </Card>
       )}
@@ -855,158 +635,108 @@ export default function ProviderOnboardingWizard() {
       {step === "provider" && (
         <Card padding="lg">
           <div className="flex flex-col gap-4">
-            <StepHeader
-              title={
-                kind === "oauth"
-                  ? text("onboardingChooseSignInProvider", "Choose the account to sign in with")
-                  : text("onboardingChooseProviderSimple", "Choose your provider")
-              }
-              description={text(
-                "onboardingChooseProviderHelp",
-                "Pick the one you want to use. You can add more later."
-              )}
-              backLabel={text("onboardingBack", "Back")}
-              onBack={() => setStep("type")}
-            />
+            <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+              <div>
+                <h2 id={providerListHeadingId} className="text-xl text-text-main">
+                  {kind === "oauth"
+                    ? text("onboardingChooseOAuthProvider", "Choose an OAuth provider")
+                    : text("onboardingChooseApiKeyProvider", "Choose an API-key provider")}
+                </h2>
+                <p className="text-sm text-text-muted">
+                  {text(
+                    "onboardingChooseProviderDescription",
+                    "Select a provider, then the wizard will guide you through credentials and testing."
+                  )}
+                </p>
+              </div>
+              <Button variant="secondary" onClick={() => setStep("type")}>
+                {text("onboardingChangeType", "Change type")}
+              </Button>
+            </div>
             <Input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder={text("onboardingSearchProviders", "Search providers…")}
-              aria-label={text("onboardingSearchProviders", "Search providers…")}
               icon="search"
             />
-            {filteredOptions.length === 0 ? (
-              <p className="rounded-lg border border-border bg-bg-subtle p-4 text-sm text-text-muted">
-                {text(
-                  "onboardingNoProvidersFound",
-                  "No provider matches “{query}”. Try a different name.",
-                  { query: query.trim() }
-                )}
-              </p>
-            ) : showProviderGroups ? (
-              <div className="flex flex-col gap-6">
-                <ProviderOptionGroup
-                  id="onboarding-popular-providers"
-                  title={text("onboardingPopularHeading", "Popular")}
-                >
-                  <ProviderOptionGrid
-                    options={popularOptions}
-                    selectedId={selectedProvider?.id}
-                    onSelect={selectProvider}
-                    t={t}
-                  />
-                </ProviderOptionGroup>
-                <ProviderOptionGroup
-                  id="onboarding-all-providers"
-                  title={text("onboardingAllProvidersHeading", "All providers")}
-                >
-                  <ProviderOptionGrid
-                    options={otherOptions}
-                    selectedId={selectedProvider?.id}
-                    onSelect={selectProvider}
-                    t={t}
-                  />
-                </ProviderOptionGroup>
-              </div>
-            ) : (
-              <ProviderOptionGrid
-                options={filteredOptions}
-                selectedId={selectedProvider?.id}
-                onSelect={selectProvider}
-                t={t}
-              />
-            )}
+            <div
+              role="group"
+              aria-labelledby={providerListHeadingId}
+              className="grid gap-3 md:grid-cols-2 xl:grid-cols-3"
+            >
+              {filteredOptions.map((option) => (
+                <ProviderOptionCard
+                  key={option.id}
+                  option={option}
+                  selected={selectedProvider?.id === option.id}
+                  onSelect={() => selectProvider(option)}
+                  t={t}
+                />
+              ))}
+            </div>
           </div>
         </Card>
       )}
 
       {step === "credentials" && kind === "apikey" && selectedProvider && (
         <Card padding="lg">
-          <div className="flex flex-col gap-5">
-            <StepHeader
-              title={text("onboardingAddProvider", "Add {provider}", {
-                provider: selectedProvider.name,
-              })}
-              description={selectedProvider.description}
-              backLabel={text("onboardingBack", "Back")}
-              onBack={() => setStep("provider")}
-            />
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="flex flex-col gap-2 md:col-span-2">
-                <Input
-                  label={
-                    selectedProvider.apiKeyOptional
-                      ? text("onboardingApiKeyOptionalLabel", "API key (optional)")
-                      : text("apiKeyLabel", "API key")
-                  }
-                  type="password"
-                  required={!selectedProvider.apiKeyOptional}
-                  value={apiKeyForm.apiKey}
-                  onChange={(event) => setApiKeyForm({ ...apiKeyForm, apiKey: event.target.value })}
-                  placeholder={apiKeyPlaceholder}
-                  hint={
-                    selectedProvider.apiKeyOptional
-                      ? text(
-                          "onboardingApiKeyOptionalHelp",
-                          "You can leave this empty if {provider} does not give you a key.",
-                          { provider: selectedProvider.name }
-                        )
-                      : text(
-                          "onboardingApiKeyHelp",
-                          "Copy the key from your {provider} account and paste it here.",
-                          { provider: selectedProvider.name }
-                        )
-                  }
-                />
-                {!selectedProvider.apiKeyOptional && selectedProvider.apiKeyHelpUrl && (
-                  <p className="text-sm text-text-muted">
-                    {text("onboardingNoApiKeyYet", "Don't have an API key yet?")}{" "}
-                    <a
-                      href={selectedProvider.apiKeyHelpUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-0.5 font-medium text-primary hover:underline"
-                    >
-                      {text("onboardingGetApiKeyFrom", "Get one from {provider}", {
-                        provider: selectedProvider.name,
-                      })}
-                      <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-                        open_in_new
-                      </span>
-                    </a>
-                  </p>
-                )}
+          <div className="flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-xl text-text-main">
+                  {text("onboardingAddProvider", "Add {provider}", {
+                    provider: selectedProvider.name,
+                  })}
+                </h2>
+                <p className="text-sm text-text-muted">{selectedProvider.description}</p>
               </div>
-              {fieldNeeds.baseUrl && baseUrlField}
-              {fieldNeeds.region && regionField}
-              {fieldNeeds.cx && searchEngineIdField}
+              <Button variant="secondary" onClick={() => setStep("provider")}>
+                {text("onboardingChangeProvider", "Change provider")}
+              </Button>
             </div>
-            <AdvancedOptions
-              id={advancedOptionsId}
-              open={apiKeyAdvancedOpen}
-              onToggle={() => setShowAdvanced(apiKeyNameMissing ? true : !showAdvanced)}
-              label={advancedLabel}
-              note={advancedNote}
-            >
+            <div className="grid gap-4 md:grid-cols-2">
               <Input
-                label={text("onboardingNameLabel", "Name")}
-                required
+                label={text("onboardingConnectionName", "Connection name")}
                 value={apiKeyForm.name}
                 onChange={(event) => setApiKeyForm({ ...apiKeyForm, name: event.target.value })}
                 placeholder={defaultConnectionName(selectedProvider.name)}
-                error={
-                  apiKeyNameMissing
-                    ? text("onboardingNameRequired", "Please enter a name.")
-                    : undefined
+              />
+              <Input
+                label={
+                  selectedProvider.apiKeyOptional
+                    ? text("onboardingApiKeyOptionalLabel", "API key (optional)")
+                    : text("apiKeyLabel", "API key")
                 }
+                type="password"
+                value={apiKeyForm.apiKey}
+                onChange={(event) => setApiKeyForm({ ...apiKeyForm, apiKey: event.target.value })}
+                placeholder="sk-…"
+              />
+              <Input
+                label={text("onboardingBaseUrlOverride", "Base URL override")}
+                value={apiKeyForm.baseUrl}
+                onChange={(event) => setApiKeyForm({ ...apiKeyForm, baseUrl: event.target.value })}
+                placeholder="https://api.example.com/v1"
                 hint={text(
-                  "onboardingNameHint",
-                  "Helps you find it later. You can keep the suggested name."
+                  "onboardingBaseUrlOverrideHint",
+                  "Optional. Stored as providerSpecificData.baseUrl."
                 )}
               />
-              {!fieldNeeds.baseUrl && baseUrlField}
-              {!fieldNeeds.region && regionField}
-              {!fieldNeeds.cx && searchEngineIdField}
+              <Input
+                label={text("onboardingRegion", "Region")}
+                value={apiKeyForm.region}
+                onChange={(event) => setApiKeyForm({ ...apiKeyForm, region: event.target.value })}
+                placeholder="us-east-1"
+              />
+              <Input
+                label={text("onboardingSearchCx", "Search CX / Engine id")}
+                value={apiKeyForm.cx}
+                onChange={(event) => setApiKeyForm({ ...apiKeyForm, cx: event.target.value })}
+                placeholder={text(
+                  "onboardingProviderSpecificIdPlaceholder",
+                  "Optional provider-specific id"
+                )}
+              />
               <Input
                 label={text("onboardingCustomUserAgent", "Custom User-Agent")}
                 value={apiKeyForm.customUserAgent}
@@ -1014,25 +744,17 @@ export default function ProviderOnboardingWizard() {
                   setApiKeyForm({ ...apiKeyForm, customUserAgent: event.target.value })
                 }
                 placeholder={text("optional", "Optional")}
-                hint={text(
-                  "onboardingUserAgentHint",
-                  "The app name sent with each request. Most people leave this empty."
-                )}
               />
-            </AdvancedOptions>
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
-              <Button
-                size="lg"
-                icon="link"
-                loading={submitting}
-                onClick={submitApiKeyProvider}
-                disabled={!apiKeyReady || submitting}
-              >
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={submitApiKeyProvider} disabled={!apiKeyReady || submitting}>
                 {submitting
-                  ? text("onboardingConnecting", "Connecting…")
-                  : text("connect", "Connect")}
+                  ? text("onboardingWorking", "Working…")
+                  : text("onboardingValidateSaveTest", "Validate, save and test")}
               </Button>
-              <p className="text-xs text-text-muted">{connectNote}</p>
+              <Button variant="ghost" onClick={() => setStep("provider")}>
+                {text("onboardingBack", "Back")}
+              </Button>
             </div>
           </div>
         </Card>
@@ -1040,99 +762,85 @@ export default function ProviderOnboardingWizard() {
 
       {step === "credentials" && kind === "custom" && (
         <Card padding="lg">
-          <div className="flex flex-col gap-5">
-            <StepHeader
-              title={text("onboardingCustomServerTitle", "Connect a custom server")}
-              description={text(
-                "onboardingCustomServerDescription",
-                "Use this for a service that works like the OpenAI or Anthropic API. Fill in the details, then we test the connection."
-              )}
-              backLabel={text("onboardingBack", "Back")}
-              onBack={() => setStep("type")}
-            />
-            <div className="grid gap-4 md:grid-cols-2">
-              <label className="flex flex-col gap-1 text-sm font-medium text-text-main">
-                {text("onboardingServerTypeLabel", "Server type")}
-                <select
-                  className="rounded-lg border border-border bg-bg-card px-3 py-2 text-sm text-text-main outline-none focus:border-primary"
-                  value={customForm.mode}
-                  onChange={(event) =>
-                    setCustomForm({
-                      ...customForm,
-                      mode: event.target.value as CompatibleNodeMode,
-                      baseUrl:
-                        event.target.value === "openai"
-                          ? "https://api.openai.com/v1"
-                          : event.target.value === "anthropic"
-                            ? "https://api.anthropic.com/v1"
-                            : "",
-                      chatPath: event.target.value === "cc" ? "/v1/messages?beta=true" : "",
-                    })
-                  }
-                >
-                  <option value="openai">
-                    {text("onboardingWorksLikeOpenAi", "Works like OpenAI (most common)")}
-                  </option>
-                  <option value="anthropic">
-                    {text("onboardingWorksLikeAnthropic", "Works like Anthropic (Claude)")}
-                  </option>
-                  {ccCompatibleProviderEnabled && (
-                    <option value="cc">
-                      {text("onboardingWorksLikeClaudeCode", "Works like Claude Code")}
-                    </option>
+          <div className="flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-xl text-text-main">
+                  {text(
+                    "onboardingCreateCustomCompatibleProvider",
+                    "Create custom compatible provider"
                   )}
-                </select>
-              </label>
+                </h2>
+                <p className="text-sm text-text-muted">
+                  {text(
+                    "onboardingCreateCustomCompatibleDescription",
+                    "The wizard creates a provider node first, then stores and tests its API-key connection."
+                  )}
+                </p>
+              </div>
+              <Button variant="secondary" onClick={() => setStep("type")}>
+                {text("onboardingChangeType", "Change type")}
+              </Button>
+            </div>
+            <div className="grid gap-4 md:grid-cols-2">
+              <Select
+                label={text("onboardingProtocol", "Protocol")}
+                value={customForm.mode}
+                onChange={(event) =>
+                  setCustomForm({
+                    ...customForm,
+                    mode: event.target.value as CompatibleNodeMode,
+                    baseUrl:
+                      event.target.value === "openai"
+                        ? "https://api.openai.com/v1"
+                        : event.target.value === "anthropic"
+                          ? "https://api.anthropic.com/v1"
+                          : "",
+                    chatPath: event.target.value === "cc" ? "/v1/messages?beta=true" : "",
+                  })
+                }
+              >
+                <option value="openai">
+                  {text("onboardingOpenAiCompatible", "OpenAI-compatible")}
+                </option>
+                <option value="anthropic">
+                  {text("onboardingAnthropicCompatible", "Anthropic-compatible")}
+                </option>
+                {ccCompatibleProviderEnabled && (
+                  <option value="cc">
+                    {text("onboardingClaudeCodeCompatible", "Claude Code-compatible")}
+                  </option>
+                )}
+              </Select>
               <Input
-                label={text("onboardingNameLabel", "Name")}
-                required
+                label={text("displayName", "Display name")}
                 value={customForm.name}
                 onChange={(event) => setCustomForm({ ...customForm, name: event.target.value })}
-                placeholder={text("onboardingCustomNamePlaceholder", "My AI server")}
-                hint={text("onboardingCustomNameHint", "Shown in your list of providers.")}
+                placeholder={text("customGatewayNamePlaceholder", "My Gateway")}
               />
               <Input
-                label={text("onboardingShortIdLabel", "Short ID")}
-                required
+                label={text("onboardingProviderPrefix", "Provider prefix")}
                 value={customForm.prefix}
                 onChange={(event) => setCustomForm({ ...customForm, prefix: event.target.value })}
-                placeholder="my-server"
+                placeholder="my-gateway"
                 hint={text(
-                  "onboardingShortIdHint",
-                  "A short, unique nickname without spaces, like my-server. It goes in front of model names."
+                  "onboardingProviderPrefixHint",
+                  "Used to generate the managed provider id."
                 )}
               />
               <Input
-                label={text("onboardingServerAddressLabel", "Server address (URL)")}
-                required
+                label={text("baseUrlLabel", "Base URL")}
                 value={customForm.baseUrl}
                 onChange={(event) => setCustomForm({ ...customForm, baseUrl: event.target.value })}
                 placeholder="https://api.example.com/v1"
-                hint={text(
-                  "onboardingCustomServerAddressHint",
-                  "Where the server accepts requests. It often ends with /v1."
-                )}
               />
               <Input
-                label={text("onboardingApiKeyOptionalLabel", "API key (optional)")}
+                label={text("apiKeyLabel", "API key")}
                 type="password"
                 value={customForm.apiKey}
                 onChange={(event) => setCustomForm({ ...customForm, apiKey: event.target.value })}
-                placeholder={apiKeyPlaceholder}
-                hint={text(
-                  "onboardingCustomApiKeyHint",
-                  "Leave empty if your server does not need a key."
-                )}
-                className="md:col-span-2"
+                placeholder="sk-…"
               />
-            </div>
-            <AdvancedOptions
-              id={advancedOptionsId}
-              open={showAdvanced}
-              onToggle={() => setShowAdvanced(!showAdvanced)}
-              label={advancedLabel}
-              note={advancedNote}
-            >
               <Input
                 label={text("onboardingChatPath", "Chat path")}
                 value={customForm.chatPath}
@@ -1140,7 +848,6 @@ export default function ProviderOnboardingWizard() {
                 placeholder={
                   customForm.mode === "cc" ? "/v1/messages?beta=true" : text("optional", "Optional")
                 }
-                hint={text("onboardingPathDefaultHint", "Leave empty to use the standard path.")}
               />
               {customForm.mode !== "cc" && (
                 <Input
@@ -1150,23 +857,18 @@ export default function ProviderOnboardingWizard() {
                     setCustomForm({ ...customForm, modelsPath: event.target.value })
                   }
                   placeholder={text("optional", "Optional")}
-                  hint={text("onboardingPathDefaultHint", "Leave empty to use the standard path.")}
                 />
               )}
-            </AdvancedOptions>
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
-              <Button
-                size="lg"
-                icon="link"
-                loading={submitting}
-                onClick={submitCustomProvider}
-                disabled={!customReady || submitting}
-              >
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={submitCustomProvider} disabled={!customReady || submitting}>
                 {submitting
-                  ? text("onboardingConnecting", "Connecting…")
-                  : text("connect", "Connect")}
+                  ? text("onboardingWorking", "Working…")
+                  : text("onboardingCreateSaveTest", "Create, save and test")}
               </Button>
-              <p className="text-xs text-text-muted">{connectNote}</p>
+              <Button variant="ghost" onClick={() => setStep("type")}>
+                {text("onboardingBack", "Back")}
+              </Button>
             </div>
           </div>
         </Card>
@@ -1174,29 +876,32 @@ export default function ProviderOnboardingWizard() {
 
       {step === "oauth" && selectedProvider && (
         <Card padding="lg">
-          <div className="flex flex-col gap-5">
-            <StepHeader
-              title={text("onboardingConnectProvider", "Connect {provider}", {
-                provider: selectedProvider.name,
-              })}
-              description={selectedProvider.description}
-              backLabel={text("onboardingBack", "Back")}
-              onBack={() => setStep("provider")}
-            />
-            <ol className="list-decimal space-y-2 rounded-lg border border-border bg-bg-subtle p-4 pl-8 text-sm text-text-main">
-              <li>{text("onboardingSignInStep1", "Click the button below.")}</li>
-              <li>
-                {text("onboardingSignInStep2", "A sign-in window opens. Log in and allow access.")}
-              </li>
-              <li>
-                {text("onboardingSignInStep3", "Come back here. We check the connection for you.")}
-              </li>
-            </ol>
-            <div>
-              <Button size="lg" icon="login" onClick={openOAuth} disabled={submitting}>
-                {text("onboardingSignInWith", "Sign in with {provider}", {
-                  provider: selectedProvider.name,
-                })}
+          <div className="flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-xl text-text-main">
+                  {text("onboardingConnectProvider", "Connect {provider}", {
+                    provider: selectedProvider.name,
+                  })}
+                </h2>
+                <p className="text-sm text-text-muted">{selectedProvider.description}</p>
+              </div>
+              <Button variant="secondary" onClick={() => setStep("provider")}>
+                {text("onboardingChangeProvider", "Change provider")}
+              </Button>
+            </div>
+            <Card.Section className="text-sm text-text-muted">
+              {text(
+                "onboardingOAuthFlowDescription",
+                "TRouteAI will open the existing OAuth flow for this provider. After login, the wizard reloads the saved connection and runs the same connection test as the provider page."
+              )}
+            </Card.Section>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={openOAuth} disabled={submitting}>
+                {text("onboardingStartOAuthFlow", "Start OAuth flow")}
+              </Button>
+              <Button variant="ghost" onClick={() => setStep("provider")}>
+                {text("onboardingBack", "Back")}
               </Button>
             </div>
           </div>

@@ -63,9 +63,18 @@ const check = (name: string, ok: boolean, detail = "") => {
     isModelFamilyFallbackEnabled({ modelFamilyFallback: false }) === false &&
       isModelFamilyFallbackEnabled({ modelFamilyFallback: true }) === true
   );
-  // the table itself is unchanged: switched on, a sibling is still found
-  const next = getNextFamilyFallback("claude-opus-4-7", new Set(["claude-opus-4-7"]));
-  check("family fallback: switched on, the family table still names a sibling", !!next, `${next}`);
+  // the table itself is unchanged: switched on, a sibling is still found (the family hop is
+  // looked up in the catalog of the provider the model is routed to)
+  const next = getNextFamilyFallback("claude/claude-opus-4-7", new Set(["claude-opus-4-7"]));
+  check(
+    "family fallback: switched on, the family table still names a sibling",
+    next === "claude/claude-opus-4-6",
+    `${next}`
+  );
+  check(
+    "family fallback: a model without a provider has no family hop",
+    getNextFamilyFallback("claude-opus-4-7", new Set(["claude-opus-4-7"])) === null
+  );
 }
 
 // 2. Emergency fallback: off by default, on by the environment or a stored flag
@@ -82,8 +91,10 @@ const check = (name: string, ok: boolean, detail = "") => {
   process.env.TROUTEAI_EMERGENCY_FALLBACK = "true";
   const env = decide();
   check(
-    "emergency: TROUTEAI_EMERGENCY_FALLBACK=true turns it on, same target as before",
-    env.shouldFallback === true && env.provider === "nvidia" && env.model === "openai/gpt-oss-120b",
+    "emergency: TROUTEAI_EMERGENCY_FALLBACK=true turns it on, to the free NVIDIA model",
+    env.shouldFallback === true &&
+      env.provider === "nvidia" &&
+      env.model === "nvidia/nemotron-3.5-super-vl-120b-a12b",
     env.reason
   );
   // a value the user stored in the dashboard wins over the environment and the default
@@ -133,7 +144,7 @@ const check = (name: string, ok: boolean, detail = "") => {
   const ghOn = await getModelInfoCore("gh/gemini-3-pro", {});
   check(
     "alias: switched on, the retired name gets its successor as before",
-    on.model === "claude-opus-4-20250514" &&
+    on.model === "claude-opus-4-8" &&
       on.kind === "successor" &&
       ghOn.model === "gemini-3.1-pro-preview",
     `${JSON.stringify(on)} ${ghOn.model}`

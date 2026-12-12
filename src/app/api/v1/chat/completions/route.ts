@@ -1,8 +1,15 @@
 import { z } from "zod";
 import { CORS_HEADERS, handleCorsOptions } from "@/shared/utils/cors";
 import { handleChat } from "@/sse/handlers/chat";
+import { logAdmissionRejection } from "@/sse/handlers/admissionRejectionLog";
 import { generateRequestId } from "@/shared/utils/requestId";
+import { resolveIncomingCorrelationId } from "@/shared/utils/correlationPreserve.ts";
 import { errorResponse } from "@trouteai/open-sse/utils/error.ts";
+import { resolveRequestAutoControls } from "@trouteai/open-sse/services/autoCombo/requestControls.ts";
+import {
+  handleSelfHostedCompletions,
+  isSelfHostedEntryConfigured,
+} from "@trouteai/open-sse/services/selfHostedEntry.ts";
 import { initTranslators } from "@trouteai/open-sse/translator/index.ts";
 import { createInjectionGuard } from "@/middleware/promptInjectionGuard";
 import { bodyRequestsStream } from "@trouteai/open-sse/utils/aiSdkCompat.ts";
@@ -10,8 +17,8 @@ import {
   OPENAI_CHAT_ERROR_FRAME,
   OPENAI_KEEPALIVE_FRAME,
   OPENAI_STARTUP_FRAME,
-  withEarlyStreamKeepalive,
 } from "@trouteai/open-sse/utils/earlyStreamKeepalive";
+import { createStreamDeadlineSignal } from "@trouteai/open-sse/utils/streamDeadlineSignal";
 import {
   resolveKeepaliveThreshold,
   resolveStreamFlagKeepaliveThreshold,
@@ -19,24 +26,49 @@ import {
 import {
   admitChatRequest,
   admitChatStructure,
+  CHAT_ADMISSION_QUEUE_MAX_MS,
   releaseChatAdmissionAfterHandler,
   releaseChatAdmissionWhenDone,
+  resolveSessionId,
 } from "@/shared/middleware/chatBodyAdmission";
 import {
   readCompressionRequestHeader,
   withCompressionHeaderEcho,
 } from "@/shared/utils/compressionHeaderEcho";
+import { resolveModelAliasWithSeedFallbackOnBody } from "@/lib/modelAliasResolver";
+import { usesNativeRequiredApiKeyTransport } from "@/shared/utils/requiredApiKeyContext";
+import {
+  dispatchWithRequiredApiKeyAuthorization,
+  withRequiredApiKeyKeepalive,
+} from "@/shared/utils/requiredApiKeyTransport";
+import { enforceApiKeyPolicy } from "@/shared/utils/apiKeyPolicy";
+import { enforceClientApiRouteAuth } from "@/shared/utils/clientApiRouteAuth";
+import {
+  assertRuntimeModelProviderAvailable,
+  isRuntimeProviderRetirementError,
+} from "@/shared/constants/providerRetirement";
+import {
+  assertCommonChatGptWebModelAvailable,
+  isCommonChatGptWebRetirementError,
+} from "@/shared/constants/chatgptWebRetirement";
+import { ensureSemanticCacheDbBridge } from "@/lib/cache/semanticCacheDbBridge";
+import { maybeQueueQuotaSessionRecovery } from "@/lib/quota/quotaSessionRecovery";
+
+import { buildInjectionBlockedBody } from "@/lib/guardrails/injectionBlockedResponse";
 
 let initPromise = null;
 
-// Singleton injection guard instance
-const injectionGuard = createInjectionGuard();
+// Singleton injection guard instance. `logger: null` — warn/log-mode flags are re-evaluated by the
+// guardrail registry inside handleChat (dedupe), but BLOCKED requests return here before it
+// runs, so the block itself is logged via buildInjectionBlockedBody.
+const injectionGuard = createInjectionGuard({ logger: null });
 
 /**
  * Initialize translators once (Promise-based singleton — no race condition)
  */
 function ensureInitialized() {
   if (!initPromise) {
+    ensureSemanticCacheDbBridge();
     initPromise = Promise.resolve(initTranslators()).then(() => {
       console.log("[SSE] Translators initialized");
     });
@@ -48,7 +80,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// Minimal request-shape validation (Zod). This is the hottest path in the
+function hasStrictChaosBudget(model: unknown, headers: Headers): boolean {
+  if (typeof model !== "string" || model.toLowerCase() !== "auto/chaos") return false;
+  const { budgetCap, budgetFallback } = resolveRequestAutoControls(headers);
+  return budgetCap !== undefined && budgetFallback === "strict";
+}
+
+// Minimal request-shape validation (Rule #7 / T06 gate). This is the hottest path in the
 // proxy, and the body is already parsed exactly once above into `parsedBody` (see the
 // comment on the single `request.json()` call) — so this only runs `.safeParse()`
 // over that already-parsed object, it does NOT read the body again.
@@ -80,10 +118,19 @@ export async function OPTIONS() {
 export async function POST(request) {
   await ensureInitialized();
 
+  // Defense-in-depth: the authz proxy (src/proxy.ts) is the primary gate, but
+  // its matcher can miss path variants (e.g. uppercase /V1/ aliases), so the
+  // handler enforces authentication independently. Without this, a proxy
+  // bypass means unauthenticated upstream dispatch.
+  const nativeOnly = usesNativeRequiredApiKeyTransport(request);
+  const authRejection = await enforceClientApiRouteAuth(request);
+  if (authRejection) return authRejection;
+
   // Content-Type guard — reject non-JSON POST bodies with 415 per RFC 7231.
   // OpenAI/Anthropic reject `text/plain` or missing Content-Type at the edge; matching
   // that behavior prevents a text/plain body from silently reaching provider lookup.
   const contentType = request.headers.get("content-type") ?? "";
+  const requestContentLengthHeader = request.headers.get("content-length");
   if (!contentType.toLowerCase().split(";")[0].trim().startsWith("application/json")) {
     return new Response(
       JSON.stringify({
@@ -100,20 +147,36 @@ export async function POST(request) {
   // Reserve heavyweight capacity atomically and ingest the body with a hard byte bound
   // BEFORE JSON parsing. Missing or dishonest Content-Length values cannot bypass
   // the actual-byte limit. Capacity exhaustion is retryable rather than process-fatal.
-  const admissionResult = await admitChatRequest(request);
-  if (admissionResult.admit === false) return admissionResult.response;
+  // The slow-stream deadline is created only after the route knows this is a streaming
+  // request; non-streaming calls keep the framework Request object untouched.
+  const sessionId = resolveSessionId(request);
+  const admissionResult = await admitChatRequest(request, {
+    sessionId,
+    queueMs: CHAT_ADMISSION_QUEUE_MAX_MS,
+  });
+  if (admissionResult.admit === false) {
+    void logAdmissionRejection(admissionResult.response, {
+      path: new URL(request.url).pathname,
+      model: "-",
+      requestBody: null,
+      apiKeyId: null,
+      apiKeyName: null,
+      correlationId: resolveIncomingCorrelationId(request.headers.get("x-correlation-id")),
+    });
+    return admissionResult.response;
+  }
   const admission = admissionResult;
   request = admission.request;
   const finishAdmission = (response: Response) =>
-    releaseChatAdmissionWhenDone(response, admission.lease);
+    releaseChatAdmissionWhenDone(response, admission.lease, { signal: request.signal });
 
   try {
     // One-line marker for diagnosing 413 / Server-Action interceptions.
     // Logs only when Content-Length is present so debug noise stays low for
-    // typical chat payloads. Toggle off via TROUTEAI_LOG_REQUEST_SHAPE=0.
-    if (process.env.TROUTEAI_LOG_REQUEST_SHAPE !== "0") {
-      const ct = request.headers.get("content-type") ?? "";
-      const cl = request.headers.get("content-length");
+    // typical chat payloads. Opt-in via TROUTEAI_LOG_REQUEST_SHAPE=1.
+    if (process.env.TROUTEAI_LOG_REQUEST_SHAPE === "1") {
+      const ct = contentType;
+      const cl = requestContentLengthHeader;
       if (cl && Number(cl) > 256 * 1024) {
         console.error(`[CHAT-ROUTE] large body content-type="${ct}" content-length=${cl}`);
       }
@@ -141,27 +204,109 @@ export async function POST(request) {
               errorResponse(400, `${field}: ${issue?.message ?? "Invalid request"}`)
             );
           }
+
+          // Self-hosted unified entry (D4 — RIC-738): when a provider config is
+          // present, divert BEFORE the cloud-only model retirement/alias checks so
+          // self-hosted model ids (`local/llama3`, `ollama/qwen2`, ...) never trip
+          // cloud-peer 410s or alias rewrites. Config-absent requests proceed to the
+          // normal cloud pipeline unchanged.
+          //
+          // the divert must still run the same key-policy enforcement as
+          // the normal cloud pipeline (enforceApiKeyPolicy, called deep inside
+          // handleChat() on that path) — otherwise a disabled/rate-limited/
+          // schedule-restricted TRouteAI API key reaches the self-hosted upstream
+          // unchecked. Run it ONLY when the divert is configured (it then answers
+          // every request): the cloud path already runs it once in handleChat(),
+          // and a second run would consume the rate-limit window twice, apply
+          // throttleDelayMs twice and check allowedModels before alias resolution.
+          if (!nativeOnly && isSelfHostedEntryConfigured()) {
+            const keyPolicy = await enforceApiKeyPolicy(
+              request,
+              typeof parsedBody.model === "string" ? parsedBody.model : null,
+              { directModelDispatch: true }
+            );
+            if (keyPolicy.rejection) {
+              return finishAdmission(keyPolicy.rejection);
+            }
+
+            // Fail closed: a throw here must never fall through to the cloud
+            // pipeline below (the surrounding catch only logs and continues).
+            let selfHostedResponse: Response | null;
+            try {
+              selfHostedResponse = await handleSelfHostedCompletions(request, parsedBody);
+            } catch (error) {
+              console.error("[SELF-HOSTED] Unified entry failed:", error);
+              return finishAdmission(errorResponse(500, "Self-hosted provider entry failed"));
+            }
+            if (selfHostedResponse) {
+              return finishAdmission(selfHostedResponse);
+            }
+          }
+
+          try {
+            assertCommonChatGptWebModelAvailable(parsedBody.model);
+          } catch (error) {
+            if (isCommonChatGptWebRetirementError(error)) {
+              return finishAdmission(
+                errorResponse(error.status, error.message, {
+                  type: "provider_error",
+                  code: error.code,
+                })
+              );
+            }
+            throw error;
+          }
         }
 
-        const structuralAdmission = admitChatStructure(parsedBody, admission.lease);
+        const structuralAdmission = await admitChatStructure(parsedBody, admission.lease, {
+          sessionId,
+          queueMs: CHAT_ADMISSION_QUEUE_MAX_MS,
+          signal: request.signal,
+        });
         if (structuralAdmission.admit === false) {
+          void logAdmissionRejection(structuralAdmission.response, {
+            path: new URL(request.url).pathname,
+            model:
+              typeof parsedBody?.model === "string" && parsedBody.model ? parsedBody.model : "-",
+            requestBody: parsedBody ?? null,
+            apiKeyId: null,
+            apiKeyName: null,
+            correlationId: resolveIncomingCorrelationId(request.headers.get("x-correlation-id")),
+          });
           admission.lease?.release();
-          return structuralAdmission.response;
+          return finishAdmission(structuralAdmission.response);
         }
         admission.lease = structuralAdmission.lease;
+
+        // Preserve the caller-supplied provider identity long enough to enforce
+        // retirement. A persisted alias can otherwise rewrite felo-web/... to a
+        // healthy provider before getModelInfo or the executor tombstones see it.
+        try {
+          assertRuntimeModelProviderAvailable(parsedBody.model);
+        } catch (error) {
+          if (isRuntimeProviderRetirementError(error)) {
+            return finishAdmission(
+              errorResponse(error.status, error.message, {
+                type: "provider_error",
+                code: error.code,
+              })
+            );
+          }
+          throw error;
+        }
+
+        // Resolve model alias before forwarding to handleChat
+        if (parsedBody && typeof parsedBody === "object") {
+          await resolveModelAliasWithSeedFallbackOnBody(parsedBody).catch(() => {
+            /* swallow — fall through with original model */
+          });
+        }
 
         const { blocked, result } = injectionGuard(parsedBody);
         if (blocked) {
           return finishAdmission(
             new Response(
-              JSON.stringify({
-                error: {
-                  message: "Request blocked: potential prompt injection detected",
-                  type: "injection_detected",
-                  code: "SECURITY_001",
-                  detections: result.detections.length,
-                },
-              }),
+              JSON.stringify(buildInjectionBlockedBody(result.detections, parsedBody?.model)),
               { status: 400, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } }
             )
           );
@@ -193,32 +338,52 @@ export async function POST(request) {
     // paths) drop the meta the docs promise.
     const compressionRequestHeader = readCompressionRequestHeader(request);
 
+    // preserve caller-provided X-Correlation-Id when present; generate only when absent.
+    const callerCorrelationId = resolveIncomingCorrelationId(
+      request.headers.get("x-correlation-id")
+    );
+    const reqId = callerCorrelationId ?? generateRequestId();
+
     if (keepaliveThresholdMs !== null) {
-      const reqId = generateRequestId();
+      const { signal: routeDeadlineSignal, deadlineController: routeDeadlineController } =
+        createStreamDeadlineSignal(request.signal);
       // Wrap the real handler response, not the synthetic early-keepalive response. If the
       // client cancels while handleChat is still pending, earlyStreamKeepalive will cancel the
       // eventual handler body; only that confirmed cleanup releases heavyweight capacity.
-      const handlerResponse = releaseChatAdmissionAfterHandler(
-        handleChat(request, null, parsedBody, reqId),
-        admission.lease
-      );
-      const streamedResponse = await withEarlyStreamKeepalive(handlerResponse, {
-        signal: request.signal,
-        thresholdMs: keepaliveThresholdMs,
-        keepaliveFrame: OPENAI_KEEPALIVE_FRAME,
-        startupFrame: OPENAI_STARTUP_FRAME,
-        errorFrame: OPENAI_CHAT_ERROR_FRAME,
-        extraHeaders: { "X-Correlation-Id": reqId },
-      });
+      const dispatch = () =>
+        releaseChatAdmissionAfterHandler(
+          handleChat(request, null, parsedBody, reqId, routeDeadlineSignal),
+          admission.lease,
+          { signal: routeDeadlineSignal }
+        );
+      // Let the chaos budget check finish before committing HTTP 200 to a keepalive stream.
+      const streamedResponse = hasStrictChaosBudget(parsedBody?.model, request.headers)
+        ? await dispatchWithRequiredApiKeyAuthorization(
+            dispatch,
+            routeDeadlineSignal,
+            routeDeadlineController
+          )
+        : await withRequiredApiKeyKeepalive(dispatch, {
+            signal: routeDeadlineSignal,
+            thresholdMs: keepaliveThresholdMs,
+            keepaliveFrame: OPENAI_KEEPALIVE_FRAME,
+            startupFrame: OPENAI_STARTUP_FRAME,
+            errorFrame: OPENAI_CHAT_ERROR_FRAME,
+            correlationId: reqId,
+            extraHeaders: { "X-Correlation-Id": reqId },
+            deadlineController: routeDeadlineController,
+          });
       return withCompressionHeaderEcho(streamedResponse, compressionRequestHeader);
     }
 
-    return finishAdmission(
-      withCompressionHeaderEcho(
-        await handleChat(request, null, parsedBody),
-        compressionRequestHeader
-      )
-    );
+    const handlerResponse = await handleChat(request, null, parsedBody, reqId);
+    const recoveryResponse = await maybeQueueQuotaSessionRecovery({
+      request,
+      body: parsedBody,
+      response: handlerResponse,
+      endpoint: "chat/completions",
+    });
+    return finishAdmission(withCompressionHeaderEcho(recoveryResponse, compressionRequestHeader));
   } catch (error) {
     admission.lease?.release();
     throw error;

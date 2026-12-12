@@ -130,6 +130,8 @@ export function decodePublicCredBytes(bytes: readonly number[]): string {
  * Or use the helper below `embeddedBytesFor()`.
  */
 const EMBEDDED_DEFAULTS = {
+  // Public entrypoint for first-time ChatGPT OSS registration, not an issued client ID.
+  chatgpt_id: [16, 11, 1, 20, 25, 12, 2, 54, 76, 23, 16, 12, 24, 54, 0, 65, 31, 84, 26, 6],
   // Gemini / Code Assist — google oauth client (public, PKCE)
   gemini_id: [
     66, 74, 94, 71, 65, 80, 89, 89, 20, 67, 76, 87, 65, 6, 12, 21, 16, 69, 70, 29, 31, 7, 16, 23,
@@ -207,6 +209,38 @@ const EMBEDDED_DEFAULTS = {
   // Firefly credits balance endpoint public x-api-key (`SunbreakWebUI1`) from
   // GET firefly.adobe.io/v1/credits/balance browser traffic.
   adobe_firefly_balance_api_key: [39, 7, 1, 23, 6, 0, 0, 2, 122, 21, 23, 55, 37, 88],
+  // Openference OAuth — public PKCE client id.
+  openference_id: [27, 31, 1, 28, 6, 10, 20, 29, 72],
+  // RenderHour OAuth — public PKCE client id (no secret), built into renderhour.com
+  renderhour_id: [6, 26, 12, 42, 27, 8, 15, 0, 95, 31, 0, 22, 9],
+  // MiniMax Code — public oauth client id, the name of the profile directory
+  // the MiniMax Code CLI stores its credential in.
+  minimax_id: [25, 17, 0, 17, 17, 72, 17, 28, 79, 28, 28, 1],
+  // Microsoft 365 Copilot web (m365.cloud.microsoft) — public SPA client id
+  // observed in browser tokens and M365-Copilot2API. Not a per-user secret.
+  m365_oauth_client_id: [
+    23, 66, 14, 23, 76, 6, 4, 80, 0, 21, 76, 3, 92, 68, 87, 31, 19, 6, 89, 16, 95, 67, 64, 72, 82,
+    90, 73, 68, 71, 80, 8, 15, 87, 28, 16, 0,
+  ],
+  // Twinmind web (app.twinmind.com) — public Firebase Web API key used only to
+  // exchange a user refresh token for a short-lived ID token. Firebase Web API
+  // keys are public client identifiers, not secrets.
+  // https://firebase.google.com/docs/projects/api-keys
+  twinmind_fb: [
+    53, 59, 21, 20, 39, 28, 37, 91, 126, 20, 42, 44, 60, 90, 21, 108, 66, 67, 3, 4, 0, 7, 27, 46,
+    16, 45, 72, 22, 5, 58, 54, 12, 32, 96, 50, 105, 23, 59, 62,
+  ],
+  // QwenWork device authorization (public PKCE client ID).
+  qwenwork_id: [
+    17, 74, 87, 70, 21, 1, 4, 91, 0, 21, 67, 7, 95, 68, 87, 73, 64, 85, 89, 19, 11, 19, 67, 72, 7,
+    80, 31, 19, 16, 4, 10, 92, 5, 73, 21, 83,
+  ],
+  // Muse Code CLI — Meta public OAuth client id (device grant, no secret).
+  muse_id: [69, 66, 92, 68, 66, 87, 84, 80, 24, 66, 66, 86, 84, 80, 87, 27],
+  // SenseNova console (signin.sensecore.cn) — public OAuth client id of the
+  // console login (authorization code + PKCE, no secret), used to exchange the
+  // stored refresh token for a console access token.
+  sensenova_id: [26, 29, 25, 20],
 } as const;
 
 export type EmbeddedDefaultKey = keyof typeof EMBEDDED_DEFAULTS;

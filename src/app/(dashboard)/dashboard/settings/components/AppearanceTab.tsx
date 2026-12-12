@@ -1,23 +1,22 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { Button } from "@/shared/components";
-import { Rows, GroupHead, Fold, SwitchRow, FieldBlock } from "@/shared/components/easy";
-import { useTheme } from "@/shared/hooks/useTheme";
-import useThemeStore, { COLOR_THEMES } from "@/store/themeStore";
-import { cn } from "@/shared/utils/cn";
 import { useTranslations } from "next-intl";
+import { RadioGroup, RadioGroupItem } from "@trouteai/ui-kit/radio-group";
+import { Button, Card, FileTrigger, Input, Toggle } from "@/shared/components";
+import Icon from "@/shared/components/Icon";
+import { useTheme } from "@/shared/hooks/useTheme";
 import {
   COMBO_CONFIG_MODE_SETTING_KEY,
   normalizeComboConfigMode,
   type ComboConfigMode,
 } from "@/shared/constants/comboConfigMode";
-import { PIN_PROVIDER_QUOTA_TO_HOME_KEY } from "@/shared/constants/homeWidgets";
 import AccountEmailVisibilitySetting from "./AccountEmailVisibilitySetting";
+import DisplayTimeZoneSetting from "./DisplayTimeZoneSetting";
+import SavedNumberInput from "./SavedNumberInput";
 
 export default function AppearanceTab() {
-  const { theme, setTheme } = useTheme();
-  const { colorTheme, customColor, setColorTheme, setCustomColorTheme } = useThemeStore();
+  const { theme, setTheme, isDark } = useTheme();
   const t = useTranslations("settings");
 
   const [settings, setSettings] = useState<Record<string, any>>({});
@@ -26,11 +25,7 @@ export default function AppearanceTab() {
     target: "logo" | "favicon";
     message: string;
   } | null>(null);
-  const [customThemeColor, setCustomThemeColor] = useState(customColor || "#4f46e5");
-  const isValidHex = /^#([0-9a-fA-F]{6})$/.test(
-    customThemeColor.startsWith("#") ? customThemeColor : `#${customThemeColor}`
-  );
-  const pinProviderQuotaToHome = settings.pinProviderQuotaToHome === true;
+  const showQuickStartOnHome = settings.showQuickStartOnHome !== false;
   const showProviderTopologyOnHome = settings.showProviderTopologyOnHome !== false;
   const autoRefreshProviderQuota = settings.autoRefreshProviderQuota === true;
   const autoRefreshProviderQuotaInterval = Number.isFinite(
@@ -42,15 +37,6 @@ export default function AppearanceTab() {
 
   const getSettingsLabel = (key: string, fallback: string) =>
     typeof t.has === "function" && t.has(key) ? t(key) : fallback;
-
-  useEffect(() => {
-    const unsubscribe = useThemeStore.subscribe((state) => {
-      if (state.customColor && state.customColor !== customThemeColor) {
-        setCustomThemeColor(state.customColor);
-      }
-    });
-    return unsubscribe;
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const themeOptionLabels: Record<string, string> = {
     light: t("themeLight"),
@@ -73,7 +59,6 @@ export default function AppearanceTab() {
       .catch(() => setLoading(false));
   }, []);
 
-  // Answers whether the setting was saved, so an upload the route refuses can say so.
   const updateSetting = async (key: string, value: any): Promise<boolean> => {
     try {
       const res = await fetch("/api/settings", {
@@ -91,15 +76,23 @@ export default function AppearanceTab() {
     }
   };
 
-  const presetThemes = [
-    { id: "trouteai", color: COLOR_THEMES.trouteai, label: "TRouteAI" },
-    { id: "coral", color: COLOR_THEMES.coral, label: t("themeCoral") },
-    { id: "red", color: COLOR_THEMES.red, label: t("themeRed") },
-    { id: "green", color: COLOR_THEMES.green, label: t("themeGreen") },
-    { id: "violet", color: COLOR_THEMES.violet, label: t("themeViolet") },
-    { id: "orange", color: COLOR_THEMES.orange, label: t("themeOrange") },
-    { id: "cyan", color: COLOR_THEMES.cyan, label: t("themeCyan") },
-  ];
+  // Reads a picked image and saves it as a data URL; the kit trigger already filtered the file
+  // by type and size.
+  const readImageSetting = (target: "logo" | "favicon", key: string, file: File) => {
+    setUploadError(null);
+    const reader = new FileReader();
+    reader.onerror = () => {
+      setUploadError({ target, message: t("failedToReadFile") });
+    };
+    reader.onload = async (event) => {
+      // The route takes a logo of at most 100000 characters (about 73 KB) and a favicon of at
+      // most 50000 (about 36 KB): a file it refuses says so under its button.
+      if (!(await updateSetting(key, event.target?.result as string))) {
+        setUploadError({ target, message: t("saveFailed") });
+      }
+    };
+    reader.readAsDataURL(file);
+  };
 
   const comboConfigModeOptions: Array<{
     id: ComboConfigMode;
@@ -132,228 +125,258 @@ export default function AppearanceTab() {
     : 180;
 
   return (
-    <div>
-      <GroupHead title={t("appearanceColours")} />
-      <Rows>
-        <FieldBlock title={t("appearanceMode")}>
-          <div
-            role="tablist"
+    <Card title={t("appearance")} icon="palette">
+      <div className="flex flex-col gap-4">
+        <div className="flex items-center justify-between">
+          <div>
+            <p className="font-medium">{t("darkMode")}</p>
+            <p className="text-sm text-text-muted">{t("switchThemes")}</p>
+          </div>
+          <Toggle
+            checked={isDark}
+            onChange={() => setTheme(isDark ? "light" : "dark")}
+            ariaLabel={t("darkMode")}
+          />
+        </div>
+
+        <div className="pt-4 border-t border-border">
+          <RadioGroup
             aria-label={t("themeSelectionAria")}
-            className="flex w-full p-1 rounded-lg bg-surface-2"
+            columns={3}
+            minItemWidth="9rem"
+            value={theme}
+            onValueChange={(next) => setTheme(next)}
           >
             {["light", "dark", "system"].map((option) => (
-              <button
+              <RadioGroupItem
                 key={option}
-                role="tab"
-                aria-selected={theme === option}
-                onClick={() => setTheme(option)}
-                className={cn(
-                  "flex min-h-11 flex-1 items-center justify-center gap-1.5 px-2 rounded-md text-sm font-medium transition-all",
-                  theme === option
-                    ? "bg-surface text-text-main shadow-sm"
-                    : "text-text-muted hover:text-text-main"
-                )}
-              >
-                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                  {option === "light" ? "light_mode" : option === "dark" ? "dark_mode" : "contrast"}
-                </span>
-                <span>{themeOptionLabels[option] || option}</span>
-              </button>
+                card
+                value={option}
+                label={
+                  <span className="flex items-center gap-2">
+                    <Icon
+                      name={
+                        option === "light"
+                          ? "light_mode"
+                          : option === "dark"
+                            ? "dark_mode"
+                            : "contrast"
+                      }
+                      size={18}
+                    />
+                    {themeOptionLabels[option] || option}
+                  </span>
+                }
+              />
             ))}
-          </div>
-        </FieldBlock>
-        <FieldBlock title={t("themeAccent")} sub={t("themeAccentDesc")}>
-          <div className="grid grid-cols-2 gap-2 mb-3">
-            {presetThemes.map((item) => {
-              const active = colorTheme === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setColorTheme(item.id)}
-                  className={cn(
-                    "flex min-h-11 items-center gap-2 px-3 rounded-lg border transition-colors",
-                    active
-                      ? "border-primary bg-primary/10 text-primary-text"
-                      : "border-border hover:bg-surface/50 text-text-main"
-                  )}
-                >
-                  <span
-                    className="size-4 shrink-0 rounded-full border border-border"
-                    style={{ backgroundColor: item.color }}
-                  />
-                  <span className="truncate text-sm font-medium">{item.label}</span>
-                </button>
-              );
-            })}
+          </RadioGroup>
+        </div>
+
+        <div className="pt-4 border-t border-border">
+          <div className="mb-3">
+            <p className="font-medium">
+              {getSettingsLabel("homePinProviderQuotaToHome", "Pin Information to Home Page")}
+            </p>
+            <p className="text-sm text-text-muted">{t("homePinnedSectionsDesc")}</p>
           </div>
 
-          <div className="flex items-center gap-2">
-            <input
-              type="color"
-              value={customThemeColor}
-              onChange={(e) => setCustomThemeColor(e.target.value)}
-              className="h-11 w-12 shrink-0 rounded border border-border bg-surface cursor-pointer"
-              aria-label={t("themeCustom")}
-            />
-            <input
-              type="text"
-              value={customThemeColor}
-              onChange={(e) => setCustomThemeColor(e.target.value)}
-              placeholder="#4f46e5"
-              maxLength={7}
-              className={`flex-1 min-w-0 h-11 px-3 rounded-lg bg-surface border text-sm text-text-main focus:outline-none ${isValidHex ? "border-border focus:border-primary" : "border-error focus:border-error"}`}
-            />
-            <Button onClick={() => setCustomColorTheme(customThemeColor)} disabled={!isValidHex}>
-              {t("themeCreate")}
-            </Button>
-          </div>
-        </FieldBlock>
-      </Rows>
-
-      <GroupHead title={t("appearanceHome")} />
-      <Rows>
-        <SwitchRow
-          title={getSettingsLabel("homeProviderQuotaLimits", "Provider Quota Limits")}
-          sub={getSettingsLabel(
-            "homeProviderQuotaLimitsDesc",
-            "Pin the Provider Quota status container (with Refresh All button) to the top of the Home page."
-          )}
-          checked={pinProviderQuotaToHome}
-          onChange={(checked) => updateSetting(PIN_PROVIDER_QUOTA_TO_HOME_KEY, checked)}
-          disabled={loading}
-        />
-        <SwitchRow
-          title={getSettingsLabel("homeProviderTopology", "Provider Topology")}
-          sub={getSettingsLabel(
-            "homeProviderTopologyDesc",
-            "Show the Provider Topology on the Home page."
-          )}
-          checked={showProviderTopologyOnHome}
-          onChange={(checked) => updateSetting("showProviderTopologyOnHome", checked)}
-          disabled={loading}
-        />
-        <SwitchRow
-          title={getSettingsLabel("providerQuotaAutoRefreshToggle", "Automatic refresh")}
-          sub={getSettingsLabel(
-            "providerQuotaAutoRefreshToggleDesc",
-            "Refresh the quota view every few minutes while the page is visible."
-          )}
-          checked={autoRefreshProviderQuota}
-          onChange={async (checked) => {
-            if (checked && !settings.autoRefreshProviderQuotaInterval) {
-              await updateSetting("autoRefreshProviderQuotaInterval", 180);
-            }
-            await updateSetting("autoRefreshProviderQuota", checked);
-          }}
-          disabled={loading}
-        />
-        <FieldBlock
-          title={getSettingsLabel("providerQuotaAutoRefreshInterval", "Refresh interval")}
-          sub={getSettingsLabel(
-            "providerQuotaAutoRefreshIntervalDesc",
-            "How often the quota view should refresh, in seconds."
-          )}
-        >
-          <div className="flex items-center gap-2">
-            <input
-              type="number"
-              min={10}
-              max={3600}
-              step={10}
-              value={quotaRefreshInterval}
-              onChange={async (e) => {
-                const next = Math.min(3600, Math.max(10, Number(e.target.value) || 180));
-                await updateSetting("autoRefreshProviderQuotaInterval", next);
-              }}
-              disabled={loading || !autoRefreshProviderQuota}
-              aria-label={getSettingsLabel("providerQuotaAutoRefreshInterval", "Refresh interval")}
-              className="h-11 w-28 px-3 rounded-lg bg-surface border border-border text-sm text-text-main focus:outline-none focus:border-primary disabled:opacity-50"
-            />
-            <span className="text-xs text-text-muted">{t("seconds")}</span>
-          </div>
-        </FieldBlock>
-      </Rows>
-
-      <GroupHead title={t("appearanceCombos")} />
-      <Rows>
-        <FieldBlock
-          title={getSettingsLabel("comboConfigMode", "Combo configuration mode")}
-          sub={getSettingsLabel(
-            "comboConfigModeDesc",
-            "Choose how the combo create and edit dialog is organized."
-          )}
-        >
-          <div
-            role="radiogroup"
-            aria-label={getSettingsLabel("comboConfigMode", "Combo configuration mode")}
-            className="grid grid-cols-1 gap-2"
-          >
-            {comboConfigModeOptions.map((option) => {
-              const active = comboConfigMode === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
+          <div className="rounded-lg border border-border bg-surface/40 overflow-hidden">
+            <div className="divide-y divide-border/70">
+              <div className="flex items-start justify-between gap-4 px-4 py-3">
+                <div>
+                  <p className="font-medium">{getSettingsLabel("homeQuickStart", "Quick Start")}</p>
+                  <p className="text-sm text-text-muted">
+                    {getSettingsLabel(
+                      "homeQuickStartDesc",
+                      "Show the Quick Start panel on the Home page."
+                    )}
+                  </p>
+                </div>
+                <Toggle
+                  checked={showQuickStartOnHome}
+                  ariaLabel={getSettingsLabel("homeQuickStart", "Quick Start")}
+                  onChange={async (checked) => {
+                    await updateSetting("showQuickStartOnHome", checked);
+                  }}
                   disabled={loading}
-                  onClick={() => updateSetting(COMBO_CONFIG_MODE_SETTING_KEY, option.id)}
-                  className={cn(
-                    "flex min-h-11 items-start gap-3 rounded-lg border p-3 text-left transition-colors disabled:opacity-60",
-                    active
-                      ? "border-primary bg-primary/10 text-primary-text"
-                      : "border-border bg-surface/40 text-text-main hover:border-primary/40"
-                  )}
-                >
-                  <span className="material-symbols-outlined mt-0.5 text-[20px]" aria-hidden="true">
-                    {option.icon}
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block text-sm font-semibold">{option.title}</span>
-                    <span
-                      className={cn(
-                        "mt-0.5 block text-xs",
-                        active ? "text-primary-text/80" : "text-text-muted"
-                      )}
-                    >
-                      {option.description}
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
+                />
+              </div>
+
+              <div className="flex items-start justify-between gap-4 px-4 py-3">
+                <div>
+                  <p className="font-medium">
+                    {getSettingsLabel("homeProviderTopology", "Provider Topology")}
+                  </p>
+                  <p className="text-sm text-text-muted">
+                    {getSettingsLabel(
+                      "homeProviderTopologyDesc",
+                      "Show the Provider Topology on the Home page."
+                    )}
+                  </p>
+                </div>
+                <Toggle
+                  checked={showProviderTopologyOnHome}
+                  ariaLabel={getSettingsLabel("homeProviderTopology", "Provider Topology")}
+                  onChange={async (checked) => {
+                    await updateSetting("showProviderTopologyOnHome", checked);
+                  }}
+                  disabled={loading}
+                />
+              </div>
+            </div>
           </div>
-        </FieldBlock>
-      </Rows>
+        </div>
+        <div className="pt-4 border-t border-border">
+          <div className="mb-3">
+            <p className="font-medium">
+              {getSettingsLabel("comboConfigMode", "Combo configuration mode")}
+            </p>
+            <p className="text-sm text-text-muted">
+              {getSettingsLabel(
+                "comboConfigModeDesc",
+                "Choose how the combo create and edit dialog is organized."
+              )}
+            </p>
+          </div>
 
-      <GroupHead title={t("appearancePrivacy")} />
-      <Rows>
+          <RadioGroup
+            aria-label={getSettingsLabel("comboConfigMode", "Combo configuration mode")}
+            columns={2}
+            value={comboConfigMode}
+            onValueChange={(next) => updateSetting(COMBO_CONFIG_MODE_SETTING_KEY, next)}
+            disabled={loading}
+          >
+            {comboConfigModeOptions.map((option) => (
+              <RadioGroupItem
+                key={option.id}
+                card
+                value={option.id}
+                label={
+                  <span className="flex items-center gap-2">
+                    <Icon name={option.icon} size={18} />
+                    {option.title}
+                  </span>
+                }
+                description={option.description}
+              />
+            ))}
+          </RadioGroup>
+        </div>
+
+        <div className="pt-4 border-t border-border">
+          <div className="mb-3">
+            <p className="font-medium">
+              {getSettingsLabel("providerQuotaAutoRefresh", "Provider Quota auto refresh")}
+            </p>
+            <p className="text-sm text-text-muted">
+              {getSettingsLabel(
+                "providerQuotaAutoRefreshDesc",
+                "Refresh the Provider Limits view automatically while it stays open."
+              )}
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-border bg-surface/40 divide-y divide-border/70">
+            <div className="flex items-center justify-between gap-4 px-4 py-3">
+              <div>
+                <p className="font-medium">
+                  {getSettingsLabel("providerQuotaAutoRefreshToggle", "Automatic refresh")}
+                </p>
+                <p className="text-sm text-text-muted">
+                  {getSettingsLabel(
+                    "providerQuotaAutoRefreshToggleDesc",
+                    "Refresh the quota view every few minutes while the page is visible."
+                  )}
+                </p>
+              </div>
+              <Toggle
+                checked={autoRefreshProviderQuota}
+                ariaLabel={getSettingsLabel("providerQuotaAutoRefreshToggle", "Automatic refresh")}
+                onChange={async (checked) => {
+                  if (checked && !settings.autoRefreshProviderQuotaInterval) {
+                    await updateSetting("autoRefreshProviderQuotaInterval", 180);
+                  }
+                  await updateSetting("autoRefreshProviderQuota", checked);
+                }}
+                disabled={loading}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-4 px-4 py-3">
+              <div>
+                <p className="font-medium">
+                  {getSettingsLabel("providerQuotaAutoRefreshInterval", "Refresh interval")}
+                </p>
+                <p className="text-sm text-text-muted">
+                  {getSettingsLabel(
+                    "providerQuotaAutoRefreshIntervalDesc",
+                    "How often the quota view should refresh, in seconds."
+                  )}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <SavedNumberInput
+                  aria-label={getSettingsLabel(
+                    "providerQuotaAutoRefreshInterval",
+                    "Refresh interval"
+                  )}
+                  suffix={t("seconds")}
+                  min={10}
+                  max={3600}
+                  step={10}
+                  value={quotaRefreshInterval}
+                  onSave={(next) => updateSetting("autoRefreshProviderQuotaInterval", next)}
+                  disabled={loading || !autoRefreshProviderQuota}
+                  className="w-32 shrink-0"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
         <AccountEmailVisibilitySetting />
-        <SwitchRow
-          title={t("hideHealthLogs")}
-          sub={t("hideHealthLogsDesc")}
-          checked={settings.hideHealthCheckLogs === true}
-          onChange={() => updateSetting("hideHealthCheckLogs", !settings.hideHealthCheckLogs)}
-          disabled={loading}
-        />
-      </Rows>
+        <DisplayTimeZoneSetting />
 
-      <Fold title={t("whitelabeling")}>
-        <div className="px-4 pb-4">
-          <p className="mb-4 text-sm text-text-muted">{t("whitelabelingDesc")}</p>
+        <div className="pt-4 border-t border-border">
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="font-medium">{t("hideHealthLogs")}</p>
+              <p className="text-sm text-text-muted">{t("hideHealthLogsDesc")}</p>
+            </div>
+            <Toggle
+              checked={settings.hideHealthCheckLogs === true}
+              ariaLabel={t("hideHealthLogs")}
+              onChange={() => updateSetting("hideHealthCheckLogs", !settings.hideHealthCheckLogs)}
+              disabled={loading}
+            />
+          </div>
+        </div>
+
+        <div className="pt-4 border-t border-border">
+          <div className="flex items-center gap-3 mb-4">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-control bg-bg-subtle text-text-muted">
+              <Icon name="badge" size={20} />
+            </span>
+            <div>
+              <h4>{t("whitelabeling")}</h4>
+              <p className="text-sm text-text-muted">{t("whitelabelingDesc")}</p>
+            </div>
+          </div>
+
           <div className="flex flex-col gap-4">
-            <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between">
               <div>
                 <p className="font-medium">{t("appName")}</p>
                 <p className="text-sm text-text-muted">{t("appNameDesc")}</p>
               </div>
-              <input
+              <Input
                 type="text"
+                aria-label={t("appName")}
                 value={settings.instanceName || "TRouteAI"}
                 onChange={(e) => updateSetting("instanceName", e.target.value)}
                 placeholder="TRouteAI"
                 maxLength={100}
-                className="h-11 px-3 rounded-lg bg-surface border border-border text-sm text-text-main focus:outline-none focus:border-primary w-full"
+                className="w-48 shrink-0"
               />
             </div>
 
@@ -363,15 +386,17 @@ export default function AppearanceTab() {
                 <p className="text-sm text-text-muted">{t("customLogoDesc")}</p>
               </div>
               <div className="flex items-center gap-2">
-                <input
+                <Input
                   type="text"
+                  aria-label={t("customLogo")}
                   value={settings.customLogoUrl || ""}
                   onChange={(e) => updateSetting("customLogoUrl", e.target.value)}
-                  className="flex-1 h-11 px-3 rounded-lg bg-surface border border-border text-sm text-text-main focus:outline-none focus:border-primary"
+                  className="flex-1"
                   placeholder="https://example.com/logo.png"
                   maxLength={2000}
                 />
                 {(settings.customLogoUrl || settings.customLogoBase64) && (
+                  // eslint-disable-next-line @next/next/no-img-element -- preview of a data URI or typed URL
                   <img
                     src={settings.customLogoBase64 || settings.customLogoUrl}
                     alt={t("appearanceLogoPreviewAlt")}
@@ -387,48 +412,24 @@ export default function AppearanceTab() {
             <div className="flex flex-col gap-2">
               <p className="font-medium">{t("uploadLogo")}</p>
               <div className="flex items-center gap-2">
-                <label className="flex items-center gap-2 min-h-11 px-4 py-2 rounded-lg bg-surface border border-border text-sm text-text-main cursor-pointer hover:bg-surface/80 transition-colors">
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/svg+xml,image/gif,image/webp"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        if (file.size > 500 * 1024) {
-                          setUploadError({ target: "logo", message: t("logoFileTooLarge") });
-                          return;
-                        }
-                        const validTypes = [
-                          "image/png",
-                          "image/jpeg",
-                          "image/svg+xml",
-                          "image/gif",
-                          "image/webp",
-                        ];
-                        if (!validTypes.includes(file.type)) {
-                          setUploadError({ target: "logo", message: t("invalidLogoFileType") });
-                          return;
-                        }
-                        setUploadError(null);
-                        const reader = new FileReader();
-                        reader.onerror = () => {
-                          setUploadError({ target: "logo", message: t("failedToReadFile") });
-                        };
-                        reader.onload = async (event) => {
-                          const base64 = event.target?.result as string;
-                          // The route takes a logo of at most 100000 characters (about 73 KB).
-                          if (!(await updateSetting("customLogoBase64", base64))) {
-                            setUploadError({ target: "logo", message: t("saveFailed") });
-                          }
-                        };
-                        reader.readAsDataURL(file);
-                      }
-                    }}
-                    className="hidden"
-                  />
-                  <span className="material-symbols-outlined text-[18px]">upload</span>
-                  <span>{t("uploadLogo")}</span>
-                </label>
+                <FileTrigger
+                  accept="image/png,image/jpeg,image/svg+xml,image/gif,image/webp"
+                  maxSize={500 * 1024}
+                  onFilesChange={([file]) => readImageSetting("logo", "customLogoBase64", file)}
+                  onFilesRejected={([rejection]) =>
+                    setUploadError({
+                      target: "logo",
+                      message:
+                        rejection.reason === "size"
+                          ? t("logoFileTooLarge")
+                          : t("invalidLogoFileType"),
+                    })
+                  }
+                >
+                  <Button variant="outline" icon="upload">
+                    {t("uploadLogo")}
+                  </Button>
+                </FileTrigger>
                 <Button
                   variant="secondary"
                   onClick={() => {
@@ -440,11 +441,14 @@ export default function AppearanceTab() {
                 </Button>
               </div>
               {uploadError?.target === "logo" && (
-                <p className="text-sm text-error">{uploadError.message}</p>
+                <p role="alert" className="text-sm text-error">
+                  {uploadError.message}
+                </p>
               )}
               {(settings.customLogoBase64 || settings.customLogoUrl) && (
-                <div className="mt-2 p-3 bg-surface-2 rounded-lg">
+                <div className="mt-2 p-3 bg-bg-subtle rounded-lg">
                   <p className="text-xs text-text-muted mb-2">{t("logoPreview")}</p>
+                  {/* eslint-disable-next-line @next/next/no-img-element -- preview of a data URI or typed URL */}
                   <img
                     src={settings.customLogoBase64 || settings.customLogoUrl}
                     alt={t("appearanceLogoPreviewAlt")}
@@ -460,15 +464,17 @@ export default function AppearanceTab() {
                 <p className="text-sm text-text-muted">{t("customFaviconDesc")}</p>
               </div>
               <div className="flex items-center gap-2">
-                <input
+                <Input
                   type="text"
+                  aria-label={t("customFavicon")}
                   value={settings.customFaviconUrl || ""}
                   onChange={(e) => updateSetting("customFaviconUrl", e.target.value)}
-                  className="flex-1 h-11 px-3 rounded-lg bg-surface border border-border text-sm text-text-main focus:outline-none focus:border-primary"
+                  className="flex-1"
                   placeholder="https://example.com/favicon.ico"
                   maxLength={2000}
                 />
                 {(settings.customFaviconUrl || settings.customFaviconBase64) && (
+                  // eslint-disable-next-line @next/next/no-img-element -- preview of a data URI or typed URL
                   <img
                     src={settings.customFaviconBase64 || settings.customFaviconUrl}
                     alt={t("appearanceFaviconPreviewAlt")}
@@ -484,54 +490,26 @@ export default function AppearanceTab() {
             <div className="flex flex-col gap-2">
               <p className="font-medium">{t("uploadFavicon")}</p>
               <div className="flex items-center gap-2">
-                <label className="flex items-center gap-2 min-h-11 px-4 py-2 rounded-lg bg-surface border border-border text-sm text-text-main cursor-pointer hover:bg-surface/80 transition-colors">
-                  <input
-                    type="file"
-                    accept="image/png,image/x-icon,image/svg+xml,image/gif,image/webp"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) {
-                        if (file.size > 50 * 1024) {
-                          setUploadError({
-                            target: "favicon",
-                            message: t("faviconFileTooLarge"),
-                          });
-                          return;
-                        }
-                        const validTypes = [
-                          "image/png",
-                          "image/x-icon",
-                          "image/svg+xml",
-                          "image/gif",
-                          "image/webp",
-                        ];
-                        if (!validTypes.includes(file.type)) {
-                          setUploadError({
-                            target: "favicon",
-                            message: t("invalidFaviconFileType"),
-                          });
-                          return;
-                        }
-                        setUploadError(null);
-                        const reader = new FileReader();
-                        reader.onerror = () => {
-                          setUploadError({ target: "favicon", message: t("failedToReadFile") });
-                        };
-                        reader.onload = async (event) => {
-                          const base64 = event.target?.result as string;
-                          // The route takes a favicon of at most 50000 characters (about 36 KB).
-                          if (!(await updateSetting("customFaviconBase64", base64))) {
-                            setUploadError({ target: "favicon", message: t("saveFailed") });
-                          }
-                        };
-                        reader.readAsDataURL(file);
-                      }
-                    }}
-                    className="hidden"
-                  />
-                  <span className="material-symbols-outlined text-[18px]">upload</span>
-                  <span>{t("uploadFavicon")}</span>
-                </label>
+                <FileTrigger
+                  accept="image/png,image/x-icon,image/svg+xml,image/gif,image/webp"
+                  maxSize={50 * 1024}
+                  onFilesChange={([file]) =>
+                    readImageSetting("favicon", "customFaviconBase64", file)
+                  }
+                  onFilesRejected={([rejection]) =>
+                    setUploadError({
+                      target: "favicon",
+                      message:
+                        rejection.reason === "size"
+                          ? t("faviconFileTooLarge")
+                          : t("invalidFaviconFileType"),
+                    })
+                  }
+                >
+                  <Button variant="outline" icon="upload">
+                    {t("uploadFavicon")}
+                  </Button>
+                </FileTrigger>
                 <Button
                   variant="secondary"
                   onClick={() => {
@@ -543,11 +521,14 @@ export default function AppearanceTab() {
                 </Button>
               </div>
               {uploadError?.target === "favicon" && (
-                <p className="text-sm text-error">{uploadError.message}</p>
+                <p role="alert" className="text-sm text-error">
+                  {uploadError.message}
+                </p>
               )}
               {(settings.customFaviconBase64 || settings.customFaviconUrl) && (
-                <div className="mt-2 p-3 bg-surface-2 rounded-lg">
+                <div className="mt-2 p-3 bg-bg-subtle rounded-lg">
                   <p className="text-xs text-text-muted mb-2">{t("faviconPreview")}</p>
+                  {/* eslint-disable-next-line @next/next/no-img-element -- preview of a data URI or typed URL */}
                   <img
                     src={settings.customFaviconBase64 || settings.customFaviconUrl}
                     alt={t("appearanceFaviconPreviewAlt")}
@@ -558,7 +539,7 @@ export default function AppearanceTab() {
             </div>
           </div>
         </div>
-      </Fold>
-    </div>
+      </div>
+    </Card>
   );
 }

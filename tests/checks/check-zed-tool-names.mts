@@ -47,7 +47,7 @@ const toolCallStream = (toolName: string) =>
 const namesOut = async (
   toolName: string,
   map: Map<string, string> | null,
-  provider = "Anthropic"
+  provider = "anthropic"
 ) => {
   const wrapped = wrapZedCompletionStream(
     new Response(toolCallStream(toolName), { status: 200 }),
@@ -68,7 +68,7 @@ const body = {
   ],
 };
 const request = buildProviderRequest(
-  "Anthropic" as never,
+  "anthropic" as never,
   "claude-test",
   structuredClone(body),
   true,
@@ -109,7 +109,7 @@ check(
 );
 
 const noTools = buildProviderRequest(
-  "Anthropic" as never,
+  "anthropic" as never,
   "claude-test",
   { model: "claude-test", messages: body.messages },
   true,

@@ -1,7 +1,9 @@
 "use client";
 
 import { useTranslations } from "next-intl";
+import Button from "@/shared/components/Button";
 import Card from "@/shared/components/Card";
+import Icon from "@/shared/components/Icon";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import useEmailPrivacyStore from "@/store/emailPrivacyStore";
 import { maskEmailLikeValue } from "@/shared/utils/maskEmail";
@@ -12,6 +14,7 @@ import AllocationTable from "./AllocationTable";
 import BurnRateChart from "./BurnRateChart";
 import StackedAllocationBar from "./StackedAllocationBar";
 import AccountQuotaRow from "./AccountQuotaRow";
+import PoolSchedulesCard from "./PoolSchedulesCard";
 import UsageLogCard from "./UsageLogCard";
 
 export interface PoolCardProps {
@@ -88,7 +91,7 @@ export default function PoolCard({
                 </div>
               ))}
               {providers.length > 3 && (
-                <span className="text-[10px] text-text-muted font-semibold ml-0.5">
+                <span className="text-3xs text-text-muted font-semibold ml-0.5">
                   +{providers.length - 3}
                 </span>
               )}
@@ -100,36 +103,37 @@ export default function PoolCard({
           )}
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className={`material-symbols-outlined text-[16px] shrink-0 ${statusCls}`}>
-                {statusIcon}
-              </span>
-              <span className="text-sm font-bold text-text-main truncate">
+              <Icon name={statusIcon} size={16} className={statusCls} />
+              <span className="text-sm font-semibold text-text-main truncate">
                 {displayName} · {displayConnectionLabel}
               </span>
             </div>
-            <div className="text-[11px] text-text-muted">
+            <div className="text-2xs text-text-muted">
               {t("allocationsCount", { count: pool.allocations.length })} · ID:{" "}
               {pool.id.slice(0, 12)}
             </div>
           </div>
         </div>
         <div className="flex items-center gap-1">
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="icon-sm"
             onClick={onEdit}
             title={t("editAllocations")}
-            className="p-1.5 rounded-md hover:bg-bg-subtle text-text-muted hover:text-text-main cursor-pointer"
+            aria-label={t("editAllocations")}
+            tone="muted"
           >
-            <span className="material-symbols-outlined text-[16px]">edit</span>
-          </button>
-          <button
-            type="button"
+            <Icon name="edit" size={16} />
+          </Button>
+          <Button
+            variant="destructive-ghost"
+            size="icon-sm"
             onClick={onRemove}
             title={t("removePool")}
-            className="p-1.5 rounded-md hover:bg-error/10 text-text-muted hover:text-error cursor-pointer"
+            aria-label={t("removePool")}
           >
-            <span className="material-symbols-outlined text-[16px]">delete</span>
-          </button>
+            <Icon name="delete" size={16} />
+          </Button>
         </div>
       </div>
 
@@ -150,7 +154,7 @@ export default function PoolCard({
           ))}
         </div>
       ) : (
-        <div className="text-[11px] text-text-muted italic mb-3">
+        <div className="text-xs text-text-muted italic mb-3">
           {t("multiDimensionLabel")} — {t("loading")}
         </div>
       )}
@@ -160,7 +164,9 @@ export default function PoolCard({
 
       {/* Allocation table */}
       <div className="mb-3">
-        <h4 className="text-xs font-medium text-text-muted mb-1.5">Allocations</h4>
+        <h4 className="ci-eyebrow mb-1.5" data-size="3xs" data-weight="medium">
+          {t("allocationsHeading")}
+        </h4>
         <AllocationTable allocations={pool.allocations} usage={usage} keyLabels={keyLabels} />
       </div>
 
@@ -169,10 +175,13 @@ export default function PoolCard({
 
       {/* Burn rate chart */}
       {usage && (
-        <div className="pt-2 border-t border-border/30">
+        <div className="pt-2 border-t border-border">
           <BurnRateChart usage={usage} />
         </div>
       )}
+
+      {/* Time-aware quota windows — collapsible, collapsed by default */}
+      <PoolSchedulesCard poolId={pool.id} />
 
       {/* Usage log — collapsible, collapsed by default */}
       <UsageLogCard poolId={pool.id} keyLabels={keyLabels} />

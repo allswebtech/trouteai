@@ -54,7 +54,8 @@ await updateSettings({ requireLogin: false });
   const text = extractApiErrorMessage(body, "fallback");
   check(
     "the helper gives its message as text",
-    text === "Invalid request" && !renders(text).error,
+    // The helper adds the field details of a validation error after the message.
+    typeof text === "string" && text.startsWith("Invalid request") && !renders(text).error,
     text
   );
 }

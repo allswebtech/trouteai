@@ -10,6 +10,7 @@ import {
 } from "./base.ts";
 import { FETCH_TIMEOUT_MS } from "../config/constants.ts";
 import { getAccessToken } from "../services/tokenRefresh.ts";
+import { isProbeContext } from "@/shared/utils/probeOrigin";
 import { prepareToolMessages, buildToolAwareResult } from "../translator/webTools.ts";
 import {
   buildStreamingResponse,
@@ -104,7 +105,7 @@ function extractTextContent(content: unknown): string {
  * `tool` result message — the full conversation is serialized instead, folding each tool
  * result back keyed by its `tool_call_id`. Without this, `buildPrompt` dropped the
  * assistant/tool turns and re-derived a byte-identical turn-1 prompt, so the model kept
- * re-emitting the same `<tool>` call forever. Complements the earlier tool_call emission.
+ * re-emitting the same `<tool>` call forever. Complements the tool_call emission
  */
 function hasToolExchange(messages: OpenAIMessage[]): boolean {
   return messages.some((message) => {
@@ -235,7 +236,7 @@ function buildLatestUserInstruction(messages: OpenAIMessage[]): string {
  * OpenAI message array must be flattened to text. Simple conversations keep the legacy
  * shape; a tool exchange (assistant `tool_calls` or a `tool` result) serializes the full
  * conversation so the model continues instead of re-emitting the same `<tool>` call
- * forever. Complements the earlier tool_call emission.
+ * forever. Complements the tool_call emission.
  */
 export function buildPrompt(messages: OpenAIMessage[] | undefined): string {
   if (!Array.isArray(messages)) return "";
@@ -459,7 +460,8 @@ export class GitlabExecutor extends BaseExecutor {
   private async fetchGitLabDirectAccess(
     root: string,
     accessToken: string,
-    signal: AbortSignal | null | undefined
+    signal: AbortSignal | null | undefined,
+    credentials: ProviderCredentials
   ): Promise<{
     directAccess: GitLabDirectAccessDetails | null;
     response: Response | null;
@@ -468,14 +470,20 @@ export class GitlabExecutor extends BaseExecutor {
     const endpoints = buildGitLabOAuthEndpoints(root);
     const timeoutSignal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
     const combinedSignal = signal ? mergeAbortSignals(signal, timeoutSignal) : timeoutSignal;
-    const response = await fetch(endpoints.directAccessUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: "application/json",
+    // The host is operator config; follow redirects through the dispatch guard.
+    this.assertOutboundUrlAllowed(endpoints.directAccessUrl);
+    const response = await this.dispatchRequest(
+      endpoints.directAccessUrl,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: "application/json",
+        },
+        signal: combinedSignal,
       },
-      signal: combinedSignal,
-    });
+      credentials
+    );
 
     const bodyText = await response.text();
     if (!response.ok) {
@@ -538,7 +546,8 @@ export class GitlabExecutor extends BaseExecutor {
       const { directAccess, response, bodyText } = await this.fetchGitLabDirectAccess(
         root,
         credentials.accessToken,
-        input.signal
+        input.signal,
+        credentials
       );
 
       if (directAccess) {
@@ -580,19 +589,34 @@ export class GitlabExecutor extends BaseExecutor {
       }
 
       if (response.status === 401) {
+        if (input.log) {
+          input.log.warn(
+            "GITLAB-DUO",
+            "direct_access exchange rejected (401); falling back to public completions endpoint"
+          );
+        }
         return {
-          target: null,
+          target: {
+            mode: "monolith",
+            url: endpoints.publicCompletionsUrl,
+            headers: buildMonolithHeaders(credentials.accessToken || null),
+          },
           credentials,
-          errorResponse: toOpenAIError(401, "GitLab Duo direct access token request was rejected"),
+          errorResponse: null,
         };
       }
 
-      if (response.status === 403 && !isGitLabDirectAccessDisabled(response.status, bodyText)) {
-        return {
-          target: null,
-          credentials,
-          errorResponse: toOpenAIError(403, "GitLab Duo direct access scope is unavailable"),
-        };
+      // any direct_access 403 (not only GitLab's exact "direct connections
+      // are disabled" tenant-config message) is recoverable via the public
+      // completions fallback — mirrors the 401 branch above and the connection-test
+      // path's shouldFallbackToPublicCodeSuggestions() contract.
+      if (response.status === 403 && input.log) {
+        input.log.warn(
+          "GITLAB-DUO",
+          isGitLabDirectAccessDisabled(response.status, bodyText)
+            ? "direct_access exchange rejected (403, direct connections disabled); falling back to public completions endpoint"
+            : `direct_access exchange rejected (403); falling back to public completions endpoint. Body: ${bodyText.slice(0, 500)}`
+        );
       }
 
       return {
@@ -628,12 +652,13 @@ export class GitlabExecutor extends BaseExecutor {
     const combinedSignal = input.signal
       ? mergeAbortSignals(input.signal, timeoutSignal)
       : timeoutSignal;
-    const response = await fetch(target.url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(transformedBody),
-      signal: combinedSignal,
-    });
+    // target.url is the stored GitLab host or the gateway its direct_access answer named.
+    this.assertOutboundUrlAllowed(target.url);
+    const response = await this.dispatchRequest(
+      target.url,
+      { method: "POST", headers, body: JSON.stringify(transformedBody), signal: combinedSignal },
+      input.credentials
+    );
     return { response, headers };
   }
 
@@ -644,8 +669,8 @@ export class GitlabExecutor extends BaseExecutor {
     // Emulate OpenAI tool calling for GitLab Duo (which has no native function
     // calling). When `tools` are present we serialize the tool contract into the
     // prompt and parse `<tool>{...}</tool>` blocks back out of the completion text
-    // into OpenAI `tool_calls` — the same web-tool-emulation idiom used by the
-    // qwen-web / duckduckgo-web executors.
+    // into OpenAI `tool_calls` — the same web-tool-emulation idiom used by other
+    // pure-API web executors such as duckduckgo-web.
     const { hasTools, requestedTools, effectiveMessages } = prepareToolMessages(
       bodyObj,
       rawMessages as Array<{ role: string; content: unknown }>
@@ -659,7 +684,9 @@ export class GitlabExecutor extends BaseExecutor {
     }
 
     let activeCredentials = input.credentials;
-    if (this.needsRefresh(activeCredentials)) {
+    // Probe-origin dispatches must not consume a refresh-token rotation —
+    // routing state untouched; mirrors the base.ts guard.
+    if (!isProbeContext() && this.needsRefresh(activeCredentials)) {
       const refreshed = await this.refreshCredentials(activeCredentials, input.log || null);
       if (refreshed) {
         activeCredentials = mergeCredentials(activeCredentials, refreshed);

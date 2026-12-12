@@ -14,6 +14,7 @@ import {
   type KiroThinkingState,
 } from "../kiroThinking.ts";
 import { estimateOutputTokens } from "../../utils/usageTracking.ts";
+import { addKiroCredits } from "../kiroCredits.ts";
 import { claudeCharsPerToken } from "../../config/claudeTokens.ts";
 import { getModelContextLimit } from "../../../src/lib/modelCapabilities.ts";
 import { isInternalReasoningPlaceholder } from "../../utils/reasoningPlaceholder.ts";
@@ -1133,14 +1134,12 @@ export function kiroAnswerStream(
         }
 
         // meteringEvent: Kiro's closing frame with the credits the answer cost
-        // ({unit: "credit", usage: 0.12}). Kept for the log (never sent to the client): the only
-        // sign of how much of the prompt Kiro reused (an equal history cost 27 % of a cold send).
+        // ({unit: "credit", usage: 0.12}). Kept for the log (never sent to the client, never a
+        // cost): the only sign of how much of the prompt Kiro reused (an equal history cost 27 %
+        // of a cold send). A malformed frame adds nothing and never fails the answer.
         if (eventType === "meteringEvent") {
           state.hasMeteringEvent = true;
-          const credits = Number(event.payload?.usage);
-          if (Number.isFinite(credits) && credits >= 0) {
-            state.credits = (state.credits ?? 0) + credits;
-          }
+          state.credits = addKiroCredits(state.credits, event.payload);
         }
 
         // Handle metricsEvent for token usage

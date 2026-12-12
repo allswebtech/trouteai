@@ -2,17 +2,38 @@
  * db/quotaPools.ts — CRUD for quota_pools and quota_allocations tables.
  *
  * Quota pools group provider connections with per-API-key weight + cap +
- * policy allocations. Used by the Quota Sharing Engine.
+ * policy allocations. Used by the Quota Sharing Engine (plan 22, Group B).
  *
  * All SQL goes through prepared statements — never raw string interpolation.
- * Import getDbInstance from ./core.
+ * Import getDbInstance from ./core (Hard Rule #5).
  */
 
 import { getDbInstance } from "./core";
-// Auto-mint/prune quotaShared-* combos when pool allocations change.
+import { clearApiKeyCaches } from "./apiKeys";
+import { getCachedProviderConnectionById, invalidateModelCatalogCache } from "./readCache";
+import { deleteSchedulesForPool } from "./quotaSchedules";
+// Phase B2: auto-mint/prune quotaShared-* combos when pool allocations change.
 // Imported lazily (dynamic import in the hook) to avoid circular-dependency
-// risk between db/ and quota/ modules. The import is fire-and-forget; combo
-// failures never break pool CRUD.
+// risk between db/ and quota/ modules. Sync hooks are fire-and-forget; deletion
+// awaits its guarded cleanup while metadata is available. Combo failures never
+// break pool CRUD.
+const quotaComboMaintenance = new Map<string, Promise<unknown>>();
+const deletingPools = new Set<string>();
+
+function serializeQuotaComboMaintenance<T>(
+  poolId: string,
+  operation: () => Promise<T>
+): Promise<T> {
+  const previous = quotaComboMaintenance.get(poolId);
+  const current = previous ? previous.catch(() => undefined).then(operation) : operation();
+  quotaComboMaintenance.set(poolId, current);
+  const cleanup = () => {
+    if (quotaComboMaintenance.get(poolId) === current) quotaComboMaintenance.delete(poolId);
+  };
+  void current.then(cleanup, cleanup);
+  return current;
+}
+
 async function syncQuotaCombosGuarded(poolId: string): Promise<void> {
   try {
     const { syncQuotaCombos } = await import("@/lib/quota/quotaCombos");
@@ -36,7 +57,7 @@ async function removeQuotaCombosGuarded(poolId: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Local type shapes (aligned with src/lib/quota/dimensions.ts )
+// Local type shapes (aligned with src/lib/quota/dimensions.ts — merged by F7)
 // ---------------------------------------------------------------------------
 
 type QuotaUnit = "percent" | "requests" | "tokens" | "usd";
@@ -87,6 +108,12 @@ export interface PoolUpdate {
    * connection_id column is synced to connectionIds[0].
    */
   connectionIds?: string[];
+}
+
+export interface EnsurePoolResult {
+  pool: QuotaPool;
+  created: boolean;
+  updated: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +206,7 @@ interface PoolConnectionRow {
 function getConnectionIds(poolId: string, fallbackConnectionId: string): string[] {
   const rows = getDb()
     .prepare<PoolConnectionRow>(
-      "SELECT connection_id FROM quota_pool_connections WHERE pool_id = ? ORDER BY created_at ASC"
+      "SELECT connection_id FROM quota_pool_connections WHERE pool_id = ? ORDER BY created_at ASC, rowid ASC"
     )
     .all(poolId);
   if (rows.length > 0) {
@@ -226,7 +253,7 @@ function batchBuildPools(rows: PoolRow[]): QuotaPool[] {
   // Batch connections: 1 query for all pools
   const connRows = db
     .prepare<{ pool_id: string; connection_id: string }>(
-      `SELECT pool_id, connection_id FROM quota_pool_connections WHERE pool_id IN (${ph}) ORDER BY created_at ASC`
+      `SELECT pool_id, connection_id FROM quota_pool_connections WHERE pool_id IN (${ph}) ORDER BY created_at ASC, rowid ASC`
     )
     .all(...poolIds);
   const connsByPool = new Map<string, string[]>();
@@ -399,19 +426,100 @@ export function createPool(input: PoolCreate): QuotaPool {
     getAllocations(id)
   );
 
-  // Fire-and-forget combo sync; failures are logged but never thrown.
-  void syncQuotaCombosGuarded(id);
+  // Phase B2: fire-and-forget combo sync; failures are logged but never thrown.
+  void serializeQuotaComboMaintenance(id, () => syncQuotaCombosGuarded(id));
+
+  invalidateModelCatalogCache();
 
   return result;
+}
+
+function allocationFingerprint(allocations: PoolAllocation[] = []): string {
+  return JSON.stringify(
+    allocations
+      .map((allocation) => ({
+        apiKeyId: allocation.apiKeyId,
+        weight: allocation.weight,
+        capValue: allocation.capValue ?? null,
+        capUnit: allocation.capUnit ?? null,
+        policy: allocation.policy,
+      }))
+      .sort((left, right) => left.apiKeyId.localeCompare(right.apiKeyId))
+  );
+}
+
+/** True when an ensure call changes the allocations or members of the pool. */
+function ensureChangesPool(existing: QuotaPool, input: PoolCreate, members: string[]): boolean {
+  const allocationsChanged =
+    input.allocations !== undefined &&
+    allocationFingerprint(existing.allocations) !== allocationFingerprint(input.allocations);
+  const membersChanged =
+    existing.connectionIds.length !== members.length ||
+    existing.connectionIds.some((id) => !members.includes(id));
+  return allocationsChanged || membersChanged;
+}
+
+/** Replaces the allocation rows of one pool (delete + insert). Callers run it inside their transaction. */
+function replaceAllocations(database: DbLike, poolId: string, allocations: PoolAllocation[]): void {
+  database.prepare("DELETE FROM quota_allocations WHERE pool_id = ?").run(poolId);
+  const insertAlloc = database.prepare(
+    `INSERT INTO quota_allocations (pool_id, api_key_id, weight, cap_value, cap_unit, policy)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  );
+  for (const alloc of allocations) {
+    insertAlloc.run(
+      poolId,
+      alloc.apiKeyId,
+      alloc.weight,
+      alloc.capValue ?? null,
+      alloc.capUnit ?? null,
+      alloc.policy
+    );
+  }
+}
+
+/** Idempotent pool management for automation and bounded CLI callers. */
+export function ensurePool(input: PoolCreate): EnsurePoolResult {
+  const members =
+    input.connectionIds && input.connectionIds.length > 0
+      ? input.connectionIds
+      : [input.connectionId];
+  const groupId = input.groupId || "group-demo";
+  const existing = listPools().items.find((pool) => {
+    return pool.name === input.name && pool.groupId === groupId;
+  });
+
+  if (!existing) return { pool: createPool(input), created: true, updated: false };
+
+  if (!ensureChangesPool(existing, input, members)) {
+    return { pool: existing, created: false, updated: false };
+  }
+
+  const update: PoolUpdate = { connectionIds: members };
+  if (input.allocations !== undefined) update.allocations = input.allocations;
+  if (input.groupId !== undefined) update.groupId = input.groupId;
+  const updated = updatePool(existing.id, update);
+  if (!updated) throw new Error(`Quota pool disappeared during ensure: ${existing.id}`);
+  return { pool: updated, created: false, updated: true };
+}
+
+/** True when both lists name the same connections, in any order. */
+function sameMemberSet(current: string[], submitted: string[]): boolean {
+  const left = new Set(current);
+  const right = new Set(submitted);
+  return left.size === right.size && [...left].every((connectionId) => right.has(connectionId));
 }
 
 /**
  * Update an existing pool's name, allocations, and/or member connections.
  * Returns updated pool, or null if pool not found.
  * When `connectionIds` is provided, the join table is replaced atomically and
- * connection_id (primary) is synced to connectionIds[0].
+ * connection_id (primary) is synced to connectionIds[0]. The pool's schedules are deleted only
+ * when the set of member connections changes.
  */
 export function updatePool(id: string, input: PoolUpdate): QuotaPool | null {
+  if (deletingPools.has(id)) return null;
+
   const database = getDb();
   const existing = database
     .prepare<PoolRow>(
@@ -438,8 +546,15 @@ export function updatePool(id: string, input: PoolUpdate): QuotaPool | null {
 
     if (input.connectionIds !== undefined && input.connectionIds.length > 0) {
       const newPrimary = input.connectionIds[0];
-      // Replace join rows.
+      const membersChanged = !sameMemberSet(
+        getConnectionIds(id, existing.connection_id),
+        input.connectionIds
+      );
+      // Replace join rows, so the stored order follows the submitted list.
       database.prepare("DELETE FROM quota_pool_connections WHERE pool_id = ?").run(id);
+      // Time-aware windows have no FK cascade (same reason as the model-cap
+      // table). A new set of members drops them. The same members in any order keep them.
+      if (membersChanged) deleteSchedulesForPool(id);
       const insertConn = database.prepare(
         "INSERT OR IGNORE INTO quota_pool_connections (pool_id, connection_id) VALUES (?, ?)"
       );
@@ -453,29 +568,17 @@ export function updatePool(id: string, input: PoolUpdate): QuotaPool | null {
 
     if (input.allocations !== undefined) {
       // Inline the allocation upsert inside the transaction (avoids nested transaction).
-      database.prepare("DELETE FROM quota_allocations WHERE pool_id = ?").run(id);
-      const insertAlloc = database.prepare(
-        `INSERT INTO quota_allocations (pool_id, api_key_id, weight, cap_value, cap_unit, policy)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      );
-      for (const alloc of input.allocations) {
-        insertAlloc.run(
-          id,
-          alloc.apiKeyId,
-          alloc.weight,
-          alloc.capValue ?? null,
-          alloc.capUnit ?? null,
-          alloc.policy
-        );
-      }
+      replaceAllocations(database, id, input.allocations);
     }
   });
   doUpdate();
 
   const result = rowToPool(existing, getAllocations(id));
 
-  // Fire-and-forget combo sync; failures are logged but never thrown.
-  void syncQuotaCombosGuarded(id);
+  // Phase B2: fire-and-forget combo sync; failures are logged but never thrown.
+  void serializeQuotaComboMaintenance(id, () => syncQuotaCombosGuarded(id));
+
+  invalidateModelCatalogCache();
 
   return result;
 }
@@ -485,35 +588,52 @@ export function updatePool(id: string, input: PoolUpdate): QuotaPool | null {
  * Also removes join rows in quota_pool_connections.
  * Returns true if a row was deleted, false if not found.
  */
-export function deletePool(id: string): boolean {
-  // Remove quota combos BEFORE deleting the pool row so that
-  // removeQuotaCombosForPool can still resolve the pool name → slug.
-  void removeQuotaCombosGuarded(id);
+export async function deletePool(id: string): Promise<boolean> {
+  if (deletingPools.has(id)) return false;
+  const exists = getDb().prepare<{ id: string }>("SELECT id FROM quota_pools WHERE id = ?").get(id);
+  if (!exists) return false;
+  deletingPools.add(id);
 
-  const database = getDb();
-  const doDelete = database.transaction(() => {
-    database.prepare("DELETE FROM quota_pool_connections WHERE pool_id = ?").run(id);
-    // Prune this pool id from every key's allowed_quotas JSON array.
-    database
-      .prepare(
-        `UPDATE api_keys SET allowed_quotas = COALESCE(
+  const deletion = serializeQuotaComboMaintenance(id, async () => {
+    // Phase B2: remove quota combos BEFORE deleting the pool row so that
+    // removeQuotaCombosForPool can still resolve the pool name → slug.
+    await removeQuotaCombosGuarded(id);
+
+    const database = getDb();
+    const doDelete = database.transaction(() => {
+      database.prepare("DELETE FROM quota_pool_connections WHERE pool_id = ?").run(id);
+      // Prune this pool id from every key's allowed_quotas JSON array.
+      database
+        .prepare(
+          `UPDATE api_keys SET allowed_quotas = COALESCE(
          (SELECT json_group_array(value) FROM json_each(api_keys.allowed_quotas) WHERE value != ?),
          '[]')
        WHERE allowed_quotas IS NOT NULL AND allowed_quotas != '[]'
          AND EXISTS (SELECT 1 FROM json_each(api_keys.allowed_quotas) WHERE value = ?)`
-      )
-      .run(id, id);
-    return database.prepare("DELETE FROM quota_pools WHERE id = ?").run(id);
+        )
+        .run(id, id);
+      return database.prepare("DELETE FROM quota_pools WHERE id = ?").run(id);
+    });
+    const result = doDelete();
+    if (result.changes <= 0) return false;
+
+    // Direct rewrite of key permission metadata happens above; clear API-key
+    // caches so any primed permission entries pick up the new allowed_quotas set.
+    clearApiKeyCaches();
+    invalidateModelCatalogCache();
+
+    return true;
   });
-  const result = doDelete();
-  return result.changes > 0;
+  const clearDeleting = () => deletingPools.delete(id);
+  void deletion.then(clearDeleting, clearDeleting);
+  return deletion;
 }
 
 /**
  * Replace all allocations for a pool with the provided list (delete + insert),
  * and propagate the same allocation rows to EVERY other pool in the same group.
  *
- * Group-level allocation propagation:
+ * Task B6 — Group-level allocation propagation:
  * A key allocated to any pool of group G should be able to call any other
  * pool's model in G and have fair-share enforced. The mechanism is propagation:
  * we write the identical key/weight/cap/policy rows to every pool in the group
@@ -538,7 +658,7 @@ export function deletePool(id: string): boolean {
  * the group-level expansion in resolveQuotaKeyScope then makes all sibling pools
  * accessible automatically.
  *
- * Combo sync:
+ * Combo sync (Phase B2):
  * Only the target pool triggers syncQuotaCombosGuarded. Sibling pools are already
  * synced whenever they themselves are created/updated; propagation only affects
  * allocation rows, not the pool's combo catalog.
@@ -546,6 +666,8 @@ export function deletePool(id: string): boolean {
  * Runs atomically: all pool writes are inside a single SQLite transaction.
  */
 export function upsertAllocations(poolId: string, allocations: PoolAllocation[]): void {
+  if (deletingPools.has(poolId)) return;
+
   const database = getDb();
 
   // Normalize: when all weights are 0, distribute equally so the pool is usable
@@ -580,29 +702,15 @@ export function upsertAllocations(poolId: string, allocations: PoolAllocation[])
   }
 
   const doUpsert = database.transaction(() => {
-    const insert = database.prepare(
-      `INSERT INTO quota_allocations (pool_id, api_key_id, weight, cap_value, cap_unit, policy)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    );
     for (const pid of poolIdsInGroup) {
-      database.prepare("DELETE FROM quota_allocations WHERE pool_id = ?").run(pid);
-      for (const alloc of normalizedAllocations) {
-        insert.run(
-          pid,
-          alloc.apiKeyId,
-          alloc.weight,
-          alloc.capValue ?? null,
-          alloc.capUnit ?? null,
-          alloc.policy
-        );
-      }
+      replaceAllocations(database, pid, normalizedAllocations);
     }
   });
   doUpsert();
 
-  // Fire-and-forget combo sync for the target pool only; failures are
+  // Phase B2: fire-and-forget combo sync for the target pool only; failures are
   // logged but never thrown. Sibling pools' combos are synced on their own lifecycle.
-  void syncQuotaCombosGuarded(poolId);
+  void serializeQuotaComboMaintenance(poolId, () => syncQuotaCombosGuarded(poolId));
 }
 
 /**
@@ -620,4 +728,36 @@ export function listAllocationsForApiKey(
     )
     .all(apiKeyId);
   return rows.map((row) => ({ poolId: row.pool_id, allocation: rowToAllocation(row) }));
+}
+
+/**
+ * Sync quota combos for all pools associated with a provider.
+ * Triggered when custom models or synced models change for that provider.
+ */
+export async function syncQuotaCombosForProvider(providerId: string): Promise<void> {
+  try {
+    const { items: pools } = listPools();
+    for (const pool of pools) {
+      let matches = false;
+      const connectionIds = pool.connectionIds?.length ? pool.connectionIds : [pool.connectionId];
+      for (const connId of connectionIds) {
+        if (!connId) continue;
+        const conn = (await getCachedProviderConnectionById(connId).catch(() => null)) as {
+          provider?: string;
+        } | null;
+        if (conn?.provider === providerId) {
+          matches = true;
+          break;
+        }
+      }
+      if (matches) {
+        void serializeQuotaComboMaintenance(pool.id, () => syncQuotaCombosGuarded(pool.id));
+      }
+    }
+  } catch (err) {
+    console.warn(
+      "[quota-pools] syncQuotaCombosForProvider failed (non-fatal):",
+      (err as Error)?.message
+    );
+  }
 }

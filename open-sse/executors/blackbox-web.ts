@@ -510,7 +510,7 @@ export class BlackboxWebExecutor extends BaseExecutor {
         signal: combinedSignal,
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = sanitizeErrorMessage(error instanceof Error ? error.message : String(error));
       log?.error?.("BLACKBOX-WEB", `Fetch failed: ${message}`);
       const errorResponse = new Response(
         JSON.stringify({

@@ -13,6 +13,9 @@
  * (already containing a "/") are left untouched.
  */
 
+import { isReservedComboName } from "@/lib/combos/autoNames";
+import { isQuotaModelName, parseQuotaModelName } from "@/lib/quota/quotaModelNaming";
+
 export interface ResolvedModelInfo {
   provider?: string;
   model?: string;
@@ -33,6 +36,17 @@ export async function resolveCodexWsModelInfo(
   requestedModel: string,
   resolve: ModelResolver
 ): Promise<ResolvedModelInfo> {
+  // Quota-shared model name (qtSd/<group>/<provider>/<model>) → unwrap underlying provider & model
+  if (isQuotaModelName(requestedModel)) {
+    const parsed = parseQuotaModelName(requestedModel);
+    if (parsed) {
+      return {
+        provider: parsed.provider,
+        model: parsed.model,
+      };
+    }
+  }
+
   const info = await resolve(requestedModel);
 
   // Already codex, or explicitly provider-prefixed → respect it.
@@ -73,8 +87,8 @@ export async function resolveResponsesApiModel(
   // "auto" is TRouteAI's zero-config auto-routing keyword (handled by the
   // isAutoRouting path in chat.ts, not a DB combo). It must NEVER be rewritten to
   // "codex/auto" — ChatGPT rejects it with "The 'auto' model is not supported when using
-  // Codex with a ChatGPT account". ("auto/<strategy>" already returns via the slash guard above.)
-  if (requestedModel === "auto") {
+  // Codex with a ChatGPT account".
+  if (isReservedComboName(requestedModel)) {
     return { model: requestedModel, changed: false };
   }
 

@@ -1,22 +1,27 @@
 /**
  * GET /api/quota/pools/[id]/usage — pool consumption snapshot with dimensions
  *
- * Resolves the pool's provider plan to get dimensions, then calls
- * poolUsageWithDimensions on the QuotaStore interface.
+ * Resolves the pool's provider plan to get dimensions, scales each dimension
+ * limit by the pool's member-connection count (the same summed budget
+ * enforce.ts applies), then calls poolUsageWithDimensions on the QuotaStore
+ * interface. Percent dimensions are then filled with the per-key attribution
+ * the quota-share gate uses (each account's attribution book), one entry per
+ * pool connection.
  *
  * Auth: requireManagementAuth
- * Sanitization: all error responses via buildErrorBody
+ * Sanitization: all error responses via buildErrorBody (Hard Rule, B25)
  *
- * Part of: the Quota Sharing REST routes.
+ * Part of: Group B — REST routes for Quota Sharing (plan 22, frente F8).
  */
 
 import { NextResponse } from "next/server";
 import { buildErrorBody } from "@trouteai/open-sse/utils/error";
 import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
-import { getPool } from "@/lib/localDb";
+import { getPool } from "@/lib/db/quotaPools";
 import { getQuotaStore } from "@/lib/quota/QuotaStore";
 import { resolvePlan } from "@/lib/quota/planResolver";
 import { resolveConnectionProvider } from "@/lib/quota/connectionProvider";
+import { withPercentAttribution } from "@/lib/quota/poolUsageSnapshot";
 import type { PoolUsageSnapshot } from "@/lib/quota/types";
 
 export const dynamic = "force-dynamic";
@@ -43,16 +48,35 @@ export async function GET(request: Request, { params }: RouteParams): Promise<Re
     const provider = await resolveConnectionProvider(pool.connectionId);
     const plan = resolvePlan(pool.connectionId, provider);
 
-    // 3. Get the quota store and call poolUsageWithDimensions
+    // 3. Scale each dimension by the pool's member count, mirroring enforce.ts:
+    //    a pool with N same-type connections has an effective budget of
+    //    perAccountLimit × N per dimension. Without this the snapshot reports
+    //    per-account limits and fair shares while enforcement uses the summed
+    //    budget, so a multi-connection pool looks ~N× more utilised than it is
+    //    (and per-key `borrowing` flags trip N× too early).
+    const accountCount =
+      Array.isArray(pool.connectionIds) && pool.connectionIds.length > 0
+        ? pool.connectionIds.length
+        : 1;
+    const effectiveDimensions = plan.dimensions.map((dim) => ({
+      ...dim,
+      limit: dim.limit * accountCount,
+    }));
+
+    // 4. Get the quota store and call poolUsageWithDimensions (on the interface since v3.8.12)
     const store = await getQuotaStore();
 
     let snapshot: PoolUsageSnapshot;
-    if (plan.dimensions.length > 0) {
-      snapshot = await store.poolUsageWithDimensions(id, plan.dimensions);
+    if (effectiveDimensions.length > 0) {
+      snapshot = await store.poolUsageWithDimensions(id, effectiveDimensions);
     } else {
       // Fallback: no plan dimensions configured — return minimal snapshot
       snapshot = await store.poolUsage(id);
     }
+
+    // 5. Percent dimensions: report, per pool connection, the per-key numbers
+    //    the quota-share gate uses (the account bar split by its attribution book).
+    snapshot = await withPercentAttribution(snapshot, pool, provider, store);
 
     return NextResponse.json({ usage: snapshot });
   } catch (err) {

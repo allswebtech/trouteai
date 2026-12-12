@@ -1,6 +1,7 @@
 // Window rule checks for src/domain/quotaCache.ts: which used-up windows block which account.
 // Run from the repository root, with a throwaway data folder:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-quota-windows.mts
+import { randomUUID } from "node:crypto";
 import {
   setQuotaCache,
   isQuotaExhaustedForRequest,
@@ -23,8 +24,9 @@ function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
 }
 function account(provider: string, quotas: Record<string, unknown>, opts = {}) {
-  const id = `${provider}-${n}-${Math.random().toString(36).slice(2, 8)}`;
-  setQuotaCache(id, provider, quotas, opts);
+  const id = `${provider}-${n}-${randomUUID().slice(0, 8)}`;
+  // The options (overage) are the 5th argument; the 4th is the per-model windows.
+  setQuotaCache(id, provider, quotas, {}, opts);
   return id;
 }
 
@@ -188,7 +190,8 @@ function account(provider: string, quotas: Record<string, unknown>, opts = {}) {
     isQuotaExhaustedForRequest(id3, "kimi-coding", "kimi-k3")
   );
 }
-// Kimi Code: the live /coding/v1/usages shape (limits[] limit/used, usages{} used_ratio)
+// Kimi Code: the live /coding/v1/usages shape (limits[] limit/used, usages{} used_ratio), read
+// under the usage reader's keys: code_5h, monthly, monthly_code.
 {
   const { getKimiUsage } = await import("../../open-sse/services/usage/kimi.ts");
   const realFetch = globalThis.fetch;
@@ -216,13 +219,13 @@ function account(provider: string, quotas: Record<string, unknown>, opts = {}) {
   const fresh = await usageOf(payload("20", 0.0795));
   check(
     "kimi live payload: 5h window 80% left (limit - used, no remaining field)",
-    fresh.quotas?.["session (5h)"]?.remainingPercentage === 80,
-    JSON.stringify(fresh.quotas?.["session (5h)"])
+    fresh.quotas?.code_5h?.remainingPercentage === 80,
+    JSON.stringify(fresh.quotas?.code_5h)
   );
   check(
     "kimi live payload: monthly (total) 92.05% left, monthly (code) 100%, limit_5h not doubled",
-    Math.abs((fresh.quotas?.["monthly (total)"]?.remainingPercentage ?? 0) - 92.05) < 0.01 &&
-      fresh.quotas?.["monthly (code)"]?.remainingPercentage === 100 &&
+    Math.abs((fresh.quotas?.monthly?.remainingPercentage ?? 0) - 92.05) < 0.01 &&
+      fresh.quotas?.monthly_code?.remainingPercentage === 100 &&
       Object.keys(fresh.quotas || {}).length === 3,
     Object.keys(fresh.quotas || {}).join(",")
   );

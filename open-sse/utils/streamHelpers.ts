@@ -13,6 +13,7 @@
 
 import { FORMATS } from "../translator/formats.ts";
 import { hasAnyReasoningSignal } from "./reasoningFields.ts";
+import { getRegistryEntry } from "../config/providerRegistry.ts";
 
 type SSEPayloadOptions = {
   eventType?: string;
@@ -25,7 +26,7 @@ type SSEChoicePayload = {
   [key: string]: unknown;
 };
 
-type SSEJsonPayload = Record<string, unknown> & {
+export type SSEJsonPayload = Record<string, unknown> & {
   done?: boolean;
   choices?: SSEChoicePayload[];
 };
@@ -38,7 +39,7 @@ type GeminiStreamPart = Record<string, unknown> & {
 
 type SSEDataLineNormalizer = {
   hasPending: () => boolean;
-  normalize: (lines: string[]) => string[];
+  normalize: (lines: string[], final?: boolean) => string[];
 };
 
 type SSEEventPrefixBuffer = {
@@ -68,6 +69,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const ANSI_ESCAPE_RE =
   /\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[A-Z\[\]\\^_`])|[\x00-\x08\x0b\x0c\x0e-\x1f]/g;
+
+// Pre-compiled regex constants for hot-path SSE processing (avoid per-call compilation)
+const CR_STRIP_RE = /\r$/;
+const SSE_FIELD_RE = /^(?:event:|id:|retry:|:)/i;
+const SSE_EVENT_RE = /^event:\s*(.+)$/i;
+const SSE_ID_RETRY_RE = /^(?::|id:|retry:)/i;
+const SSE_EVENT_ONLY_RE = /^event:/i;
 
 /**
  * Strip ANSI/VT100 escape sequences (and stray C0 controls) from a string.
@@ -124,13 +132,17 @@ export function parseSSELine(line: string): SSEJsonPayload | null {
 }
 
 function extractSseDataLine(line: string): string | null {
-  const trimmed = stripAnsiCodes(line.trimStart().replace(/\r$/, ""));
+  const trimmed = stripAnsiCodes(line.trimStart().replace(CR_STRIP_RE, ""));
   if (!trimmed.startsWith("data:")) return null;
   return trimmed.slice(5).trimStart();
 }
 
-export function createSSEDataLineNormalizer(): SSEDataLineNormalizer {
+export function createSSEDataLineNormalizer(
+  normalizePayload?: (payload: SSEJsonPayload | null) => SSEJsonPayload[]
+): SSEDataLineNormalizer {
   let pendingEventLines: string[] = [];
+  const encode = (payload: SSEJsonPayload) =>
+    payload.done === true ? "data: [DONE]" : `data: ${JSON.stringify(payload)}`;
 
   const getPendingDataLines = () =>
     pendingEventLines
@@ -172,7 +184,8 @@ export function createSSEDataLineNormalizer(): SSEDataLineNormalizer {
     if (dataLines.length > 0) {
       const parsed = parseSSEDataLines(dataLines, { logWarning: false });
       if (parsed) {
-        output.push(parsed.done === true ? "data: [DONE]" : `data: ${JSON.stringify(parsed)}`);
+        if (normalizePayload) output.push(...normalizePayload(parsed).map(encode));
+        else output.push(encode(parsed));
       } else {
         output.push(...eventLines.filter((line) => extractSseDataLine(line) !== null));
       }
@@ -188,17 +201,13 @@ export function createSSEDataLineNormalizer(): SSEDataLineNormalizer {
     hasPending() {
       return pendingEventLines.length > 0;
     },
-    normalize(lines: string[]) {
+    normalize(lines: string[], final = false) {
       const output: string[] = [];
       for (const line of lines) {
-        const normalizedLine = line.replace(/\r$/, "");
+        const normalizedLine = line.replace(CR_STRIP_RE, "");
         const trimmed = normalizedLine.trim();
 
-        if (
-          trimmed &&
-          /^(?:event:|id:|retry:|:)/i.test(trimmed) &&
-          hasSelfDescribingPendingDataPayload()
-        ) {
+        if (trimmed && SSE_FIELD_RE.test(trimmed) && hasSelfDescribingPendingDataPayload()) {
           flush(output);
         }
 
@@ -207,14 +216,11 @@ export function createSSEDataLineNormalizer(): SSEDataLineNormalizer {
           flush(output);
         }
       }
+      if (final && normalizePayload) output.push(...normalizePayload(null).map(encode), "");
       return output;
     },
   };
 }
-
-const SSE_EVENT_RE = /^event:\s*(.+)$/i;
-const SSE_ID_RETRY_RE = /^(?::|id:|retry:)/i;
-const SSE_EVENT_ONLY_RE = /^event:/i;
 
 export function createSSEEventPrefixBuffer(options?: {
   forwardEvent?: boolean;
@@ -224,10 +230,11 @@ export function createSSEEventPrefixBuffer(options?: {
   // The last `event:` name of the pending event, kept even when the line itself is not
   // forwarded: the stream still uses it to type a data payload that has no `type` field.
   let pendingEventType = "";
-  // The `event:` line is only part of the SSE framing for protocols that define it (OpenAI
-  // Responses API, Claude Messages API). A plain OpenAI Chat Completions client has no
-  // `event:` field at all, so it is not forwarded there. Without an explicit choice it is
-  // forwarded, as before.
+  // The `event:` line is only part of the SSE framing for protocols that define
+  // it (OpenAI Responses API, Claude Messages API). For a plain OpenAI
+  // Chat-Completions-format client there is no `event:` field at all, so it must
+  // not be forwarded. Defaults to true to preserve prior behavior for client
+  // formats that declare no explicit preference.
   const forwardEvent = options?.forwardEvent !== false;
   const hasUnemitted = () => lines.length > 0 && !emitted;
   const prefix = (output: string) => {
@@ -252,9 +259,12 @@ export function createSSEEventPrefixBuffer(options?: {
     },
     remember(line) {
       const trimmed = line.trim();
-      // `id:`/`retry:` and `:` comment lines belong to none of the Chat Completions,
-      // Responses or Messages stream protocols: never buffer (and so never re-send) them.
+      // `id:`/`retry:` and bare `:` comment lines are not part of any of the
+      // OpenAI Chat-Completions, OpenAI Responses, or Claude Messages SSE
+      // protocols — never buffer (and thus never re-forward) them.
       if (SSE_ID_RETRY_RE.test(trimmed)) return;
+      // `event:` framing is only forwarded for protocols that define it; drop it
+      // for plain OpenAI Chat-Completions-format clients (its name is still kept).
       if (SSE_EVENT_ONLY_RE.test(trimmed)) {
         const match = trimmed.match(SSE_EVENT_RE);
         if (match) pendingEventType = match[1].trim();
@@ -275,9 +285,7 @@ function hasOpenAICompatibleStreamValue(parsed: Record<string, unknown>): boolea
     const delta = isRecord(choice.delta) ? choice.delta : null;
     if (!delta) return false;
     if (typeof delta.content === "string" && delta.content.length > 0) return true;
-    // Any reasoning carrier counts as real output, including a bare `delta.reasoning`
-    // string. A combo target that streams reasoning-only deltas before (or without) a
-    // visible content token must not be judged an empty completion.
+    if (typeof delta.refusal === "string" && delta.refusal.length > 0) return true;
     if (hasAnyReasoningSignal(delta)) return true;
     return Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
   });
@@ -387,8 +395,12 @@ export function hasValuableContent(chunk: Record<string, unknown>, format: strin
     const delta = isRecord(firstChoice?.delta) ? firstChoice.delta : null;
     if (!firstChoice || !delta) return false;
     if (typeof delta.content === "string" && delta.content.length > 0) return true;
+    if (typeof delta.refusal === "string" && delta.refusal.length > 0) return true;
     if (hasAnyReasoningSignal(delta)) return true;
     if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) return true;
+    // Generated images arrive on their own chunk with nothing else in the delta
+    // (gemini-to-openai inlineData branch) — without this they were all dropped.
+    if (Array.isArray(delta.images) && delta.images.length > 0) return true;
     if (firstChoice.finish_reason) return true;
     if (typeof delta.role === "string" && delta.role.length > 0) return true;
     return false;
@@ -542,4 +554,25 @@ export function hasActiveDeltaValue(value: unknown): boolean {
     return Object.values(value).some((entry) => hasActiveDeltaValue(entry));
   }
   return value !== null && value !== undefined;
+}
+
+// Claude SSE content_block_start normalization for providers (e.g. MiniMax) whose thinking
+// blocks omit `signature` on the opening event. Strict Anthropic Messages clients deserialize
+// this field before a later signature_delta arrives — inject only the empty envelope
+// placeholder, never synthesize/replace a provider-supplied signature.
+export function injectThinkingSignature(
+  parsed: { type?: string; content_block?: { type?: string; signature?: string } },
+  provider: string | null
+): boolean {
+  if (
+    provider !== null &&
+    getRegistryEntry(provider)?.ensureThinkingSignature === true &&
+    parsed.type === "content_block_start" &&
+    parsed.content_block?.type === "thinking" &&
+    parsed.content_block.signature === undefined
+  ) {
+    parsed.content_block.signature = "";
+    return true;
+  }
+  return false;
 }

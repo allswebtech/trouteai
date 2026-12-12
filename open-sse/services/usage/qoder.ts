@@ -135,7 +135,7 @@ export async function getQoderUsage(apiKey?: string, providerSpecificData?: Json
   }
 
   if (response.status === 401 || response.status === 403) {
-    // Still rejected: drop it again, so the next view does not reuse it either.
+    // The cached jt-* is dead (expired/revoked) — drop it so the next call re-exchanges.
     invalidateQoderJobToken(token);
     return {
       message: "Qoder connected. The token was rejected by the usage API — re-test the connection.",

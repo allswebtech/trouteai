@@ -2,9 +2,19 @@
 // (src/lib/oauth/providers/github.ts, ghe-copilot.ts). A JSON answer is read as before; an answer
 // that is not JSON (an HTML error page of a proxy or of the server) comes back as
 // "invalid_response" instead of a thrown "body already used" error. In-process: fetch is
-// replaced, no network.
+// replaced, no network. The Enterprise host goes through the outbound guard, which looks the name
+// up first: the check answers its made-up host with a documentation address.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-device-poll.mts
+import dns from "node:dns";
+
+const GHE_HOST = "ghe.example.test";
+const originalPromisesLookup = dns.promises.lookup;
+(dns.promises as { lookup: unknown }).lookup = async (host: string, options?: unknown) =>
+  host === GHE_HOST
+    ? [{ address: "203.0.113.20", family: 4 }]
+    : (originalPromisesLookup as (h: string, o?: unknown) => Promise<unknown>)(host, options);
+
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
 let failed = 0;

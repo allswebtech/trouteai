@@ -53,7 +53,7 @@ check(
 );
 const moduleText = `${source.slice(constAt, constEnd)}
 export function make(env) {
-  const { setBatchDeleteConfirmOpen, setBatchDeleting, selectedIds, setSelectedIds, fetchConnections, notify, t } = env;
+  const { setBatchDeleteConfirmOpen, setBatchDeleting, selectedIds, setSelectedIds, fetchConnections, notify, t, providerText, extractApiErrorMessage } = env;
   ${source.slice(handlerAt, handlerEnd)}
   return handleBatchDeleteConfirm;
 }`;
@@ -61,6 +61,10 @@ const { code } = transformSync(moduleText, { loader: "ts", format: "esm" });
 const moduleFile = path.join(process.env.DATA_DIR || os.tmpdir(), "batch-delete-handler.mjs");
 fs.writeFileSync(moduleFile, code);
 const { make } = await import(pathToFileURL(moduleFile).href);
+// The helpers the hook imports, the real ones.
+const { providerText } =
+  await import("../../src/app/(dashboard)/dashboard/providers/[id]/providerCredentialText.ts");
+const { extractApiErrorMessage } = await import("../../src/shared/http/apiErrorMessage.ts");
 
 // The page's fetch, answered by the real route; every answer status is kept.
 const statuses: number[] = [];
@@ -85,6 +89,8 @@ const handler = make({
     warning: (m: string) => shown.push(`warning: ${m}`),
   },
   t: (key: string, vars?: Record<string, unknown>) => `${key} ${JSON.stringify(vars ?? {})}`,
+  providerText,
+  extractApiErrorMessage,
 });
 await handler();
 
@@ -129,6 +135,8 @@ await make({
     warning: (m: string) => shown.push(`warning: ${m}`),
   },
   t: (key: string, vars?: Record<string, unknown>) => `${key} ${JSON.stringify(vars ?? {})}`,
+  providerText,
+  extractApiErrorMessage,
 })();
 const left = (await getProviderConnections({ provider: "openai" })).map((c) => c.name);
 check(

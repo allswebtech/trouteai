@@ -14,8 +14,25 @@
 // ── Configuration ──
 
 import { isFeatureFlagEnabled, resolveFeatureFlag } from "@/shared/utils/featureFlags";
+import { getPiiRuleConfig, type PiiRuleConfig } from "@/lib/pii/piiRuleConfig";
+import { recordPiiDetections } from "@/lib/pii/piiDetectionStats";
+import { buildGdprPopiaRules, precedingContext } from "@/shared/utils/piiPatterns";
+import type { CompiledPiiRule } from "@/shared/utils/piiCustomPatterns";
+import {
+  isCollectingPiiBatch,
+  nextPatternSpan,
+  notePiiBatchText,
+  piiPatternSpans,
+  runPiiPatternBatch,
+  type PatternSpans,
+} from "@/shared/utils/piiPatternBudget";
 
 const isEnabled = () => isFeatureFlagEnabled("PII_RESPONSE_SANITIZATION");
+
+/** Whether response PII sanitization is switched on (DB override > env > default). */
+export function isPiiSanitizationEnabled(): boolean {
+  return isEnabled();
+}
 const VALID_MODES = ["redact", "warn", "block", "off"] as const;
 type PiiMode = (typeof VALID_MODES)[number];
 
@@ -28,6 +45,11 @@ const getMode = (): PiiMode => {
   return "redact";
 };
 
+/** Current response-sanitization mode (redact | warn | block | off). */
+export function getPiiResponseMode(): PiiMode {
+  return getMode();
+}
+
 // ── PII Patterns ──
 
 interface PIIPattern {
@@ -35,6 +57,8 @@ interface PIIPattern {
   regex: RegExp;
   replacement: string;
   severity: "high" | "medium" | "low";
+  /** When present, a regex match is redacted only if this accepts it (checksum / structure / context). */
+  validate?: (match: string, context: string) => boolean;
   // A linear-time search used instead of regex.exec, with the same matches.
   find?: (text: string, from: number) => { index: number; end: number } | null;
 }
@@ -112,6 +136,10 @@ const PII_PATTERNS: PIIPattern[] = [
     replacement: "[CC_REDACTED]",
     severity: "high",
   },
+  // GDPR (EU) and POPIA (ZA) identifiers, shared with the request-side sanitizer
+  // (src/shared/utils/piiPatterns.ts). Every match goes through its validator, and the
+  // group sits ahead of the generic phone patterns so a validated ID keeps its own label.
+  ...buildGdprPopiaRules(),
   {
     name: "phone_us",
     regex:
@@ -146,8 +174,20 @@ const PII_PATTERNS: PIIPattern[] = [
   },
   {
     name: "ipv6_address",
+    // The bare `::` alternative is deliberately absent. `::` on its own is the
+    // IPv6 unspecified address — never a usable host address — while a double
+    // colon is load-bearing syntax in Python (`s[::-1]`), Rust (`::std`), C++
+    // (`std::`), Haskell (`x :: Int`), Elixir, Scala and Markdown (`:::note`).
+    // Matching it rewrote generated code to `[IP_REDACTED]`, and the result is
+    // usually still syntactically valid (a function definition that is never
+    // called), so downstream execution gates reported success on broken code.
+    // The lookbehind admits a preceding `[` only when that bracket is itself
+    // preceded by a non-alphanumeric character, so a URL literal
+    // (`http://[::1]:8080/`) is still matched while a subscript (`s[::1]`) is
+    // not. Every `::`-bearing IPv6 form is still caught: `::1`, `fe80::1`,
+    // `::ffff:0:0`, `[::1]`.
     regex:
-      /(?<=^|[^A-Za-z0-9:])(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){7}|(?:[0-9a-fA-F]{1,4}:){1,7}:|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}|::|[0-9a-fA-F]{1,4}::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){2}:(?:[0-9a-fA-F]{1,4}:){0,4}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){3}:(?:[0-9a-fA-F]{1,4}:){0,3}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){4}:(?:[0-9a-fA-F]{1,4}:){0,2}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){5}:(?:[0-9a-fA-F]{1,4}:){0,1}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){6}:[0-9a-fA-F]{1,4})(?=$|[^A-Za-z0-9])(?!:[0-9a-fA-F:])/g,
+      /(?<=^|[^A-Za-z0-9:\[]|[^A-Za-z0-9]\[)(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4}){7}|(?:[0-9a-fA-F]{1,4}:){1,7}:|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}|[0-9a-fA-F]{1,4}::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){2}:(?:[0-9a-fA-F]{1,4}:){0,4}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){3}:(?:[0-9a-fA-F]{1,4}:){0,3}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){4}:(?:[0-9a-fA-F]{1,4}:){0,2}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){5}:(?:[0-9a-fA-F]{1,4}:){0,1}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){6}:[0-9a-fA-F]{1,4})(?=$|[^A-Za-z0-9])(?!:[0-9a-fA-F:])/g,
     replacement: "[IP_REDACTED]",
     severity: "low",
   },
@@ -174,7 +214,59 @@ function execPattern(pattern: PIIPattern, text: string): { index: number; 0: str
   return found ? { index: found.index, 0: text.slice(found.index, found.end) } : null;
 }
 
+/** Built-in patterns the operator kept enabled, followed by their gate-checked custom rules. */
+function resolveActivePatterns(rules: PiiRuleConfig): PIIPattern[] {
+  const builtins = rules.enabledTypes
+    ? PII_PATTERNS.filter((pattern) => rules.enabledTypes!.has(pattern.name))
+    : PII_PATTERNS;
+  if (rules.customRules.length === 0) return builtins;
+  return [...builtins, ...customPatterns(rules.customRules)];
+}
+
+// The owner's patterns as the loop in sanitizePII runs them, made once per compiled set: each
+// runs once per text under its time budget, and `find` hands its matches to the loop in order.
+const customPatternsByRules = new WeakMap<readonly CompiledPiiRule[], PIIPattern[]>();
+
+function customPatterns(customRules: readonly CompiledPiiRule[]): PIIPattern[] {
+  let patterns = customPatternsByRules.get(customRules);
+  if (!patterns) {
+    patterns = customRules.map((rule) => {
+      let scanned: { text: string; spans: PatternSpans } | null = null;
+      return {
+        ...rule,
+        severity: "high" as const,
+        find: (text: string, from: number) => {
+          if (scanned?.text !== text) scanned = { text, spans: piiPatternSpans([rule], text)[0] };
+          const next = nextPatternSpan(scanned.spans, from);
+          if (!next) scanned = null; // the loop is done with this text: do not hold on to it
+          return next;
+        },
+      };
+    });
+    customPatternsByRules.set(customRules, patterns);
+  }
+  return patterns;
+}
+
+// The characters sanitizePII leaves out of the text it scans (IGNORED_CHARS below).
+const IGNORED_CHARS_RE = /[\u200B-\u200F\uFEFF\u2060\u00AD\u202A-\u202E\u2066-\u2069]/g;
+
+/**
+ * Run a walk that calls sanitizePII on many strings with the owner's patterns grouped: one
+ * bounded run per pattern for the whole walk instead of one per string (piiPatternBudget.ts).
+ */
+export function withPiiPatternBatch<T>(walk: () => T): T {
+  return runPiiPatternBatch(getPiiRuleConfig().customRules, walk);
+}
+
 // ── Public API ──
+
+export interface SanitizePiiOptions {
+  /** Override the stored per-type selection / custom rules (defaults to the DB settings). */
+  rules?: PiiRuleConfig;
+  /** Count the detections in the dashboard stats (response masking paths only). */
+  recordStats?: boolean;
+}
 
 export interface SanitizeResult {
   text: string;
@@ -190,12 +282,24 @@ export interface SanitizeResult {
 /**
  * Scan and optionally redact PII from LLM response text.
  */
-export function sanitizePII(text: string, isStreaming = false): SanitizeResult {
+export function sanitizePII(
+  text: string,
+  isStreaming = false,
+  options: SanitizePiiOptions = {}
+): SanitizeResult {
+  if (isCollectingPiiBatch()) {
+    // The first run of a batched walk only notes the text the owner's patterns will scan.
+    if (text && typeof text === "string") {
+      notePiiBatchText(options.rules?.customRules, text.replace(IGNORED_CHARS_RE, ""));
+    }
+    return { text, detections: [], redacted: false };
+  }
   if (!isEnabled() || !text || typeof text !== "string") {
     return { text, detections: [], redacted: false };
   }
 
   const mode = getMode();
+  const activePatterns = resolveActivePatterns(options.rules ?? getPiiRuleConfig());
   const detections: SanitizeResult["detections"] = [];
 
   // Build a map of clean character index to original character index.
@@ -242,14 +346,26 @@ export function sanitizePII(text: string, isStreaming = false): SanitizeResult {
   const ranges: RedactRange[] = [];
   let endMatchIndex: number | undefined = undefined;
 
-  for (const pattern of PII_PATTERNS) {
+  for (const pattern of activePatterns) {
     pattern.regex.lastIndex = 0;
     let match;
     while ((match = execPattern(pattern, cleanText)) !== null) {
+      if (match[0].length === 0) {
+        // Defense in depth: custom rules that match "" are refused at save time.
+        pattern.regex.lastIndex++;
+        continue;
+      }
       const cleanStart = match.index;
       const cleanEnd = cleanStart + match[0].length;
       const start = cleanToOrig[cleanStart];
       const end = cleanToOrig[cleanEnd];
+
+      if (
+        pattern.validate &&
+        !pattern.validate(match[0], precedingContext(cleanText, cleanStart))
+      ) {
+        continue;
+      }
 
       // Perform checksum validation to minimize false positives
       if (pattern.name === "credit_card" && !isValidLuhn(match[0].replace(/[-\s]/g, ""))) {
@@ -291,13 +407,15 @@ export function sanitizePII(text: string, isStreaming = false): SanitizeResult {
     patternCounts.set(range.pattern, (patternCounts.get(range.pattern) || 0) + 1);
   }
   for (const [name, count] of patternCounts.entries()) {
-    const patternDef = PII_PATTERNS.find((p) => p.name === name);
+    const patternDef = activePatterns.find((p) => p.name === name);
     detections.push({
       pattern: name,
       count,
       severity: patternDef?.severity || "medium",
     });
   }
+
+  if (options.recordStats) recordPiiDetections("response", detections);
 
   if (detections.length > 0) {
     if (mode === "warn") {
@@ -385,7 +503,7 @@ export function sanitizePIIResponse(response: any): any {
   if (!isEnabled() || !response) return response;
 
   try {
-    const visited = new WeakSet();
+    let visited = new WeakSet();
     // Deep sanitize the entire response object recursively
     const deepSanitize = (obj: any, depth = 0): any => {
       if (depth > 100) {
@@ -393,7 +511,7 @@ export function sanitizePIIResponse(response: any): any {
       }
       if (!obj) return obj;
       if (typeof obj === "string") {
-        return sanitizePII(obj).text;
+        return sanitizePII(obj, false, { recordStats: true }).text;
       }
       if (typeof obj === "object") {
         if (visited.has(obj)) {
@@ -431,7 +549,10 @@ export function sanitizePIIResponse(response: any): any {
       return obj;
     };
 
-    return deepSanitize(response);
+    return withPiiPatternBatch(() => {
+      visited = new WeakSet();
+      return deepSanitize(response);
+    });
   } catch (err: any) {
     if (err?.message?.startsWith("[PII] Blocked response")) {
       throw err;
@@ -439,7 +560,7 @@ export function sanitizePIIResponse(response: any): any {
     // Fail secure — try raw string sanitization instead of failing open
     try {
       const serialized = JSON.stringify(response);
-      const { text: sanitized } = sanitizePII(serialized);
+      const { text: sanitized } = sanitizePII(serialized, false, { recordStats: true });
       return JSON.parse(sanitized);
     } catch (fallbackErr) {
       // Suppress err.message — never surface upstream error detail to the client.

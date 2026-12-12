@@ -1,7 +1,7 @@
-// GET /api/providers/[id]/models lists a provider's models. For Gemini and for a Vertex AI
-// express key the API key travels in the query of the models URL (?key=...). When that request
-// times out, the error names the full URL; the answer must not carry the key, which the
-// dashboard otherwise shows only masked. A working model list stays as it was.
+// GET /api/providers/[id]/models lists a provider's models. For Gemini the API key travels in the
+// query of the models URL (?key=...); a Vertex AI express key goes in the x-goog-api-key header.
+// When the request times out, the error names the full URL; the answer must not carry the key,
+// which the dashboard otherwise shows only masked. A working model list stays as it was.
 // In-process, no network: fetch is replaced and private URLs are allowed so no DNS lookup runs.
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-models-key-leak.mts
@@ -24,8 +24,11 @@ const VERTEX_KEY = "AQ." + SECRET;
 
 let mode: "timeout" | "ok" = "timeout";
 const seen: string[] = [];
-globalThis.fetch = (async (url: unknown) => {
+const seenKeyHeaders: string[] = [];
+globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
   seen.push(String(url));
+  const keyHeader = new Headers(init?.headers).get("x-goog-api-key");
+  if (keyHeader) seenKeyHeaders.push(keyHeader);
   if (mode === "timeout") {
     const err = new Error("This operation was aborted");
     err.name = "AbortError";
@@ -63,8 +66,10 @@ const ask = async (id: string, query = "") => {
   return { status: res.status, text: await res.text() };
 };
 
+// Without a refresh a connection answers from its local catalog (live discovery is an opt-in of
+// the connection); the dashboard's refresh asks the provider.
 const geminiId = await make("gemini", GEMINI_KEY);
-let r = await ask(geminiId);
+let r = await ask(geminiId, "?refresh=true");
 check(
   "a Gemini models request that times out did reach the stand-in",
   seen.some((u) => u.includes(SECRET)),
@@ -84,13 +89,28 @@ check(
 
 const vertexId = await make("vertex", VERTEX_KEY);
 seen.length = 0;
-r = await ask(vertexId);
+seenKeyHeaders.length = 0;
+r = await ask(vertexId, "?refresh=true");
+// An express key goes in the x-goog-api-key header, never in the URL, and a listing that times
+// out falls back to the local catalog with a warning.
 check(
-  "a Vertex models request with an express key reached the stand-in",
-  seen.some((u) => u.includes(SECRET)),
-  `${seen.length} calls`
+  "a Vertex models request with an express key reached the stand-in, the key in its header only",
+  seenKeyHeaders.includes(VERTEX_KEY) && !seen.some((u) => u.includes(SECRET)),
+  `${seen.length} calls, ${seenKeyHeaders.length} with the key header`
 );
-check("a Vertex models timeout is an error answer", r.status >= 400, `status ${r.status}`);
+let vertexBody: { source?: string; warning?: string } = {};
+try {
+  vertexBody = JSON.parse(r.text);
+} catch {
+  /* checked below */
+}
+check(
+  "a Vertex models timeout answers the local catalog with a warning",
+  r.status === 200 &&
+    vertexBody.source === "local_catalog" &&
+    /unavailable/i.test(vertexBody.warning ?? ""),
+  `status ${r.status} source ${vertexBody.source} warning ${vertexBody.warning}`
+);
 check(
   "the Vertex timeout answer does not carry the API key",
   !r.text.includes(SECRET),

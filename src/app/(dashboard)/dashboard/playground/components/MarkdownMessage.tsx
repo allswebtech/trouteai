@@ -1,6 +1,15 @@
 "use client";
 
 // src/app/(dashboard)/dashboard/playground/components/MarkdownMessage.tsx
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@trouteai/ui-kit/table";
+import { useTranslations } from "next-intl";
 import React from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -9,6 +18,22 @@ import type { Components } from "react-markdown";
 interface MarkdownMessageProps {
   content: string;
   className?: string;
+}
+
+/** A GFM table: kit Table primitives, named for its scroll region (the markdown gives no title). */
+function MarkdownTable({ children }: { children?: React.ReactNode }) {
+  const t = useTranslations("common");
+  return (
+    // Native scrollbar only: chat bubbles stay light (no persistent-scrollbar observer).
+    <Table
+      containerClassName="my-2"
+      className="text-sm"
+      persistentScrollbars={false}
+      scrollLabel={t("table")}
+    >
+      {children}
+    </Table>
+  );
 }
 
 /**
@@ -33,7 +58,7 @@ export default function MarkdownMessage({ content, className }: MarkdownMessageP
       if (isBlock) {
         return (
           <pre
-            className="always-dark overflow-x-auto rounded bg-neutral-900 p-3 text-sm text-neutral-100 my-2"
+            className="overflow-x-auto rounded bg-surface-2 p-3 text-sm text-text-muted my-2"
             data-language={language}
           >
             <code className={codeClassName ?? ""} {...props}>
@@ -46,7 +71,7 @@ export default function MarkdownMessage({ content, className }: MarkdownMessageP
       // Inline code
       return (
         <code
-          className="rounded bg-surface-2 px-1 py-0.5 text-sm font-mono text-text-main"
+          className="rounded bg-bg-subtle px-1 py-0.5 text-sm font-mono text-text-muted"
           {...props}
         >
           {children}
@@ -54,24 +79,24 @@ export default function MarkdownMessage({ content, className }: MarkdownMessageP
       );
     },
 
-    // Tables (GFM)
+    // Tables (GFM) — kit Table primitives
     table({ children }) {
-      return (
-        <div className="overflow-x-auto my-2">
-          <table className="min-w-full border-collapse text-sm">{children}</table>
-        </div>
-      );
+      return <MarkdownTable>{children}</MarkdownTable>;
     },
     thead({ children }) {
-      return <thead className="bg-surface-2">{children}</thead>;
+      return <TableHeader>{children}</TableHeader>;
+    },
+    tbody({ children }) {
+      return <TableBody>{children}</TableBody>;
+    },
+    tr({ children }) {
+      return <TableRow>{children}</TableRow>;
     },
     th({ children }) {
-      return (
-        <th className="border border-border px-3 py-1.5 text-left font-semibold">{children}</th>
-      );
+      return <TableHead>{children}</TableHead>;
     },
     td({ children }) {
-      return <td className="border border-border px-3 py-1.5">{children}</td>;
+      return <TableCell>{children}</TableCell>;
     },
 
     // Links — open in new tab with rel noopener for security
@@ -81,7 +106,7 @@ export default function MarkdownMessage({ content, className }: MarkdownMessageP
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          className="text-primary-text underline hover:no-underline"
+          className="text-info underline hover:no-underline"
         >
           {children}
         </a>
@@ -106,16 +131,16 @@ export default function MarkdownMessage({ content, className }: MarkdownMessageP
 
     // Headings
     h1({ children }) {
-      return <h1 className="text-2xl font-bold my-2">{children}</h1>;
+      return <h1 className="text-2xl my-2">{children}</h1>;
     },
     h2({ children }) {
-      return <h2 className="text-xl font-bold my-2">{children}</h2>;
+      return <h2 className="text-xl my-2">{children}</h2>;
     },
     h3({ children }) {
-      return <h3 className="text-lg font-semibold my-1.5">{children}</h3>;
+      return <h3 className="text-lg my-1.5">{children}</h3>;
     },
     h4({ children }) {
-      return <h4 className="text-base font-semibold my-1">{children}</h4>;
+      return <h4 className="text-base my-1">{children}</h4>;
     },
 
     // Blockquotes
@@ -142,7 +167,11 @@ export default function MarkdownMessage({ content, className }: MarkdownMessageP
   };
 
   return (
-    <div className={className}>
+    // break-words: long unspaced runs (raw JSON, ids, tokens) have no natural
+    // wrap point, so without it they overflow their container instead of
+    // wrapping — invisible in a wide full-page layout, glaring in a narrower
+    // one (e.g. the conversation tree modal).
+    <div className={`break-words ${className ?? ""}`}>
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
         {content}
       </ReactMarkdown>

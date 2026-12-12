@@ -5,10 +5,7 @@
 // Run from the repository root:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-w2-web-tools-error.mts
 const { buildToolModeResponse } = await import("../../open-sse/executors/chatgptWebTools.ts");
-const { ChatGptWebExecutor, __resetChatGptWebCachesForTesting } =
-  await import("../../open-sse/executors/chatgpt-web.ts");
-const { __setTlsFetchOverrideForTesting } =
-  await import("../../open-sse/services/chatgptTlsClient.ts");
+const { ChatGptWebExecutor } = await import("../../open-sse/executors/chatgpt-web.ts");
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -88,32 +85,35 @@ for (const stream of [true, false]) {
   );
 }
 
-// The same through the ChatGPT Web executor: an error event in ChatGPT's stream, with tools.
+// The same through the ChatGPT Web executor: the browser turn fails with an upstream stream error,
+// with tools and a stream asked for. The stub session stands in for the browser.
 {
-  __resetChatGptWebCachesForTesting();
-  __setTlsFetchOverrideForTesting(async (url: string) => {
-    const reply = (text: string) => ({ status: 200, headers: new Headers(), text, body: null });
-    if (url.endsWith("/api/auth/session")) {
-      return reply(
-        JSON.stringify({
-          accessToken: "made-up-" + "access-value",
-          expires: new Date(Date.now() + 3_600_000).toISOString(),
-          user: { id: "user-example" },
-        })
-      );
-    }
-    if (url.endsWith("/backend-api/f/conversation")) {
-      return reply(`data: ${JSON.stringify({ error: "Something went wrong upstream" })}\n\n`);
-    }
-    if (url === "https://chatgpt.com/") return reply("<html></html>");
-    return reply("{}");
+  const storageState = JSON.stringify({
+    cookies: [
+      {
+        name: "__Secure-next-auth.session-token",
+        value: "made-up-" + "session-cookie",
+        domain: ".chatgpt.com",
+        path: "/",
+        expires: -1,
+        httpOnly: true,
+        secure: true,
+        sameSite: "Lax",
+      },
+    ],
+    origins: [],
   });
-  const executor = new ChatGptWebExecutor();
+  const executor = new ChatGptWebExecutor({
+    createSession: async () => ({}) as never,
+    runTurn: async () => {
+      throw new Error("ChatGPT stream error: Something went wrong upstream");
+    },
+  });
   const { response } = await executor.execute({
     model: "gpt-5.5",
     body: { messages: [{ role: "user", content: "hello" }], tools },
     stream: true,
-    credentials: { apiKey: "made-up-" + "session-cookie" },
+    credentials: { apiKey: storageState, connectionId: "conn-example" },
     signal: new AbortController().signal,
     log: null,
     clientHeaders: {},
@@ -125,7 +125,11 @@ for (const stream of [true, false]) {
     `status ${response.status}`
   );
   check("executor with tools: no finish_reason stop", !text.includes('"finish_reason":"stop"'));
-  __setTlsFetchOverrideForTesting(null);
+  check(
+    "executor with tools: the error message stays",
+    text.includes("Something went wrong upstream"),
+    text.slice(0, 200)
+  );
 }
 
 console.log(failed === 0 ? "web tools error: all passed" : `web tools error: ${failed} failed`);
