@@ -16,6 +16,7 @@ import { type UsageQuota, parseResetTime } from "./quota.ts";
 import { getKiroMachineId, getKiroUserAgentHeaders } from "../../config/kiroIdentity.ts";
 import {
   discoverKiroProfileArnAcrossRegions,
+  kiroQRuntimeHost,
   kiroRuntimeHost,
   resolveKiroRuntimeRegion,
 } from "../kiroRegion.ts";
@@ -27,8 +28,9 @@ import {
 
 type JsonRecord = Record<string, unknown>;
 
-const CODEWHISPERER_BASE_URL =
-  process.env.TROUTEAI_CODEWHISPERER_BASE_URL ?? "https://codewhisperer.us-east-1.amazonaws.com";
+// The us-east-1 host, or the local mock of TROUTEAI_KIRO_RUNTIME_URL (kiroRegion.ts).
+const codewhispererBaseUrl = () =>
+  process.env.TROUTEAI_CODEWHISPERER_BASE_URL ?? kiroRuntimeHost("us-east-1");
 
 function isKiroOverageEnabled(data: JsonRecord): boolean {
   const overageConfiguration = toRecord(data.overageConfiguration);
@@ -55,11 +57,13 @@ function buildKiroQuota(
     return { used, total, remaining, resetAt, unlimited: false };
   }
 
+  // Paid overage keeps the account usable past its plan, and `unlimited` is what tells routing so.
+  // The share shown is still the plan's credits that are left, never a fixed 100%.
   return {
     used,
     total,
     remaining,
-    remainingPercentage: 100,
+    remainingPercentage: total > 0 ? Math.max(0, Math.min(100, (remaining / total) * 100)) : 100,
     resetAt,
     unlimited: true,
   };
@@ -206,7 +210,7 @@ function buildKiroUsageAttempts(opts: {
     {
       name: "codewhisperer-get",
       run: () =>
-        fetch(`${CODEWHISPERER_BASE_URL}/getUsageLimits?${usageParams.toString()}`, {
+        fetch(`${codewhispererBaseUrl()}/getUsageLimits?${usageParams.toString()}`, {
           method: "GET",
           headers: authHeaders,
         }),
@@ -333,8 +337,8 @@ export async function getKiroUsage(accessToken?: string, providerSpecificData?: 
     // The RUNTIME region is the profileArn region (us-east-1 / eu-central-1), never the IdC token
     // region. Route GetUsageLimits to that region's host so quota resolves for cross-region IdC.
     const region = resolveKiroRuntimeRegion({ region: storedRegion, profileArn });
-    const usageBaseUrl = region === "us-east-1" ? CODEWHISPERER_BASE_URL : kiroRuntimeHost(region);
-    const qBaseUrl = `https://q.${region}.amazonaws.com`;
+    const usageBaseUrl = region === "us-east-1" ? codewhispererBaseUrl() : kiroRuntimeHost(region);
+    const qBaseUrl = kiroQRuntimeHost(region);
 
     const authHeaders = buildKiroAuthHeaders(accessToken, isApiKey, providerSpecificData);
 

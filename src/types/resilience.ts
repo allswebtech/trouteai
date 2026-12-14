@@ -35,7 +35,8 @@ export interface ConnectionState {
   authType: string;
   priority: number;
   isActive: boolean;
-  connectionStatus: "healthy" | "cooling_down" | "circuit_open" | "terminal";
+  connectionStatus:
+    "healthy" | "cooling_down" | "circuit_open" | "terminal" | "disabled" | "unknown";
   rateLimitedUntil: string | null;
   backoffLevel: number;
   testStatus: string | null;

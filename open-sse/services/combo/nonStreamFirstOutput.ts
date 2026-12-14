@@ -24,7 +24,15 @@ import { SseOutputScanner, isEventStreamResponse } from "./firstOutputStream.ts"
  * `onAttemptStart` re-arms the budget when another account is tried for the same target after
  * the previous one had already produced output.
  */
-export type ComboFirstOutputHook = { onFirstOutput: () => void; onAttemptStart?: () => void };
+export type ComboFirstOutputHook = {
+  onFirstOutput: () => void;
+  onAttemptStart?: () => void;
+  /**
+   * Calls `listener` once the timer has decided on this target (its answer or first output came,
+   * or it was given up), at once when that has happened already.
+   */
+  whenDecided?: (listener: () => void) => void;
+};
 
 /** The hook copied into `clientRawRequest` by the dispatch, or null outside a timed combo target. */
 export function getComboFirstOutputHook(clientRawRequest: unknown): ComboFirstOutputHook | null {

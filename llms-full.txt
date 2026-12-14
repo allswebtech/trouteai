@@ -468,6 +468,36 @@ MIT. See [LICENSE](https://github.com/allswebtech/trouteai/blob/main/LICENSE).
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.2.1 (2026-12-14): non-streamed answers no longer fill the memory, real Kiro overage limits
+
+Updating from 1.2.0 keeps your accounts, keys and combos. No database changes.
+
+### Fixed
+
+- **A request through a combo no longer stays in memory after it ended without a stream.** A
+  non-streamed answer, an upstream error or a request that ended early kept its request and answer
+  bodies in memory for good, so a gateway that served many of them grew until its memory guard
+  answered 503. Measured against a stand-in Kiro: 1,140 non-streamed combo calls in 56 minutes grew
+  the gateway's memory by 24 MB, against 428 MB on 1.2.0.
+- **The Limits page shows the real credits of Kiro accounts with paid overage.** Every such account
+  said "100% left" next to its real count (for example 9,565.77 of 10,000), and after a refresh
+  the same cards could fall back to an unknown "0% left" with no numbers. They now show the share
+  of the plan's credits that is left. Routing is unchanged: paid overage still keeps such an
+  account usable past its plan.
+- **The Resilience page no longer calls every connection healthy.** Its Connections table showed
+  "Healthy" for each row, a switched-off connection too (next to "Disabled") and one that nothing
+  had ever tested or used. A switched-off connection now shows Disabled only, one with nothing
+  measured shows Unknown, and the measured states (cooldown, circuit open, terminal) stay as they
+  were.
+- **A combo step stops watching for a stall once it has answered.** The watch that lets the next
+  step of a combo avoid an account that just stalled stayed on every step that answered. It now
+  ends when the step's answer, or the first part of it, has come. A step that stays silent still
+  sends the next step to another account.
+- **Kiro's usage, model list and connection checks follow `TROUTEAI_KIRO_RUNTIME_URL`.** With that
+  setting (a Kiro stand-in on this computer, as the tests use), only chat went there; the usage
+  limits, the model list and the checks of a new connection still went to Amazon. They now go to
+  the same place. A URL on another computer is still ignored.
+
 ## 1.2.0 (2026-12-12): the new dashboard, more than 150 new providers, passkeys and two-factor sign-in
 
 Updating from 1.1.13 keeps your accounts, keys, combos and settings, and Kiro, Claude Code and

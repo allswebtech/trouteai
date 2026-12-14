@@ -813,6 +813,7 @@ async function handleChatCoreInner({
   const releaseTurnExecution = turnExecution.release;
   let turnExecutionHandedOffToStream = false;
   let drainUnpersistedHttpAttempts = () => {};
+  let releaseStreamController = () => {};
 
   // Preserve chatCore's canonical formatting while the guarded body remains byte-stable.
   // prettier-ignore
@@ -2885,6 +2886,8 @@ async function handleChatCoreInner({
     clientAbortSignal: clientRawRequest?.signal,
     allowCompletedToolHandoffGrace: isCodexResponsesEcho,
   });
+  // Unless a stream is handed to the client, the request ends here (see the finally below).
+  releaseStreamController = streamController.release;
 
   const dedupRequestBody: Record<string, unknown> = {
     ...translatedBody,
@@ -3947,6 +3950,7 @@ async function handleChatCoreInner({
         drainUnpersistedHttpAttempts();
       } catch {}
       releaseTurnExecution();
+      releaseStreamController();
     }
   }
 }

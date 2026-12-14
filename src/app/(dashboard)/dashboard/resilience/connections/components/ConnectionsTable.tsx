@@ -144,10 +144,18 @@ export default function ConnectionsTable({
                     );
                   }
                   break;
+                case "disabled":
+                  // Switched off: that is all there is to say about it.
+                  return (
+                    <Badge variant="default" size="sm">
+                      {t("table.disabled")}
+                    </Badge>
+                  );
                 default:
+                  // "unknown", or no status at all: nothing measured, never shown as healthy.
                   badge = (
                     <Badge variant="info" size="sm">
-                      {r.connectionStatus}
+                      {t("table.unknown")}
                     </Badge>
                   );
               }

@@ -55,7 +55,13 @@ JWT_SECRET=$(node -e 'console.log(require("crypto").randomBytes(64).toString("he
 API_KEY_SECRET=$(node -e 'console.log(require("crypto").randomBytes(32).toString("hex"))')
 TROUTEAI_KIRO_RUNTIME_URL="http://127.0.0.1:$MOCK_PORT"
 TROUTEAI_HEALTHCHECK_SKIP_PROVIDERS=kiro
-export DATA_DIR STORAGE_ENCRYPTION_KEY JWT_SECRET API_KEY_SECRET TROUTEAI_KIRO_RUNTIME_URL TROUTEAI_HEALTHCHECK_SKIP_PROVIDERS
+# The server runs offline: tests/checks/no-network.mjs refuses every connection that leaves this
+# computer and names it here, and a refused one fails the run (the background calls too).
+NO_NETWORK_LOG="$DATA/no-network.log"
+# The egress address lookup (src/lib/proxyEgress.ts) asks the fake Kiro, not a public echo service.
+TROUTEAI_PROXY_ECHO_URL="http://127.0.0.1:$MOCK_PORT/__echo"
+export DATA_DIR STORAGE_ENCRYPTION_KEY JWT_SECRET API_KEY_SECRET TROUTEAI_KIRO_RUNTIME_URL \
+  TROUTEAI_HEALTHCHECK_SKIP_PROVIDERS NO_NETWORK_LOG TROUTEAI_PROXY_ECHO_URL
 
 node "$HERE/mock-kiro.mjs" "$MOCK_PORT" > "$DATA/mock.log" 2>&1 &
 MOCK_PID=$!
@@ -78,7 +84,7 @@ if [ -z "$CONN_ID" ]; then
   exit 1
 fi
 
-PORT="$PORT" INITIAL_PASSWORD="$PASSWORD" node app.cjs > "$LOG" 2>&1 &
+PORT="$PORT" INITIAL_PASSWORD="$PASSWORD" node --import "$HERE/../checks/no-network.mjs" app.cjs > "$LOG" 2>&1 &
 APP_PID=$!
 waited=0
 until grep -q "listening on" "$LOG" 2>/dev/null; do
@@ -113,6 +119,14 @@ node "$HERE/vision-e2e.mjs" "$DATA/key" "http://127.0.0.1:$PORT" "http://127.0.0
 if [ "${KIRO_MOCK_CLAUDE_CODE:-0}" = "1" ] && command -v claude >/dev/null 2>&1; then
   node "$HERE/claude-code-e2e.mjs" "$DATA/key" "http://127.0.0.1:$PORT" \
     "http://127.0.0.1:$MOCK_PORT" kiro/claude-sonnet-5 || STATUS=1
+fi
+if [ -s "$NO_NETWORK_LOG" ]; then
+  HOSTS=$(sed 's/^no-network: [a-z]* \([^ ]*\) refused.*/\1/' "$NO_NETWORK_LOG" | sort | uniq -c |
+    awk '{ printf "%s%s (%s)", (NR > 1 ? ", " : ""), $2, $1 }')
+  echo "FAIL  the server under test tried to reach other computers: $HOSTS"
+  STATUS=1
+else
+  echo "PASS  the server under test reached no other computer"
 fi
 # A check failed or a request was refused: say whether the server under test still runs, and
 # keep its whole log, so the cause can be read afterwards (run.sh prints the SERVER lines).

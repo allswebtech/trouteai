@@ -14679,6 +14679,7 @@
       "recovering": "Recovering",
       "degraded": "Degraded",
       "terminal": "Terminal",
+      "disabled": "Disabled",
       "unknown": "Unknown",
       "never": "-"
     },

@@ -97,6 +97,12 @@ export async function dispatchChatWithAffinityEviction(
     stopStallWatch();
     const evicted = evict();
     if (evicted instanceof Promise) await evicted;
+  } else if (runtimeOptions.comboFirstOutput?.whenDecided) {
+    // The watch is an abort listener on the target's signal: it ends when the combo's timer has
+    // decided on this target, not with the target's stream.
+    runtimeOptions.comboFirstOutput.whenDecided(stopStallWatch);
+  } else {
+    stopStallWatch();
   }
   return dispatched;
 }

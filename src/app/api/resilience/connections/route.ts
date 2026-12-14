@@ -108,9 +108,14 @@ function toConnectionState(
   const rawCooldown = rateLimitedUntil ? cooldownUntilMs(rateLimitedUntil) - now : 0;
   const cooldownRemainingMs = Number.isFinite(rawCooldown) ? Math.max(0, rawCooldown) : 0;
 
-  // Derive connection status for UI badge (terminal states take priority over cooldown)
-  let connectionStatus: ConnectionState["connectionStatus"] = "healthy";
-  if (testStatus && TERMINAL_CONNECTION_STATUSES.has(testStatus)) {
+  // Derive connection status for UI badge: a switched-off connection is only that, terminal
+  // states take priority over cooldown, and "healthy" needs something measured (a test, a
+  // request or the provider's breaker), else the state is unknown.
+  const measured = Boolean((testStatus && testStatus !== "unknown") || breaker || row.lastUsedAt);
+  let connectionStatus: ConnectionState["connectionStatus"] = measured ? "healthy" : "unknown";
+  if (!row.isActive) {
+    connectionStatus = "disabled";
+  } else if (testStatus && TERMINAL_CONNECTION_STATUSES.has(testStatus)) {
     connectionStatus = "terminal"; // permanent unavailability takes priority
   } else if (breaker?.state === "OPEN") {
     connectionStatus = "circuit_open";
