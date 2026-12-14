@@ -87,9 +87,29 @@ export function projectQuotaDisplay(
       String(previous.observedAt ?? caches[row.connection_id]?.fetchedAt ?? "")
     );
     if (Date.parse(row.created_at) <= prior) continue;
+    if (!reportsFraction(row) && hasReading(previous)) continue;
     result[row.connection_id] = applyWindow(result[row.connection_id], row);
   }
   return result;
+}
+
+function reportsFraction(row: QuotaDisplaySnapshot): boolean {
+  const info = metadata(row.raw_data);
+  return info.retired === true || info.fractionReported !== false;
+}
+
+/**
+ * A window the provider fetch measured. A later look that reports no fraction (routing keeps none
+ * for an uncapped window, such as a Kiro account with paid overage) says nothing new about it, so
+ * it must not turn those numbers into an unknown 0%.
+ */
+function hasReading(quota: Quota): boolean {
+  if (quota.fractionReported === false) return false;
+  const total = Number(quota.total);
+  return (
+    (Number.isFinite(total) && total > 0) ||
+    (typeof quota.remainingPercentage === "number" && Number.isFinite(quota.remainingPercentage))
+  );
 }
 
 /** Shared read model for cached Provider Limits and availability; no writes or provider calls. */

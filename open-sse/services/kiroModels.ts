@@ -38,7 +38,7 @@ import {
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_HEADER,
   KIRO_EXTERNAL_IDP_TOKEN_TYPE_VALUE,
 } from "./kiroExternalIdp.ts";
-import { findKiroProfileArn, resolveKiroRuntimeRegion } from "./kiroRegion.ts";
+import { findKiroProfileArn, kiroQRuntimeHost, resolveKiroRuntimeRegion } from "./kiroRegion.ts";
 import { supportsKiroAdaptiveThinking } from "../translator/request/openai-to-kiro/adaptiveThinking.ts";
 
 type RawRecord = Record<string, unknown>;
@@ -201,10 +201,9 @@ export function resolveKiroRegion(providerSpecificData: unknown): string {
  */
 export function buildKiroModelsEndpoints(region: string): string[] {
   const normalized = (toNonEmptyString(region) || "us-east-1").toLowerCase();
-  const urls: string[] = [`https://q.${normalized}.amazonaws.com/ListAvailableModels`];
-  if (normalized !== "us-east-1") {
-    urls.push("https://q.us-east-1.amazonaws.com/ListAvailableModels");
-  }
+  const urls: string[] = [`${kiroQRuntimeHost(normalized)}/ListAvailableModels`];
+  const home = `${kiroQRuntimeHost("us-east-1")}/ListAvailableModels`;
+  if (!urls.includes(home)) urls.push(home);
   return urls;
 }
 

@@ -451,6 +451,15 @@ export function createStreamController({
       abortController.abort();
       releaseRequestCallbacks();
     },
+
+    // Call when the request ends without a stream to the client (a non-streamed answer, an
+    // error, an early return), where none of the calls above comes. The client signal can be an
+    // AbortSignal.any() composite (a combo target's), and Node keeps such a signal while it has
+    // an abort listener: with this listener on it, the request stayed reachable forever.
+    release: () => {
+      cleanupClientAbortListener();
+      releaseRequestCallbacks();
+    },
     clientResponseFormat,
     clientDisconnectGracePeriodMs,
   };

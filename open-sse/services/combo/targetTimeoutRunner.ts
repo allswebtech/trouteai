@@ -48,6 +48,8 @@ function createTargetBudget(opts: {
   let expired = false;
   let settled = false;
   let firstOutputAt = 0;
+  let decided = false;
+  const onDecided: Array<() => void> = [];
   const arm = () => {
     timeoutId = setTimeout(() => {
       if (settled) return;
@@ -75,6 +77,10 @@ function createTargetBudget(opts: {
         `Model ${opts.modelStr} is trying another account after a failed answer — the ${opts.timeoutMs}ms target budget applies again until it produces output`
       );
     },
+    whenDecided: (listener) => {
+      if (decided) listener();
+      else onDecided.push(listener);
+    },
   };
   return {
     hook,
@@ -82,6 +88,11 @@ function createTargetBudget(opts: {
     settle: () => {
       settled = true;
       clearTimeout(timeoutId);
+    },
+    /** The first-output gate is done with this target: nothing here aborts it as stalled any more. */
+    decide: () => {
+      decided = true;
+      for (const listener of onDecided.splice(0)) listener();
     },
   };
 }
@@ -489,17 +500,21 @@ export function buildTargetTimeoutRunner(deps: {
       budget.settle();
     }
 
-    return gateFirstOutput({
-      dispatched,
-      modelStr,
-      target,
-      effectiveTimeoutMs,
-      startedAt,
-      timeoutController,
-      signal: targetSignal,
-      resolveDeclaredTargetBudgetMs,
-      log,
-      reasoningHoldback,
-    });
+    try {
+      return await gateFirstOutput({
+        dispatched,
+        modelStr,
+        target,
+        effectiveTimeoutMs,
+        startedAt,
+        timeoutController,
+        signal: targetSignal,
+        resolveDeclaredTargetBudgetMs,
+        log,
+        reasoningHoldback,
+      });
+    } finally {
+      budget.decide();
+    }
   };
 }

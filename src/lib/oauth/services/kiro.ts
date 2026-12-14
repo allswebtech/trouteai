@@ -8,6 +8,7 @@ import {
   buildExternalIdpRefreshParams,
   isExternalIdpAuthMethod,
 } from "@trouteai/open-sse/services/kiroExternalIdp.ts";
+import { kiroQRuntimeHost, kiroRuntimeHost } from "@trouteai/open-sse/services/kiroRegion.ts";
 
 /**
  * Kiro OAuth Service
@@ -527,10 +528,7 @@ export class KiroService {
    */
   async listAvailableProfiles(accessToken: string, region: string = "us-east-1") {
     assertValidAwsRegion(region);
-    const endpoint =
-      region === "us-east-1"
-        ? "https://codewhisperer.us-east-1.amazonaws.com"
-        : `https://q.${region}.amazonaws.com`;
+    const endpoint = kiroRuntimeHost(region);
 
     const response = await fetch(endpoint, {
       method: "POST",
@@ -568,7 +566,7 @@ export class KiroService {
     assertValidAwsRegion(region);
     try {
       const response = await fetch(
-        `https://q.${region}.amazonaws.com/ListAvailableModels?origin=AI_EDITOR`,
+        `${kiroQRuntimeHost(region)}/ListAvailableModels?origin=AI_EDITOR`,
         {
           method: "GET",
           headers: {

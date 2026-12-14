@@ -122,9 +122,15 @@ export function resolveKiroApiKeyRegion(region: unknown): string {
  * REQUEST_BODY_INVALID for its chat requests; the Kiro IDE gateway refuses API keys outright.
  */
 export function kiroApiKeyRuntimeHost(region: unknown): string {
-  const testHost = kiroTestRuntimeHost();
-  if (testHost) return testHost;
-  return `https://q.${resolveKiroApiKeyRegion(region)}.amazonaws.com`;
+  return kiroQRuntimeHost(resolveKiroApiKeyRegion(region));
+}
+
+/**
+ * The regional Amazon Q host `q.{region}.amazonaws.com` (model list, usage limits), or the local
+ * mock of `TROUTEAI_KIRO_RUNTIME_URL`, like every other runtime call.
+ */
+export function kiroQRuntimeHost(region: string): string {
+  return kiroTestRuntimeHost() || `https://q.${region}.amazonaws.com`;
 }
 
 /** Extract the region from a CodeWhisperer profile ARN (`arn:aws:codewhisperer:{region}:...`). */
