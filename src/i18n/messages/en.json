@@ -5293,6 +5293,7 @@
       "haiper": "Get API key at haiper.ai/haiper-api",
       "heroku": "Connect Heroku AI with an API key.",
       "hcnsec": "Get API key at api.hcnsec.cn",
+      "hopscotch": "Create an API key at https://platform.hopscotchlabs.ai/keys, then paste it here as a Bearer token. OpenAI-compatible endpoint at https://api.hopscotchlabs.ai/v1. Model IDs are provider/model, such as z-ai/glm-5.3; the /v1/models catalog needs the key.",
       "huggingface": "Inference API for thousands of models (Whisper, VITS, SDXL…). Free accounts must buy credits or upgrade to PRO (checked 2026-11-23).",
       "hyperbolic": "Create an API key after upgrading your personal account to Pro or joining an organization.",
       "watsonx": "The watsonx model gateway exposes OpenAI-compatible /chat/completions and /models under /ml/gateway/v1.",

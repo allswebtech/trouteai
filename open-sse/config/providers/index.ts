@@ -305,6 +305,7 @@ import { navyProvider } from "./registry/navy/index.ts";
 import { naraProvider } from "./registry/nara/index.ts";
 import { xkiroProvider } from "./registry/xkiro/index.ts";
 import { opperProvider } from "./registry/opper/index.ts";
+import { hopscotchProvider } from "./registry/hopscotch/index.ts";
 import { requestyProvider } from "./registry/requesty/index.ts";
 import { sealionProvider } from "./registry/sealion/index.ts";
 import { routewayProvider } from "./registry/routeway/index.ts";
@@ -677,6 +678,7 @@ export const REGISTRY: Record<string, RegistryEntry> = {
   nara: naraProvider,
   xkiro: xkiroProvider,
   opper: opperProvider,
+  hopscotch: hopscotchProvider,
   requesty: requestyProvider,
   sealion: sealionProvider,
   routeway: routewayProvider,

@@ -167,6 +167,19 @@ export const APIKEY_PROVIDERS_GATEWAYS = {
     apiHint:
       "Create a card-free API key at https://platform.opper.ai and use the full provider/model ID, such as gemini/gemma-4-31b, on the OpenAI-compatible API.",
   },
+  hopscotch: {
+    id: "hopscotch",
+    serviceKinds: ["llm"],
+    alias: "hopscotch",
+    name: "Hopscotch",
+    icon: "router",
+    color: "#111110",
+    textIcon: "HS",
+    passthroughModels: true,
+    website: "https://hopscotchlabs.ai",
+    apiHint:
+      "Create an API key at https://platform.hopscotchlabs.ai/keys and use the full provider/model ID, such as z-ai/glm-5.3, on the OpenAI-compatible API.",
+  },
   requesty: {
     id: "requesty",
     serviceKinds: ["llm"],
