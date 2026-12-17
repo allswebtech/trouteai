@@ -215,7 +215,7 @@ export function buildEdgeTtsWsUrl(nowMs: number = Date.now()): string {
  * Open a WS connection to Edge's Read Aloud service and synthesize `input`.
  * `WebSocketCtor` is injectable for tests; production callers omit it and
  * this lazily imports the `ws` package (mirrors the pattern used in
- * copilot-web.ts / chipotle.ts — keeps `ws` out of the esbuild CJS bundle's
+ * copilot-web.ts — keeps `ws` out of the esbuild CJS bundle's
  * top-level graph).
  */
 export async function synthesizeEdgeTts(

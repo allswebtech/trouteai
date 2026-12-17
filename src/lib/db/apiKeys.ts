@@ -275,8 +275,14 @@ export interface ApiKeyLookupOptions {
 // per route bundle, and a copy that kept its own maps would go on answering for a key that another
 // copy just removed. They are kept on globalThis, so every copy clears and reads the same maps.
 // The model permission answers are on the same holder (apiKeys/modelPermissionCache.ts).
+// A pass keeps the key's expiry, so a hit can refuse a key that expired inside the cache's
+// minute without reading the row. null: the key never expires.
+interface ValidationCacheEntry {
+  timestamp: number;
+  expiresAtMs?: number | null;
+}
 interface ApiKeyCaches {
-  validation: Map<string, { timestamp: number }>;
+  validation: Map<string, ValidationCacheEntry>;
   metadata: Map<string, CacheEntry<ApiKeyMetadata>>;
   unknown: Map<string, number>;
   lastUsed: Map<string, number>;
@@ -286,7 +292,7 @@ const _apiKeyGlobal = globalThis as typeof globalThis & {
 };
 const _apiKeyCaches = (_apiKeyGlobal.__trouteaiApiKeyCaches ??= {});
 // LRU cache for API key validation (valid keys only)
-const _keyValidationCache = (_apiKeyCaches.validation ??= new Map<string, { timestamp: number }>());
+const _keyValidationCache = (_apiKeyCaches.validation ??= new Map<string, ValidationCacheEntry>());
 const _keyMetadataCache = (_apiKeyCaches.metadata ??= new Map<
   string,
   CacheEntry<ApiKeyMetadata>
@@ -1461,7 +1467,8 @@ export async function setApiKeyExpiry(id: string, expiresAt: string | null): Pro
  * Cache TTL is short (CACHE_TTL) and the metadata cache is also invalidated
  * by revokeApiKey/updateApiKeyPermissions/deleteApiKey, so a revoke takes
  * effect within at most CACHE_TTL even without an explicit clear in the
- * caller.
+ * caller. A cached pass also holds the key's expiry, so the key is refused
+ * the moment it expires, not when the pass ages out.
  */
 export async function validateApiKey(
   key: string | null | undefined,
@@ -1499,7 +1506,10 @@ async function validateApiKeyHash(
 
   const cached = options.bypassCache ? undefined : _keyValidationCache.get(cacheKey);
   if (cached && now - cached.timestamp < CACHE_TTL) {
-    return "valid";
+    if (typeof cached.expiresAtMs !== "number" || cached.expiresAtMs > now) return "valid";
+    // Expired since it was cached: drop the pass and let the row decide below, so the
+    // answer is the one a key that was never cached gets.
+    _keyValidationCache.delete(cacheKey);
   }
 
   const unknownAt = options.bypassCache ? undefined : _unknownKeyCache.get(cacheKey);
@@ -1553,7 +1563,7 @@ async function validateApiKeyHash(
   }
 
   evictIfNeeded(_keyValidationCache);
-  _keyValidationCache.set(cacheKey, { timestamp: now });
+  _keyValidationCache.set(cacheKey, { timestamp: now, expiresAtMs });
   onValidRow?.(expiresAtMs);
 
   markApiKeyUsed(db, row.id, now);

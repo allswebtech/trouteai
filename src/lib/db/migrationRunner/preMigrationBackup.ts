@@ -5,7 +5,12 @@ import { hashFileSync } from "../backupFileHash";
 import { resolveBackupFile } from "../backupPaths";
 import type { SqliteAdapter } from "../adapters/types";
 import { tryOpenSync } from "../adapters/driverFactory";
-import { chmodQuiet, DB_SECRET_DIR_MODE, DB_SECRET_FILE_MODE } from "../filePermissions";
+import {
+  chmodQuiet,
+  DB_SECRET_DIR_MODE,
+  DB_SECRET_FILE_MODE,
+  tightenOwnerOnly,
+} from "../filePermissions";
 import { migrationConsole as console } from "./logger";
 
 export type PreMigrationBackupReceipt = {
@@ -224,6 +229,13 @@ function ensureBackupDirectory(backupDir: string): void {
   }
   if (!fs.lstatSync(backupDir).isDirectory()) {
     throw new Error("Backup directory must not be a symlink or non-directory");
+  }
+  // A folder an older version made with the umask (0775) is closed before this copy goes in. Only
+  // the folder: the files already in it are left to the scheduled prune, so this stays one lookup.
+  try {
+    tightenOwnerOnly(backupDir, "directory");
+  } catch {
+    // Best effort: the copy itself is published 0600.
   }
 }
 

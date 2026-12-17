@@ -746,6 +746,18 @@ http
           );
           return;
         }
+        // An account at its overage limit for Opus: Kiro answers 402 for that model only.
+        if (
+          String(req.headers.authorization || "").includes("-overage-limit") &&
+          /opus/i.test(String(body?.conversationState?.currentMessage?.userInputMessage?.modelId))
+        ) {
+          rec.status = 402;
+          res.writeHead(402, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({ message: "You have reached the limit for overages.", reason: null })
+          );
+          return;
+        }
         // The refusing test account: every request is refused before any content.
         if (String(req.headers.authorization || "").includes("-refuses")) {
           const frames = accountRefusal();

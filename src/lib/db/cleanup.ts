@@ -7,6 +7,7 @@
 import path from "path";
 
 import { isBackgroundServicesDisabled } from "@/lib/env/backgroundServices";
+import { getProxyLogsTableMaxRows } from "@/lib/logEnv";
 import { rollupUsageHistoryBeforeDate } from "@/lib/usage/aggregateHistory";
 import { purgeCallLogArtifactDirectory } from "@/lib/usage/callLogArtifacts";
 
@@ -1219,6 +1220,7 @@ export async function cleanupProxyLogs(): Promise<CleanupResult> {
   const cutoffISO = cutoffDate.toISOString();
 
   const result: CleanupResult = { deleted: 0, errors: 0 };
+  const maxRows = getProxyLogsTableMaxRows();
 
   try {
     await deleteFromTableBeforeInBatches(
@@ -1226,8 +1228,25 @@ export async function cleanupProxyLogs(): Promise<CleanupResult> {
       cutoffISO,
       { progress: result }
     );
+    // The row cap (PROXY_LOGS_TABLE_MAX_ROWS) was applied only at start, so a gateway that ran
+    // for days kept every proxy row of those days. Here it holds on every pass: rows older than
+    // the newest `maxRows` go (rows that share the edge's timestamp stay).
+    if (maxRows > 0) {
+      const edge = getDbInstance()
+        .prepare("SELECT timestamp FROM proxy_logs ORDER BY timestamp DESC LIMIT 1 OFFSET ?")
+        .get(maxRows - 1) as { timestamp?: unknown } | undefined;
+      if (typeof edge?.timestamp === "string") {
+        await deleteFromTableBeforeInBatches(
+          { table: "proxy_logs", column: "timestamp", cutoff: "iso" },
+          edge.timestamp,
+          { progress: result }
+        );
+      }
+    }
 
-    console.log(`[Cleanup] Deleted ${result.deleted} proxy_logs older than ${retentionDays} days`);
+    console.log(
+      `[Cleanup] Deleted ${result.deleted} proxy_logs older than ${retentionDays} days or past the newest ${maxRows}`
+    );
   } catch (err: unknown) {
     console.error("[Cleanup] Error cleaning proxy_logs:", err);
     result.errors++;

@@ -133,7 +133,20 @@ export default function ConnectionDetail({
         <ul className="list-disc space-y-1 pl-5 text-sm">
           {connection.lockouts.map((l, i) => (
             <li key={i}>
-              {l.model}: {l.reason} ({formatRemaining(Math.max(0, l.remainingMs - elapsedMs))})
+              {l.model}:{" "}
+              {t.has(`detail.lockoutReason.${l.reason}`)
+                ? t(`detail.lockoutReason.${l.reason}`)
+                : l.reason}{" "}
+              ({formatRemaining(Math.max(0, l.remainingMs - elapsedMs))}
+              {l.until
+                ? `, ${t("detail.lockoutUntil", {
+                    time: new Date(l.until).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    }),
+                  })}`
+                : ""}
+              )
             </li>
           ))}
         </ul>

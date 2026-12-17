@@ -749,7 +749,7 @@ function hexToBytes(audioHex): Uint8Array<ArrayBuffer> {
   const len = clean.length / 2;
   const out = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
-    out[i] = parseInt(clean.substr(i * 2, 2), 16);
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
 }

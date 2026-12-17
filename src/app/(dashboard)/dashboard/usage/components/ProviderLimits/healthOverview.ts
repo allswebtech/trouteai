@@ -288,6 +288,7 @@ function buildHealthCell(
       decision.allowanceReasons.some(
         (reason) =>
           reason === "extraUsage" ||
+          reason === "kiroOverage" ||
           reason === "filteringDisabled" ||
           (reason === "paidCredits" && scopeId !== "spark")
       )

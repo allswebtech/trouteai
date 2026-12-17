@@ -89,7 +89,12 @@ function getLowestRemainingPercentage(quotas: any[] | undefined): number {
 
 function hasUsableQuota(quotas: any[] | undefined): boolean {
   if (!Array.isArray(quotas) || quotas.length === 0) return true;
-  return quotas.some((quota) => quota?.unlimited || getRemainingPercentage(quota) > 0);
+  return quotas.some(
+    (quota) =>
+      quota?.unlimited ||
+      (quota?.overageEnabled === true && quota?.overageStopped !== true) ||
+      getRemainingPercentage(quota) > 0
+  );
 }
 
 function getConnectionLabel(connection: any): string {

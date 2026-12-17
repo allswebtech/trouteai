@@ -6,6 +6,7 @@ import {
 } from "@/shared/utils/inputSanitizer";
 import { getFeatureFlagOverride } from "@/lib/db/featureFlags";
 import { parseEnvBoolean } from "@/shared/utils/envBoolean";
+import { createLogThrottle } from "@/shared/utils/logThrottle";
 import {
   resolveBlockThreshold,
   shouldBlockDetections,
@@ -148,6 +149,12 @@ function getLogger(options: PromptInjectionGuardrailOptions, context: GuardrailC
   return context.log ?? null;
 }
 
+const flaggedLogThrottle = createLogThrottle();
+
+export function resetFlaggedLogThrottleForTests(): void {
+  flaggedLogThrottle.clear();
+}
+
 function emitGuardrailLog(
   logger: GuardrailContext["log"] | Console,
   level: "debug" | "info" | "warn",
@@ -262,7 +269,16 @@ export function evaluatePromptInjection(
     }
 
     const level = mode === "log" ? "info" : "warn";
-    emitGuardrailLog(logger, level, "Prompt injection guard flagged request", {
+    // The same chat sends the same flagged text with every turn, so this line came on almost
+    // every request. Nothing is refused or changed here; each set of findings is said once,
+    // then at most every 10 minutes while it repeats, and the repeats go to debug.
+    const state = [
+      level,
+      [...new Set(result.detections.map((d) => `${d.pattern}:${d.severity}`))].sort().join(","),
+      result.piiDetections.length > 0 ? "pii" : "",
+    ].join("|");
+    const said = flaggedLogThrottle.shouldWarn(state);
+    emitGuardrailLog(logger, said ? level : "debug", "Prompt injection guard flagged request", {
       detections: result.detections.map((detection) => ({
         pattern: detection.pattern,
         severity: detection.severity,

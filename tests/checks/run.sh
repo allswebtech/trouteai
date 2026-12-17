@@ -7,7 +7,8 @@
 #   sh tests/checks/run.sh --suite         every check except those in not-here.txt (test:all)
 #   sh tests/checks/run.sh --list          the names --suite runs, one per line
 #
-# A check fails when it prints a FAIL line, prints no PASS line, or exits non-zero.
+# A check fails when it prints a FAIL line, prints no PASS line, or exits non-zero; without a
+# FAIL line its summary line counts it as 1 failed.
 # CHECKS_VERBOSE=1 prints the full output of every check. CHECKS_JOBS=4 runs four checks at
 # once (default 1); the summary lines still come in the order of the names.
 set -u
@@ -25,7 +26,11 @@ suite_list() {
 # One check: its output to $2/<check>.out, its exit code to $2/<check>.code.
 if [ "${1:-}" = "--one" ]; then
   check=$2
-  CHECK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/trouteai-check.XXXXXX")
+  # Never start a check without its own data folder: an empty DATA_DIR means ~/.trouteai.
+  CHECK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/trouteai-check.XXXXXX") || {
+    echo "run.sh: no temporary data folder, the check was not started" > "$3/$check.out"
+    exit 0
+  }
   # Offline: no-network.mjs refuses every connection that leaves this computer, stand-ins.mts
   # answers the calls the gateway makes to the internet by itself (see tests/README.md).
   DATA_DIR="$CHECK_DIR" NODE_OPTIONS="--import $HERE/no-network.mjs ${NODE_OPTIONS:-}" \
@@ -44,7 +49,7 @@ if [ $# -eq 0 ]; then
   set -- $(cd "$HERE" && ls check-*.mts)
 fi
 
-RESULTS=$(mktemp -d "${TMPDIR:-/tmp}/trouteai-checks.XXXXXX")
+RESULTS=$(mktemp -d "${TMPDIR:-/tmp}/trouteai-checks.XXXXXX") || exit 1
 printf "%s\n" "$@" | xargs -P "${CHECKS_JOBS:-1}" -I{} sh "$HERE/run.sh" --one {} "$RESULTS"
 
 FAILED=0
@@ -53,14 +58,21 @@ for check in "$@"; do
   CODE=$(cat "$RESULTS/$check.code" 2>/dev/null || echo "not run")
   PASSES=$(printf "%s\n" "$OUT" | grep -c "^PASS")
   FAILS=$(printf "%s\n" "$OUT" | grep -c "^FAIL")
+  # A check that crashed, was killed, was not run or printed no PASS line, without a FAIL line,
+  # counts as one failed case, so the failed numbers of the rows add up to what did not pass.
+  CRASHED=0
+  if [ "$FAILS" -eq 0 ] && { [ "$PASSES" -eq 0 ] || [ "$CODE" != "0" ]; }; then
+    CRASHED=1
+    FAILS=1
+  fi
   echo "  $check: $PASSES passed, $FAILS failed"
   [ "${CHECKS_VERBOSE:-0}" = "1" ] && printf "%s\n" "$OUT"
-  if [ "$FAILS" -gt 0 ]; then
-    printf "%s\n" "$OUT" | grep "^FAIL" | head -5
-    FAILED=1
-  elif [ "$PASSES" -eq 0 ] || [ "$CODE" != "0" ]; then
-    echo "    exit code $CODE; last lines:"
+  if [ "$CRASHED" -eq 1 ]; then
+    echo "    exit code $CODE, no FAIL line, counted as 1 failed; last lines:"
     printf "%s\n" "$OUT" | tail -10
+    FAILED=1
+  elif [ "$FAILS" -gt 0 ]; then
+    printf "%s\n" "$OUT" | grep "^FAIL" | head -5
     FAILED=1
   fi
 done

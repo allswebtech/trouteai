@@ -1,5 +1,10 @@
 export type QuotaAllowanceReason =
-  "extraUsage" | "filteringDisabled" | "paidCredits" | "purchasedBalance" | "recentSuccess";
+  | "extraUsage"
+  | "filteringDisabled"
+  | "kiroOverage"
+  | "paidCredits"
+  | "purchasedBalance"
+  | "recentSuccess";
 export interface QuotaAvailabilityWindow {
   name: string;
   resetAt: string | null;

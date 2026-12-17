@@ -9143,6 +9143,11 @@
     "providerQuotaHomeHint": "Live status across connected accounts",
     "healthExtraUsageBypass": "Quota exhausted; extra usage is allowed, so service continues.",
     "healthPaidCreditsBypass": "Quota exhausted; usable paid credits allow service to continue.",
+    "healthKiroOverageBypass": "Plan credits used up; Kiro overage is on, so service continues as paid use.",
+    "quotaUsingOverage": "Using overage",
+    "quotaOverageUsed": "+{count} overage",
+    "quotaOverageOn": "Overage on",
+    "quotaOverageStopped": "Overage cap reached",
     "healthFilteringBypass": "Quota exhausted; local quota filtering is disabled, so service continues.",
     "codexPaidCreditsLabel": "Paid Codex credits",
     "codexPaidCreditsAvailable": "Available (balance not reported)",
@@ -14717,6 +14722,11 @@
       "backoffLevel": "Backoff Level",
       "remaining": "Remaining",
       "noLockouts": "No active lockouts",
+      "lockoutUntil": "until {time}",
+      "lockoutReason": {
+        "kiro_model_unavailable": "Model unavailable on this account",
+        "kiro_model_limit": "Model limit reached on this account"
+      },
       "provider": "Provider",
       "id": "ID",
       "authType": "Auth Type",

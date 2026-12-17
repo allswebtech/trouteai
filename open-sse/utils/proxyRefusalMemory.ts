@@ -142,8 +142,11 @@ export function getRefusalStoreInstance(): string {
   return storeInstanceId;
 }
 
-// Duplicate-load alarm: counts module loads on shared globalThis keys (plain
-// Symbol.for scalars, independent of any shared-store object) and warns once.
+// Duplicate-load note: counts module loads on shared globalThis keys (plain
+// Symbol.for scalars, independent of any shared-store object) and says so once.
+// The bundler gives some route bundles their own copy of this module; the state
+// lives in the shared store above, so a second copy is expected and harmless.
+// Info, not a warning: the terminal shows it only with --verbose.
 const LOADS_KEY = Symbol.for("trouteai.proxyRefusalMemory.loads");
 const WARNED_KEY = Symbol.for("trouteai.proxyRefusalMemory.warned");
 {
@@ -152,7 +155,7 @@ const WARNED_KEY = Symbol.for("trouteai.proxyRefusalMemory.warned");
   holder[LOADS_KEY] = loads + 1;
   if (loads + 1 > 1 && !holder[WARNED_KEY]) {
     holder[WARNED_KEY] = true;
-    console.warn("[ProxyRefusalMemory] module loaded more than once (duplicated bundle copy)");
+    console.info("[ProxyRefusalMemory] module loaded more than once (duplicated bundle copy)");
   }
 }
 

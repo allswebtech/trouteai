@@ -139,6 +139,15 @@ function normalizeQuotaEntry(name: string, quota: any = {}, extras: any = {}) {
       ? { extraCreditsInferred: Number(quota.extraCreditsInferred) || 0 }
       : {}),
     ...(quota?.overPlan !== undefined ? { overPlan: quota.overPlan === true } : {}),
+    ...(quota?.overageEnabled === true
+      ? {
+          overageEnabled: true,
+          overageUsed: Math.max(0, Number(quota.overageUsed) || 0),
+          ...(Number(quota.overageCap) > 0 ? { overageCap: Number(quota.overageCap) } : {}),
+          // A capped overage that is used up stops the account; the row must say so.
+          overageStopped: quota.unlimited === false,
+        }
+      : {}),
     ...(quota?.displayName !== undefined ? { displayName: String(quota.displayName) } : {}),
     ...(quota?.isPercentageOnly !== undefined
       ? { isPercentageOnly: quota.isPercentageOnly === true }

@@ -53,7 +53,7 @@ export interface ConnectionState {
     lastFailureKind: string | null;
     lastClose?: { at: number; from: string; reason: string | null } | null;
   } | null;
-  lockouts: Array<{ model: string; reason: string; remainingMs: number }>;
+  lockouts: Array<{ model: string; reason: string; remainingMs: number; until?: string }>;
   /** Per-account rotation state (loopback-gated read-only) — null when the
    * attribution flag is off or no rotation snapshot was recorded. */
   rotation: RotationAccountState[] | null;

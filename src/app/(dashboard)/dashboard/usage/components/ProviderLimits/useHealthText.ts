@@ -35,6 +35,7 @@ function formatBypass(reason: HealthReason): string {
   const keys = {
     extraUsage: "healthExtraUsageBypass",
     paidCredits: "healthPaidCreditsBypass",
+    kiroOverage: "healthKiroOverageBypass",
     recentSuccess: "healthRecentSuccessBypass",
     purchasedBalance: "healthPurchasedBalanceBypass",
     filteringDisabled: "healthFilteringBypass",

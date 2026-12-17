@@ -431,7 +431,12 @@ function quotaRemainingPercent(q: any): number {
 }
 
 function quotaStatus(q: any): QuotaStatusLevel {
-  return quotaStatusLevel(quotaRemainingPercent(q));
+  const level = quotaStatusLevel(quotaRemainingPercent(q));
+  // Kiro's Overages on: a plan near or past its end goes on as paid use, amber, never red; only a
+  // used-up overage cap stops it.
+  if (level === "critical" && q?.overageEnabled === true && q?.overageStopped !== true)
+    return "alert";
+  return level;
 }
 
 export function worstStatus(quotas: any[] | undefined): CardStatus {
@@ -485,6 +490,35 @@ export function getQuotaRemainingPercentage(q: any): number {
   if (q?.unlimited) return 100;
   if (q?.remainingPercentage !== undefined) return Number(q.remainingPercentage);
   return calculatePercentage(q?.used, q?.total);
+}
+
+/**
+ * A plan with Kiro's Overages on: the plan's credits and the overage use apart. `usingOverage`
+ * once the plan is used up and the account goes on as paid use (never "exhausted"). Null for
+ * every other row.
+ */
+export function getQuotaOverageView(q: any): {
+  usingOverage: boolean;
+  planUsed: number;
+  planTotal: number;
+  overageUsed: number;
+  overageCap?: number;
+  stopped: boolean;
+} | null {
+  if (q?.overageEnabled !== true) return null;
+  const planTotal = Math.max(0, Number(q.total) || 0);
+  const used = Math.max(0, Number(q.used) || 0);
+  const planUsed = planTotal > 0 ? Math.min(used, planTotal) : used;
+  const overageUsed = Math.max(0, Number(q.overageUsed) || 0);
+  const overageCap = Number(q.overageCap) > 0 ? Number(q.overageCap) : undefined;
+  return {
+    usingOverage: overageUsed > 0 || (planTotal > 0 && used >= planTotal),
+    planUsed,
+    planTotal,
+    overageUsed,
+    ...(overageCap !== undefined ? { overageCap } : {}),
+    stopped: q.overageStopped === true,
+  };
 }
 
 export function isPercentageOnlyQuota(q: any): boolean {

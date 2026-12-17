@@ -5,6 +5,10 @@ import {
   type ExecutorLog,
   type ProviderCredentials,
 } from "./base.ts";
+import {
+  KIRO_MODEL_UNAVAILABLE_CODE,
+  mayTreatKiroRefusalAsModelOff,
+} from "../services/kiroModelLocks.ts";
 import { PROVIDERS } from "../config/constants.ts";
 import {
   getKiroMachineId,
@@ -220,6 +224,21 @@ function kiroFailureBeforeContent(
     status: error.status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+/**
+ * A model Kiro has switched off on this account for now, as an HTTP error the core reads: the
+ * model is locked on this account (kiroModelLocks.ts) and the request goes to another account.
+ * 429 and not a 5xx, so it never counts against the whole provider.
+ */
+function kiroModelUnavailableResponse(modelId: string): Response {
+  return new Response(
+    JSON.stringify({
+      message: `Kiro has switched ${modelId || "this model"} off on this account for now.`,
+      reason: KIRO_MODEL_UNAVAILABLE_CODE,
+    }),
+    { status: 429, headers: { "Content-Type": "application/json" } }
+  );
 }
 
 /**
@@ -896,6 +915,23 @@ export class KiroExecutor extends BaseExecutor {
     if (failed) {
       await peeked.response.body?.cancel().catch(() => {});
       return result(await failure(failed));
+    }
+    if (
+      peeked.refused &&
+      !peeked.category &&
+      mayTreatKiroRefusalAsModelOff(ctx.connectionId, sentModelId)
+    ) {
+      // Refused before any output with no category ("content filtered"): Kiro has switched this
+      // model off on this account for a while; it refuses every request for it, the fallback
+      // model too. An error, so the model is locked on this account only and the request goes
+      // to the next account, instead of an empty answer.
+      noteRefusal("");
+      await peeked.response.body?.cancel().catch(() => {});
+      log?.warn?.(
+        "KIRO",
+        `${sentModelId} refused before answering with no category: switched off on this account for now, trying another account`
+      );
+      return result(await failure(kiroModelUnavailableResponse(sentModelId)));
     }
     if (peeked.refused && !fallbackModelId) {
       // Refused before any output and no model to ask instead: the refusal is the answer.

@@ -45,11 +45,20 @@ function isKiroOverageEnabled(data: JsonRecord): boolean {
   );
 }
 
+function firstNumber(record: JsonRecord, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = toNumber(record[key], Number.NaN);
+    if (Number.isFinite(value)) return value;
+  }
+  return undefined;
+}
+
 function buildKiroQuota(
   used: number,
   total: number,
   resetAt: string | null,
-  overageEnabled: boolean
+  overageEnabled: boolean,
+  breakdown: JsonRecord = {}
 ): UsageQuota {
   const remaining = total - used;
 
@@ -58,14 +67,26 @@ function buildKiroQuota(
   }
 
   // Paid overage keeps the account usable past its plan, and `unlimited` is what tells routing so.
-  // The share shown is still the plan's credits that are left, never a fixed 100%.
+  // The share shown is the plan's credits that are left; the overage use is kept apart.
+  const ownOverage = firstNumber(breakdown, ["currentOveragesWithPrecision", "currentOverages"]);
+  // Kiro counts credits to two decimals; the difference is rounded so no float noise shows.
+  const overageUsed = Math.max(
+    0,
+    ownOverage ?? (total > 0 ? Math.round((used - total) * 100) / 100 : 0)
+  );
+  const cap = firstNumber(breakdown, ["overageCapWithPrecision", "overageCap"]);
+  const overageCap = cap !== undefined && cap > 0 ? cap : undefined;
   return {
     used,
     total,
     remaining,
     remainingPercentage: total > 0 ? Math.max(0, Math.min(100, (remaining / total) * 100)) : 100,
     resetAt,
-    unlimited: true,
+    // A used-up overage cap stops the account like a plan without overage.
+    unlimited: overageCap === undefined || overageUsed < overageCap,
+    overageEnabled: true,
+    overageUsed,
+    ...(overageCap !== undefined ? { overageCap } : {}),
   };
 }
 
@@ -90,7 +111,7 @@ export function buildKiroUsageResult(
     const used = toNumber(breakdown.currentUsageWithPrecision, 0);
     const total = toNumber(breakdown.usageLimitWithPrecision, 0);
 
-    quotaInfo[resourceType] = buildKiroQuota(used, total, resetAt, overageEnabled);
+    quotaInfo[resourceType] = buildKiroQuota(used, total, resetAt, overageEnabled, breakdown);
 
     const freeTrialInfo = toRecord(breakdown.freeTrialInfo);
     if (Object.keys(freeTrialInfo).length > 0) {

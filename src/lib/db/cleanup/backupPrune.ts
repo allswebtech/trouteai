@@ -5,7 +5,8 @@
  * The migration runner never prunes: its snapshots are content-addressed and may
  * still be another process's in-flight restore point. This pass runs after
  * startup and on the periodic schedule instead, applying the operator's
- * configured retention to whatever the migration runner published.
+ * configured retention to whatever the migration runner published, and making
+ * the backup folder and the app's files in it owner-only.
  *
  * @module lib/db/cleanup/backupPrune
  */
@@ -17,6 +18,7 @@ import { tryOpenSync } from "../adapters/driverFactory";
 import type { SqliteAdapter } from "../adapters/types";
 import {
   collectBackupFamilies,
+  hardenBackupDirectory,
   pruneBackupDirectory,
   resolveDbBackupRetention,
 } from "../backupRetention";
@@ -94,6 +96,15 @@ export function pruneDbBackupsOutsideMigrationWindow(options?: { backupDir?: str
     const backupDir = options?.backupDir ?? DB_BACKUPS_DIR ?? path.join(DATA_DIR, "db_backups");
     if (!backupDir || !fs.existsSync(backupDir)) {
       return { deletedBackupFamilies: 0, deletedFiles: 0 };
+    }
+    // Before the in-progress skip: changing modes never races a copy being made, and this pass
+    // after start is where copies and a folder left readable by older versions get closed.
+    const hardened = hardenBackupDirectory(backupDir);
+    if (hardened.tightened > 0) {
+      console.log(`[Cleanup] Made ${hardened.tightened} backup entries owner-only.`);
+    }
+    if (hardened.failed > 0) {
+      console.warn(`[Cleanup] Could not make ${hardened.failed} backup entries owner-only.`);
     }
     if (fs.readdirSync(backupDir).some((entry) => entry.startsWith(".migration-snapshot-"))) {
       console.log("[Cleanup] Skipping backup pruning: migration snapshot in progress.");

@@ -5,6 +5,7 @@
  *
  * @internal — not part of the public combo.ts barrel.
  */
+import { kiroModelLockKind } from "../kiroModelLocks.ts";
 import { cloneForQuality } from "./preContentTransportFailure.ts";
 import { withTRouteAIRoutingHeaders } from "@/domain/trouteaiResponseMeta";
 import { runAsAnswerFallback } from "../answerFallbackContext.ts";
@@ -1261,7 +1262,13 @@ export async function executeTargetAttempt(
       quotaExhausted &&
       (result.status === 402 || result.status === 403) &&
       targetWithConnection.connectionId &&
-      provider
+      provider &&
+      // Kiro's overage limit is one model's limit on this account (kiroModelLocks.ts): the
+      // account keeps serving its other models, so it is not marked used up.
+      !(
+        provider === "kiro" &&
+        kiroModelLockKind(result.status, failure.errorText, { body: failure.bodyText }) === "limit"
+      )
     ) {
       markAccountExhaustedFromCredits(targetWithConnection.connectionId, provider);
     }

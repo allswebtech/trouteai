@@ -236,7 +236,7 @@ export function buildSessionQuotaFallback(errorStr: string): QuotaTextFallback |
 //  Usage resets over a rolling 24-hour window — tokens (actual/limit): N/M."
 // Grok Build is passthroughModels, so this stays a model lockout (not a
 // connection park). Combo must treat it as quota_exhausted so it does not
-// wait comboCooldownWait.maxWaitMs (~30s) and retry the same login.
+// wait comboCooldownWait.maxWaitMs (90 s by default) and retry the same login.
 const ROLLING_24H_QUOTA_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export function isRolling24hUsageLimitText(lower: string): boolean {

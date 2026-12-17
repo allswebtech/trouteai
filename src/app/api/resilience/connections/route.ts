@@ -153,6 +153,8 @@ function toConnectionState(
       model: l.model,
       reason: l.reason,
       remainingMs: l.remainingMs,
+      // When the lock ends, so the page can say "until 14:05" (a model off on one account).
+      ...(Number.isFinite(l.until) ? { until: new Date(l.until).toISOString() } : {}),
     })),
     rotation: rotationByConnection?.get(String(row.id ?? "")) ?? null,
     // Typed availability (Section 2): a richer, honest classification alongside the

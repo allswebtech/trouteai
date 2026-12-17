@@ -101,11 +101,13 @@ export const waitForCooldownSettingsSchema = z
   .strict();
 
 // Quota-share combo cooldown-aware retry (Variante A). Bounds mirror
-// normalizeComboCooldownWaitSettings: a single wait <= 30s, <= 10 attempts.
+// normalizeComboCooldownWaitSettings: a single wait <= 5 min, <= 10 attempts, <= 5 min in
+// total. The default single wait is 90 s, so a tighter ceiling here refuses the Resilience
+// page's own unchanged save.
 export const comboCooldownWaitSettingsSchema = z
   .object({
     enabled: z.boolean().optional(),
-    maxWaitMs: z.number().int().min(0).max(30000).optional(),
+    maxWaitMs: z.number().int().min(0).max(300000).optional(),
     maxAttempts: z.number().int().min(0).max(10).optional(),
     budgetMs: z.number().int().min(0).max(300000).optional(),
   })

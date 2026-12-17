@@ -16,8 +16,10 @@ import {
   formatCountdown,
   formatQuotaLabel,
   getBarColor,
+  getQuotaOverageView,
   getQuotaRemainingPercentage,
   getQuotaVisibilityKey,
+  quotaStatusLevel,
   shouldShowQuotaUsageCount,
 } from "../utils";
 import QuotaMiniBar from "../QuotaMiniBar";
@@ -301,6 +303,8 @@ function QuotaDetailRow({
   }
 
   if (q.isCredits) return <QuotaCreditRow quota={q} />;
+  const overage = getQuotaOverageView(q);
+  if (overage) return <QuotaOverageRow q={q} overage={overage} now={now} />;
 
   const pctRaw = getQuotaRemainingPercentage(q);
   const pct = Math.round(pctRaw);
@@ -357,6 +361,78 @@ function QuotaDetailRow({
         {q.staleAfterReset ? (
           <span title={t("refreshing")}>⟳</span>
         ) : cd ? (
+          <span>
+            ⏱ {t("resetsIn")} {cd}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * A plan with Kiro's Overages on. The plan's credits and the overage use are shown apart; once
+ * the plan is used up the account goes on as paid use, so the row says "Using overage" in the
+ * warning color, never an exhausted 0% (only a used-up overage cap stops it).
+ */
+function QuotaOverageRow({
+  q,
+  overage,
+  now,
+}: {
+  q: any;
+  overage: NonNullable<ReturnType<typeof getQuotaOverageView>>;
+  now?: number;
+}) {
+  const t = useTranslations("usage");
+  const pct = Math.round(getQuotaRemainingPercentage(q));
+  const label = q.displayName || formatQuotaLabel(q.name);
+  const cd = formatCountdown(q.resetAt, now);
+  const planColors = getBarColor(pct);
+  // Near or past the plan's end it goes on as paid use: amber, never red (only a used-up cap).
+  const headColor = overage.stopped
+    ? "var(--color-error)"
+    : overage.usingOverage || quotaStatusLevel(pct) === "critical"
+      ? "var(--color-warning)"
+      : planColors.text;
+  const head = overage.stopped
+    ? translateUsageOrFallback(t, "quotaOverageStopped", "Overage cap reached")
+    : overage.usingOverage
+      ? translateUsageOrFallback(t, "quotaUsingOverage", "Using overage")
+      : translateUsageOrFallback(t, "percentLeft", `${pct}% left`, { pct });
+  const overageCount = overage.overageUsed.toLocaleString(undefined, {
+    maximumFractionDigits: 2,
+  });
+  const overageText =
+    overage.overageUsed > 0
+      ? translateUsageOrFallback(t, "quotaOverageUsed", `+${overageCount} overage`, {
+          count: overageCount,
+        })
+      : translateUsageOrFallback(t, "quotaOverageOn", "Overage on");
+  const capText =
+    overage.overageCap !== undefined ? ` / ${overage.overageCap.toLocaleString()}` : "";
+  return (
+    <div className="flex flex-col gap-1 py-1" title={q.modelKey || q.name}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[12px] font-medium text-text-main truncate">{label}</span>
+        <span
+          className="text-[12px] font-semibold tabular-nums shrink-0"
+          style={{ color: headColor }}
+        >
+          {head}
+        </span>
+      </div>
+      <QuotaMiniBar percent={overage.usingOverage ? 0 : pct} label={label} size="sm" />
+      <div className="flex items-center justify-between gap-2 text-3xs text-text-muted tabular-nums">
+        <span>
+          {overage.planUsed.toLocaleString()} / {overage.planTotal.toLocaleString()}
+          {" · "}
+          <span style={overage.usingOverage ? { color: headColor } : undefined}>
+            {overageText}
+            {overage.overageUsed > 0 ? capText : ""}
+          </span>
+        </span>
+        {cd ? (
           <span>
             ⏱ {t("resetsIn")} {cd}
           </span>

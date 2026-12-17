@@ -8,7 +8,10 @@ import {
   removeFeatureFlagOverride,
   setFeatureFlagOverride,
 } from "../../src/lib/db/featureFlags.ts";
-import { evaluatePromptInjection } from "../../src/lib/guardrails/promptInjection.ts";
+import {
+  evaluatePromptInjection,
+  resetFlaggedLogThrottleForTests,
+} from "../../src/lib/guardrails/promptInjection.ts";
 import { FEATURE_FLAG_DEFINITIONS } from "../../src/shared/constants/featureFlagDefinitions.ts";
 import { resolveAllFeatureFlags } from "../../src/shared/utils/featureFlags.ts";
 
@@ -36,6 +39,8 @@ const injection = {
 
 // The mode the guard really runs in, seen from what it does with a high-severity injection.
 function observedMode(): string {
+  // The flagged line is said once per 10 minutes for the same findings: start each look fresh.
+  resetFlaggedLogThrottleForTests();
   let warned = 0;
   const logger = { warn: () => warned++, info: () => {}, debug: () => {} };
   const decision = evaluatePromptInjection(injection, { logger: logger as never });

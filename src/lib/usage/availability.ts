@@ -105,6 +105,27 @@ function blockingWindow(
     ...(cutoffPercent !== undefined ? { cutoffPercent } : {}),
   };
 }
+/** A Kiro plan used up while Kiro's Overages is on: the account goes on as paid use. */
+function isKiroOverageInUse(provider: string, usage: Usage): boolean {
+  if (provider !== "kiro") return false;
+  return Object.values(usage.quotas || {}).some((quota) => {
+    const q = quota as {
+      overageEnabled?: unknown;
+      unlimited?: unknown;
+      used?: unknown;
+      total?: unknown;
+    };
+    const total = Number(q.total);
+    return (
+      q.overageEnabled === true &&
+      q.unlimited === true &&
+      Number.isFinite(total) &&
+      total > 0 &&
+      Number(q.used) >= total
+    );
+  });
+}
+
 function allowances(
   id: string,
   provider: string,
@@ -114,6 +135,7 @@ function allowances(
 ): QuotaAllowanceReason[] {
   const reasons: QuotaAllowanceReason[] = [];
   if (isClaudeExtraUsageAllowed(provider, psd)) reasons.push("extraUsage");
+  if (isKiroOverageInUse(provider, usage)) reasons.push("kiroOverage");
   if (isCodexQuotaFilteringDisabled(provider, psd)) reasons.push("filteringDisabled");
   if (isCodexPaidCreditsEnabled(provider, psd, model) && hasCodexPaidCredits(usage.paidCredits))
     reasons.push("paidCredits");

@@ -69,6 +69,8 @@ import { isTerminalConnectionStatus } from "@/lib/providerAvailability";
 import { isSystemApiKeySecret } from "@/lib/db/apiKeys/systemKey";
 import { timingSafeCompare } from "@/shared/utils/timingSafeCompare";
 import { toNumber } from "@/shared/utils/numeric";
+import { createLogThrottle } from "@/shared/utils/logThrottle";
+import { pickMaskedDisplayValue } from "@/shared/utils/maskEmail";
 import { isMicrosoftDesignerWebRetiredProviderId } from "@/shared/constants/designerWebRetirement";
 import { isRuntimeRetiredProviderId } from "@/shared/constants/providerRetirement";
 import { allowlistPermitsSyntheticNoAuth } from "./noAuthAllowlist";
@@ -140,6 +142,7 @@ import {
   isAccountSemaphoreFull,
 } from "@trouteai/open-sse/services/accountFallback.ts";
 import { copilotRejectionFlag, lockCopilotModelNotSupported } from "./copilotModelNotSupportedLock";
+import { kiroModelLockKind, lockKiroModel } from "@trouteai/open-sse/services/kiroModelLocks.ts";
 import { isSharedWalletCredits402 } from "@trouteai/open-sse/services/accountFallback/sharedWalletCredits.ts";
 import { resolveAvalancheCooldownMs } from "@trouteai/open-sse/services/accountFallback/antiAvalanche.ts";
 import { isModelScopedAccessDenial } from "@trouteai/open-sse/services/accountFallback/modelScopedAccessDenial.ts";
@@ -1104,18 +1107,42 @@ function shouldLogCooldownWarning(key: string): boolean {
   return true;
 }
 
+// A combo that lists each account as its own step looks every account up on every request, so an
+// account that cools down for hours, or one that is switched off, wrote the same warning for each
+// lookup and pushed everything else out of the rotating log file. Each state is said once at warn
+// (and once per 10 minutes while it lasts); the repeats go to debug. The reset time is left out
+// of the key on purpose: it moves by seconds on every lookup.
+const emptyPoolLogThrottle = createLogThrottle();
+
+/** Which accounts a lookup was about: the pinned account, the allow-list, or the whole pool. */
+function emptyPoolLogTarget(
+  forcedConnectionId: string | null,
+  allowedConnections: string[] | null
+): string {
+  if (forcedConnectionId) return forcedConnectionId;
+  if (!allowedConnections?.length) return "pool";
+  // Only a log key: a very long list is cut, which at worst merges two lists' warnings.
+  return `allowed:${allowedConnections.length}:${[...allowedConnections].sort().join(",").slice(0, 200)}`;
+}
+
+function logEmptyPoolState(key: string, message: string) {
+  (emptyPoolLogThrottle.shouldWarn(key) ? log.warn : log.debug)("AUTH", message);
+}
+
 // Stored error codes can come back as "502.0"; print them as integers.
 function formatErrorCodeForLog(code: unknown): string {
   const n = Number(code);
   return Number.isFinite(n) ? String(Math.trunc(n)) : String(code);
 }
 
+// A sign-in account is named by its e-mail by default, so the label is masked like every other
+// account name in the logs.
 function getConnectionLabelForLog(rows: unknown[], connectionId: string): string {
   const row = (rows as Record<string, unknown>[]).find((r) => r?.id === connectionId);
-  const label = [row?.name, row?.displayName].find(
-    (v): v is string => typeof v === "string" && v.trim().length > 0
+  const names = [row?.name, row?.displayName].map((v) =>
+    typeof v === "string" && v.trim().length > 0 ? v.trim() : null
   );
-  return label ? label.trim() : `${connectionId.slice(0, 8)}...`;
+  return pickMaskedDisplayValue(names, `${connectionId.slice(0, 8)}...`);
 }
 
 /**
@@ -1431,7 +1458,8 @@ export async function getProviderCredentials(
       const allConnectionsResults = await Promise.all(
         providersToSearch.map((p) => getProviderConnections({ provider: p }))
       );
-      let allConnections = (allConnectionsResults.filter(Array.isArray).flat() as unknown[])
+      const allConnectionRows = allConnectionsResults.filter(Array.isArray).flat() as unknown[];
+      let allConnections = allConnectionRows
         .map(toProviderConnection)
         .filter((conn) => conn.id.length > 0);
       // remember how many connections the provider really has BEFORE the
@@ -1462,12 +1490,20 @@ export async function getProviderCredentials(
       // An ineligible Codex plan cannot make a paid-only model appear rate-limited.
       allConnections = filterCodexPlanEligible(provider, allConnections, requestedModel);
       log.debug("AUTH", `${provider} | all connections (incl inactive): ${allConnections.length}`);
+      const logTarget = emptyPoolLogTarget(forcedConnectionId, allowedConnections);
+      // A pinned lookup names its account: once a state is said only once, "all 1 accounts"
+      // would not tell which of a combo's accounts it was.
+      const pinnedLabel = forcedConnectionId
+        ? getConnectionLabelForLog(allConnectionRows, forcedConnectionId)
+        : null;
       if (allConnections.length > 0) {
         const earliest = getEarliestRateLimitedUntil(allConnections);
         if (earliest) {
-          log.warn(
-            "AUTH",
-            `${provider} | all ${allConnections.length} accounts rate limited (${formatRetryAfter(earliest)})`
+          logEmptyPoolState(
+            `${provider}|${logTarget}|rateLimited|${allConnections.length}`,
+            pinnedLabel
+              ? `${provider} | account ${pinnedLabel} rate limited (${formatRetryAfter(earliest)})`
+              : `${provider} | all ${allConnections.length} accounts rate limited (${formatRetryAfter(earliest)})`
           );
           invalidateManagedLease(options, "HEALTH_OR_COOLDOWN");
           return {
@@ -1549,8 +1585,16 @@ export async function getProviderCredentials(
           options.connectionRestrictionSources
         );
       }
+      const noCredentials = pinnedLabel
+        ? `No credentials for ${provider} (account ${pinnedLabel})`
+        : `No credentials for ${provider}`;
       // Status probes (dashboard, fallback lookups) log a missing provider at debug only.
-      (options.quietMissing ? log.debug : log.warn)("AUTH", `No credentials for ${provider}`);
+      if (options.quietMissing) log.debug("AUTH", noCredentials);
+      else
+        logEmptyPoolState(
+          `${provider}|${logTarget}|noCredentials|${allConnections.length}`,
+          noCredentials
+        );
       return null;
     }
 
@@ -2951,6 +2995,22 @@ export async function markAccountUnavailable(
   // The account is healthy: return the 413 as-is, with no rotation and no model lockout.
   if (isRequestLargerThanRateLimit(status, errorText))
     return { shouldFallback: false, cooldownMs: 0 };
+  // A Kiro model this account cannot use for a while (switched off, or its overage limit): only
+  // that model is locked on this account; the account keeps serving the others, no cooldown.
+  if (provider === "kiro" && model) {
+    const kind = kiroModelLockKind(status, errorText, {
+      code: options.structuredError?.code,
+      body: options.upstreamErrorBody,
+    });
+    if (kind) {
+      const lock = lockKiroModel(connectionId, model, kind, errorText);
+      log.warn(
+        "AUTH",
+        `${connectionId.slice(0, 8)} kiro:${model} ${kind === "off" ? "switched off on this account" : "limit reached on this account"}, model locked until ${lock.until}; other models and accounts go on`
+      );
+      return { shouldFallback: true, cooldownMs: 0, reason: lock.reason };
+    }
+  }
 
   const currentMutex = markMutexes.get(connectionId) || Promise.resolve();
   let resolveMutex: (() => void) | undefined;
@@ -3285,8 +3345,7 @@ export async function markAccountUnavailable(
       backoffLevel,
       model,
       provider,
-      options.headers ??
-        (retryAfterSec > 0 ? { "retry-after": String(retryAfterSec) } : null),
+      options.headers ?? (retryAfterSec > 0 ? { "retry-after": String(retryAfterSec) } : null),
       effectiveProviderProfile,
       options.structuredError ?? null,
       null,

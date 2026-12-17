@@ -78,6 +78,11 @@ import OpenRouterRoutingCard from "./components/OpenRouterRoutingCard";
 import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
 import { extractApiErrorMessage } from "@/shared/http/apiErrorMessage";
 
+// The per-connection "Health check" switch promises a model test every 12 hours, but nothing runs
+// that schedule yet; the switch stays hidden until it does, so it never promises tests that do not
+// happen (and no account quota is spent on them once they do without the owner's say).
+const SHOW_MODEL_HEALTH_CHECK = false;
+
 export default function ProviderDetailPageClient() {
   const params = useParams();
   const searchParams = useSearchParams();
@@ -770,7 +775,9 @@ export default function ProviderDetailPageClient() {
                 handleToggleCodexPaidCredits={handleToggleCodexPaidCredits}
                 canAutoSync={!usesCuratedModelsOnly && compatibleSupportsModelImport}
                 handleToggleConnectionAutoSync={handleToggleConnectionAutoSync}
-                handleToggleConnectionHealthCheck={handleToggleConnectionHealthCheck}
+                handleToggleConnectionHealthCheck={
+                  SHOW_MODEL_HEALTH_CHECK ? handleToggleConnectionHealthCheck : undefined
+                }
                 handleToggleCliproxyapiMode={handleToggleCliproxyapiMode}
                 handleSetUpstreamProxyMode={handleSetUpstreamProxyMode}
                 upstreamProxyMode={upstreamProxyMode}

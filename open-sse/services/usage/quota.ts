@@ -48,6 +48,12 @@ export type UsageQuota = {
   grantedBalance?: number;
   toppedUpBalance?: number;
   claudeQuota?: ClaudeQuotaMetadata;
+  /** Kiro's Overages setting is on: the account keeps working past its plan (paid use). */
+  overageEnabled?: boolean;
+  /** Credits used past the plan (Kiro's own count, else what is over the plan). */
+  overageUsed?: number;
+  /** The most overage the account may use, when Kiro reports one. */
+  overageCap?: number;
 };
 
 export function parseResetTime(resetValue: unknown): string | null {

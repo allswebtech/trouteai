@@ -3,6 +3,9 @@
 // account with overage on), and the cached view could turn those numbers into an unknown "0% left"
 // whenever a later routing look (which keeps no fraction for an uncapped window) was newer.
 // Routing stays as it was: overage still keeps the account usable past its plan.
+// Kiro's Overages setting: with it on, an account keeps working past its plan (paid use). The
+// plan's credits and the overage use are shown apart, the card says the account now uses overage,
+// and such an account is never shown as exhausted; with it off the account stops at its limit.
 // Fake data only; no network. Run from the repository root:
 //   sh tests/checks/run.sh check-limits-kiro-overage.mts
 import { randomUUID } from "node:crypto";
@@ -16,8 +19,10 @@ const { projectQuotaDisplay, getProviderLimitsDisplayMap } =
   await import("../../src/lib/usage/quotaDisplay.ts");
 const { parseQuotaData } =
   await import("../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/quotaParsing.ts");
-const { getQuotaRemainingPercentage, shouldShowQuotaUsageCount } =
+const { getQuotaRemainingPercentage, shouldShowQuotaUsageCount, getQuotaOverageView, worstStatus } =
   await import("../../src/app/(dashboard)/dashboard/usage/components/ProviderLimits/utils.tsx");
+const { evaluateCachedQuotaAvailability } = await import("../../src/lib/usage/availability.ts");
+const { readFileSync } = await import("node:fs");
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail = "") => {
@@ -28,7 +33,7 @@ type Json = any;
 
 const RESET = new Date(Date.now() + 18 * 86_400_000).toISOString();
 // The GetUsageLimits answer of a Kiro Power account: 10,000 credits a month.
-function kiroAnswer(used: number, overage: boolean | "flag", total = 10000) {
+function kiroAnswer(used: number, overage: boolean | "flag", total = 10000, extra: Json = {}) {
   return {
     nextDateReset: RESET,
     subscriptionInfo: { subscriptionTitle: "KIRO POWER" },
@@ -39,14 +44,24 @@ function kiroAnswer(used: number, overage: boolean | "flag", total = 10000) {
         resourceType: "CREDIT",
         currentUsageWithPrecision: used,
         usageLimitWithPrecision: total,
+        ...extra,
       },
     ],
   };
 }
 const credit = (answer: Json): Json => (buildKiroUsageResult(answer) as Json).quotas.credit;
 // What the card prints: the same functions QuotaCardExpanded uses for the row.
+// An overage account: the plan part and the overage part apart (QuotaRow prints these).
 function cardText(result: Json): string {
   const row = parseQuotaData("kiro", result)[0];
+  const view = getQuotaOverageView(row);
+  if (view) {
+    const head = view.usingOverage
+      ? "Using overage"
+      : `${Math.round(getQuotaRemainingPercentage(row))}% left`;
+    const over = view.overageUsed > 0 ? ` · +${view.overageUsed} overage` : " · overage on";
+    return `${head} · ${view.planUsed} / ${view.planTotal}${over}`;
+  }
   const pct = Math.round(getQuotaRemainingPercentage(row));
   const count = shouldShowQuotaUsageCount(row) ? ` · ${row.used} / ${row.total}` : "";
   return `${pct}% left${count}`;
@@ -76,11 +91,41 @@ function cardText(result: Json): string {
   );
   const noPlan = credit(kiroAnswer(5, true, 0));
   check("overage on, no plan total: 100% as before", noPlan.remainingPercentage === 100);
+  check(
+    "overage on, past the plan: the overage use is kept apart (1,599.13)",
+    over.overageEnabled === true && Math.abs(over.overageUsed - 1599.13) < 0.001,
+    JSON.stringify(over)
+  );
+  check(
+    "overage on, inside the plan: overage on, nothing used past the plan",
+    q.overageEnabled === true && q.overageUsed === 0,
+    JSON.stringify(q)
+  );
+  const kiroOwn = credit(
+    kiroAnswer(10000, true, 10000, {
+      currentOveragesWithPrecision: 312.5,
+      overageCapWithPrecision: 5000,
+    })
+  );
+  check(
+    "overage on: Kiro's own overage count and cap are used",
+    kiroOwn.overageUsed === 312.5 && kiroOwn.overageCap === 5000 && kiroOwn.unlimited === true,
+    JSON.stringify(kiroOwn)
+  );
+  const capped = credit(
+    kiroAnswer(10000, true, 10000, { currentOverages: 5000, overageCap: 5000 })
+  );
+  check(
+    "overage on but its cap is used up: the account stops (not unlimited)",
+    capped.unlimited === false && capped.overageUsed === 5000,
+    JSON.stringify(capped)
+  );
   const off = credit(kiroAnswer(9818.41, false));
   check(
     "overage off: the reading is unchanged (no percentage, not unlimited)",
     off.remainingPercentage === undefined && off.unlimited === false && off.used === 9818.41
   );
+  check("overage off: no overage fields", off.overageEnabled === undefined);
 }
 
 // 2. Routing reads the same answer exactly as before
@@ -110,12 +155,14 @@ function cardText(result: Json): string {
 {
   check(
     "card, overage on, 9,565.77 used",
-    cardText(buildKiroUsageResult(kiroAnswer(9565.77, true))) === "4% left · 9565.77 / 10000",
+    cardText(buildKiroUsageResult(kiroAnswer(9565.77, true))) ===
+      "4% left · 9565.77 / 10000 · overage on",
     cardText(buildKiroUsageResult(kiroAnswer(9565.77, true)))
   );
   check(
     "card, overage on, past the plan",
-    cardText(buildKiroUsageResult(kiroAnswer(11599.13, true))) === "0% left · 11599.13 / 10000",
+    cardText(buildKiroUsageResult(kiroAnswer(11599.13, true))) ===
+      "Using overage · 10000 / 10000 · +1599.13 overage",
     cardText(buildKiroUsageResult(kiroAnswer(11599.13, true)))
   );
   check(
@@ -146,8 +193,8 @@ function cardText(result: Json): string {
     JSON.stringify(window)
   );
   check(
-    "cached view: the card still says 4% left with its numbers",
-    cardText(shown) === "4% left · 9565.77 / 10000",
+    "cached view: the card still says 4% left with its numbers and overage on",
+    cardText(shown) === "4% left · 9565.77 / 10000 · overage on",
     cardText(shown)
   );
 
@@ -212,6 +259,74 @@ function cardText(result: Json): string {
     snapshot("a", "credit", null, '{"retired":true}'),
   ]) as Json;
   check("a retired window is still removed", retired.a.quotas.credit === undefined);
+}
+
+// 5. The card row is never "exhausted" while overage is on; with it off it is
+{
+  const row = parseQuotaData("kiro", buildKiroUsageResult(kiroAnswer(11599.13, true)))[0];
+  const view = getQuotaOverageView(row);
+  check(
+    "row past the plan with overage on: using overage, plan and overage apart",
+    view?.usingOverage === true && view.planUsed === 10000 && view.planTotal === 10000,
+    JSON.stringify(view)
+  );
+  const offRow = parseQuotaData("kiro", buildKiroUsageResult(kiroAnswer(10000, false)))[0];
+  check("row with overage off: no overage view", getQuotaOverageView(offRow) === null);
+  check(
+    "row with overage off at its limit: 0% left",
+    Math.round(getQuotaRemainingPercentage(offRow)) === 0
+  );
+  check(
+    "card colour with overage on past the plan: amber (in use, paid), never red",
+    worstStatus([row]) === "alert",
+    worstStatus([row])
+  );
+  const insideRow = parseQuotaData("kiro", buildKiroUsageResult(kiroAnswer(9565.77, true)))[0];
+  check(
+    "card colour with overage on, 4% of the plan left: amber",
+    worstStatus([insideRow]) === "alert"
+  );
+  check("card colour with overage off at its limit: red", worstStatus([offRow]) === "critical");
+  const en = JSON.parse(readFileSync("src/i18n/messages/en.json", "utf8"));
+  check(
+    "the card and health texts exist in English",
+    ["quotaUsingOverage", "quotaOverageUsed", "quotaOverageOn", "healthKiroOverageBypass"].every(
+      (k) => typeof en.usage?.[k] === "string" && en.usage[k].length > 0
+    )
+  );
+}
+
+// 6. The Limits page's health: an overage account past its plan is usable and says why
+{
+  const policy = { enabled: false, defaultThresholdPercent: 0, providerWindowDefaults: {} };
+  const decide = (answer: Json) => {
+    const id = `kiro-${randomUUID().slice(0, 8)}`;
+    const result = buildKiroUsageResult(answer) as Json;
+    return evaluateCachedQuotaAvailability(
+      { id, provider: "kiro", isActive: true, providerSpecificData: {} },
+      { ...result, fetchedAt: new Date().toISOString() },
+      policy,
+      "claude-opus-5.5"
+    ) as Json;
+  };
+  const past = decide(kiroAnswer(11599.13, true));
+  check(
+    "health: overage on past the plan: usable, reason kiroOverage",
+    past.usable === true && past.allowanceReasons.includes("kiroOverage"),
+    JSON.stringify(past)
+  );
+  const inside = decide(kiroAnswer(9565.77, true));
+  check(
+    "health: overage on inside the plan: usable, no overage reason yet",
+    inside.usable === true && !inside.allowanceReasons.includes("kiroOverage"),
+    JSON.stringify(inside)
+  );
+  const stopped = decide(kiroAnswer(10000, false));
+  check(
+    "health: overage off at its limit: not usable",
+    stopped.usable === false,
+    JSON.stringify({ usable: stopped.usable, blockers: stopped.blockers?.length })
+  );
 }
 
 if (failed) process.exitCode = 1;

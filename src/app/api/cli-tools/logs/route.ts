@@ -2,13 +2,10 @@
  * CLI Log Stream API — GET /api/cli-tools/logs
  *
  * Reads the application log file and returns matching entries.
- * Called by the CLI `trouteai logs` command via
- * `src/lib/cli-helper/log-streamer.ts`.
  *
  * Query params:
  *   - follow: boolean — kept for forward-compat; ignored in this
- *       implementation (streaming follow-mode is handled client-side
- *       by the log-streamer's ReadableStream).
+ *       implementation.
  *   - filter: comma-separated strings — entries whose `component`,
  *       `module`, or `msg` fields match ANY token are included.
  *       Case-insensitive substring match.

@@ -14,6 +14,7 @@ import fs from "fs";
 import path from "path";
 
 import { portableSnapshotFile, portableSnapshotId } from "./backupPaths";
+import { POSIX_FILE_MODES_SUPPORTED, tightenOwnerOnly } from "./filePermissions";
 import type { SqliteAdapter } from "./adapters/types";
 
 export const MAX_DB_BACKUPS = 20;
@@ -23,7 +24,19 @@ export const MAX_DB_BACKUPS = 20;
  * alone let one copy per upgrade pile up. The count limit still applies to them as well.
  */
 export const MAX_PRE_MIGRATION_BACKUPS = 2;
-const PRE_MIGRATION_BACKUP = /^db_state-[0-9a-f]{64}_pre-migration\.sqlite$/;
+/**
+ * Both names of a copy made before a migration: this version writes `db_state-<sha256>_…`,
+ * older versions wrote `db_<time>_…`. Both are whole copies of the database, so both count in
+ * the limit above, newest first whatever the name; otherwise the old ones are never removed.
+ */
+const PRE_MIGRATION_BACKUP =
+  /^db_(?:state-[0-9a-f]{64}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)_pre-migration\.sqlite$/;
+/**
+ * Files this app writes into the backup folder: a copy, its SQLite sidecars and key file, an
+ * archive and its receipts.
+ */
+const BACKUP_FAMILY_FILE =
+  /^db_.+\.sqlite(?:-(?:wal|shm|journal|key)|\.zst(?:\.preservation-\d{8}\.json)?)?$/;
 export const DEFAULT_DB_BACKUP_RETENTION_DAYS = 0;
 // the "Keep latest backups" UI value is persisted here so it survives a page
 // refresh. A dedicated namespace avoids cross-talk with the databaseSettings key_value
@@ -219,11 +232,7 @@ export function collectBackupFamilies(backupDir: string): BackupFamily[] {
       continue;
     }
     // A db_ prefix alone does not authorize deleting an operator-owned file.
-    if (
-      !/^db_.+\.sqlite(?:-(?:wal|shm|journal|key)|\.zst(?:\.preservation-\d{8}\.json)?)?$/.test(name)
-    ) {
-      continue;
-    }
+    if (!BACKUP_FAMILY_FILE.test(name)) continue;
     const base = getBackupFamilyBase(name);
     const stat = getRegularFileStat(path.join(backupDir, name));
     if (!stat) continue;
@@ -362,6 +371,60 @@ function removeStaleSnapshotTemp(dir: string, maxIdleMs: number): boolean {
   for (const child of children) fs.unlinkSync(path.join(dir, child));
   fs.rmdirSync(dir);
   return true;
+}
+
+export type BackupHardeningResult = { tightened: number; failed: number };
+
+/**
+ * Make the backup folder owner-only: the folder 0700, every copy, sidecar, key file and archive
+ * in it 0600, a copy published as a folder 0700 with its file 0600. Each copy holds the encrypted
+ * provider credentials and API keys, and a key file the key that opens them. New copies are made
+ * owner-only, but older versions made the folder and copies with the process umask (0775 / 0644)
+ * and nothing changed those. Only names this app writes and entries this user owns are touched,
+ * links are never followed (a linked folder is left alone), and a published folder is entered only
+ * when no one else can rename entries in the backup folder. Never throws; failures are counted.
+ */
+export function hardenBackupDirectory(backupDir: string): BackupHardeningResult {
+  const result: BackupHardeningResult = { tightened: 0, failed: 0 };
+  if (!POSIX_FILE_MODES_SUPPORTED) return result;
+  const tighten = (target: string, kind: "file" | "directory") => {
+    try {
+      if (tightenOwnerOnly(target, kind)) result.tightened += 1;
+    } catch {
+      result.failed += 1;
+    }
+  };
+
+  tighten(backupDir, "directory");
+  let names: string[];
+  let folderIsPrivate: boolean;
+  try {
+    const folder = fs.lstatSync(backupDir);
+    if (!folder.isDirectory()) return result;
+    folderIsPrivate =
+      (folder.mode & 0o022) === 0 &&
+      (typeof process.getuid !== "function" || folder.uid === process.getuid());
+    names = fs.readdirSync(backupDir);
+  } catch {
+    return result;
+  }
+
+  for (const name of names) {
+    const entry = path.join(backupDir, name);
+    if (BACKUP_FAMILY_FILE.test(name)) {
+      tighten(entry, "file");
+    } else if (folderIsPrivate && portableSnapshotId(name)) {
+      tighten(entry, "directory");
+      try {
+        // O_NOFOLLOW guards only the last name, so the folder itself must not be a link.
+        if (!fs.lstatSync(entry).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      tighten(path.join(entry, "snapshot.sqlite"), "file");
+    }
+  }
+  return result;
 }
 
 export type PruneResult = {

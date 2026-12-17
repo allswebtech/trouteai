@@ -654,10 +654,10 @@ if (mockUrl) {
 // 10. One account that Kiro refuses on every request (the fake Kiro's "-refuses" token), in a
 // round-robin combo of pinned accounts. a) Claude non-stream, with an Idempotency-Key and
 // without: every answer comes from another account (a refusal is never replayed to the next
-// account), the refusing account is asked at most 3 times, and its third refusal that another
-// account answered puts the model in the request-rejected cooldown: the server log line, the
-// health lockout, the account's last error. b) The same over the other client shapes, 6 at once:
-// no refusal reaches the client and the cooldown stays. c) A true refusal (every account
+// account), the refusing account is asked at most 3 times, and its first refusal with no category
+// locks the model on that account only (kiro_model_unavailable): the server log line, the health
+// lockout, no cooldown of the account. b) The same over the other client shapes, 6 at once: no
+// refusal reaches the client and the lock stays. c) A true refusal (every account
 // refuses) is refused after 2 accounts, in the Messages API's own refusal shape. d) True
 // refusals cool no account down. e) The refusal count line is still logged. The seed adds the
 // refusing account and kiro-third switched off: they are switched on here, with every Kiro account
@@ -697,7 +697,7 @@ if (mockUrl) {
     const until = Date.now() + waitMs;
     for (;;) {
       const lock = (await healthLockouts()).find(
-        (l) => l.connectionId === refuses?.id && l.reason === "request_rejected"
+        (l) => l.connectionId === refuses?.id && l.reason === "kiro_model_unavailable"
       );
       if (lock || Date.now() > until) return lock || null;
       await sleep(2_000);
@@ -866,19 +866,14 @@ if (mockUrl) {
         `${refusedAsks} of ${sent.length} Kiro requests on the refusing account`
       );
       const logged = await waitForLog(
-        /request refused by upstream \(200\) for model claude-sonnet-5 — model out of rotation for 300s/
+        /kiro:claude-sonnet-5 switched off on this account, model locked until/
       );
       const lock = await refusesLocked();
       const row = (await kiroAccounts()).find((x) => x.id === refuses.id);
       check(
-        "a) after 3 refusals that other accounts answered: the server log has the cooldown line, the health page lists a request_rejected lockout for the refusing account, its row has lastErrorType request_rejected and the message",
-        logged &&
-          !!lock &&
-          row?.lastErrorType === "request_rejected" &&
-          /Refused 3 requests in 10 minutes that another account answered/.test(
-            row?.lastError || ""
-          ),
-        `log ${logged}, lock ${lock ? `${lock.model} ${Math.round(lock.remainingMs / 1000)}s` : "none"}, row ${row?.lastErrorType ?? "-"}: ${String(row?.lastError ?? "-").slice(0, 80)}`
+        "a) its first refusal with no category locks the model on that account only: the server log has the lock line, the health page lists a kiro_model_unavailable lockout for the refusing account, the account itself is not cooled down",
+        logged && !!lock && row?.lastErrorType !== "request_rejected" && row?.isActive !== false,
+        `log ${logged}, lock ${lock ? `${lock.model} ${Math.round(lock.remainingMs / 1000)}s` : "none"}, row ${row?.lastErrorType ?? "-"}`
       );
     }
     // b)
@@ -906,10 +901,8 @@ if (mockUrl) {
       const lock = await refusesLocked(5_000);
       const row = (await kiroAccounts()).find((x) => x.id === refuses.id);
       check(
-        "b) after them the cooldown and the account's last error are still there, and the refusing account was not asked",
-        !!lock &&
-          row?.lastErrorType === "request_rejected" &&
-          sent.every((s) => tokenOf(s) !== REFUSES_END),
+        "b) after them the model lock is still there and the refusing account was not asked",
+        !!lock && sent.every((s) => tokenOf(s) !== REFUSES_END),
         `lock ${lock ? "yes" : "none"}, row ${row?.lastErrorType ?? "-"}, ${sent.filter((s) => tokenOf(s) === REFUSES_END).length} asks on it`
       );
     }

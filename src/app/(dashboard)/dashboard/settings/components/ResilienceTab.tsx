@@ -832,6 +832,7 @@ function ComboCooldownWaitCard({
               label={t("resilienceComboCooldownMaxWaitMs")}
               value={draft.maxWaitMs}
               min={0}
+              max={300000}
               suffix="ms"
               onValueChange={whenNumber((maxWaitMs) =>
                 setDraft((prev) => ({ ...prev, maxWaitMs }))
@@ -841,6 +842,7 @@ function ComboCooldownWaitCard({
               label={t("resilienceMaxAttempts")}
               value={draft.maxAttempts}
               min={0}
+              max={10}
               onValueChange={whenNumber((maxAttempts) =>
                 setDraft((prev) => ({ ...prev, maxAttempts }))
               )}
@@ -849,6 +851,7 @@ function ComboCooldownWaitCard({
               label={t("resilienceComboCooldownBudgetMs")}
               value={draft.budgetMs}
               min={0}
+              max={300000}
               suffix="ms"
               onValueChange={whenNumber((budgetMs) => setDraft((prev) => ({ ...prev, budgetMs })))}
             />

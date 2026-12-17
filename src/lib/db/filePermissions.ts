@@ -30,6 +30,35 @@ export function chmodQuiet(target: string, mode: number): boolean {
   }
 }
 
+function isOwnEntry(stat: fs.Stats, kind: "file" | "directory"): boolean {
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return false;
+  // A regular file with a second name may be a file outside the folder linked in.
+  return kind === "file" ? stat.isFile() && stat.nlink === 1 : stat.isDirectory();
+}
+
+/**
+ * Clear the group and other bits of one file (to 0600 or tighter) or directory (to 0700 or
+ * tighter) without following a link. The entry is opened with O_NOFOLLOW and changed through that
+ * handle, so a name swapped for a link after the check cannot carry the change elsewhere;
+ * O_NONBLOCK keeps a planted FIFO from blocking. Only entries this user owns are changed. Returns
+ * true when the mode changed. Throws on I/O errors: the caller decides what is best effort.
+ */
+export function tightenOwnerOnly(target: string, kind: "file" | "directory"): boolean {
+  if (!POSIX_FILE_MODES_SUPPORTED) return false;
+  const before = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (!before || !isOwnEntry(before, kind) || (before.mode & 0o077) === 0) return false;
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const fd = fs.openSync(target, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.dev !== before.dev || stat.ino !== before.ino || !isOwnEntry(stat, kind)) return false;
+    fs.fchmodSync(fd, stat.mode & (kind === "file" ? DB_SECRET_FILE_MODE : DB_SECRET_DIR_MODE));
+    return true;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Tighten `sqliteFile` and its `-wal`/`-shm` sidecars to 0600. Idempotent, so it also repairs
  * a world-readable DB left by an older install. SQLite creates later sidecars with the main

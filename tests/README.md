@@ -107,7 +107,9 @@ check file is neither run nor named in `not-here.txt`, or when a reason there is
     Claude Code); `context.sh` + `context-e2e.mjs`; `quota.sh` + `quota-e2e.mjs`;
     `mock-anthropic.mjs` is shared by the last two.
 - `checks/`: in-process checks run with `tsx`, one `PASS` / `FAIL` line per case.
-  `sh tests/checks/run.sh` runs them all; name files to run a few.
+  `sh tests/checks/run.sh` runs them all; name files to run a few. It prints
+  `<check>: N passed, M failed` per file; a file that crashes, is killed or prints no `PASS`
+  line, without a `FAIL` line, counts as 1 failed there.
 - `demo/`: not a test suite. `run-demo.sh` starts a throwaway TRouteAI filled with made-up
   content (fake providers, combos, keys and a few hundred requests through `/v1`) to look at the
   dashboard; `shoot.mjs` takes screenshots of it with Playwright.

@@ -146,7 +146,12 @@ import {
 } from "@/lib/db/sessionAccountAffinity";
 import { dispatchChatWithAffinityEviction } from "./chatDispatch";
 import { expandChatPromptTemplates } from "@/lib/promptTemplateExpand";
-import { getCachedSettings, getCombosCacheVersion } from "@/lib/db/readCache";
+import {
+  getCachedProviderConnectionById,
+  getCachedSettings,
+  getCombosCacheVersion,
+} from "@/lib/db/readCache";
+import { isRecoverableInactiveConnection } from "@/sse/services/explicitInactiveProbe";
 import { getModelIsHidden } from "@/lib/db/models";
 import { isManagedComboUnsupported } from "./chat/managedComboSupport.ts";
 import * as muse from "./chat/museOwnership.ts";
@@ -1359,6 +1364,16 @@ async function handleChatRequest(
         comboHiddenModelCache.set(hiddenKey, hidden);
       }
       if (comboHiddenModelCache.get(hiddenKey)) return false;
+      // A step pinned to a switched-off account is not available, and the check must not take
+      // the account's once-a-minute recovery probe: the dispatch would then find it used and
+      // fail the step (a 404, a fallback row and a provider cooldown, nothing sent).
+      if (target?.connectionId) {
+        const pinned = await getCachedProviderConnectionById(target.connectionId);
+        const row = pinned as Parameters<typeof isRecoverableInactiveConnection>[0] | null;
+        if (row && row.isActive === false && isRecoverableInactiveConnection(row)) {
+          return false;
+        }
+      }
       const githubGate = await ghComboGate(comboPreselectedCredentials, provider, resolvedModel);
       if (githubGate !== null) return githubGate;
       const restrictions = await resolveScopedConnectionRestrictions(

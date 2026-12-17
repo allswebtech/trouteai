@@ -55,7 +55,12 @@ const refusal = () => [
   frame("metadataEvent", {
     stopReason: "CONTENT_FILTERED",
     stopDetails: {
-      refusal: { explanation: "The selected model cannot continue this conversation." },
+      // A refusal about the request carries a category; one with none means the model is
+      // switched off on that account (check-kiro-model-unavailable.mts).
+      refusal: {
+        category: "CYBER",
+        explanation: "The selected model cannot continue this conversation.",
+      },
     },
   }),
   frame("contextUsageEvent", { contextUsagePercentage: 1 }),

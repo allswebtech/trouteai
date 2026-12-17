@@ -220,8 +220,7 @@ console.log = (...args: unknown[]) => void logged.push(args.map(String).join(" "
   });
   check(
     "the memory sample gives rss and heap in MB",
-    line ===
-      "[MEMORY] rss 512 MB, heap used 200 MB of 300 MB, external 10 MB, array buffers 5 MB",
+    line === "[MEMORY] rss 512 MB, heap used 200 MB of 300 MB, external 10 MB, array buffers 5 MB",
     line
   );
 }
@@ -266,7 +265,9 @@ console.log = (...args: unknown[]) => void logged.push(args.map(String).join(" "
   const realWarn = console.warn;
   console.warn = () => {};
   const realFetch = globalThis.fetch;
-  const refusal = (category = "") => [
+  // A refusal about the request carries a category; one with none means the model is switched
+  // off on that account (check-kiro-model-unavailable.mts).
+  const refusal = (category = "CYBER") => [
     frame("metadataEvent", {
       stopReason: "CONTENT_FILTERED",
       stopDetails: {

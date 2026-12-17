@@ -468,6 +468,82 @@ MIT. See [LICENSE](https://github.com/allswebtech/trouteai/blob/main/LICENSE).
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.2.2 (2026-12-17): no empty Kiro answers, overage shown apart, quieter logs, security updates
+
+Updating from 1.2.1 keeps your accounts, keys and combos. One setting changes: how long usage
+history is kept (below).
+
+### Security
+
+- **Next.js 16.5.2.** It fixes eight published Next.js advisories, among them denial of service
+  through streamed responses and image optimization, and a bypass of query conditions in
+  middleware.
+- **ws 8.23.3**, the WebSocket library of the live dashboard. It fixes two published denial of
+  service advisories.
+- **An API key is refused the moment it expires.** A key that had been used in the minute before
+  its expiry was still accepted for up to a minute after it.
+- **The backup folder is private.** Older versions created `db_backups` and some copies in it
+  readable by other users of the computer. Shortly after start, TRouteAI now sets the folder to
+  owner-only (0700) and its own backup files to 0600. Links are never followed.
+
+### Fixed
+
+- **Backups made before older updates are removed.** Only the two newest copies made before a
+  database update are meant to be kept, but copies named by an older version were never counted, so
+  each update left another full copy of the database behind (2.8 GB for a 1.4 GB database on one
+  install). They now count with the others. Manual backups are never removed by this rule.
+- **The logs keep hours of history again.** A combo that lists each account as its own step wrote
+  a warning for every account that was resting or switched off, on every request: tens of thousands
+  of lines in a few hours, enough to push everything else out of the log files. Each such state is
+  now logged once, then at most every 10 minutes while it lasts, and names its account. Routing is
+  unchanged.
+- **The prompt injection guard's note comes once, not with every request.** In its default mode
+  the guard only writes a note and changes nothing, but a chat sends the same text with every
+  turn, so the note came on almost every request. The same findings are now noted once, then at
+  most every 10 minutes.
+- **The Resilience settings page saves its own defaults.** Saving the page without changes was
+  refused because the combo wait card's default (90 seconds) was above the server's limit
+  (30 seconds). The limit is now 5 minutes, the value the gateway itself accepts, and the card's
+  fields stop at the same limits.
+- **Usage history is kept for 30 days, as the dashboard says.** The settings that older versions
+  wrote set it to 365 days, so the database kept a year of per-request rows and grew without a
+  stop (1.4 GB after two weeks on one busy install). An install that still has those 365 days now
+  keeps 30; any other value you set is kept. Older rows are added to the daily usage summary
+  before they are removed, so your usage totals stay. To keep more, set **Usage History (days)**
+  under **Settings**, **General**.
+- **A Kiro model that Kiro has switched off on one account no longer gives an empty answer.** Kiro
+  then refuses every request for that model before answering, with no reason, and the client got
+  an empty answer. Now that model is locked on that account only, for 10 minutes at first and
+  longer when it happens again. The request goes to the next account at once, and **Resilience**,
+  **Connections** shows "Model unavailable on this account" and when it ends. A refusal about the
+  request itself is passed on as before, and one request never locks a model on more than three
+  accounts.
+- **A Kiro account at its overage limit for one model keeps serving its other models.** Kiro's
+  "You have reached the limit for overages." held the whole account back until the end of the
+  month. Now only that model is locked on that account (an hour at first), the request goes to the
+  next account, and the dashboard says "Model limit reached on this account".
+- **The Limits page shows a Kiro account's plan and overage use apart.** With Overages on in Kiro
+  an account keeps working past its plan. Its card now says "Using overage" in amber with the
+  plan's credits and the overage used (for example 10,000 / 10,000 · +1,057 overage), or "Overage
+  on" while the plan lasts, and is never shown as exhausted. With Overages off it stops at its
+  limit as before; a used-up overage cap, when Kiro reports one, also stops it.
+- **The proxy log stays at its size limit while the gateway runs.** Its limit of 100,000 rows
+  was applied only at start, so a gateway that ran for days kept every row of those days (more
+  than twice the limit after two and a half days on one install). The cleanup every six hours
+  applies it now.
+- **A combo step pinned to a switched-off account is skipped quietly.** Each request through
+  such a combo still tried the step: it failed without sending anything and left a failed attempt
+  and a warning. It is now skipped like a switched-off model.
+- **The Health check switch of a connection is hidden.** It promised a test of the models every
+  12 hours, but nothing ran that schedule. It comes back when the schedule does.
+- A harmless note about a duplicated module no longer appears as a warning at every start.
+
+### Under the hood
+
+- Newer patch and minor releases of the libraries built into the dashboard.
+- Code of retired providers and removed features that nothing loaded is gone (40 files).
+- The test runner counts a check that crashes or prints nothing as failed.
+
 ## 1.2.1 (2026-12-14): non-streamed answers no longer fill the memory, real Kiro overage limits
 
 Updating from 1.2.0 keeps your accounts, keys and combos. No database changes.
