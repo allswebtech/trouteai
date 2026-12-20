@@ -1,7 +1,6 @@
 import {
   computeFreeModelTotals,
   computePublicFreeHeadline,
-  computeRowSumMirror,
 } from "@trouteai/open-sse/config/freeModelCatalog.ts";
 import {
   FREE_CATALOG_CURATED_AT,
@@ -49,7 +48,6 @@ export async function GET(req: Request): Promise<Response> {
   const excludeTosAvoid = url.searchParams.get("excludeTosAvoid") === "1";
   const totals = computeFreeModelTotals({ excludeTosAvoid });
   const headline = computePublicFreeHeadline();
-  const rowSum = computeRowSumMirror({ asOf: new Date() });
   const servedAt = new Date().toISOString();
 
   // Wildcard CORS serves the public catalog; authentication controls access to the operator's
@@ -75,14 +73,11 @@ export async function GET(req: Request): Promise<Response> {
     // Computed here, not in the component: deriving it client-side would pull
     // the whole provider REGISTRY into the browser bundle.
     noCredentialProviders: listNoCredentialProviders(),
-    rowSumSource: "release",
-    rowSum: {
-      method: rowSum.method,
-      liveTokens: rowSum.liveTokens,
-      retiredTokens: rowSum.retiredTokens,
-      totalTokens: rowSum.totalTokens,
-      retiredShare: rowSum.retiredShare,
-    },
+    // One public figure: the headline of the rows that hold, with its date. `totals` above only
+    // feeds the per-model table.
+    headline: headline.headline,
+    headlineAsOf: headline.asOf,
+    headlineProviders: headline.providers,
     realTokens: headline.steadyRecurringTokens,
     socialGatedTokens: headline.socialGatedRecurringTokens,
   };

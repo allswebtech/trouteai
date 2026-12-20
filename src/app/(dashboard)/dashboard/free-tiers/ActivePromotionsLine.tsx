@@ -36,17 +36,13 @@ function PromotionTotal({
 }
 
 export function ActivePromotionsLine({
-  bigTokens,
   realTokens,
   activePromotions,
   locale,
-  line,
 }: {
-  bigTokens: number | null;
   realTokens: number;
   activePromotions: FreeTierActivePromotions | null;
   locale: string;
-  line?: "big" | "real";
 }) {
   const t = useTranslations("freeBudget");
   if (!activePromotions || activePromotions.tokens <= 0) return null;
@@ -57,23 +53,14 @@ export function ActivePromotionsLine({
 
   return (
     <div className="mt-2 space-y-2 text-sm">
-      {line !== "real" && bigTokens !== null && (
-        <PromotionTotal base={bigTokens} extra={tokens}>
-          {t("live.promosOnBig", { promo, bigTotal: formatTokenHeadline(bigTokens + tokens) })}
-        </PromotionTotal>
-      )}
-      {line !== "big" && (
-        <>
-          <PromotionTotal base={realTokens} extra={tokens}>
-            {t("live.promosOnReal", { promo, realTotal: formatTokenHeadline(realTokens + tokens) })}
-          </PromotionTotal>
-          <div className="space-y-1 text-text-muted">
-            <p className="font-medium">{t("live.promosTitle")}</p>
-            <p>{t("live.promosExtra", { tokens: promo, count })}</p>
-            {ends && <p>{t("live.promosNextExpiry", { date: ends })}</p>}
-          </div>
-        </>
-      )}
+      <PromotionTotal base={realTokens} extra={tokens}>
+        {t("live.promosOnReal", { promo, realTotal: formatTokenHeadline(realTokens + tokens) })}
+      </PromotionTotal>
+      <div className="space-y-1 text-text-muted">
+        <p className="font-medium">{t("live.promosTitle")}</p>
+        <p>{t("live.promosExtra", { tokens: promo, count })}</p>
+        {ends && <p>{t("live.promosNextExpiry", { date: ends })}</p>}
+      </div>
     </div>
   );
 }

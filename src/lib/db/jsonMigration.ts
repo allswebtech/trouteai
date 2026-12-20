@@ -11,12 +11,19 @@
  * here, so this function never touches authentication configuration.
  */
 
+import { randomUUID } from "node:crypto";
+
 import type { SqliteAdapter } from "./adapters/types";
 import { normalizeRoutingStrategy } from "@/shared/constants/routingStrategies";
 import { normalizeComboRecord } from "@/lib/combos/steps";
 import { validateComboInvariant } from "@/lib/combos/invariants";
 import { toBooleanSetting } from "./booleanSetting";
-import { getTableColumns } from "./jsonMigration/columnUpsert";
+import {
+  getTableColumns,
+  mapBackupRecordToColumns,
+  selectExistingRow,
+  upsertColumns,
+} from "./jsonMigration/columnUpsert";
 import { getApiKeyImportColumns, importApiKeyRecord } from "./jsonMigration/apiKeysImport";
 import { importProviderConnectionRecord } from "./jsonMigration/connectionsImport";
 import {
@@ -51,6 +58,53 @@ export interface LegacyJsonData {
   dailyTeamUsageSummary?: Record<string, unknown>[];
 }
 
+type JsonRow = Record<string, unknown>;
+
+/** SQLite's NOCASE folds ASCII letters only. */
+const foldAscii = (name: string) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/**
+ * A record whose name this install already has under another id takes the local id, so the
+ * write updates the local row (its children and references stay) instead of failing on the
+ * unique name. A record whose own id is taken that way by another record gets a new id.
+ * Returns the records and every changed id (file id to written id).
+ */
+function adoptLocalIdsByName(
+  db: SqliteDatabase,
+  table: "combos" | "teams",
+  records: JsonRow[],
+  nocase: boolean
+): { records: JsonRow[]; ids: Map<string, string> } {
+  const key = (name: string) => (nocase ? foldAscii(name) : name);
+  const localIdByName = new Map<string, string>();
+  for (const row of db.prepare(`SELECT id, name FROM ${table}`).all() as Array<{
+    id: string;
+    name: string;
+  }>) {
+    localIdByName.set(key(row.name), row.id);
+  }
+  const ids = new Map<string, string>();
+  const claimed = new Set<string>();
+  for (const record of records) {
+    if (typeof record.id !== "string" || typeof record.name !== "string") continue;
+    const localId = localIdByName.get(key(record.name));
+    if (localId && localId !== record.id) {
+      ids.set(record.id, localId);
+      claimed.add(localId);
+    }
+  }
+  const out = records.map((record) => {
+    if (typeof record.id !== "string") return record;
+    const adopted = ids.get(record.id);
+    if (adopted) return { ...record, id: adopted };
+    if (!claimed.has(record.id)) return record;
+    const fresh = randomUUID();
+    ids.set(record.id, fresh);
+    return { ...record, id: fresh };
+  });
+  return { records: out, ids };
+}
+
 /**
  * Runs a single SQLite transaction that upserts all entities from a legacy
  * JSON backup into the provided database instance.
@@ -72,23 +126,26 @@ export function runJsonMigration(
   apiKeyBillingTeamHistory: number;
   dailyTeamUsageSummary: number;
 } {
-  const insertNode = db.prepare(`
-    INSERT OR REPLACE INTO provider_nodes (id, type, name, prefix, api_type, base_url, created_at, updated_at)
-    VALUES (@id, @type, @name, @prefix, @apiType, @baseUrl, @createdAt, @updatedAt)
-  `);
-
   const insertKv = db.prepare(
     "INSERT OR REPLACE INTO key_value (namespace, key, value) VALUES (?, ?, ?)"
   );
 
+  // UPSERT, not INSERT OR REPLACE: REPLACE deletes the old row first, and with foreign keys
+  // on that delete cascades to the combo's model mappings and reasoning routing rules.
   const insertCombo = db.prepare(`
-    INSERT OR REPLACE INTO combos (id, name, data, sort_order, created_at, updated_at)
+    INSERT INTO combos (id, name, data, sort_order, created_at, updated_at)
     VALUES (@id, @name, @data, @sortOrder, @createdAt, @updatedAt)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      data = excluded.data,
+      sort_order = excluded.sort_order,
+      updated_at = excluded.updated_at
   `);
 
   // Columns come from the live schema so columns added by later migrations are
   // restored too (jsonMigration/columnUpsert.ts).
   const connectionColumns = getTableColumns(db, "provider_connections");
+  const nodeColumns = getTableColumns(db, "provider_nodes");
   const apiKeyColumns = getApiKeyImportColumns(db);
 
   // UPSERT, not INSERT OR REPLACE: REPLACE deletes the parent row first and
@@ -137,24 +194,38 @@ export function runJsonMigration(
   `);
 
   const migrate = db.transaction(() => {
+    // 0. A combo or team whose name is taken here under another id writes onto the local row;
+    // the rows and settings that point at the file's id follow it.
+    const combos = adoptLocalIdsByName(db, "combos", data.combos ?? [], false);
+    const teams = adoptLocalIdsByName(db, "teams", data.teams ?? [], true);
+    const comboId = (id: unknown) => (typeof id === "string" ? (combos.ids.get(id) ?? id) : id);
+    const teamId = (id: unknown) => (typeof id === "string" ? (teams.ids.get(id) ?? id) : id);
+    const proxyCombos =
+      data.proxyConfig?.combos && typeof data.proxyConfig.combos === "object"
+        ? Object.fromEntries(
+            Object.entries(data.proxyConfig.combos as JsonRow).map(([id, value]) => [
+              comboId(id) as string,
+              value,
+            ])
+          )
+        : data.proxyConfig?.combos;
+
     // 1. Provider Connections — credentials encrypted like normal writes; existing rows
     // only get the columns the backup carries (jsonMigration/connectionsImport.ts).
     for (const conn of data.providerConnections ?? []) {
       importProviderConnectionRecord(db, connectionColumns, conn);
     }
 
-    // 2. Provider Nodes
+    // 2. Provider Nodes: every column the record carries (paths, headers, icon, custom JSON
+    // config, daily reset); an existing node keeps the columns the record does not carry.
     for (const node of data.providerNodes ?? []) {
-      insertNode.run({
-        id: node.id,
-        type: node.type,
-        name: node.name,
-        prefix: node.prefix ?? null,
-        apiType: node.apiType ?? null,
-        baseUrl: node.baseUrl ?? null,
-        createdAt: node.createdAt ?? new Date().toISOString(),
-        updatedAt: node.updatedAt ?? new Date().toISOString(),
-      });
+      const now = new Date().toISOString();
+      const values = mapBackupRecordToColumns(
+        { ...node, createdAt: node.createdAt ?? now, updatedAt: node.updatedAt ?? now },
+        nodeColumns
+      );
+      const existing = selectExistingRow(db, "provider_nodes", values.id);
+      upsertColumns(db, "provider_nodes", values, existing !== undefined);
     }
 
     // 3. Key-Value Settings (caller must have stripped password / requireLogin)
@@ -182,12 +253,12 @@ export function runJsonMigration(
     if (data.proxyConfig) {
       insertKv.run("proxyConfig", "global", JSON.stringify(data.proxyConfig.global ?? null));
       insertKv.run("proxyConfig", "providers", JSON.stringify(data.proxyConfig.providers ?? {}));
-      insertKv.run("proxyConfig", "combos", JSON.stringify(data.proxyConfig.combos ?? {}));
+      insertKv.run("proxyConfig", "combos", JSON.stringify(proxyCombos ?? {}));
       insertKv.run("proxyConfig", "keys", JSON.stringify(data.proxyConfig.keys ?? {}));
     }
 
     // 5. Combos
-    for (const [index, combo] of (data.combos ?? []).entries()) {
+    for (const [index, combo] of combos.records.entries()) {
       const config =
         combo.config && typeof combo.config === "object" && !Array.isArray(combo.config)
           ? { ...(combo.config as Record<string, unknown>) }
@@ -220,7 +291,7 @@ export function runJsonMigration(
       importApiKeyRecord(db, apiKeyColumns, apiKey);
     }
     // 7. Teams and temporal API-key billing ownership
-    for (const team of data.teams ?? []) {
+    for (const team of teams.records) {
       insertTeam.run({
         id: team.id,
         name: team.name,
@@ -238,7 +309,7 @@ export function runJsonMigration(
       insertBillingHistory.run({
         id: binding.id,
         apiKeyId: binding.apiKeyId,
-        teamId: binding.teamId,
+        teamId: teamId(binding.teamId),
         validFrom: binding.validFrom,
         validTo: binding.validTo ?? null,
         createdAt: binding.createdAt ?? binding.validFrom,
@@ -246,7 +317,7 @@ export function runJsonMigration(
     }
     for (const row of data.dailyTeamUsageSummary ?? []) {
       insertDailyTeamUsage.run({
-        team_id: row.team_id ?? row.teamId,
+        team_id: teamId(row.team_id ?? row.teamId),
         api_key_id: row.api_key_id ?? row.apiKeyId,
         api_key_name: row.api_key_name ?? row.apiKeyName ?? null,
         provider: row.provider,
@@ -314,7 +385,7 @@ export function runJsonMigration(
           account_label_priority: identity.accountLabelPriority,
           api_key_id: row.api_key_id ?? null,
           api_key_name: row.api_key_name ?? row.apiKeyName ?? null,
-          billing_team_id: row.billing_team_id ?? row.billingTeamId ?? null,
+          billing_team_id: teamId(row.billing_team_id ?? row.billingTeamId ?? null),
           team_rollup_processed_at:
             row.team_rollup_processed_at ?? row.teamRollupProcessedAt ?? null,
           tokens_input: row.tokens_input ?? row.tokensInput ?? 0,

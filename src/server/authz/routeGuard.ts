@@ -168,6 +168,8 @@ export const ALWAYS_PROTECTED_API_PATHS: ReadonlyArray<string> = [
   // credentials (passphrase-sealed) and import writes connections. Same tier as
   // the -json siblings above; the prefix covers catalog/export/preview/import.
   "/api/settings/transfer",
+  // Settings backup: export hands out the accounts and keys (sealed) and import writes them.
+  "/api/settings/backup",
   // Bulk log export: call_logs carries prompts and responses, proxy_logs carries
   // client/public IPs, and the handler only calls requireManagementAuth() with no
   // alwaysRequireAuth. Found sweeping the GHSA-5926-2w35-7h4q class.

@@ -14,7 +14,12 @@ export const MAX_COMPLETED_DETAILS_BYTES = 16 * 1024 * 1024;
 const MAX_COMPLETED_STREAM_CHUNKS_PER_STAGE = 64;
 
 const completedDetails = new Map<string, PendingRequestDetail>();
-const completedDetailTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/**
+ * When each detail stops being listed. A time stamp, not a timer: a timer keeps the async
+ * context it was made in, and a detail is scheduled while its request runs, so a 120 s timer
+ * kept the framework's request store, the request and every chunk of its body alive that long.
+ */
+const completedDetailExpiry = new Map<string, number>();
 const completedDetailBytes = new Map<string, number>();
 let totalCompletedDetailBytes = 0;
 
@@ -61,10 +66,12 @@ function deleteCompletedDetail(id: string) {
     totalCompletedDetailBytes - (completedDetailBytes.get(id) ?? 0)
   );
   completedDetailBytes.delete(id);
-  const existingTimer = completedDetailTimers.get(id);
-  if (existingTimer) {
-    clearTimeout(existingTimer);
-    completedDetailTimers.delete(id);
+  completedDetailExpiry.delete(id);
+}
+
+function dropExpiredCompletedDetails(now = Date.now()) {
+  for (const [id, expiresAt] of completedDetailExpiry) {
+    if (expiresAt <= now) deleteCompletedDetail(id);
   }
 }
 
@@ -80,6 +87,7 @@ function trimCompletedDetails() {
 }
 
 export function getCompletedDetails(): Map<string, PendingRequestDetail> {
+  dropExpiredCompletedDetails();
   return completedDetails;
 }
 
@@ -88,21 +96,23 @@ export function getCompletedDetails(): Map<string, PendingRequestDetail> {
  * @returns The cache's estimated payload-byte total.
  */
 export function getCompletedDetailsByteSize(): number {
+  dropExpiredCompletedDetails();
   return totalCompletedDetailBytes;
 }
 
 /**
  * Read the completed-detail cache counters.
- * @returns Entry, cleanup-timer and estimated payload-byte counts.
+ * @returns Entry, scheduled-cleanup and estimated payload-byte counts.
  */
 export function getCompletedDetailsCacheStats(): {
   entries: number;
   cleanupTimers: number;
   bytes: number;
 } {
+  dropExpiredCompletedDetails();
   return {
     entries: completedDetails.size,
-    cleanupTimers: completedDetailTimers.size,
+    cleanupTimers: completedDetailExpiry.size,
     bytes: totalCompletedDetailBytes,
   };
 }
@@ -114,6 +124,7 @@ export function getCompletedDetailsCacheStats(): {
  * @throws If `detail` contains a value that `structuredClone` cannot copy.
  */
 export function storeCompletedDetail(input: PendingRequestDetail): boolean {
+  dropExpiredCompletedDetails();
   const detail = capStreamChunks(input);
   const inputBytes = estimateRetainedBytes(detail);
   if (inputBytes > MAX_COMPLETED_DETAILS_BYTES) {
@@ -134,19 +145,15 @@ export function storeCompletedDetail(input: PendingRequestDetail): boolean {
   return completedDetails.has(detail.id);
 }
 
+/** The detail stops being listed 120 s from now (from the last call for the same id). */
 export function scheduleCompletedDetailCleanup(id: string) {
-  const existingTimer = completedDetailTimers.get(id);
-  if (existingTimer) clearTimeout(existingTimer);
-  const timer = setTimeout(() => {
-    deleteCompletedDetail(id);
-  }, COMPLETED_DETAIL_TTL_MS);
-  timer.unref?.();
-  completedDetailTimers.set(id, timer);
+  // Delete first so the expiry map stays in schedule order.
+  completedDetailExpiry.delete(id);
+  completedDetailExpiry.set(id, Date.now() + COMPLETED_DETAIL_TTL_MS);
 }
 
 export function clearCompletedDetails() {
-  for (const timer of completedDetailTimers.values()) clearTimeout(timer);
-  completedDetailTimers.clear();
+  completedDetailExpiry.clear();
   completedDetails.clear();
   completedDetailBytes.clear();
   totalCompletedDetailBytes = 0;

@@ -38,6 +38,8 @@ export interface FreeBudgetPerModel extends Pick<FreeTierSummaryRow, "eligibilit
   freeType: string;
   poolKey: string | null;
   tos: string;
+  /** The provider may use the prompts of this free tier to improve its products. */
+  trainsOnPrompts?: boolean;
   routable?: boolean;
   inRelease?: boolean;
 }
@@ -98,11 +100,11 @@ interface FreeBudgetLabels {
   title: string;
   remaining: (remaining: string, percent: number, total: string) => string;
   steadyMonth: string;
-  firstMonth: string;
   usedThisMonth: string;
   segmentHint: string;
   boost: (tokens: string) => string;
   uncapped: string;
+  uncappedTrainsOnPrompts: (providers: string) => string;
   gated: (tokens: string) => string;
   tosRestricted: (count: number) => string;
   provider: string;
@@ -118,6 +120,7 @@ interface FreeBudgetLabels {
   tosColumn: string;
   rowNotRoutable: string;
   rowNotInRelease: string;
+  rowTrainsOnPrompts: string;
   curatedOn: (date: string) => string;
 }
 
@@ -128,11 +131,11 @@ export function getFreeBudgetLabels(
     title: t("title"),
     remaining: (remaining, percent, total) => t("remaining", { remaining, percent, total }),
     steadyMonth: t("steadyMonth"),
-    firstMonth: t("firstMonth"),
     usedThisMonth: t("usedThisMonth"),
     segmentHint: t("segmentHint"),
     boost: (tokens) => t("boost", { tokens }),
     uncapped: t("uncapped"),
+    uncappedTrainsOnPrompts: (providers) => t("live.uncappedTrainsOnPrompts", { providers }),
     gated: (tokens) => t("gatedQuota", { tokens }),
     tosRestricted: (count) => t("tosRestricted", { count }),
     provider: t("provider"),
@@ -146,6 +149,7 @@ export function getFreeBudgetLabels(
     tosColumn: t("tosColumn"),
     rowNotRoutable: t("live.rowNotRoutable"),
     rowNotInRelease: t("live.rowNotInRelease"),
+    rowTrainsOnPrompts: t("live.rowTrainsOnPrompts"),
     curatedOn: (date) => t("curatedOn", { date }),
     freeTypes: {
       "recurring-daily": t("freeType.daily"),
@@ -359,21 +363,22 @@ function BudgetRemaining({
 }
 
 function BudgetRowStatus({ row, labels }: { row: FreeBudgetPerModel; labels: FreeBudgetLabels }) {
-  if (row.routable === false) {
-    return (
-      <span className="block whitespace-normal text-xs text-text-muted">
-        {labels.rowNotRoutable}
-      </span>
-    );
-  }
-  if (row.routable && row.inRelease === false) {
-    return (
-      <span className="block whitespace-normal text-xs text-text-muted">
-        {labels.rowNotInRelease}
-      </span>
-    );
-  }
-  return null;
+  const status =
+    row.routable === false
+      ? labels.rowNotRoutable
+      : row.routable && row.inRelease === false
+        ? labels.rowNotInRelease
+        : null;
+  return (
+    <>
+      {status && <span className="block whitespace-normal text-xs text-text-muted">{status}</span>}
+      {row.trainsOnPrompts === true && (
+        <span className="block whitespace-normal text-xs text-warning">
+          {labels.rowTrainsOnPrompts}
+        </span>
+      )}
+    </>
+  );
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -400,7 +405,6 @@ export function FreeBudgetView({
   locale?: string;
 }) {
   const {
-    firstMonthRealisticTokens,
     usedThisMonth,
     perModel,
     boostMonthlyTokens = 0,
@@ -425,6 +429,10 @@ export function FreeBudgetView({
   // with no credential. Listing them here would invite users to call providers
   // that reject them.
   const keylessModels = perModel.filter((m) => noCredentialProviders.includes(m.provider));
+  // The uncapped tiers have no table row, so their training note is said at their list.
+  const uncappedTraining = uncappedProviders.filter((p) =>
+    perModel.some((m) => m.provider === p && m.trainsOnPrompts === true)
+  );
   const keylessProviders = Array.from(new Set(keylessModels.map((m) => m.provider))).sort();
 
   // Table rows: only entries with real budget; hide-ToS-avoid + search + provider + keyless filters; sorted.
@@ -456,13 +464,8 @@ export function FreeBudgetView({
       </div>
 
       {/* KPI tiles */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 px-3 pt-3">
+      <div className="grid grid-cols-2 gap-2 px-3 pt-3">
         <Kpi label={labels.steadyMonth} value={monthlyHeadline} />
-        <Kpi
-          label={labels.firstMonth}
-          value={`~${fmt(firstMonthRealisticTokens)}`}
-          valueClass="text-success"
-        />
         <Kpi
           label={labels.usedThisMonth}
           value={usedThisMonth === null ? "—" : fmt(usedThisMonth)}
@@ -548,6 +551,11 @@ export function FreeBudgetView({
               </span>
             ))}
           </div>
+          {uncappedTraining.length > 0 && (
+            <p className="mt-1 text-2xs text-warning">
+              {labels.uncappedTrainsOnPrompts(uncappedTraining.join(", "))}
+            </p>
+          )}
         </Card.Section>
       )}
       {gatedRecurringTokens > 0 && (

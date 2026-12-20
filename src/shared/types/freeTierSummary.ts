@@ -7,14 +7,6 @@ export interface FreeTierSummarySource {
   servedAt: string;
 }
 
-export interface FreeTierSummaryRowSum {
-  method: "row-sum-v1";
-  liveTokens: number;
-  retiredTokens: number;
-  totalTokens: number;
-  retiredShare: number;
-}
-
 export interface FreeTierActivePromotions {
   tokens: number;
   count: number;
@@ -44,8 +36,10 @@ export interface FreeTierSummary extends Omit<FreeModelTotals, "perModel"> {
   catalogSource: "baseline";
   noCredentialProviders: string[];
   source: FreeTierSummarySource;
-  rowSum: FreeTierSummaryRowSum;
-  rowSumSource: FreeTierSummarySource["kind"];
+  /** The day the public headline (`headline`, `realTokens`) is counted for. */
+  headlineAsOf: string;
+  /** Providers whose rows make up the headline. */
+  headlineProviders: string[];
   realTokens: number;
   socialGatedTokens: number;
   activePromotions: FreeTierActivePromotions | null;

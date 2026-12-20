@@ -2,9 +2,7 @@
 // feed only computeRowSumMirror. An ended offer counts for 12 months after retirement. A revived
 // row keeps its entry with revivedAt so the row-sum can use the larger of the two quotas.
 // Providers listed in docs/reference/REMOVED_PROVIDERS.md are excluded.
-// The catalog row of a retired offer stays in FREE_MODEL_BUDGETS as `discontinued` with
-// `monthlyTokens: 0` and `creditTokens: 0` for at least one release cycle; its last quota lives
-// only here. Invariants: tests/unit/free-catalog-retired-ledger.test.ts.
+// The catalog row of a retired offer leaves FREE_MODEL_BUDGETS; its last quota lives only here.
 
 export interface RetiredFreeRow {
   provider: string;
@@ -595,5 +593,21 @@ export const RETIRED_FREE_ROWS: RetiredFreeRow[] = [
     "id-retired",
     "public-page https://platform.publicai.co/models (2026-12-04) — The model ID is absent from the gateway catalog",
     "2026-12-04"
+  ),
+  ...retireUnmetered(
+    "gemini",
+    "gemini-free",
+    ["gemini-2.5-flash"],
+    "id-retired",
+    "public-page https://ai.google.dev/gemini-api/docs/deprecations (2026-12-20) — gemini-2.5-flash: shutdown date December 1, 2026",
+    "2026-12-20"
+  ),
+  ...retireUnmetered(
+    "openrouter",
+    "openrouter-free",
+    ["baidu/ernie-5.5-flash-preview:free", "particle-ai/particle-1:free", "recursive/flint-v1.0:free"],
+    "id-retired",
+    "api-public https://openrouter.ai/api/v1/models (2026-12-20) — the ids are no longer listed",
+    "2026-12-20"
   ),
 ];

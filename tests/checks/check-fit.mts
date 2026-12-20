@@ -216,6 +216,18 @@ check(
     !("HOST" in (deploy.env?.defaults ?? {})),
   JSON.stringify({ start: deploy.start, health: deploy.health })
 );
+// The keys that seal the data (credentials, API key checks, passkeys) are made by TRouteAI in
+// DATA_DIR/server.env, inside the kept folder, so a move or a restore carries them with the data.
+// A value the panel generates lives in the website's settings instead, apart from that folder.
+check(
+  "deploy file: the panel generates no key that seals data, and keeps the data folder",
+  !["JWT_SECRET", "API_KEY_SECRET", "STORAGE_ENCRYPTION_KEY"].some((k) =>
+    (deploy.env?.generate ?? []).includes(k)
+  ) &&
+    Array.isArray(deploy.keep) &&
+    deploy.keep.includes(`${deploy.env?.defaults?.DATA_DIR}/`),
+  JSON.stringify({ generate: deploy.env?.generate, keep: deploy.keep })
+);
 
 // ── The command, the first password, flags over the settings file ──────────
 {

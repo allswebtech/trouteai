@@ -24,6 +24,16 @@ if (process.env.SHUTDOWN_WEBHOOK_CHILD === "1") {
     return realClearInterval(handle);
   }) as typeof clearInterval;
 
+  // A running server has the modules the stop uses loaded (as in check-w2-shutdown-timeout).
+  // Loaded by the stop itself, on a busy computer they took the 3.5 s the stop has here.
+  await Promise.all([
+    import("../../src/lib/providers/connectionFollowUps.ts"),
+    import("../../src/lib/spend/batchWriter.ts"),
+    import("../../src/lib/logRotation.ts"),
+    import("../../src/shared/utils/loggerResource.ts"),
+    import("../../src/lib/usage/callLogs.ts"),
+    import("../../src/lib/db/proxyTraffic.ts"),
+  ]);
   const { createWebhook } = await import("../../src/lib/db/webhooks.ts");
   const { enqueueWebhookDeliveries } = await import(
     "../../src/lib/db/webhookDeliveries.ts"

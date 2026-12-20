@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: TRouteAI API
-  version: 1.2.2
+  version: 1.3.0
   description: |
     TRouteAI is a local-first AI API proxy router. It provides an OpenAI-compatible
     endpoint that routes requests to multiple AI providers with load balancing,
@@ -10230,6 +10230,83 @@ paths:
             Machine credential refused. Selective transfer requires the dashboard session or
             the local CLI (or login disabled); API keys of any scope and `oma_` access tokens
             get 403.
+  /api/settings/backup/export:
+    post:
+      tags:
+        - Settings
+      summary: "POST settings › backup › export"
+      description: >-
+        One file with the settings, provider accounts, provider nodes, combos, teams and API
+        keys, made while the gateway runs (no stop). The readable part carries no credential:
+        accounts and keys as metadata, secret settings and node header values by name. With
+        `includeSecrets: true` the full accounts, keys, the team each key bills to, the secret
+        settings and the node header values are added, sealed under the passphrase (scrypt +
+        AES-256-GCM). Not in the file: model-to-combo mappings, reasoning routing rules, key
+        groups, model aliases, custom models, pricing, proxy settings and usage. With hide paid
+        models on, combos leave out their paid steps. An empty body is a backup without secrets.
+      x-always-protected: true
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                includeSecrets:
+                  type: boolean
+                passphrase:
+                  type: string
+                  minLength: 12
+                  description: Needed when includeSecrets is true.
+      responses:
+        "200":
+          description: Backup file (`format` trouteai-settings-backup, `version` 1).
+        "400":
+          description: Invalid body, or secrets asked without a passphrase of 12 characters.
+        "403":
+          description: >-
+            Machine credential refused: the dashboard session or the local CLI (or login
+            disabled) only; API keys of any scope and `oma_` access tokens get 403.
+  /api/settings/backup/import:
+    post:
+      tags:
+        - Settings
+      summary: "POST settings › backup › import"
+      description: >-
+        Writes a settings backup into this install: upsert by id, nothing deleted, and what the
+        file does not carry stays as it is. A combo or team whose name exists here under another
+        id updates the local one (its id, model mappings, routing rules and keys stay). A safety
+        copy of the database is always made first, also with automatic backups off; when it cannot
+        be made, nothing is imported. Provider accounts, API keys, the team each key bills to and
+        node header values come back only from the sealed part and need its passphrase; without it
+        the settings, nodes, teams and combos are restored, those stay as they are here, and the
+        answer says `secrets` skipped. The password, the login switch and the settings that need
+        password re-auth are never written.
+      x-always-protected: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [backup]
+              properties:
+                backup:
+                  type: object
+                  description: A file from POST /api/settings/backup/export.
+                passphrase:
+                  type: string
+      responses:
+        "200":
+          description: >-
+            Counts written (settings, providerNodes, combos, teams, providers, apiKeys) and
+            `secrets`: restored, skipped or none.
+        "400":
+          description: Not a settings backup file, or a wrong passphrase.
+        "403":
+          description: Machine credential refused, as for the export.
+        "500":
+          description: The safety copy of the database could not be made; nothing was imported.
   /api/settings/transfer/export:
     post:
       tags:

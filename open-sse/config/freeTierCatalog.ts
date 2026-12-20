@@ -1,58 +1,11 @@
 /**
- * Free-tier monthly token budget catalog.
+ * Terms-of-service verdicts per provider for free-tier use through a gateway (`FREE_TIER_TOS`).
  *
- * Hand-seeded from the 2026-06-05 per-provider research snapshot. Each value is
- * the UPPER-BOUND of a provider's DOCUMENTED recurring monthly free tokens
- * (explicit daily/monthly token cap, or documented RPD × ~800 tokens × 30).
- *
- * Deliberately EXCLUDED (rate-limit-only, no published token cap — theoretical,
- * not granted): tencent, siliconflow, nvidia, baidu, publicai, sparkdesk,
- * gemini (no per-model limits published since 2025-12). Ollama Cloud ended its
- * free tier on 2026-11-09.
- * One-time signup credits and discontinued tiers are excluded (do not recur).
- *
- * 2026-11-23 re-audit: each value is the pool-deduped recurring quota of the provider's
- * ungated rows in the per-model catalog (`freeModelCatalog.data.ts`), so the two catalogs
- * agree. Ended offers (mistral, llm7, bluesminds, arcee-ai, huggingchat,
- * huggingface) and doubao (no recurring quota in the per-model catalog) left this map.
- * The restored Nara and Navy quotas require Telegram and Discord, respectively, and stay outside this map.
+ * The free-token figure is not built here: it comes only from the per-model catalog
+ * (`computePublicFreeHeadline()` in `./freeModelCatalog.ts`). The per-provider token sum that
+ * lived here was removed so no second figure can be shown.
  */
 export type TosVerdict = "ok" | "caution" | "ambiguous" | "avoid" | "unknown";
-
-export const FREE_TIER_BUDGETS: Record<string, number> = {
-  groq: 24_000_000,
-  "cloudflare-ai": 22_700_000,
-  xkiro: 15_000_000,
-  bazaarlink: 1_440_000,
-  openrouter: 1_200_000,
-  cohere: 800_000,
-  sambanova: 480_000,
-  morph: 160_000,
-  kiro: 25_000,
-  "zylo-api": 6_000_000,
-  requesty: 4_800_000,
-  routeway: 4_800_000,
-  gitlawb: 3_600_000,
-  onomeo: 3_456_000,
-  dgrid: 2_400_000,
-  "naga-ac": 2_400_000,
-  "meganova-ai": 1_200_000,
-  "free-ai": 800_000,
-  kenari: 1_200_000,
-  kiosapi: 1_200_000,
-  plugsky: 7_500_000,
-  septor: 1_200_000,
-  meldport: 3_000_000,
-  lucidity: 1_920_000,
-  synap: 1_500_000,
-  "bee-heossi": 2_000_000,
-  miapi: 80_000,
-  hanzo: 1_200_000,
-  inferbase: 1_200_000,
-  jamaibase: 3_000_000,
-  dreamprompting: 15_000_000,
-  rewind: 150_000,
-};
 
 /**
  * Providers whose terms PROHIBIT routing through a self-hosted proxy or forbid
@@ -126,43 +79,3 @@ export const FREE_TIER_TOS: Record<string, TosVerdict> = {
   tensormesh: "caution",
   runanywhere: "caution",
 };
-
-export interface FreeTierTotals {
-  documentedMonthlyTokens: number;
-  providerCount: number;
-  byProvider: Array<{ id: string; monthlyTokens: number; tos: TosVerdict }>;
-  headline: string;
-}
-
-function billions(n: number): string {
-  return n >= 1e9 ? (n / 1e9).toFixed(2) + "B" : Math.round(n / 1e6) + "M";
-}
-
-/**
- * Sum the documented free-tier budgets. `excludeTosAvoid` drops providers whose
- * terms prohibit proxy use (not usable headroom).
- *
- * @deprecated Superseded by the per-MODEL catalog. Use
- * `computeFreeModelTotals()` from `./freeModelCatalog.ts` — it is the canonical
- * source behind `/api/free-tier/summary`. This per-provider aggregator is retained
- * only for reference; the
- * `FREE_TIER_TOS` map below is still used as the ToS source of truth.
- */
-export function computeFreeTierTotals(opts: { excludeTosAvoid?: boolean } = {}): FreeTierTotals {
-  const byProvider = Object.entries(FREE_TIER_BUDGETS)
-    .map(([id, monthlyTokens]) => ({
-      id,
-      monthlyTokens,
-      tos: (FREE_TIER_TOS[id] ?? "caution") as TosVerdict,
-    }))
-    .filter((p) => !(opts.excludeTosAvoid && p.tos === "avoid"))
-    .sort((a, b) => b.monthlyTokens - a.monthlyTokens);
-
-  const documentedMonthlyTokens = byProvider.reduce((s, p) => s + p.monthlyTokens, 0);
-  return {
-    documentedMonthlyTokens,
-    providerCount: byProvider.length,
-    byProvider,
-    headline: `over ${billions(documentedMonthlyTokens)} documented free tokens/month across ${byProvider.length}+ providers`,
-  };
-}

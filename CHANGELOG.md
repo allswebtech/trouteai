@@ -3,6 +3,69 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.3.0 (2026-12-20): a built-in Free combo, one free-token figure, quick stops, settings backup
+
+Updating from 1.2.2 keeps your accounts, keys and combos. No database changes.
+
+### New
+
+- **A built-in Free combo.** **Combos**, **Free** makes a combo over the official free tiers you
+  connected, in this order: OVHcloud (its free tier needs no key), Groq, SambaNova, Cloudflare,
+  Gemini and OpenRouter's free models. When one tier is at its limit the request goes to the next,
+  and the tier waits until its own reset: the time its answer names (Groq, SambaNova, OVHcloud) or
+  its fixed hour (Cloudflare and OpenRouter at 00:00 UTC, Gemini at midnight Pacific time). Only
+  providers you connected are used. Gemini's free tier may use your prompts to improve Google's
+  products: the template, the Gemini step and the **Free tiers** page say so. The old free-stack
+  template is gone.
+- **One free-token figure, with its date.** The **Free tiers** page, `GET /api/free-tier/summary`
+  and the README show one monthly figure, counted only from free tiers that hold: one account each,
+  no card, deposit or ID check, terms that allow this use, and each provider's own page read for
+  this release. The page says how many providers it comes from and the date it is counted for.
+  Free tiers whose prompts may train the provider's models say so on the page.
+- **Every free catalog row names its source and the day it was checked**, and offers that ended
+  are out of the catalog. A weekly job in the repository re-reads each cited page and proposes the
+  changes for a person to check; it never changes the catalog by itself.
+- **Settings backup without a stop.** `POST /api/settings/backup/export` gives one file with the
+  settings, accounts, provider nodes, combos, teams and API keys while TRouteAI runs; credentials,
+  node header values and the team each key bills to are in it only when asked for, and then
+  sealed under a passphrase of at least 12 characters (the readable part has the header names
+  only). Model-to-combo mappings, reasoning routing rules, key groups, model aliases, custom
+  models, pricing, proxy settings and usage are not in it. `POST /api/settings/backup/import`
+  writes it back by id and deletes nothing: what the file does not carry stays, and a combo or
+  team whose name exists under another id updates the one here, so its mappings and keys stay.
+  A safety copy of the database is always made first, also with automatic backups off; when it
+  cannot be made, nothing is imported. Both need the dashboard sign-in or the local command's
+  token; an API key is refused.
+
+### Fixed
+
+- **JSON imports keep what hangs on a combo and the whole provider node.** An import used to
+  replace each combo row, which deleted its model-to-combo mappings and reasoning routing rules,
+  and a combo of the same name under another id took the place of the one here. Provider nodes
+  lost their chat and models paths, custom headers, icon, custom JSON config and daily reset. A
+  team whose name existed under another id failed the whole import.
+- **A stop ends in seconds.** Closing the database at a stop set off the settings watch, which
+  opened the database again and checked the whole file; on a large database on a busy computer
+  that held the stop past the service manager's wait (90 seconds), which then killed it. The stop
+  now closes the database once, and the `trouteai` command ends a server that is still running 20
+  seconds after the stop signal.
+- **Long requests no longer stay in memory after their answer.** Each finished request was kept,
+  with its whole body, for two more minutes by the timer that clears its dashboard detail: about
+  150 MB at two requests at a time with a coding tool's long conversations. It is freed when the
+  answer ends.
+- **On SixPanel, the keys that seal your data stay with your data.** The package's `sixpanel.json`
+  had SixPanel make `JWT_SECRET`, `API_KEY_SECRET` and `STORAGE_ENCRYPTION_KEY` and keep them in the
+  website's settings, apart from the data folder. A copy of the data folder without those settings
+  (a new website made from the file, a restore into a website made again) then started with new
+  keys, and the stored provider credentials, API keys and passkeys no longer opened. A new website
+  now gets the keys from TRouteAI in its data folder (`server.env`), which deploys keep and backups
+  carry. An existing website keeps the keys SixPanel made for it; nothing to do.
+
+### Under the hood
+
+- The README says SixPanel is made by the same authors as TRouteAI and is optional.
+- A stop check of the test suite no longer fails on a busy computer.
+
 ## 1.2.2 (2026-12-17): no empty Kiro answers, overage shown apart, quieter logs, security updates
 
 Updating from 1.2.1 keeps your accounts, keys and combos. One setting changes: how long usage

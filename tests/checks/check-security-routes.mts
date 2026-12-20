@@ -95,6 +95,8 @@ const ROUTES: Array<[string, string, Tier]> = [
   ["/api/quota/pools/[id]/schedules", "GET,PUT", "MANAGEMENT"],
   ["/api/resilience/connections", "GET", "LOCAL_ONLY"],
   ["/api/resilience/cooldowns", "GET,POST", "MANAGEMENT"],
+  ["/api/settings/backup/export", "POST", "ALWAYS_PROTECTED"],
+  ["/api/settings/backup/import", "POST", "ALWAYS_PROTECTED"],
   ["/api/settings/banked-reset-auto/history", "GET", "MANAGEMENT"],
   ["/api/settings/cache-config/embedding-options", "GET", "MANAGEMENT"],
   ["/api/settings/cache-config/test-embedding", "POST", "MANAGEMENT"],

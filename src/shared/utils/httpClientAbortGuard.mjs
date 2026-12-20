@@ -338,8 +338,18 @@ export function isHandledStreamLifecycleError(err) {
  *   "uncaughtException" / "unhandledRejection"); absent/empty for rejections.
  * @returns {boolean} true => swallow (log only), false => re-throw / let crash.
  */
+/**
+ * A database call that came after the server's stop closed the database
+ * (`DbClosedForShutdownError`, src/lib/db/core.ts): a timer or a request cut by the stop.
+ * The process is about to exit; ending it with a crash would only change its exit code.
+ */
+function isDbClosedForShutdownError(err) {
+  return Boolean(err && typeof err === "object" && err.code === "DB_CLOSED_FOR_SHUTDOWN");
+}
+
 export function shouldSwallowUncaught(err, origin) {
   if (
+    !isDbClosedForShutdownError(err) &&
     !isClientAbortError(err) &&
     !isRecoverableUpstreamTimeoutError(err) &&
     !isIntentionalComboAbort(err) &&

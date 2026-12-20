@@ -84,6 +84,10 @@ releases; if you run one of them, update with `trouteai update`.
 - **Combos with fallback.** In order, round robin, weighted, cost-optimized and 15 more routing
   strategies. An account whose usage limit (5-hour, weekly, daily) is used up is skipped without
   a request until it resets, then used again by itself.
+- **Free tiers, counted honestly.** The built-in Free combo uses the free tiers you connect
+  (OVHcloud needs no key) and moves to the next one when a limit is reached.
+  <!-- free-tokens:start -->**~57M free tokens a month** from the free tiers of 10 providers, one account each, no card, deposit or ID check, counted from the providers' own pages as of 2026-12-20. Each provider sets its own limits and can change them.<!-- free-tokens:end -->
+  You use your own accounts under each provider's terms.
 - **Made for coding agents.** Claude Code model discovery, effort and thinking settings passed
   through, the conversation sent exactly as the client built it, and context-limit errors
   returned in the wording the agent recovers from (it compacts and goes on).
@@ -272,13 +276,16 @@ a combo name or a `provider/model` id. Codex CLI talks to `/v1/responses`.
 ### SixPanel (recommended)
 
 [SixPanel](https://www.allsweb.com/sixpanel) is a free hosting control panel that turns a server
-you rent (a VPS) into your own hosting platform. It installs TRouteAI straight from npm:
+you rent (a VPS) into your own hosting platform. It is made by the same authors as TRouteAI, and it
+is optional: TRouteAI runs the same under the other panels below or with no panel at all. It
+installs TRouteAI straight from npm:
 
 - Nothing is built on the server. A deploy downloads the prebuilt `trouteai` package, checks it
   against the checksum npm publishes and installs it in about 15 seconds.
 - Nothing to configure. The package carries its own
   [`sixpanel.json`](https://github.com/allswebtech/trouteai/blob/main/sixpanel.json): the start
-  command, the health check, the data folder to keep and the secret keys to generate.
+  command, the health check and the data folder to keep. TRouteAI makes the keys that seal its
+  data in that folder on the first start, so they stay with the data on a move or a restore.
 - HTTPS is free and renews itself.
 - The data folder is kept between deploys and is part of SixPanel's backups.
 - A new version goes live only after it answers, and you can roll back from the **Deploys** page.
@@ -402,6 +409,19 @@ Leave `BRAND_CREDIT` empty to hide it (the default).
   SixPanel: see [above](#sixpanel-recommended))
 - Back up the data folder (`~/.trouteai` or your `DATA_DIR`). It holds the database, your
   settings and the key that decrypts your provider credentials.
+- Settings backup while TRouteAI runs: `POST /api/settings/backup/export` gives one file with the
+  settings, provider accounts, provider nodes, combos, teams and API keys. Its readable part holds
+  no credential: accounts and keys as metadata, secret settings and node header values by name
+  only. With `includeSecrets` and a passphrase of at least 12 characters, the credentials, the
+  node header values and the team each key bills to are added, sealed. The file does not hold
+  model-to-combo mappings, reasoning routing rules, key groups, model aliases, custom models,
+  pricing, proxy settings or usage; with **Hide paid models** on, combos leave out their paid
+  steps. `POST /api/settings/backup/import` writes the file back by id and deletes nothing: what
+  the file does not carry stays as it is, and a combo or team whose name exists under another id
+  updates the one here (its id, mappings and keys stay). Without the passphrase, accounts, keys,
+  key teams and header values are left as they are. A safety copy of the database is always made
+  first, also with automatic backups off; when it cannot be made, nothing is imported. Both need
+  the dashboard sign-in or the local command's token.
 - Environment variables: see [`.env.example`](https://github.com/allswebtech/trouteai/blob/main/.env.example)
 - What changed in each version: [CHANGELOG.md](https://github.com/allswebtech/trouteai/blob/main/CHANGELOG.md)
 

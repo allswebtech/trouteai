@@ -20,6 +20,7 @@ import util from "node:util";
 
 import { getDefaultDataDir } from "./cli/data-dir.mjs";
 import { createKeyCommand } from "./cli/create-key.mjs";
+import { armStopDeadline, resolveStopDeadlineMs } from "./cli/stop-deadline.mjs";
 import { updateCheckEnabled } from "./cli/update-check.mjs";
 import { ensureExternalLinks } from "../scripts/build/buildExternals.mjs";
 import { envHasExplicitHeapFlag, resolveMaxOldSpaceMb } from "../scripts/build/runtime-env.mjs";
@@ -634,6 +635,8 @@ function runWithHeapCap(dataDirFlag) {
       resolve(false);
       return;
     }
+    let deadline = null;
+    let killedAtDeadline = false;
     const forward = (signal) => {
       // Ctrl+C reaches the child too (same process group); a repeat signal is harmless.
       // On Windows kill() terminates at once (no drain), so only keep the parent alive.
@@ -643,6 +646,13 @@ function runWithHeapCap(dataDirFlag) {
         try {
           child.kill(signal);
         } catch {}
+        const waitMs = resolveStopDeadlineMs(pick("SHUTDOWN_TIMEOUT_MS"));
+        deadline ??= armStopDeadline(child, waitMs, () => {
+          killedAtDeadline = true;
+          console.error(
+            `  The server did not stop within ${Math.round(waitMs / 1000)} s of the signal; ended it.`
+          );
+        });
       }
     };
     const signals =
@@ -669,6 +679,7 @@ function runWithHeapCap(dataDirFlag) {
             return;
           } catch {}
         }
+        if (killedAtDeadline) process.exit(1);
         const signalNumber = signal ? os.constants.signals[signal] : undefined;
         process.exit(code ?? (signalNumber ? 128 + signalNumber : 1));
       });

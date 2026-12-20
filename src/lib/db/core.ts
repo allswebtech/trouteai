@@ -559,6 +559,8 @@ const { tables: SCHEMA_TABLES_SQL, indexes: SCHEMA_INDEXES_SQL } =
 declare global {
   // The swap guard must be shared by every bundle that uses the DB singleton.
   var __trouteaiDbSwapInProgress: boolean | undefined;
+  // Set when the server's stop closed the database: from then on nothing opens it again.
+  var __trouteaiDbClosedForShutdown: boolean | undefined;
   // Cycle-breaker counter for the probe-failed/restore cascade. Survives
   // Next.js HMR re-evaluations so concurrent subsystems all see the same
   // count and we abort with a clear error instead of looping forever.
@@ -986,6 +988,19 @@ export class DbRestoreInProgressError extends Error {
   }
 }
 
+/**
+ * The database was closed by the server's stop. Opening it again would run the whole start
+ * sequence (migrations, a full quick_check) synchronously, which on a large database holds the
+ * event loop past the service manager's stop wait.
+ */
+export class DbClosedForShutdownError extends Error {
+  readonly code = "DB_CLOSED_FOR_SHUTDOWN";
+  constructor() {
+    super("The database is closed because the server is stopping.");
+    this.name = "DbClosedForShutdownError";
+  }
+}
+
 export async function swapDbFileForRestore(swapFile: () => Promise<void>): Promise<SqliteDatabase> {
   if (globalThis.__trouteaiDbSwapInProgress) throw new DbRestoreInProgressError();
   globalThis.__trouteaiDbSwapInProgress = true;
@@ -1039,6 +1054,7 @@ export function getDbInstance(): SqliteDatabase {
   if (globalThis.__trouteaiDbSwapInProgress) throw new DbRestoreInProgressError();
   const existing = getDb();
   if (existing) return existing;
+  if (globalThis.__trouteaiDbClosedForShutdown) throw new DbClosedForShutdownError();
 
   if (isCloud || isBuildPhase) {
     if (isBuildPhase) {
@@ -1520,9 +1536,11 @@ export function pingDb(): boolean {
   }
 }
 
+/** Close the database for the server's stop; a later getDbInstance() is refused. */
 export async function shutdownDbInstance(): Promise<boolean> {
   clearDbHealthCheckScheduler();
   await managedHealth.stop(() => healthShutdown.abort());
+  globalThis.__trouteaiDbClosedForShutdown = true;
   return closeDbInstance();
 }
 

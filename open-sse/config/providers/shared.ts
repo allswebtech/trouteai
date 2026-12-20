@@ -501,6 +501,7 @@ export const CHAT_OPENAI_COMPAT_MODELS: Record<string, RegistryModel[]> = {
     "meta-llama/Llama-3.3-70B-Instruct",
   ]),
   ovhcloud: buildModels([
+    "gpt-oss-120b",
     "Meta-Llama-3_3-70B-Instruct",
     "Qwen2.5-Coder-32B-Instruct",
     "Mistral-Small-3.2-24B-Instruct-2506",

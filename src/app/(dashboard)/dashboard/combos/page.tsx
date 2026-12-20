@@ -145,6 +145,11 @@ import {
 import { DEAD_COMBO_CONFIG_KEYS } from "@/lib/combos/deadConfigKeys";
 import { modelFamily } from "@/lib/combos/invariants";
 import { hasComboModelPricing } from "@/lib/combos/pricingCoverage";
+import {
+  FREE_COMBO_NAME,
+  buildFreeComboModels,
+  freeComboStepTrainsOnPrompts,
+} from "@trouteai/open-sse/config/freeCombo.ts";
 import { resolveProviderAlias } from "@trouteai/open-sse/services/providerAlias.ts";
 import { resolveServerErrorMessage } from "@/lib/api/serverErrorMessage";
 import { useTranslations } from "next-intl";
@@ -592,9 +597,9 @@ const COMBO_TEMPLATE_FALLBACK = {
   costSaverDesc: "Cost-optimized routing for budget-first workloads.",
   balancedTitle: "Balanced load",
   balancedDesc: "Least-used routing to spread demand over time.",
-  freeStackTitle: "Free Stack ($0)",
-  freeStackDesc:
-    "Round-robin across free providers: Kiro, Qoder, Antigravity CLI. Zero cost, never stops.",
+  freeTitle: "Free",
+  freeDesc:
+    "The free tiers you connected, in order: OVHcloud (no key needed), Groq, SambaNova, Cloudflare, Gemini and OpenRouter free models. Moves to the next one at a limit. Gemini's free tier may use your prompts to improve Google's products.",
   paidPremiumTitle: "Paid Premium",
   paidPremiumDesc:
     "Round-robin across paid subscriptions: Cursor, Antigravity. Top-tier models, distributed load.",
@@ -602,17 +607,18 @@ const COMBO_TEMPLATE_FALLBACK = {
 
 const COMBO_TEMPLATES = [
   {
-    id: "free-stack",
+    id: "free",
     icon: "volunteer_activism",
-    titleKey: "templateFreeStack",
-    descKey: "templateFreeStackDesc",
-    fallbackTitle: COMBO_TEMPLATE_FALLBACK.freeStackTitle,
-    fallbackDesc: COMBO_TEMPLATE_FALLBACK.freeStackDesc,
-    strategy: "round-robin",
-    suggestedName: "free-stack",
+    titleKey: "templateFree",
+    descKey: "templateFreeDesc",
+    fallbackTitle: COMBO_TEMPLATE_FALLBACK.freeTitle,
+    fallbackDesc: COMBO_TEMPLATE_FALLBACK.freeDesc,
+    // In order, so a tier at its limit hands over to the next (see open-sse/config/freeCombo.ts).
+    strategy: "priority",
+    suggestedName: FREE_COMBO_NAME,
     isFeatured: true,
     config: {
-      maxRetries: 3,
+      maxRetries: 1,
       retryDelayMs: 500,
     },
   },
@@ -3425,23 +3431,6 @@ function ComboFormModal({
     );
   };
 
-  // these ids are a literal, so they drift whenever a provider catalog
-  // changes and the combo is created with targets that resolve to nothing. The
-  // three Qoder entries below replace `kimi-k2-thinking`, `qwen3-coder-plus` and
-  // `deepseek-v3.2`, which the Qoder registry no longer carries.
-  // `tests/unit/combo-preset-models-resolve-14077.test.ts` pins every entry
-  // against the registry so the next catalog change fails there instead of in a
-  // user's combo.
-  const FREE_STACK_PRESET_MODELS = [
-    { model: "agy/gemini-3.7-flash-low", weight: 0 },
-    { model: "kr/claude-sonnet-4.5", weight: 0 },
-    { model: "if/kimi-k2.7-code", weight: 0 },
-    { model: "if/qwen3.7-plus", weight: 0 },
-    { model: "if/deepseek-v4-pro", weight: 0 },
-    { model: "nvidia/llama-3.3-70b-instruct", weight: 0 },
-    { model: "groq/openai/gpt-oss-120b", weight: 0 },
-  ];
-
   // Found by the guard, not reported in the issue: Cursor carries no
   // `claude-4.6-opus-*` at all — that generation is sonnet-only there, and opus
   // lives under `claude-opus-5-*`. The sibling sonnet entry below resolves, which
@@ -3457,8 +3446,13 @@ function ComboFormModal({
     setStrategy(template.strategy);
     setConfig((prev) => ({ ...prev, ...template.config }));
     if (!name.trim()) setName(template.suggestedName);
-    if (template.id === "free-stack") {
-      setModels(FREE_STACK_PRESET_MODELS);
+    if (template.id === "free") {
+      // Only the providers this gateway has connections for (OVHcloud's needs no key).
+      setModels(
+        buildFreeComboModels(
+          (builderOptions.providers || []).map((provider) => provider.providerId)
+        )
+      );
     } else if (template.id === "paid-premium") {
       setModels(PAID_PREMIUM_PRESET_MODELS);
     }
@@ -4182,6 +4176,15 @@ function ComboFormModal({
                         <div className="text-3xs text-text-muted truncate">
                           {getComboStepKindLabel(t, entry)}
                         </div>
+                        {freeComboStepTrainsOnPrompts(entry.model) && (
+                          <div className="text-3xs text-warning whitespace-normal">
+                            {getI18nOrFallback(
+                              t,
+                              "builderStepTrainsOnPrompts",
+                              "Free tier: the provider may use your prompts to improve its products."
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       <ComboTargetOptions

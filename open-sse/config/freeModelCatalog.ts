@@ -103,6 +103,14 @@ export interface FreeModelBudget {
    * each gate in a comment next to the entry.
    */
   gates?: FreeGate[];
+  /**
+   * The provider page that proves this row (https), or null when no page does. A row without a
+   * source carries no tokens, so it feeds no figure. config/quality/free-catalog-evidence.json lists
+   * the same sources for the weekly re-read.
+   */
+  source: string | null;
+  /** The day (YYYY-MM-DD, UTC) `source` was last read and still said what this row says. */
+  checkedAt: string | null;
 }
 
 /** True when the row sits behind an identity or payment gate (legacy `eligibilityGate` included). */
@@ -310,10 +318,6 @@ export const FREE_TIER_BOOSTS: Record<
   },
 };
 
-function fmt(n: number): string {
-  return n >= 1e9 ? (n / 1e9).toFixed(2) + "B" : Math.round(n / 1e6) + "M";
-}
-
 // Sum a per-model numeric field, counting each shared pool once (max within the pool);
 // poolKey null => the model is independent and counts on its own.
 function dedupedSum(
@@ -434,18 +438,83 @@ export function computeFreeModelTotals(
     modelCount: models.length,
     poolCount,
     perModel: models.slice().sort((a, b) => b.monthlyTokens - a.monthlyTokens),
-    headline: `~${fmt(steadyRecurringTokens)} documented free tokens/month (steady), up to ~${fmt(firstMonthRealisticTokens)} in your first month with signup credits`,
+    // Internal description of these totals; the public sentence is computePublicFreeHeadline's.
+    headline: `${formatTokenHeadline(steadyRecurringTokens)} a month, each shared quota counted once`,
   };
 }
 
 /**
- * The public "real" free-token figure: the same catalog read without ToS-`avoid` rows. Every
- * public surface prints this, never `computeFreeModelTotals()` with defaults.
+ * A row holds for the public figure when its provider page was read at most this many days before
+ * the catalog date. The weekly re-read (scripts/free-catalog/reread.mjs) moves the day of every page
+ * that still says the same, so a row drops out only after two re-reads that could not confirm it.
+ */
+export const FREE_HEADLINE_MAX_AGE_DAYS = 14;
+
+const DAY_MS = 86_400_000;
+
+/** True when the row names its page and that page was read within the window before `asOf`. */
+export function isFreshFreeRow(
+  row: Pick<FreeModelBudget, "source" | "checkedAt">,
+  asOf: string = FREE_CATALOG_CURATED_AT
+): boolean {
+  if (!row.source || !row.checkedAt) return false;
+  const read = Date.parse(`${row.checkedAt}T00:00:00Z`);
+  const until = Date.parse(`${asOf}T00:00:00Z`);
+  if (!Number.isFinite(read) || !Number.isFinite(until)) return false;
+  return read <= until && until - read <= FREE_HEADLINE_MAX_AGE_DAYS * DAY_MS;
+}
+
+export interface PublicFreeHeadline extends FreeModelTotals {
+  /** The catalog date the figure is counted for (YYYY-MM-DD). */
+  asOf: string;
+  /** Providers whose rows make up the figure, sorted. */
+  providers: string[];
+}
+
+/**
+ * The one public free-token figure: rows that hold (`isFreshFreeRow`), without ToS-`avoid` rows and
+ * without card, deposit, ID or social gates, each shared pool counted once. Every public surface
+ * prints this, never `computeFreeModelTotals()` with defaults.
  */
 export function computePublicFreeHeadline(
-  opts: { entries?: Array<FreeModelBudget & { enabled?: boolean }> } = {}
-): FreeModelTotals {
-  return computeFreeModelTotals({ excludeTosAvoid: true, entries: opts.entries });
+  opts: { entries?: Array<FreeModelBudget & { enabled?: boolean }>; asOf?: string } = {}
+): PublicFreeHeadline {
+  const asOf = opts.asOf ?? FREE_CATALOG_CURATED_AT;
+  const entries = (opts.entries ?? FREE_MODEL_BUDGETS).filter((m) => isFreshFreeRow(m, asOf));
+  const totals = computeFreeModelTotals({ excludeTosAvoid: true, entries });
+  const providers = [
+    ...new Set(
+      totals.perModel
+        .filter(
+          (m) =>
+            m.monthlyTokens > 0 &&
+            STEADY_MONTHLY.has(m.freeType) &&
+            !isCountingGated(m) &&
+            !isSocialGated(m)
+        )
+        .map((m) => m.provider)
+    ),
+  ].sort();
+  const result = { ...totals, asOf, providers };
+  return { ...result, headline: formatPublicFreeHeadline(result) };
+}
+
+/** The headline sentence: the figure, its conditions and its date, in one place. */
+export function formatPublicFreeHeadline(
+  h: Pick<PublicFreeHeadline, "steadyRecurringTokens" | "providers" | "asOf">
+): string {
+  return (
+    `${formatTokenHeadline(h.steadyRecurringTokens)} free tokens a month from the free tiers of ` +
+    `${h.providers.length} providers, one account each, no card, deposit or ID check, counted ` +
+    `from the providers' own pages as of ${h.asOf}. Each provider sets its own limits and can ` +
+    `change them.`
+  );
+}
+
+/** The README line (between the free-tokens markers): the headline sentence, the figure in bold. */
+export function freeTokensReadmeLine(h: PublicFreeHeadline): string {
+  const figure = formatTokenHeadline(h.steadyRecurringTokens);
+  return h.headline.replace(`${figure} free tokens a month`, `**${figure} free tokens a month**`);
 }
 
 /**

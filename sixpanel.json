@@ -27,8 +27,7 @@
       "TROUTEAI_TRUST_PROXY": "loopback",
       "TROUTEAI_UPDATE_CHECK": "false",
       "NODE_DISABLE_COMPILE_CACHE": "1"
-    },
-    "generate": ["JWT_SECRET", "API_KEY_SECRET", "STORAGE_ENCRYPTION_KEY"]
+    }
   },
   "web": {
     "maxBodyMb": 64

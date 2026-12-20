@@ -1,0 +1,1013 @@
+{
+  "catalogCuratedAt": "2026-12-20",
+  "sources": [
+    {
+      "url": "https://agentrouter.org/api/status",
+      "checkedAt": "2026-11-28",
+      "rows": [
+        "agentrouter/gpt-5.6-sol"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://ai.byteplus.com/ark/region:ap-southeast-1/docs/free-tokens-only-mode",
+      "checkedAt": "2026-12-07",
+      "rows": [
+        "byteplus/deepseek-v4-1-flash-260910",
+        "byteplus/deepseek-v4-1-flash-261017",
+        "byteplus/deepseek-v4-1-flash-economy-261017",
+        "byteplus/deepseek-v4-flash-260425",
+        "byteplus/deepseek-v4-flash-ga-260731",
+        "byteplus/deepseek-v4-pro-260425",
+        "byteplus/deepseek-v4-pro-ga-260813",
+        "byteplus/dola-seed-2-1-turbo-260628",
+        "byteplus/glm-5-2-260617",
+        "byteplus/glm-5-3-flash-260828",
+        "byteplus/seed-2-0-code-preview-260328",
+        "byteplus/seed-2-0-lite-260428",
+        "byteplus/seed-2-0-mini-260428",
+        "byteplus/seed-2-0-pro-260328"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://ai.google.dev/gemini-api/docs/pricing",
+      "checkedAt": "2026-12-20",
+      "rows": [
+        "gemini/gemini-2.5-flash-lite",
+        "gemini/gemini-3-flash-preview",
+        "gemini/gemini-3.1-flash-lite",
+        "gemini/gemini-3.8-flash"
+      ],
+      "expect": [
+        "Content used to improve our products",
+        "Gemini 3.8 Flash",
+        "Free of charge"
+      ],
+      "pageHash": null
+    },
+    {
+      "url": "https://aihubmix.com/models",
+      "checkedAt": "2026-12-06",
+      "rows": [
+        "aihubmix/coding-kimi-k3-free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://antigravity.google/docs/models?app=antigravity",
+      "checkedAt": "2026-12-05",
+      "rows": [
+        "agy/gemini-4-hydrogen-high",
+        "agy/gemini-4-hydrogen-low",
+        "agy/gemini-4-hydrogen-medium",
+        "agy/gemini-4-hydrogen-xhigh"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://anyapi.ai/pricing",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "anyapi/inclusionai/ling-3.0-flash-fin:free",
+        "anyapi/inclusionai/ling-3.0-flash-sante:free",
+        "anyapi/qwen/qwen3.8-27b:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://api.empiriolabs.ai/v1/models",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "empiriolabs/glm-4-5-flash",
+        "empiriolabs/glm-4-6v-flash",
+        "empiriolabs/glm-4-7-flash"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://api.kilo.ai/api/gateway/models",
+      "checkedAt": "2026-12-02",
+      "rows": [
+        "kilo-gateway/kilo-auto/free",
+        "kilo-gateway/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "kilo-gateway/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "kilo-gateway/openrouter/free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://api.navy/#pricing",
+      "checkedAt": "2026-12-01",
+      "rows": [
+        "navy/deepseek-chat",
+        "navy/deepseek-v4-flash",
+        "navy/gemma-4-31b-it",
+        "navy/mistral-small-latest",
+        "navy/shared-pool"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://api.opper.ai/v3/models",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "opper/gemini/gemma-4-26b-moe",
+        "opper/gemini/gemma-4-31b",
+        "opper/poolside/laguna-s-2.1",
+        "opper/poolside/laguna-xs-2.1"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://apidocs.crazyrouter.com/en/api-quick-start-guide-7892814m0",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "crazyrouter/gpt-4o-mini"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://bazaarlink.ai/free",
+      "checkedAt": "2026-11-23",
+      "rows": [
+        "bazaarlink/auto:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://bee.heossi.com/pricing",
+      "checkedAt": "2026-12-06",
+      "rows": [
+        "bee-heossi/bee-cell"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://cloud.google.com/vertex-ai/generative-ai/docs/start/express-mode/overview",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "vertex/gemini-2.5-flash",
+        "vertex/gemini-2.5-flash-lite",
+        "vertex/gemini-2.5-pro",
+        "vertex/gemini-3-flash-preview",
+        "vertex/gemini-3.1-pro-preview"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://composite.lucidity.sh/docs/features.html",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "lucidity/baidu/ernie-5.5-flash-preview:free",
+        "lucidity/google/gemma-4-26b-a4b-it:free",
+        "lucidity/liquid/lfm-3-1.7b:free",
+        "lucidity/lucidityai/synth-2.5-flash",
+        "lucidity/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "lucidity/nvidia/nemotron-3.5-lightning:free",
+        "lucidity/nvidia/nemotron-3.5-super-vl:free",
+        "lucidity/particle-ai/particle-1:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://console.groq.com/docs/rate-limits.md",
+      "checkedAt": "2026-12-20",
+      "rows": [
+        "groq/openai/gpt-oss-120b",
+        "groq/openai/gpt-oss-20b",
+        "groq/openai/gpt-oss-safeguard-20b",
+        "groq/qwen/qwen3.8-27b"
+      ],
+      "expect": [
+        "| openai/gpt-oss-120b | 10 | 100 | 8K | 200K |",
+        "| openai/gpt-oss-20b | 10 | 100 | 8K | 200K |",
+        "| openai/gpt-oss-safeguard-20b | 3 | 100 | 2K | 200K |",
+        "| qwen/qwen3.8-27b | 10 | 100 | 8K | 200K |"
+      ],
+      "pageHash": null
+    },
+    {
+      "url": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "checkedAt": "2026-12-01",
+      "rows": [
+        "cloudflare-ai/@cf/mistral/mistral-7b-instruct-v0.2-lora"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "checkedAt": "2026-12-20",
+      "rows": [
+        "cloudflare-ai/@cf/google/gemma-4-26b-a4b-it",
+        "cloudflare-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "cloudflare-ai/@cf/mistralai/mistral-small-3.1-24b-instruct",
+        "cloudflare-ai/@cf/qwen/qwen2.5-coder-32b-instruct",
+        "cloudflare-ai/@cf/zai-org/glm-4.7-flash"
+      ],
+      "expect": [
+        "10,000 Neurons per day at no charge",
+        "All limits reset daily at 00:00 UTC",
+        "5500 neurons per M input tokens",
+        "36400 neurons per M output tokens"
+      ],
+      "pageHash": null
+    },
+    {
+      "url": "https://developers.sber.ru/docs/ru/gigachat/tariffs/individual-tariffs",
+      "checkedAt": "2026-12-07",
+      "rows": [
+        "gigachat/GigaChat-2-Max",
+        "gigachat/GigaChat-2-Pro"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.bigmodel.cn/cn/guide/start/pricing.md",
+      "checkedAt": "2026-12-07",
+      "rows": [
+        "bigmodel/glm-4-flash-250414",
+        "bigmodel/glm-4.1v-thinking-flash",
+        "bigmodel/glm-4.6v-flash",
+        "bigmodel/glm-4.7-flash",
+        "bigmodel/glm-4v-flash",
+        "bigmodel/glm-z1-flash"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.bytez.com/model-api/docs/billing.md",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "bytez/mistralai/Mistral-7B-Instruct-v0.3"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.cohere.com/docs/rate-limits",
+      "checkedAt": "2026-11-23",
+      "rows": [
+        "cohere/command-a-03-2025",
+        "cohere/command-a-reasoning-08-2025",
+        "cohere/command-a-vision-07-2025",
+        "cohere/command-r-08-2024",
+        "cohere/command-r-plus-08-2024",
+        "cohere/command-r7b-12-2024"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.dgrid.ai/ai-gateway/free-models-router.md",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "dgrid/dgridai/free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.hanzo.ai/docs/agents/",
+      "checkedAt": "2026-12-07",
+      "rows": [
+        "hanzo/enso-auto"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.llm.kiwi/limits",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "llm-kiwi/auto"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.meganova.ai/tiers/tier-1.md",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "meganova-ai/BruhzWater/Sapphira-L3.3-70b-0.1",
+        "meganova-ai/FallenMerick/MN-Violet-Lotus-12B",
+        "meganova-ai/Sao10K/L3-70B-Euryale-v2.1",
+        "meganova-ai/Sao10K/L3-8B-Stheno-v3.2",
+        "meganova-ai/Steelskull/L3.3-MS-Nevoria-70b",
+        "meganova-ai/meganova-ai/manta-flash-1.0",
+        "meganova-ai/meganova-ai/manta-mini-1.0",
+        "meganova-ai/mistralai/Mistral-Small-3.2-24B-Instruct-2506"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.naga.ac/build/rate-limits.md",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "naga-ac/baidu/ernie-5.5-flash-preview:free",
+        "naga-ac/dots-studio/dots-3-note-preview:free",
+        "naga-ac/google/gemini-2.5-flash:free",
+        "naga-ac/google/gemma-4-26b-a4b-it:free",
+        "naga-ac/google/gemma-4-31b-it:free",
+        "naga-ac/inclusionai/ling-3.2-flash:free",
+        "naga-ac/liquid/lfm-3-1.7b:free",
+        "naga-ac/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "naga-ac/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "naga-ac/nvidia/nemotron-3.5-lightning:free",
+        "naga-ac/nvidia/nemotron-3.5-super-vl:free",
+        "naga-ac/particle-ai/particle-1:free",
+        "naga-ac/recursive/flint-v1.0:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.nlpcloud.com/#chatbot",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "nlpcloud/chatdolphin"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.opentyphoon.ai/en/faq/",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "typhoon/typhoon-v2.5-30b-a3b-instruct"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.qoder.com/account/pricing.md",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "qoder/deepseek-v4-pro"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.requesty.ai/features/free-models.md",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "requesty/google/gemma-4-31b-it",
+        "requesty/nvidia/muse-glimmer-30b",
+        "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "requesty/nvidia/nemotron-3-ultra-550b-a55b",
+        "requesty/nvidia/nemotron-3.5-lightning-30b-a3b"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.routeway.ai/getting-started/rate-limits.md",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "routeway/gemma-4-26b-a4b-it-chimerax:free",
+        "routeway/gemma-4-26b-a4b-it-darksoul:free",
+        "routeway/gemma-4-26b-a4b-it-luminous:free",
+        "routeway/gemma-4-26b-a4b-it-meromero:free",
+        "routeway/gemma-4-26b-a4b-it-moonlight:free",
+        "routeway/gemma-4-26b-a4b-it-musica:free",
+        "routeway/minimax-m3.1-flash:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.sambanova.ai/docs/en/models/rate-limits",
+      "checkedAt": "2026-12-20",
+      "rows": [
+        "sambanova/gemma-4-31B-it",
+        "sambanova/gpt-oss-120b"
+      ],
+      "expect": [
+        "Free Tier: Applied when there is no payment method linked with your account",
+        "gpt-oss-120b 20 20 200000",
+        "gemma-4-31B-it 20 20 200000"
+      ],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.sea-lion.ai/guides/inferencing/api.md",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "sealion/aisingapore/Gemma-SEA-LION-v4-27B-IT",
+        "sealion/aisingapore/Llama-SEA-LION-v3-70B-IT",
+        "sealion/aisingapore/Llama-SEA-LION-v3.5-70B-R",
+        "sealion/aisingapore/Qwen-SEA-LION-v4-32B-IT",
+        "sealion/aisingapore/Qwen-SEA-LION-v4.5-27B-IT"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.volcengine.com/docs/ark/free-inference-quota?lang=zh",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "doubao/doubao-seed-2-1-lite-260915",
+        "doubao/doubao-seed-2-1-pro-260915",
+        "doubao/doubao-seed-2-1-turbo-260628"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checkedAt": "2026-12-05",
+      "rows": [
+        "zai/glm-4.5-flash",
+        "zai/glm-4.6v-flash",
+        "zai/glm-4.7-flash"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://dreamprompting.com/pricing",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "dreamprompting/auto"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://free.ai/api/",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "free-ai/deepseek-r1",
+        "free-ai/deepseek-r1-7b",
+        "free-ai/mistral",
+        "free-ai/moondream2",
+        "free-ai/qwen-coder",
+        "free-ai/qwen-vl",
+        "free-ai/qwen25-vl",
+        "free-ai/qwen3-8b",
+        "free-ai/qwen3-coder",
+        "free-ai/qwen7b"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://gizmoplatforms.com/developers#billing",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "gizmo/baidu/ernie-5.5-flash-preview:free",
+        "gizmo/liquid/lfm-3-1.7b:free",
+        "gizmo/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "gizmo/nvidia/nemotron-3.5-lightning:free",
+        "gizmo/particle-ai/particle-1:free",
+        "gizmo/recursive/flint-v1.0:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://gonkarouter.io/pricing",
+      "checkedAt": "2026-12-07",
+      "rows": [
+        "gonkarouter/MiniMaxAI/MiniMax-M2.7",
+        "gonkarouter/deepseek-ai/DeepSeek-V4-Flash-0731",
+        "gonkarouter/zai-org/GLM-5.3-Flash"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://help.aliyun.com/zh/model-studio/model-pricing",
+      "checkedAt": "2026-12-07",
+      "rows": [
+        "alibaba-cn/kimi-k2.7-code",
+        "alibaba-cn/qwen3.7-plus",
+        "alibaba-cn/qwen3.8-max"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://help.ovhcloud.com/csm/en-public-cloud-ai-endpoints-capabilities?id=kb_article_view&sysparm_article=KB0065424",
+      "checkedAt": "2026-12-20",
+      "rows": [
+        "ovhcloud/Mistral-Small-3.2-24B-Instruct-2506",
+        "ovhcloud/Qwen2.5-VL-72B-Instruct",
+        "ovhcloud/Qwen3.6-27B",
+        "ovhcloud/gpt-oss-120b",
+        "ovhcloud/gpt-oss-20b"
+      ],
+      "expect": [
+        "Anonymous : 2 requests per minute, per IP and per model."
+      ],
+      "pageHash": null
+    },
+    {
+      "url": "https://inferbase.ai/pricing",
+      "checkedAt": "2026-12-06",
+      "rows": [
+        "inferbase/auto"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://inference-docs.cerebras.ai/support/deprecation",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "cerebras/gpt-oss-120b"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://inference.dahl.global/docs/tokens",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "dahl/MiniMaxAI/MiniMax-M2.7",
+        "dahl/deepseek-ai/DeepSeek-V4-Flash-0731",
+        "dahl/zai-org/GLM-5.3-Flash"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://infron.ai/docs/overview/free-models",
+      "checkedAt": "2026-12-06",
+      "rows": [
+        "infron/z-ai/glm-5.3:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://integrate.api.nvidia.com/v1/models",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://kenari.id/api/public/pricing",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "kenari/beam-1-0:free",
+        "kenari/ernie-5-5-flash-preview:free",
+        "kenari/flint-v1-0:free",
+        "kenari/glm-4-6v-flash:free",
+        "kenari/glm-4-7-flash:free",
+        "kenari/hy4-flash:free",
+        "kenari/laguna-xs-2-1:free",
+        "kenari/lfm-3-1-7b:free",
+        "kenari/longcat-2-5:free",
+        "kenari/nemotron-3-5-lightning:free",
+        "kenari/nemotron-3-5-super-vl:free",
+        "kenari/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "kenari/nemotron-3-ultra-550b-a55b:free",
+        "kenari/particle-1:free",
+        "kenari/solar-mini4:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://kiosapi.id/docs",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "kiosapi/aisingapore/sea-lion-27b",
+        "kiosapi/google/gemma-4-26b",
+        "kiosapi/zai/glm-4.7-flash"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://kiro.dev/pricing/",
+      "checkedAt": "2026-11-23",
+      "rows": [
+        "kiro/claude-haiku-4.5",
+        "kiro/claude-sonnet-4.5",
+        "kiro/deepseek-3.2",
+        "kiro/glm-5",
+        "kiro/minimax-m2.1",
+        "kiro/minimax-m2.5",
+        "kiro/qwen3-coder-next"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://logfare.ai/docs#request-limits",
+      "checkedAt": "2026-12-07",
+      "rows": [
+        "logfare/deepseek-v4.1-flash",
+        "logfare/deepseek-v4.1-flash-1017",
+        "logfare/logfare/auto",
+        "logfare/stealth/psychotic-killer"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://meldport.com/free-models",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "meldport/deepseek-v4.1-flash-1017:free",
+        "meldport/deepseek-v4.1-flash:free",
+        "meldport/glm-5.3-flash:free",
+        "meldport/gpt-5.6-luna:free",
+        "meldport/gpt-6-luna:free",
+        "meldport/mistral-medium-3.5:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://miapi.uk/#pricing",
+      "checkedAt": "2026-12-06",
+      "rows": [
+        "miapi/miapi-grounded"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://morphllm.com/pricing",
+      "checkedAt": "2026-11-23",
+      "rows": [
+        "morph/morph-v3-fast",
+        "morph/morph-v3-large"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://oai.aihorde.net/v1/models",
+      "checkedAt": "2026-12-02",
+      "rows": [
+        "aihorde/Qwen/Qwen3.8-Flash-Next",
+        "aihorde/koboldcpp/Apertus-v1.5-8B",
+        "aihorde/koboldcpp/Llama-3.2-3B-Instruct-Q4_K_M"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://onomeo.com/models",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "onomeo/auto",
+        "onomeo/gemma-4-31b",
+        "onomeo/glm-4.7-flash",
+        "onomeo/glm-5.3",
+        "onomeo/llama-4-scout",
+        "onomeo/mistral-small-3.1"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://openrouter.ai/docs/api_reference/limits.md",
+      "checkedAt": "2026-12-20",
+      "rows": [
+        "openrouter/google/gemma-4-26b-a4b-it:free",
+        "openrouter/google/gemma-4-31b-it:free",
+        "openrouter/liquid/lfm-3-1.7b:free",
+        "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "openrouter/nvidia/nemotron-3.5-lightning:free",
+        "openrouter/nvidia/nemotron-3.5-super-vl:free"
+      ],
+      "expect": [
+        "| Less than 10 | 20 | 50 |",
+        "Free-model requests allowed per UTC day"
+      ],
+      "pageHash": null
+    },
+    {
+      "url": "https://platform.publicai.co/models",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "publicai/aisingapore/Qwen-SEA-LION-v4-32B-IT",
+        "publicai/swiss-ai/apertus-70b-instruct"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://plugsky.com/docs",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "plugsky/plugsky-lite",
+        "plugsky/plugsky-micro"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://regolo.ai/pricing/",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "regolo/gpt-oss-120b"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://rewind.ai/pricing/",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "rewind/qwen/qwen3.5-9b"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://router.bynara.id/api/plans",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "nara/agnes-2.5-flash"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://septorlabs.com/pricing.md",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "septor/aya-expanse-32b-free",
+        "septor/aya-vision-32b-free",
+        "septor/codestral-2508-free",
+        "septor/command-a-free",
+        "septor/command-a-plus-free",
+        "septor/command-a-reasoning-free",
+        "septor/command-a-translate-free",
+        "septor/command-a-vision-free",
+        "septor/command-r-08-2024-free",
+        "septor/command-r-plus-08-2024-free",
+        "septor/command-r7b-12-2024-free",
+        "septor/deepseek-v4-flash-free",
+        "septor/deepseek-v4.1-flash-free",
+        "septor/dolphin-mistral-24b-venice-edition-free",
+        "septor/gemma-4-31b-it-free",
+        "septor/glm-5.3-flash-free",
+        "septor/gpt-oss-120b-free",
+        "septor/hermes-3-llama-3.1-405b-free",
+        "septor/kimi-k2.5-free",
+        "septor/laguna-s-2.1-free",
+        "septor/llama-3.2-1b-instruct-free",
+        "septor/mimo-v2.6-flash-free",
+        "septor/minimax-m2-free",
+        "septor/minimax-m2.5-free",
+        "septor/minimax-m3-free",
+        "septor/ministral-14b-2512-free",
+        "septor/ministral-3b-2512-free",
+        "septor/ministral-8b-2512-free",
+        "septor/mistral-large-2512-free",
+        "septor/mistral-medium-3-5-free",
+        "septor/mistral-small-2603-free",
+        "septor/north-mini-code-free",
+        "septor/north-small-translate-free",
+        "septor/qwen3-coder-free",
+        "septor/qwen3-next-80b-a3b-instruct-free",
+        "septor/qwen3.7-max-free",
+        "septor/qwen3.7-plus-free",
+        "septor/qwen3.8-27b-free",
+        "septor/qwen3.8-flash-free",
+        "septor/qwen3.8-max-free",
+        "septor/qwen3.8-omni-flash-free",
+        "septor/sensenova-6.8-flash-lite-free",
+        "septor/step-3.5-flash-free",
+        "septor/tiny-aya-earth-free",
+        "septor/tiny-aya-fire-free",
+        "septor/tiny-aya-global-free",
+        "septor/tiny-aya-water-free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://synap402.com/api/account/free-tier",
+      "checkedAt": "2026-12-06",
+      "rows": [
+        "synap/qwen3-coder-30b"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://tokenharbor.ai/models?category=free",
+      "checkedAt": "2026-10-29",
+      "rows": [
+        "tokenharbor/deepseek-v4.1-flash:free",
+        "tokenharbor/mimo-v2.6-flash:free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://twigpine.com/opengateway/docs",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "gitlawb/xiaomi/mimo-v2.6-pro"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.ai21.com/pricing/",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "ai21/jamba-large-1.7",
+        "ai21/jamba-mini-2"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.aionlabs.ai/docs/rate-limits/",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "aion/aion-labs/aion-2.0",
+        "aion/aion-labs/aion-3.0",
+        "aion/aion-labs/aion-3.0-mini",
+        "aion/aion-labs/aion-3.5",
+        "aion/aion-labs/aion-3.5-mini",
+        "aion/aion-labs/aion-rp-llama-3.1-8b"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+      "checkedAt": "2026-12-07",
+      "rows": [
+        "alibaba/qwen3.7-plus",
+        "alibaba/qwen3.8-max"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.jamaibase.com/pricing",
+      "checkedAt": "2026-12-06",
+      "rows": [
+        "jamaibase/ellm/meta-llama/Llama-3.1-8B-Instruct"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.mixlayer.com/pricing",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "mixlayer/qwen/qwen3.5-4b-free"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.modelscope.cn/docs/model-service/API-Inference/limits.md",
+      "checkedAt": "2026-11-23",
+      "rows": [
+        "modelscope/Qwen/Qwen3.5-397B-A17B",
+        "modelscope/deepseek-ai/DeepSeek-V4-Pro"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.scaleway.com/en/generative-apis-signup/",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "scaleway/gpt-oss-120b",
+        "scaleway/mistral-small-3.2-24b-instruct-2506",
+        "scaleway/qwen3-235b-a22b-instruct-2507"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.siliconflow.cn/models/Qwen%2FQwen3.5-4B",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "siliconflow-cn/Qwen/Qwen3.5-4B"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.siliconflow.cn/news/aa52fbe4-3577-4929-8934-b4f3d4981e91",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "siliconflow-cn/Qwen/Qwen3.5-9B"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://www.xfyun.cn/doc/spark/HTTP%E8%B0%83%E7%94%A8%E6%96%87%E6%A1%A3.html",
+      "checkedAt": "2026-12-04",
+      "rows": [
+        "iflytek/lite",
+        "sparkdesk/lite"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://xkiro.com/",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "xkiro/cohere/aya-expanse-32b",
+        "xkiro/cohere/aya-vision-32b",
+        "xkiro/cohere/command-a",
+        "xkiro/cohere/command-a-plus",
+        "xkiro/cohere/command-a-reasoning",
+        "xkiro/cohere/command-a-translate",
+        "xkiro/cohere/command-a-vision",
+        "xkiro/cohere/command-r-08-2024",
+        "xkiro/cohere/command-r-plus-08-2024",
+        "xkiro/cohere/command-r7b-12-2024",
+        "xkiro/cohere/north-mini-code",
+        "xkiro/cohere/north-small-translate",
+        "xkiro/cohere/tiny-aya-earth",
+        "xkiro/cohere/tiny-aya-fire",
+        "xkiro/cohere/tiny-aya-global",
+        "xkiro/cohere/tiny-aya-water",
+        "xkiro/qwen/qwen-plus-2025-07-28:free",
+        "xkiro/qwen/qwen3-coder-plus:free",
+        "xkiro/qwen/qwen3-max:free",
+        "xkiro/qwen/qwen3-omni-flash:free",
+        "xkiro/qwen/qwen3-vl-plus:free",
+        "xkiro/qwen/qwen3.5-397b-a17b:free",
+        "xkiro/qwen/qwen3.5-flash:free",
+        "xkiro/qwen/qwen3.5-omni-flash:free",
+        "xkiro/qwen/qwen3.5-omni-plus:free",
+        "xkiro/qwen/qwen3.5-plus:free",
+        "xkiro/qwen/qwen3.6-27b:free",
+        "xkiro/qwen/qwen3.6-35b-a3b:free",
+        "xkiro/qwen/qwen3.6-max-preview:free",
+        "xkiro/qwen/qwen3.6-plus:free",
+        "xkiro/qwen/qwen3.7-flash:free",
+        "xkiro/qwen/qwen3.7-max:free",
+        "xkiro/qwen/qwen3.7-plus:free",
+        "xkiro/qwen/qwen3.8-max-preview:free",
+        "xkiro/qwen/qwen3.8-max:free",
+        "xkiro/qwen/qwen3.8-omni-flash:free",
+        "xkiro/sensenova/sensenova-6.8-flash-lite",
+        "xkiro/stealth/big-pickle"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://zro.moonmath.ai/pricing",
+      "checkedAt": "2026-12-06",
+      "rows": [
+        "zro/deepseek-v4.1-flash"
+      ],
+      "expect": [],
+      "pageHash": null
+    },
+    {
+      "url": "https://zyloai.net/pricing",
+      "checkedAt": "2026-11-27",
+      "rows": [
+        "zylo-api/glm-5.3-flash",
+        "zylo-api/kimi-k3.1-pro",
+        "zylo-api/laguna-xs-2.1",
+        "zylo-api/minimax-m3.1-flash",
+        "zylo-api/nemotron-3-omni",
+        "zylo-api/nemotron-3-ultra",
+        "zylo-api/nemotron-3.5-bolt",
+        "zylo-api/nemotron-3.5-lightning",
+        "zylo-api/nemotron-3.5-super-vl",
+        "zylo-api/step-5-preview"
+      ],
+      "expect": [],
+      "pageHash": null
+    }
+  ]
+}

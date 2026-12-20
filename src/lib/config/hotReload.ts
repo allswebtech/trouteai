@@ -15,6 +15,11 @@ let pollTimer: ReturnType<typeof setInterval> | null = null;
 let sqliteWatcher: fs.FSWatcher | null = null;
 let hotReloadStarted = false;
 
+declare global {
+  /** Set while the hot reload runs, so the server's stop can end it without loading this module. */
+  var __trouteaiStopConfigHotReload: (() => void) | undefined;
+}
+
 function getPollIntervalMs() {
   const parsed = Number.parseInt(process.env.TROUTEAI_CONFIG_HOT_RELOAD_MS || "", 10);
   if (!Number.isFinite(parsed) || parsed < MIN_POLL_INTERVAL_MS) {
@@ -115,6 +120,7 @@ export function startRuntimeConfigHotReload(options: { pollIntervalMs?: number }
   if (hotReloadStarted) return;
   hotReloadStarted = true;
   stopped = false;
+  globalThis.__trouteaiStopConfigHotReload = stopRuntimeConfigHotReload;
 
   const pollEnabled = !isBackgroundServicesDisabled();
   const pollIntervalMs = Math.max(
@@ -134,8 +140,16 @@ export function startRuntimeConfigHotReload(options: { pollIntervalMs?: number }
   queueHotReloadCheck("hot-reload:start");
 }
 
-export function stopRuntimeConfigHotReloadForTests() {
+/**
+ * End the watch and the poll. The server's stop calls this first: closing the database changes
+ * its files in the watched folder, and the check that change started read the settings and
+ * opened the database again.
+ */
+export function stopRuntimeConfigHotReload() {
   stopped = true;
+  if (globalThis.__trouteaiStopConfigHotReload === stopRuntimeConfigHotReload) {
+    globalThis.__trouteaiStopConfigHotReload = undefined;
+  }
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
@@ -146,3 +160,5 @@ export function stopRuntimeConfigHotReloadForTests() {
   queuedSource = null;
   activeCheck = null;
 }
+
+export const stopRuntimeConfigHotReloadForTests = stopRuntimeConfigHotReload;

@@ -181,6 +181,15 @@ async function stopWebhookDeliveriesBefore(deadline: number): Promise<void> {
   }
 }
 
+/** End the settings hot reload when it runs (it registers its stop when it starts). */
+function stopSettingsHotReload(): void {
+  try {
+    globalThis.__trouteaiStopConfigHotReload?.();
+  } catch {
+    /* a failed stop of the watch never blocks the server's stop */
+  }
+}
+
 /**
  * Perform cleanup: close DB connections, flush logs.
  */
@@ -256,6 +265,10 @@ export function initGracefulShutdown(): void {
       process.exit(exitCode());
     }, SHUTDOWN_TIMEOUT_MS + 2500);
     hardExit.unref?.();
+
+    // Settings changes no longer matter, and the settings watch would see the database close
+    // below and open the database again.
+    stopSettingsHotReload();
 
     // Keep listening while open requests finish: new /api and /v1 requests get the 503
     // "draining" answer from the authz pipeline and /healthz answers 503 "stopping", so a

@@ -1,0 +1,40 @@
+# Once a week: re-read every provider page the free catalog cites and propose what changed.
+# It edits nothing: the report goes to the job summary, the proposed ledger and its diff to an
+# artifact. A person reads the pages it names and changes the catalog by hand. No secrets, no keys.
+name: Free catalog re-read
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reread:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # no step uses git after the checkout
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      # Exit 1 means a page needs a person: the job shows red, the report says which page.
+      - name: Re-read the sources
+        run: node scripts/free-catalog/reread.mjs --out "$RUNNER_TEMP/free-catalog"
+
+      - name: Report
+        if: always()
+        run: cat "$RUNNER_TEMP/free-catalog/free-catalog-reread.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: free-catalog-reread
+          path: ${{ runner.temp }}/free-catalog/
+          retention-days: 30

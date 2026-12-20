@@ -4,3 +4,6 @@ package-lock.json
 
 # Dense data rows (one object per line); prettier's multi-line expansion makes the file huge.
 open-sse/config/freeModelCatalog.data.ts
+
+# Written by scripts/free-catalog/evidence.mjs; check-free-catalog-evidence.mts compares it byte for byte.
+config/quality/free-catalog-evidence.json
