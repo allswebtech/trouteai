@@ -174,6 +174,19 @@ check(
   backup.settingsBackupFileSchema.safeParse(JSON.parse(plainText)).success
 );
 
+// "Hide paid models" hides steps in the dashboard; the backup still carries every combo whole.
+await updateSettings({ hidePaidModels: true } as never);
+const hidden = await backup.buildSettingsBackup({});
+await updateSettings({ hidePaidModels: false } as never);
+const hiddenSteps = (hidden.combos.find((c) => c.id === combo.id)?.models ?? []) as Array<
+  Record<string, unknown>
+>;
+check(
+  "with paid models hidden, a combo keeps its paid steps in the backup",
+  hiddenSteps.length === 1 && hiddenSteps[0]?.model === "openai/gpt-4o-mini",
+  JSON.stringify(hiddenSteps.map((step) => step.model))
+);
+
 // ── Export with secrets ─────────────────────────────────────────────────
 check(
   "secrets without a passphrase are refused by the request schema",

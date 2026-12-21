@@ -585,8 +585,10 @@ function runNpm(npmArgs, firstStep, countStep) {
 /**
  * Start a child Node.js with --max-old-space-size (default 35% of RAM, 512-4096 MB, TROUTEAI_MAX_HEAP_MB
  * overrides) and wait for it. The child does the port check, banner and server; this
- * process only forwards signals and passes on the exit code. Resolves false (start in
- * this process instead) when a heap flag is already set or the child cannot be started.
+ * process only forwards signals, ends a server that does not stop in time and passes on the
+ * exit code. A heap flag set at launch (a hosting panel's start line, NODE_OPTIONS) is kept as
+ * it is and the child still runs, so that stop deadline holds for every start. Resolves false
+ * (start in this process instead) when the child cannot be started.
  */
 function runWithHeapCap(dataDirFlag) {
   if (process.env.__TROUTEAI_HEAP_CHILD) return Promise.resolve(false);
@@ -596,11 +598,11 @@ function runWithHeapCap(dataDirFlag) {
     fileValues = parseEnvFile(path.join(resolveDataDir(dataDirFlag), ".env"));
   } catch {}
   const pick = (key) => process.env[key] || fileValues.get(key) || "";
-  // Skip only when a heap flag really reached V8 at launch (CLI flag or exported NODE_OPTIONS).
+  // A heap flag that really reached V8 at launch (CLI flag or exported NODE_OPTIONS) wins: the
+  // child gets it through execArgv or the environment, and no flag of ours is added.
   const heapFlagSet =
     process.execArgv.some((arg) => arg.startsWith("--max-old-space-size")) ||
     envHasExplicitHeapFlag(process.env);
-  if (heapFlagSet) return Promise.resolve(false);
 
   // NODE_OPTIONS from the settings file only takes effect at launch, so pass it to the child.
   const childEnv = { ...process.env, __TROUTEAI_HEAP_CHILD: "1" };
@@ -618,7 +620,8 @@ function runWithHeapCap(dataDirFlag) {
       ? Math.min(4096, Math.max(512, Math.floor(totalMb * 0.35)))
       : 512;
   const heapMb = resolveMaxOldSpaceMb(pick("TROUTEAI_MAX_HEAP_MB"), defaultHeapMb);
-  const heapArgs = envHasExplicitHeapFlag(childEnv) ? [] : [`--max-old-space-size=${heapMb}`];
+  const heapArgs =
+    heapFlagSet || envHasExplicitHeapFlag(childEnv) ? [] : [`--max-old-space-size=${heapMb}`];
   return new Promise((resolve) => {
     let child;
     let started = false;

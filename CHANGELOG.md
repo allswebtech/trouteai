@@ -3,6 +3,35 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.3.1 (2026-12-21): the stop deadline on SixPanel, whole combos in a settings backup
+
+Updating from 1.3.0 keeps your accounts, keys and combos. No database changes.
+
+### Fixed
+
+- **On SixPanel, a server that does not stop is ended in time.** SixPanel starts TRouteAI with a
+  memory limit on the command line (`node --max-old-space-size=512 bin/trouteai.mjs`). With that
+  limit the command ran the server in its own process, so the 1.3.0 deadline that ends a server
+  still running 20 seconds after the stop signal never applied there. The command now runs the
+  server as its child with the given limit, as it does for every other start, and the deadline
+  holds. The **Restart** button works there too.
+- **A settings backup carries every combo whole.** With **Hide paid models** on, the backup left
+  out the paid steps of each combo, and an import of that file wrote the combos back without them.
+  The setting still hides them in the dashboard; the backup no longer does.
+- **Onomeo's six free models are out of the free catalog.** Its site, its API and its models page
+  answer "Application not found". They were not part of the monthly free figure, which is unchanged.
+
+### Under the hood
+
+- The API reference says what a settings backup does not carry (model-to-combo mappings,
+  reasoning routing rules, key groups, model aliases, custom models, pricing, proxy settings and
+  usage), so an import is not taken for a full restore.
+- The weekly re-read of the free catalog's sources shows red only for a page a person must read
+  now: a sentence is gone, or a page with sentences to expect, or one that is gone, could not be
+  read. A page that refuses the job's runner and has nothing to expect yet is listed in the report.
+- The checks hold the free-tier summary route and the fields that managing programs read from it,
+  and drive the `trouteai` command itself to its stop deadline.
+
 ## 1.3.0 (2026-12-20): a built-in Free combo, one free-token figure, quick stops, settings backup
 
 Updating from 1.2.2 keeps your accounts, keys and combos. No database changes.

@@ -1,7 +1,7 @@
 // The routes the managing program (Hoprig) uses must stay: each one (method and path, as data)
 // matches a route file under src/app with that exported method. Then, in-process on a throwaway
 // data folder (no server, no network), the answer FIELDS that program keeps for accounts, keys,
-// combos and limits are there.
+// combos, limits and the free-tier figure are there.
 //
 //   npx tsx --tsconfig tsconfig.json tests/checks/check-manage-routes.mts
 import fs from "node:fs";
@@ -27,6 +27,7 @@ const USED: Array<[string, string]> = [
   ["PUT", "/api/combos/{id}"],
   ["DELETE", "/api/combos/{id}"],
   ["GET", "/api/combos/builder/options"],
+  ["GET", "/api/free-tier/summary"],
   ["GET", "/api/keys"],
   ["POST", "/api/keys"],
   ["DELETE", "/api/keys/{id}"],
@@ -175,6 +176,22 @@ for (const [method, route] of USED) {
     "GET /api/combos/builder/options answers providers [{providerId, displayName, activeConnectionCount, models:[{id, qualifiedModel, name}]}]",
     has(openaiOpt, ["providerId", "displayName", "activeConnectionCount", "models"]) && has(openaiOpt.models?.[0], ["id", "qualifiedModel", "name"]),
     JSON.stringify(openaiOpt ?? opts.body).slice(0, 240)
+  );
+
+  // the Free combo offer: the one figure with its day, and the rows whose free tier may use prompts
+  const freeSummary = await import("../../src/app/api/free-tier/summary/route.ts");
+  const fs1 = await json(await freeSummary.GET(req("GET", "/api/free-tier/summary")));
+  const fsBody = fs1.body as any;
+  const trainRows = (Array.isArray(fsBody?.perModel) ? fsBody.perModel : []).filter((r: any) => r?.trainsOnPrompts === true);
+  check(
+    "GET /api/free-tier/summary answers {headline, headlineAsOf, perModel:[{provider, modelId, displayName, trainsOnPrompts}]}",
+    fs1.status === 200 &&
+      typeof fsBody?.headline === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(String(fsBody?.headlineAsOf)) &&
+      fsBody.headline.includes(fsBody.headlineAsOf) &&
+      trainRows.length > 0 &&
+      trainRows.every((r: any) => has(r, ["provider", "modelId", "displayName"])),
+    JSON.stringify({ status: fs1.status, asOf: fsBody?.headlineAsOf, trains: trainRows.length }).slice(0, 200)
   );
 
   const limits = await import("../../src/app/api/usage/provider-limits/route.ts");

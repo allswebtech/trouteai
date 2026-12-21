@@ -415,8 +415,8 @@ Leave `BRAND_CREDIT` empty to hide it (the default).
   only. With `includeSecrets` and a passphrase of at least 12 characters, the credentials, the
   node header values and the team each key bills to are added, sealed. The file does not hold
   model-to-combo mappings, reasoning routing rules, key groups, model aliases, custom models,
-  pricing, proxy settings or usage; with **Hide paid models** on, combos leave out their paid
-  steps. `POST /api/settings/backup/import` writes the file back by id and deletes nothing: what
+  pricing, proxy settings or usage. Combos are carried whole, also with **Hide paid models** on.
+  `POST /api/settings/backup/import` writes the file back by id and deletes nothing: what
   the file does not carry stays as it is, and a combo or team whose name exists under another id
   updates the one here (its id, mappings and keys stay). Without the passphrase, accounts, keys,
   key teams and header values are left as they are. A safety copy of the database is always made

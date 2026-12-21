@@ -37,7 +37,10 @@ export async function fetchPage(url) {
  *
  * Results: `holds` (every expected sentence found, page as last read or never hashed),
  * `holds-page-changed` (sentences found, other text on the page changed), `changed` (a sentence is
- * gone), `unread` (nothing to expect yet: only the page hash is recorded), `unreachable`.
+ * gone), `unread` (nothing to expect yet: only the page hash is recorded), `unreachable` (not read:
+ * a page with sentences to expect, or a page that is gone, 404 or 410), `blocked` (not read, and
+ * nothing to expect yet: many sites refuse the shared addresses of hosted job runners, so such a
+ * page is listed for the next person who reads it, like an `unread` one).
  */
 export async function rereadLedger(ledger, { fetchPage: read = fetchPage, today }) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(today ?? "")) throw new Error("today must be YYYY-MM-DD");
@@ -54,11 +57,12 @@ export async function rereadLedger(ledger, { fetchPage: read = fetchPage, today 
   for (const entry of ledger.sources) {
     const page = pages.get(entry.url);
     if (!page.ok) {
+      const gone = /^HTTP (404|410)$/.test(page.error);
       results.push({
         url: entry.url,
         checkedAt: entry.checkedAt,
         rows: entry.rows,
-        result: "unreachable",
+        result: entry.expect.length === 0 && !gone ? "blocked" : "unreachable",
         detail: page.error,
       });
       proposedSources.push(entry);
@@ -117,12 +121,18 @@ export function lineDiff(before, after) {
 
 const NEEDS_A_PERSON = new Set(["changed", "unreachable"]);
 
+/** True when the report names a page a person must read now (the job shows red). */
+export function needsAPerson(results) {
+  return results.some((r) => NEEDS_A_PERSON.has(r.result));
+}
+
 export function renderReport(results, today) {
   const lines = [`# Free catalog re-read, ${today}`, ""];
   const count = (r) => results.filter((x) => x.result === r).length;
   lines.push(
     `holds ${count("holds")}, holds with other page text changed ${count("holds-page-changed")}, ` +
-      `changed ${count("changed")}, unreachable ${count("unreachable")}, nothing to expect yet ${count("unread")}`,
+      `changed ${count("changed")}, unreachable ${count("unreachable")}, nothing to expect yet ${count("unread")}, ` +
+      `not read and nothing to expect yet ${count("blocked")}`,
     "",
     "Nothing was edited. For a changed or unreachable page, read it and change the catalog rows by hand;",
     "then run node scripts/free-catalog/evidence.mjs --write.",
@@ -130,7 +140,7 @@ export function renderReport(results, today) {
   );
   for (const r of results.filter((x) => x.result !== "holds")) {
     lines.push(`## ${r.result}: ${r.url}`, `read on ${r.checkedAt}; rows: ${r.rows.join(", ")}`);
-    if (r.result === "unreachable") lines.push(`error: ${r.detail}`);
+    if (r.result === "unreachable" || r.result === "blocked") lines.push(`error: ${r.detail}`);
     for (const s of r.missing ?? []) lines.push(`no longer on the page: ${s}`);
     if (r.result === "holds-page-changed") {
       lines.push(`the expected sentences are still there; the proposal moves the day to ${today}`);
@@ -173,7 +183,7 @@ async function main() {
     lineDiff(current, proposedText) + "\n"
   );
   console.log(report);
-  process.exit(results.some((r) => NEEDS_A_PERSON.has(r.result)) ? 1 : 0);
+  process.exit(needsAPerson(results) ? 1 : 0);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

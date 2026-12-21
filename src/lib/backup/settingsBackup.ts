@@ -12,7 +12,6 @@
  */
 import { z } from "zod";
 
-import { filterPaidComboSteps } from "@/app/api/settings/export-json/route";
 import { clearBudgetCache } from "@/domain/costRules";
 import { SETTINGS_SECRET_KEYS } from "@/lib/api/settingsSecrets";
 import { clearApiKeyCaches, getClientApiKeys } from "@/lib/db/apiKeys";
@@ -183,11 +182,8 @@ export async function buildSettingsBackup(options: {
 
   const connections = (await getProviderConnections()) as JsonRecord[];
   const nodes = ((await getCachedProviderNodes()) ?? []).filter(Boolean) as JsonRecord[];
-  const combosRaw = (await getCombos()) as JsonRecord[];
-  const combos =
-    rawSettings.hidePaidModels === true
-      ? (filterPaidComboSteps(combosRaw as Array<{ models?: unknown }>) as JsonRecord[])
-      : combosRaw;
+  // Whole, also with "hide paid models" on: a restore must not lose a combo's paid steps.
+  const combos = (await getCombos()) as JsonRecord[];
   const apiKeys = (await getClientApiKeys()) as unknown as JsonRecord[];
   const teams = listTeams({ includeArchived: true }) as unknown as JsonRecord[];
 

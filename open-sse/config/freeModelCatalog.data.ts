@@ -191,16 +191,8 @@ export const FREE_MODEL_BUDGETS: FreeModelBudget[] = [
   // The hosted Nemotron offer has no published expiry or token allowance. Section 3.3 permits model improvement.
   { provider: "nvidia", modelId: "nvidia/nemotron-3.5-super-vl-120b-a12b", displayName: "Nemotron 3.5 Super VL 120B A12B", monthlyTokens: 0, creditTokens: 0, freeType: "recurring-uncapped", poolKey: "nvidia", tos: "caution", trainsOnPrompts: true, source: "https://integrate.api.nvidia.com/v1/models", checkedAt: "2026-12-04" },
   // evidence: https://ollama.com/pricing (2026-11-09) ended the free tier; all models moved to pay-as-you-go.
-  // evidence: public-page https://onomeo.com/models (2026-11-27)
-  // Q22 uses the per-account ceiling: 30 calls × (24/5) × 800 × 30 = 3,456,000.
-  // The site-wide pool also applies. https://onomeo.com/api/info lists these six in freeModels
-  // and reports modelTraining="trains" for glm-4.7-flash and glm-5.3.
-  { provider: "onomeo", modelId: "auto", displayName: "Auto", monthlyTokens: 3_456_000, creditTokens: 0, freeType: "recurring-daily", poolKey: "onomeo", tos: "caution", source: "https://onomeo.com/models", checkedAt: "2026-11-27" },
-  { provider: "onomeo", modelId: "gemma-4-31b", displayName: "Gemma 4 31B", monthlyTokens: 3_456_000, creditTokens: 0, freeType: "recurring-daily", poolKey: "onomeo", tos: "caution", source: "https://onomeo.com/models", checkedAt: "2026-11-27" },
-  { provider: "onomeo", modelId: "llama-4-scout", displayName: "Llama 4 Scout", monthlyTokens: 3_456_000, creditTokens: 0, freeType: "recurring-daily", poolKey: "onomeo", tos: "caution", source: "https://onomeo.com/models", checkedAt: "2026-11-27" },
-  { provider: "onomeo", modelId: "mistral-small-3.1", displayName: "Mistral Small 3.1", monthlyTokens: 3_456_000, creditTokens: 0, freeType: "recurring-daily", poolKey: "onomeo", tos: "caution", source: "https://onomeo.com/models", checkedAt: "2026-11-27" },
-  { provider: "onomeo", modelId: "glm-4.7-flash", displayName: "GLM 4.7 Flash", monthlyTokens: 3_456_000, creditTokens: 0, freeType: "recurring-daily", poolKey: "onomeo", tos: "caution", trainsOnPrompts: true, source: "https://onomeo.com/models", checkedAt: "2026-11-27" },
-  { provider: "onomeo", modelId: "glm-5.3", displayName: "GLM 5.3", monthlyTokens: 3_456_000, creditTokens: 0, freeType: "recurring-daily", poolKey: "onomeo", tos: "caution", trainsOnPrompts: true, source: "https://onomeo.com/models", checkedAt: "2026-11-27" },
+  // evidence: https://onomeo.com/ (2026-12-21): the site, its API (/api/info) and /models answer 404
+  // "Application not found"; its free rows are out until a page of its own lists them again.
   // OpenCode's free-tier chat offers require its own client (checked 2026-10-27):
   // https://opencode.ai/v2/docs/console/models/#endpoints
   // Public zero prices do not grant generic proxy eligibility. Keep the provider

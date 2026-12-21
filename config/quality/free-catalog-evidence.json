@@ -674,20 +674,6 @@
       "pageHash": null
     },
     {
-      "url": "https://onomeo.com/models",
-      "checkedAt": "2026-11-27",
-      "rows": [
-        "onomeo/auto",
-        "onomeo/gemma-4-31b",
-        "onomeo/glm-4.7-flash",
-        "onomeo/glm-5.3",
-        "onomeo/llama-4-scout",
-        "onomeo/mistral-small-3.1"
-      ],
-      "expect": [],
-      "pageHash": null
-    },
-    {
       "url": "https://openrouter.ai/docs/api_reference/limits.md",
       "checkedAt": "2026-12-20",
       "rows": [

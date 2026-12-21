@@ -1,7 +1,8 @@
 // The weekly re-read of the free catalog's sources (scripts/free-catalog/reread.mjs), offline, on
 // saved pages in tests/checks/free-catalog-pages/: a page that still says what the catalog expects
 // is proposed with the new day, a page whose sentence is gone is reported and keeps its old day, an
-// unreachable page is reported, and nothing in the repository is written. Run from the repository
+// unreachable page is reported, a page that refuses the job but has nothing to expect yet is listed
+// without turning the job red, and nothing in the repository is written. Run from the repository
 // root:
 //   sh tests/checks/run.sh check-free-catalog-reread.mts
 import { createHash } from "node:crypto";
@@ -11,7 +12,12 @@ import os from "node:os";
 import path from "node:path";
 
 import { normalizePageText, pageHashOf } from "../../scripts/free-catalog/ledger.mjs";
-import { lineDiff, renderReport, rereadLedger } from "../../scripts/free-catalog/reread.mjs";
+import {
+  lineDiff,
+  needsAPerson,
+  renderReport,
+  rereadLedger,
+} from "../../scripts/free-catalog/reread.mjs";
 
 const write = (line: string) => process.stdout.write(line + "\n");
 let failed = 0;
@@ -26,6 +32,8 @@ const GROQ = "https://console.groq.com/docs/rate-limits.md";
 const OVH = "https://help.ovhcloud.com/ovh-capabilities";
 const GONE = "https://gone.example/pricing";
 const NEW = "https://new.example/free";
+const BLOCKED = "https://blocked.example/pricing";
+const ENDED = "https://ended.example/models";
 
 const ledger = {
   catalogCuratedAt: "2026-12-20",
@@ -46,6 +54,8 @@ const ledger = {
     },
     { url: GONE, checkedAt: "2026-11-27", rows: ["x/y"], expect: ["50 requests"], pageHash: null },
     { url: NEW, checkedAt: "2026-11-27", rows: ["n/m"], expect: [], pageHash: null },
+    { url: BLOCKED, checkedAt: "2026-11-27", rows: ["b/c"], expect: [], pageHash: null },
+    { url: ENDED, checkedAt: "2026-11-27", rows: ["e/f"], expect: [], pageHash: null },
   ],
 };
 
@@ -56,6 +66,7 @@ function reader(groqFile: string) {
     if (url === GROQ) return saved(groqFile);
     if (url === OVH) return saved("ovh-capabilities.html");
     if (url === NEW) return "<p>Free models: 100 requests a day.</p>";
+    if (url === BLOCKED) throw new Error("HTTP 403");
     throw new Error("HTTP 404");
   };
   return { read, asked };
@@ -67,7 +78,7 @@ const first = await rereadLedger(ledger, { fetchPage: sameRun.read, today: TODAY
 const byUrl = (r: { results: Array<{ url: string; result: string }> }, url: string) =>
   r.results.find((x) => x.url === url);
 
-check("each page is read once", sameRun.asked.length === 4, sameRun.asked.join(", "));
+check("each page is read once", sameRun.asked.length === 6, sameRun.asked.join(", "));
 check("a page with its sentence holds", byUrl(first, GROQ)?.result === "holds");
 check(
   "a sentence matches across tags, entities and line breaks",
@@ -76,6 +87,36 @@ check(
 );
 check("a page that does not answer is unreachable", byUrl(first, GONE)?.result === "unreachable");
 check("a page with nothing to expect is unread", byUrl(first, NEW)?.result === "unread");
+check(
+  "a page that refuses the job and has nothing to expect yet is blocked",
+  byUrl(first, BLOCKED)?.result === "blocked",
+  byUrl(first, BLOCKED)?.result
+);
+check(
+  "a page with nothing to expect that is gone (404) is unreachable",
+  byUrl(first, ENDED)?.result === "unreachable",
+  byUrl(first, ENDED)?.result
+);
+const onlyBlocked = first.results.filter((r) => r.url !== GONE && r.url !== ENDED);
+check(
+  "blocked pages alone do not turn the job red; a gone page or a missing sentence does",
+  !needsAPerson(onlyBlocked) &&
+    needsAPerson(first.results.filter((r) => r.url === ENDED)) &&
+    needsAPerson(first.results.filter((r) => r.url === GONE))
+);
+const firstReport = renderReport(first.results, TODAY);
+check(
+  "the report counts and lists a blocked page with its error",
+  firstReport.includes("not read and nothing to expect yet 1") &&
+    firstReport.includes(`## blocked: ${BLOCKED}`) &&
+    firstReport.includes("error: HTTP 403"),
+  firstReport.slice(0, 240)
+);
+check(
+  "a blocked page is proposed as it was",
+  JSON.stringify(first.proposed.sources.find((s) => s.url === BLOCKED)) ===
+    JSON.stringify(ledger.sources.find((s) => s.url === BLOCKED))
+);
 
 const proposedGroq = first.proposed.sources.find((s) => s.url === GROQ);
 check(
