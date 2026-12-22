@@ -30,17 +30,19 @@ const packageName = (spec: string) =>
 const allowed = (spec: string) =>
   spec.startsWith("node:") || builtins.has(spec) || runtime.has(packageName(spec));
 
-// Loaded in a Worker: the call-log and compression workers, and the health check child, which
-// waits for its job (the log-export child starts its export at once, so it is only read).
+// Loaded in a Worker: the call-log, usage-report and compression workers, and the health check
+// child, which waits for its job (the log-export child starts its export at once, so it is only
+// read).
 const THREADS = new Set([
   "src/lib/usage/callLogArtifactWorker",
+  "src/lib/usage/analyticsRowsWorker",
   "src/lib/db/healthCheckWorker",
   "open-sse/services/compression/compressionWorker",
 ]);
 
 check(
-  "four worker entries are bundled",
-  WORKER_ENTRIES.length === 4,
+  "five worker entries are bundled",
+  WORKER_ENTRIES.length === 5,
   String(WORKER_ENTRIES.length)
 );
 for (const entry of WORKER_ENTRIES as string[]) {

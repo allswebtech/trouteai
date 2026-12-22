@@ -5,6 +5,7 @@ node_modules/
 .build/
 # Worker bundles written by scripts/build/bundleWorkers.mjs
 /src/lib/usage/callLogArtifactWorker.js
+/src/lib/usage/analyticsRowsWorker.js
 /src/lib/db/healthCheckWorker.js
 /src/lib/logExport/exportChild.js
 /open-sse/services/compression/compressionWorker.js

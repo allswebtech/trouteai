@@ -52,7 +52,7 @@ export default function CliCodePageClient({ machineId: _machineId }: CliCodePage
   const tCommon = useTranslations("cliCommon");
 
   // ── Batch statuses ──────────────────────────────────────────────────────────
-  const { statuses, loading, error, refetch } = useToolBatchStatuses();
+  const { statuses, loading, error, localOnly, refetch } = useToolBatchStatuses();
 
   // ── Providers ───────────────────────────────────────────────────────────────
   const [hasActiveProviders, setHasActiveProviders] = useState<boolean>(false);
@@ -189,6 +189,12 @@ export default function CliCodePageClient({ machineId: _machineId }: CliCodePage
         </Select>
       </div>
 
+      {localOnly && (
+        <Notice variant="info" icon="info" title={tCommon("localOnly.title")}>
+          <p>{tCommon("localOnly.body")}</p>
+        </Notice>
+      )}
+
       {/* Empty state — no active providers */}
       {!providersLoading && !hasActiveProviders && (
         <Notice variant="warning" icon="warning" title={tCommon("detail.noActiveProviders")}>
@@ -218,6 +224,7 @@ export default function CliCodePageClient({ machineId: _machineId }: CliCodePage
               batchStatus={statuses?.[id] ?? null}
               detailHref={`/dashboard/cli-code/${id}`}
               hasActiveProviders={hasActiveProviders}
+              detectionUnavailable={localOnly}
             />
           ))}
         </div>

@@ -15,6 +15,8 @@ export interface CliToolCardProps {
   batchStatus: ToolBatchStatus | null;
   detailHref: string;
   hasActiveProviders: boolean;
+  /** The page could not check this computer (opened from another address): show "Not checked". */
+  detectionUnavailable?: boolean;
 }
 
 export default function CliToolCard({
@@ -22,6 +24,7 @@ export default function CliToolCard({
   batchStatus,
   detailHref,
   hasActiveProviders,
+  detectionUnavailable = false,
 }: CliToolCardProps) {
   const t = useTranslations("cliCommon");
   const tTools = useTranslations("cliTools");
@@ -33,7 +36,7 @@ export default function CliToolCard({
   const imageSrc =
     tool.image || (isDark ? tool.imageDark || tool.imageLight : tool.imageLight || tool.imageDark);
 
-  const showInstallChips = !installed && tool.configType !== "guide";
+  const showInstallChips = !detectionUnavailable && !installed && tool.configType !== "guide";
 
   const title = (
     <div className="flex items-center gap-2.5">
@@ -62,9 +65,11 @@ export default function CliToolCard({
           <span className="font-semibold text-text-main text-sm leading-tight truncate">
             {tool.name}
           </span>
-          <span className="text-2xs text-text-muted font-mono bg-bg-subtle px-1.5 py-0.5 rounded">
-            {version}
-          </span>
+          {!detectionUnavailable && (
+            <span className="text-2xs text-text-muted font-mono bg-bg-subtle px-1.5 py-0.5 rounded">
+              {version}
+            </span>
+          )}
         </div>
         <p className="text-xs text-text-muted line-clamp-1 mt-0.5">
           {tTools(`toolDescriptions.${tool.id}`)}
@@ -96,8 +101,15 @@ export default function CliToolCard({
             installed ? "text-success" : "text-text-muted"
           )}
         >
-          <Icon name={installed ? "check_circle" : "close"} size={12} />
-          {installed ? t("card.detected") : t("card.notDetected")}
+          <Icon
+            name={detectionUnavailable ? "help" : installed ? "check_circle" : "close"}
+            size={12}
+          />
+          {detectionUnavailable
+            ? t("card.notChecked")
+            : installed
+              ? t("card.detected")
+              : t("card.notDetected")}
         </span>
 
         {/* Config status */}

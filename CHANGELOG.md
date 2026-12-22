@@ -3,6 +3,36 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.3.2 (2026-12-22): the Costs pages no longer hold up every request
+
+Updating from 1.3.1 keeps your accounts, keys and combos. No database changes.
+
+### Fixed
+
+- **A usage report no longer stops every other request.** The Costs, Budget, Usage and API
+  Manager pages build their figures from the whole usage history. On a busy install (about a
+  million usage rows, a 1.4 GB database) one Costs overview took 25 seconds, and for all that time
+  the server answered nothing else: chats through TRouteAI, `/v1` calls and `/healthz` waited, and
+  the next page opened took as long. The report is now built on a separate thread with its own
+  read-only connection. The server keeps answering while it works, and the figures are the same.
+- **CLI Code and CLI Agents say why they cannot see your tools.** Opened from another address than
+  the computer TRouteAI runs on, these pages marked every tool "not found · Not detected", also the
+  ones that are installed. Tool detection works only on that computer; the pages now say so and
+  mark each tool "Not checked".
+- **Health no longer asks you to send requests first.** With no provider failure on record, the
+  Provider Health card said "Nothing to show yet. Send a few requests first." even after hundreds
+  of requests. It now says that no provider has a failure on record.
+
+### Under the hood
+
+- A check holds that the separate thread's report is the same as the one built on the server's
+  thread (the Costs overview in two time zones with its 1d, 7d and 30d figures, one key's
+  breakdown, the per-key totals and a range that reaches the daily summaries), that it writes
+  nothing, and that the server's thread stays free while it works.
+- `TROUTEAI_ANALYTICS_WORKER=0` builds the reports on the server's thread as before;
+  `TROUTEAI_ANALYTICS_WORKER_TIMEOUT_MS` (default 5 minutes) ends a report that runs longer, with
+  an error for that page.
+
 ## 1.3.1 (2026-12-21): the stop deadline on SixPanel, whole combos in a settings backup
 
 Updating from 1.3.0 keeps your accounts, keys and combos. No database changes.

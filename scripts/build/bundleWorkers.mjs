@@ -2,13 +2,15 @@
 // in the Next build: each is bundled here, next to its source, as one ESM .js file (the package
 // is "type": "module"). Their resolvers look for `<install root>/<path>.js` first (app.cjs runs
 // from the install root); without it a worker loads the .ts source, whose `@/` imports Node
-// cannot resolve, and fails (no call-log details, health checks or log exports).
+// cannot resolve, and fails (no call-log details, usage reports off the server's thread, health
+// checks or log exports).
 // The outputs are git-ignored and shipped in the npm package (package.json "files": src/, open-sse/).
 import fs from "node:fs";
 import path from "node:path";
 
 export const WORKER_ENTRIES = [
   "src/lib/usage/callLogArtifactWorker",
+  "src/lib/usage/analyticsRowsWorker",
   "src/lib/db/healthCheckWorker",
   "src/lib/logExport/exportChild",
   "open-sse/services/compression/compressionWorker",

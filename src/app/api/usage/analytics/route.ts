@@ -12,23 +12,9 @@ import { requireManagementAuth } from "@/lib/api/requireManagementAuth";
 import { serveAnalyticsCached } from "@/lib/usage/analyticsResponseCache";
 import { getApiKeys } from "@/lib/db/apiKeys";
 import { getUserDatabaseSettings } from "@/lib/db/databaseSettings";
-import {
-  buildUnifiedSource,
-  buildPresetUnifiedSource,
-  getUsageSummary,
-  getDailyUsage,
-  getDailyCostRows,
-  getHeatmapRows,
-  getProviderUsageRows,
-  getAccountCostRows,
-  getAccountUsageRows,
-  getApiKeyUsageRows,
-  getApiKeyTotalsRows,
-  getApiKeyMetadataRows,
-  getWeeklyPatternRows,
-  getPresetCostModelRows,
-} from "@/lib/db/usageAnalytics";
-import { getFallbackStats, getErrorTypeBreakdown } from "@/lib/db/callLogStats";
+import { buildUnifiedSource, buildPresetUnifiedSource } from "@/lib/db/usageAnalytics";
+import type { AnalyticsRowsSpec, FullAnalyticsRows } from "@/lib/usage/analyticsRows";
+import { loadAnalyticsRows } from "@/lib/usage/analyticsRowsClient";
 import { buildByProviderRows } from "@/lib/usage/providerDisplayNames";
 import {
   toStringValue,
@@ -40,7 +26,6 @@ import {
   computeUsageSavingsTokens,
   type PricingResolutionContext,
 } from "@/lib/usage/analyticsPricing";
-import { getCachedInputAnalytics } from "@/lib/db/cachedInputAnalytics";
 import {
   addApiKeyAlias,
   buildApiKeyTotals,
@@ -198,33 +183,9 @@ async function computeAnalyticsResponse(
       whereClause,
       "(api_key_id IS NOT NULL AND api_key_id != '') OR (api_key_name IS NOT NULL AND api_key_name != '')"
     );
-    if (searchParams.get("view") === "apiKeys") {
-      const byApiKey = buildApiKeyTotals(
-        getApiKeyTotalsRows(apiKeyWhereClause, params),
-        apiKeys,
-        (row) =>
-          computeUsageRowCost(
-            row as unknown as Record<string, unknown>,
-            pricingByProvider,
-            PROVIDER_ID_TO_ALIAS,
-            normalizeModelName,
-            computeCostFromPricing,
-            !includeFlatRateEstimates,
-            pricingContext
-          )
-      );
-      return NextResponse.json({ byApiKey });
-    }
-
-    const summaryRow = getUsageSummary(unifiedSource, unifiedParams) as unknown as Record<
-      string,
-      unknown
-    >;
-
-    const dailyRows = getDailyUsage(unifiedSource, unifiedParams, timeZone);
-    // One grouped scan at day x provider x model x service tier feeds the daily cost, model,
-    // provider cost and service-tier views below. Each used to run the same scan on its own.
-    const dailyCostRows = getDailyCostRows(unifiedSource, unifiedParams, timeZone);
+    const accountCostWhereClause = whereClause
+      .replace(/timestamp/g, "usage_history.timestamp")
+      .replace(/api_key_/g, "usage_history.api_key_");
 
     const today = dateKeyInTimeZone(new Date(), timeZone);
     const heatmapStart = fromDisplayDateTime(`${shiftDateKey(today, -364)}T00:00:00.000`, timeZone);
@@ -246,26 +207,92 @@ async function computeAnalyticsResponse(
       });
     }
 
-    const heatmapRows = getHeatmapRows(heatmapConditions, heatmapParams, timeZone);
+    const allowedPresetRanges = new Set(["1d", "7d", "30d", "90d", "ytd", "all"]);
+    const presetRanges = presetsParam
+      ? presetsParam
+          .split(",")
+          .map((preset) => preset.trim())
+          .filter((preset) => allowedPresetRanges.has(preset))
+      : [];
+    const presetSources: AnalyticsRowsSpec["presets"] = [];
+    for (const presetRange of new Set(presetRanges)) {
+      if (presetRange === range) continue;
+      const presetSinceIso = getRangeStartIso(presetRange, zone.data);
+      presetSources.push({
+        range: presetRange,
+        ...buildPresetUnifiedSource({
+          sinceIso: presetSinceIso ?? null,
+          untilIso: null,
+          rawCutoffDate,
+          apiKeyWhere,
+          apiKeyParams: apiKeyParamEntries,
+        }),
+      });
+    }
+
+    // Every scan of the report, on the analytics worker when it can be used (one read-only
+    // snapshot off the server's thread), else in-process as before. analyticsRowsClient.ts.
+    const loaded = await loadAnalyticsRows({
+      view: searchParams.get("view") === "apiKeys" ? "apiKeys" : "full",
+      whereClause,
+      params,
+      apiKeyWhereClause,
+      accountCostWhereClause,
+      unifiedSource,
+      unifiedParams,
+      timeZone,
+      heatmapConditions,
+      heatmapParams,
+      cachedInputOptions: {
+        sinceIso: sinceIso ?? null,
+        untilIso: untilIso ?? null,
+        rawCutoffDate,
+        apiKeyWhere,
+        apiKeyParams: apiKeyParamEntries,
+      },
+      presets: presetSources,
+    });
+
+    if (loaded.view === "apiKeys") {
+      const byApiKey = buildApiKeyTotals(loaded.apiKeyTotalsRows, apiKeys, (row) =>
+        computeUsageRowCost(
+          row as unknown as Record<string, unknown>,
+          pricingByProvider,
+          PROVIDER_ID_TO_ALIAS,
+          normalizeModelName,
+          computeCostFromPricing,
+          !includeFlatRateEstimates,
+          pricingContext
+        )
+      );
+      return NextResponse.json({ byApiKey });
+    }
+
+    const rows: FullAnalyticsRows = loaded;
+    const summaryRow = rows.summaryRow as unknown as Record<string, unknown>;
+
+    const dailyRows = rows.dailyRows;
+    // One grouped scan at day x provider x model x service tier feeds the daily cost, model,
+    // provider cost and service-tier views below. Each used to run the same scan on its own.
+    const dailyCostRows = rows.dailyCostRows;
+
+    const heatmapRows = rows.heatmapRows;
 
     const modelRows = [...dailyCostRows].sort((left, right) => right.requests - left.requests);
 
     const providerCostRows = dailyCostRows;
 
-    const providerRows = getProviderUsageRows(unifiedSource, unifiedParams);
+    const providerRows = rows.providerRows;
 
-    const accountCostWhereClause = whereClause
-      .replace(/timestamp/g, "usage_history.timestamp")
-      .replace(/api_key_/g, "usage_history.api_key_");
-    const accountCostRows = getAccountCostRows(accountCostWhereClause, params);
+    const accountCostRows = rows.accountCostRows;
 
-    const accountRows = getAccountUsageRows(accountCostWhereClause, params);
+    const accountRows = rows.accountRows;
 
-    const apiKeyRows = getApiKeyUsageRows(apiKeyWhereClause, params);
+    const apiKeyRows = rows.apiKeyRows;
 
     const serviceTierRows = dailyCostRows;
 
-    const apiKeyMetadataRows = getApiKeyMetadataRows(apiKeyWhereClause, params);
+    const apiKeyMetadataRows = rows.apiKeyMetadataRows;
 
     const apiKeyMetadata = new Map<string, { latestName: string; aliases: Set<string> }>();
     for (const row of apiKeyMetadataRows) {
@@ -282,21 +309,12 @@ async function computeAnalyticsResponse(
       apiKeyMetadata.set(groupKey, existing);
     }
 
-    const weeklyRows = getWeeklyPatternRows(unifiedSource, unifiedParams, timeZone);
+    const weeklyRows = rows.weeklyRows;
 
-    const fallbackRow = getFallbackStats(whereClause, params) as unknown as Record<string, unknown>;
-    const errorBreakdown = getErrorTypeBreakdown(whereClause, params);
+    const fallbackRow = rows.fallbackRow as unknown as Record<string, unknown>;
+    const errorBreakdown = rows.errorBreakdown;
 
-    const cachedInput = getCachedInputAnalytics(
-      {
-        sinceIso: sinceIso ?? null,
-        untilIso: untilIso ?? null,
-        rawCutoffDate,
-        apiKeyWhere,
-        apiKeyParams: apiKeyParamEntries,
-      },
-      normalizeModelName
-    );
+    const cachedInput = rows.cachedInput;
     const summary = {
       estimated: Number(summaryRow?.estimatedRequests || 0) > 0,
       unknownEvidence: Number(summaryRow?.unknownEvidenceRequests || 0) > 0,
@@ -672,11 +690,6 @@ async function computeAnalyticsResponse(
     } as any;
 
     if (presetsParam) {
-      const allowedRanges = new Set(["1d", "7d", "30d", "90d", "ytd", "all"]);
-      const presetRanges = presetsParam
-        .split(",")
-        .map((preset) => preset.trim())
-        .filter((preset) => allowedRanges.has(preset));
       const presetSummaries: Record<string, { totalCost: number }> = {};
 
       for (const presetRange of presetRanges) {
@@ -687,16 +700,7 @@ async function computeAnalyticsResponse(
           continue;
         }
 
-        const presetSinceIso = getRangeStartIso(presetRange, zone.data);
-        const { unifiedSource: pSrc, unifiedParams: pParams } = buildPresetUnifiedSource({
-          sinceIso: presetSinceIso ?? null,
-          untilIso: null,
-          rawCutoffDate,
-          apiKeyWhere,
-          apiKeyParams: apiKeyParamEntries,
-        });
-
-        const presetModelRows = getPresetCostModelRows(pSrc, pParams);
+        const presetModelRows = rows.presetRows[presetRange] ?? [];
 
         let presetTotalCost = 0;
         for (const row of presetModelRows) {

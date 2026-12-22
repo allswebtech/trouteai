@@ -7,6 +7,7 @@ import { CLI_TOOLS } from "@/shared/constants/cliTools";
 import { CardSkeleton } from "@/shared/components";
 import Button from "@/shared/components/Button";
 import EmptyState from "@/shared/components/EmptyState";
+import Notice from "@/shared/components/Notice";
 import Input from "@/shared/components/Input";
 import Select from "@/shared/components/Select";
 import { CliToolCard, CliConceptCard, CliComparisonCard } from "@/shared/components/cli";
@@ -22,7 +23,8 @@ const DETECTION_NOT_INSTALLED = "not_installed";
 
 export default function CliAgentsPageClient({ machineId: _machineId }: CliAgentsPageClientProps) {
   const t = useTranslations("cliAgents");
-  const { statuses, loading, refetch } = useToolBatchStatuses();
+  const tCommon = useTranslations("cliCommon");
+  const { statuses, loading, localOnly, refetch } = useToolBatchStatuses();
 
   const [search, setSearch] = useState<string>("");
   const [detectionFilter, setDetectionFilter] = useState<string>(DETECTION_ALL);
@@ -82,6 +84,12 @@ export default function CliAgentsPageClient({ machineId: _machineId }: CliAgents
         }
       />
 
+      {localOnly && (
+        <Notice variant="info" icon="info" title={tCommon("localOnly.title")}>
+          <p>{tCommon("localOnly.body")}</p>
+        </Notice>
+      )}
+
       {/* Concept card */}
       <CliConceptCard currentType="agent" />
 
@@ -136,6 +144,7 @@ export default function CliAgentsPageClient({ machineId: _machineId }: CliAgents
               batchStatus={statuses?.[tool.id] ?? null}
               detailHref={`/dashboard/cli-agents/${tool.id}`}
               hasActiveProviders={hasActiveProviders}
+              detectionUnavailable={localOnly}
             />
           ))}
         </div>

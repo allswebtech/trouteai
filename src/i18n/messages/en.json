@@ -3843,7 +3843,7 @@
     "signatureFamily": "Family",
     "signatureSession": "Session",
     "recovering": "Recovering",
-    "noCBData": "Nothing to show yet. Send a few requests first.",
+    "noCBData": "No provider has a failure on record, so there is nothing to show here.",
     "providerHealthStatusAria": "Provider health status",
     "issuesLabel": "Issues Detected",
     "operational": "Operational",
@@ -14455,7 +14455,8 @@
       "baseUrlFull": "Full Base URL",
       "baseUrlPartial": "Partial Base URL",
       "refreshDetection": "Refresh detection",
-      "connectProviderHint": "Connect a provider in Providers"
+      "connectProviderHint": "Connect a provider in Providers",
+      "notChecked": "Not checked"
     },
     "detail": {
       "back": "Back",
@@ -14472,6 +14473,10 @@
       "noActiveProviders": "No active providers.",
       "noActiveProvidersDesc": "Go to Providers to connect at least 1 provider before configuring the CLI.",
       "openProviders": "Open Providers →"
+    },
+    "localOnly": {
+      "title": "Tool detection works only on the computer TRouteAI runs on",
+      "body": "This page was opened from another address, so TRouteAI did not look for the tools. Open TRouteAI on that computer itself (its localhost address) to see which ones are installed."
     }
   },
   "cliCode": {
