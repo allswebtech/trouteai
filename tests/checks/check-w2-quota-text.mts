@@ -116,9 +116,44 @@ const longHead = "resource has been exhausted ".repeat(8000);
 timed(`a 429 answer of ${longHead.length} characters of a long head`, () =>
   looksLikeQuotaExhausted(longHead)
 );
-timed("a 10 MB answer with the tail at its end", () =>
-  looksLikeQuotaExhausted("a".repeat(5e6) + "quota" + "b".repeat(5e6) + "exceed")
+// The 10 MB answer is judged by how its scan grows against the same scan on a tenth of the text,
+// in CPU time of this thread: a linear scan grows about 10 times, a quadratic one about 100 times.
+// A bare time limit failed on a busy computer, where both runs slow down alike. Each size takes
+// its fastest of three runs.
+const cpuMs = () => {
+  const used = process.threadCpuUsage ? process.threadCpuUsage() : process.cpuUsage();
+  return (used.user + used.system) / 1000;
+};
+const fastest = (run: () => unknown) => {
+  let best = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const start = cpuMs();
+    run();
+    best = Math.min(best, cpuMs() - start);
+  }
+  return best;
+};
+const GROWTH_LIMIT = 30;
+const growth = (scan: (text: string) => unknown, text: (size: number) => string, size: number) => {
+  const small = text(size / 10);
+  const large = text(size);
+  scan(small);
+  const smallMs = fastest(() => scan(small));
+  const largeMs = fastest(() => scan(large));
+  const ratio = largeMs / Math.max(smallMs, 0.05);
+  return { ok: ratio < GROWTH_LIMIT, detail: `${largeMs.toFixed(1)} ms against ${smallMs.toFixed(1)} ms, ${ratio.toFixed(1)} times` };
+};
+const tailAtEnd = (size: number) =>
+  "a".repeat(size / 2) + "quota" + "b".repeat(size / 2) + "exceed";
+const tenMb = growth(looksLikeQuotaExhausted, tailAtEnd, 1e7);
+check(
+  `a 10 MB answer with the tail at its end grows less than ${GROWTH_LIMIT} times against 1 MB`,
+  tenMb.ok && looksLikeQuotaExhausted(tailAtEnd(1e7)) === true,
+  tenMb.detail
 );
+// The judge itself: one of the old quadratic expressions on 20 000 against 2 000 characters.
+const quadratic = growth((text) => /quota.*exceed/i.test(text), (size) => "quota".repeat(size / 5), 2e4);
+check("the growth judge fails a quadratic scan", !quadratic.ok, quadratic.detail);
 const viaError = "quota".repeat(40000);
 timed("the error path (status 429, message of 200 000 characters)", () =>
   classify429FromError({ status: 429, message: viaError })
