@@ -5,10 +5,6 @@ import {
   updateKeyGroup,
   deleteKeyGroup,
   getGroupMembers,
-  addGroupPermission,
-  removeGroupPermission,
-  addKeyToGroup,
-  removeKeyFromGroup,
 } from "@/lib/db/apiKeyGroups";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 

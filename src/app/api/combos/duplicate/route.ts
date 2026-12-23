@@ -6,7 +6,6 @@ import { normalizeComboModels } from "@/lib/combos/steps";
 import { duplicateAutoComboSchema } from "@/shared/validation/schemas";
 import { isValidationFailure, validateBody } from "@/shared/validation/helpers";
 import {
-  AUTO_FAMILY_IDS,
   resolveBuiltinAutoSpec,
 } from "@trouteai/open-sse/services/autoCombo/builtinCatalog";
 import { AutoVariant } from "@trouteai/open-sse/services/autoCombo/autoPrefix";

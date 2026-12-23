@@ -801,12 +801,34 @@ export class VolcengineConsoleAutoLoginService {
     return parts.join(" · ");
   }
 
-  /** Best-effort page HTML dump for debugging selector misses. */
+  /** The last page dump (its own folder and file), removed by the next one. */
+  private lastPageDump: { dir: string; path: string } | null = null;
+
+  /**
+   * Best-effort page HTML dump for debugging selector misses. The page is signed in, so the
+   * file goes into a folder of its own (mode 700) and is readable by this user only: a fixed
+   * name in the shared temp folder could be read by others or be a link planted there. Each
+   * dump removes the one before it, so one signed-in page stays in the temp folder, not one per
+   * miss.
+   */
   private async dumpPageHtml(session: ActiveSession): Promise<string | null> {
     try {
-      const { writeFile } = await import("fs/promises");
-      const path = `/tmp/trouteai-volc-select-identity-${session.sessionId.slice(0, 8)}.html`;
-      await writeFile(path, await session.page.content(), "utf8");
+      const { mkdtemp, rm, rmdir, writeFile } = await import("fs/promises");
+      const { tmpdir } = await import("os");
+      const { join } = await import("path");
+      const dir = await mkdtemp(join(tmpdir(), "trouteai-volc-"));
+      const path = join(dir, `select-identity-${session.sessionId.slice(0, 8)}.html`);
+      await writeFile(path, await session.page.content(), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      const previous = this.lastPageDump;
+      this.lastPageDump = { dir, path };
+      if (previous) {
+        await rm(previous.path, { force: true }).catch(() => {});
+        await rmdir(previous.dir).catch(() => {});
+      }
       return path;
     } catch {
       return null;

@@ -4,8 +4,15 @@
 // every other request for 25 s. This check seeds a throwaway database and asks:
 // - the worker's answer is the same JSON as the in-process one, for the Costs overview (UTC and
 //   another time zone, with presets), one key's breakdown, and API Manager's per-key view;
-// - while the worker builds a report, a 10 ms timer on the server's thread keeps running; the
-//   in-process report stalls it (the old behaviour, kept for databases a worker cannot open);
+// - while the worker builds a report the server's thread does almost no work: under 100 ms of its
+//   CPU per report, where the in-process report (the old behaviour, kept for databases a worker
+//   cannot open) uses about all of its time. CPU time of the thread, not the gap of a timer: on a
+//   busy computer with a CPU quota the gap also grows from scheduling alone (507 ms once on a
+//   4-CPU runner with four checks at once). The longest timer gaps are printed;
+// - and the thread answers a 10 ms timer through the worker's reports: its gaps over 50 ms add up
+//   to under half of the reports' time. CPU time alone would pass a client that sleeps the
+//   thread until the worker answers (Atomics.wait); such a client holds nearly all of the time,
+//   while a scheduling stall on a busy computer is a small part of five reports;
 // - the worker never writes: the database file and its write-ahead log are unchanged by it.
 // In process, no server, no network:
 //   DATA_DIR=$(mktemp -d) npx tsx --tsconfig tsconfig.json tests/checks/check-analytics-worker.mts
@@ -132,26 +139,41 @@ async function report(query: string, inline: boolean) {
   // A 10 ms timer on this thread: its longest gap is how long the report held the event loop.
   let last = performance.now();
   let longest = 0;
-  const timer = setInterval(() => {
-    const t = performance.now();
+  let blocked = 0;
+  const gap = (t: number) => {
     longest = Math.max(longest, t - last);
+    if (t - last > 50) blocked += t - last;
     last = t;
-  }, 10);
+  };
+  const timer = setInterval(() => gap(performance.now()), 10);
+  const threadCpu = () => {
+    const used = process.threadCpuUsage ? process.threadCpuUsage() : process.cpuUsage();
+    return (used.user + used.system) / 1000;
+  };
+  const cpuAt = threadCpu();
   const started = performance.now();
   const res = await (GET as (request: Request) => Promise<Response>)(
     new Request(`http://127.0.0.1:20128/api/usage/analytics?${query}`)
   );
   const body = await res.text();
   const ms = performance.now() - started;
+  const cpuMs = threadCpu() - cpuAt;
   clearInterval(timer);
-  longest = Math.max(longest, performance.now() - last);
+  gap(performance.now());
   let json: unknown = null;
   try {
     json = JSON.parse(body);
   } catch {
     json = body;
   }
-  return { status: res.status, json, ms: Math.round(ms), heldMs: Math.round(longest) };
+  return {
+    status: res.status,
+    json,
+    ms: Math.round(ms),
+    heldMs: Math.round(longest),
+    blockedMs: Math.round(blocked),
+    cpuMs: Math.round(cpuMs),
+  };
 }
 
 const filesBefore = () =>
@@ -178,14 +200,20 @@ await report(queries[0][1], false);
 await report(queries[0][1], true);
 
 let workerHeld = 0;
-let inlineHeld = 0;
+let workerCpu = 0;
+let workerBlocked = 0;
+let workerMs = 0;
+let inlineCpu = 0;
 for (const [name, query] of queries) {
   const before = filesBefore();
   const fromWorker = await report(query, false);
   const after = filesBefore();
   const inline = await report(query, true);
   workerHeld = Math.max(workerHeld, fromWorker.heldMs);
-  if (name.startsWith("Costs overview (UTC")) inlineHeld = inline.heldMs;
+  workerCpu = Math.max(workerCpu, fromWorker.cpuMs);
+  workerBlocked += fromWorker.blockedMs;
+  workerMs += fromWorker.ms;
+  if (name.startsWith("Costs overview (UTC")) inlineCpu = inline.cpuMs;
   check(
     `${name}: both answer 200`,
     fromWorker.status === 200 && inline.status === 200,
@@ -202,7 +230,7 @@ for (const [name, query] of queries) {
     `${before.join(" ")} -> ${after.join(" ")}`
   );
   write(
-    `      ${name}: worker ${fromWorker.ms} ms (loop held ${fromWorker.heldMs} ms), in-process ${inline.ms} ms (loop held ${inline.heldMs} ms)`
+    `      ${name}: worker ${fromWorker.ms} ms (thread CPU ${fromWorker.cpuMs} ms, longest gap ${fromWorker.heldMs} ms), in-process ${inline.ms} ms (thread CPU ${inline.cpuMs} ms, longest gap ${inline.heldMs} ms)`
   );
 }
 const overview = (await report(queries[0][1], false)).json as {
@@ -216,14 +244,19 @@ check(
   `${overview?.summary?.totalRequests} requests`
 );
 check(
-  "the in-process overview held the event loop for a while (the seed is big enough to tell)",
-  inlineHeld >= 150,
-  `${inlineHeld} ms`
+  "the in-process overview kept the server's thread busy for a while (the seed is big enough to tell)",
+  inlineCpu >= 150,
+  `${inlineCpu} ms of thread CPU`
 );
 check(
-  "while the worker built each report the server's thread stayed free (under 100 ms)",
-  workerHeld < 100,
-  `longest gap ${workerHeld} ms`
+  "while the worker built each report the server's thread did almost no work (under 100 ms of its CPU)",
+  workerCpu < 100,
+  `most ${workerCpu} ms of thread CPU; longest timer gap ${workerHeld} ms`
+);
+check(
+  "while the worker built the reports the server's thread answered its timer (gaps over 50 ms under half of the time)",
+  workerBlocked < workerMs / 2,
+  `${workerBlocked} of ${workerMs} ms in gaps over 50 ms`
 );
 check("a worker ran and said it was ready", client.analyticsRowsWorkerStateForTests().ready);
 

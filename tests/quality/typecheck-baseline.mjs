@@ -54,13 +54,19 @@ if (update) {
 const baseline = JSON.parse(readFileSync(baselineFile, "utf8"));
 console.log(`TypeScript: ${total} errors (baseline ${baseline.errors}).`);
 
-if (total > baseline.errors) {
+// Per file as well as in total: an old error fixed in one file must not let a new one in through
+// another.
+const rose = Object.entries(files).filter(
+  ([file, count]) => count > (baseline.files?.[file] || 0)
+);
+if (total > baseline.errors || rose.length > 0) {
   console.error(
-    `\n${total - baseline.errors} new TypeScript error(s). Files with more errors than before:`
+    total > baseline.errors
+      ? `\n${total - baseline.errors} new TypeScript error(s). Files with more errors than before:`
+      : `\nNew TypeScript error(s), though the total did not rise. Files with more errors than before:`
   );
-  for (const [file, count] of Object.entries(files)) {
+  for (const [file, count] of rose) {
     const before = baseline.files?.[file] || 0;
-    if (count <= before) continue;
     console.error(`\n${file}: ${before} -> ${count}`);
     for (const line of errorLines.filter((l) => l.startsWith(`${file}(`)))
       console.error(`  ${line}`);

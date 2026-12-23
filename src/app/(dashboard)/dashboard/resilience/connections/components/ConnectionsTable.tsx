@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, memo, type ReactNode } from "react";
+import { useState, useEffect, memo, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import Badge from "@/shared/components/Badge";
 import DataTable from "@/shared/components/DataTable";

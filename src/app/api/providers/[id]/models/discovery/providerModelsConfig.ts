@@ -27,7 +27,6 @@ import { LLMTR_MODELS_URL } from "@trouteai/open-sse/config/providers/registry/l
 import { filterAlibabaFreeEligibleModels } from "@trouteai/open-sse/services/alibabaFreeTierDiscovery.ts";
 import { shouldUseLiveAlibabaFreeModelDiscovery } from "@trouteai/open-sse/services/alibabaFreeTier.ts";
 import { isDashscopeTextModelId } from "@trouteai/open-sse/services/dashscopeTextModels.ts";
-import { extractZaiToken } from "@trouteai/open-sse/services/zaiWebCredentials.ts";
 import { buildOpencodeBackgroundHeaders } from "@trouteai/open-sse/utils/opencodeHeaders.ts";
 import { CODEBUDDY_CN_USER_AGENT } from "@trouteai/open-sse/config/providerHeaderProfiles.ts";
 import { isFeatureFlagEnabled } from "@/shared/utils/featureFlags";

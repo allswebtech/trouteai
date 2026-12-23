@@ -120,18 +120,24 @@ function isOwnerLockedDown(mode: number, uid: number | undefined): boolean {
 }
 
 async function defaultReadMarker(markerPath: string): Promise<{ mtimeMs: number; text: string }> {
-  const { lstat, open } = await import("node:fs/promises");
-  // lstat, not stat: a symlink planted at the shared /tmp path is owned by
-  // whoever planted it, so it must never be followed into a file we own.
-  const st = await lstat(markerPath);
-  if (!st.isFile()) {
-    throw new Error("pool-strain marker is not a regular file");
-  }
-  if (!isOwnerLockedDown(st.mode, st.uid)) {
-    throw new Error("pool-strain marker is not owner-locked-down");
-  }
-  const handle = await open(markerPath, "r");
+  const { open } = await import("node:fs/promises");
+  const { constants } = await import("node:fs");
+  // A symlink planted at the shared /tmp path is owned by whoever planted it, so it must never
+  // be followed into a file we own. One lookup only: O_NOFOLLOW refuses a link, and the checks
+  // read the opened file itself, so a link swapped in after a check cannot be read. O_NONBLOCK:
+  // opening a FIFO planted there must not wait for a writer.
+  const handle = await open(
+    markerPath,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+  );
   try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      throw new Error("pool-strain marker is not a regular file");
+    }
+    if (!isOwnerLockedDown(st.mode, st.uid)) {
+      throw new Error("pool-strain marker is not owner-locked-down");
+    }
     const buffer = Buffer.alloc(STRAIN_MARKER_MAX_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, STRAIN_MARKER_MAX_BYTES, 0);
     return { mtimeMs: st.mtimeMs, text: buffer.toString("utf8", 0, bytesRead) };

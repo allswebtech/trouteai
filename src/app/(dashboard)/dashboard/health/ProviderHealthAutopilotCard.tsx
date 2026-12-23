@@ -8,7 +8,6 @@ import IconChip from "@/shared/components/IconChip";
 
 import Badge from "@/shared/components/Badge";
 import Card from "@/shared/components/Card";
-import { getProviderDisplayName } from "@/lib/display/names";
 import { useProviderNodeMap, resolveProviderName } from "@/lib/display/useProviderNodeMap";
 import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
 

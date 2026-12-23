@@ -1,5 +1,4 @@
 import fsSync from "fs";
-import os from "os";
 import path from "path";
 import { runtimePlatform } from "@/shared/utils/runtimePlatform";
 

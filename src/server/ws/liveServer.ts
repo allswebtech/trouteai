@@ -29,7 +29,7 @@ import { isLocalNodeRequest } from "../../../scripts/dev/request-locality.mjs";
 
 import type { WsClientMessage, WsServerMessage, WsEventMessage, WsAuthResult } from "./types";
 
-import { emit, on, onAny, getEventHistory, type HistoryEntry } from "@/lib/events/eventBus";
+import { onAny, type HistoryEntry } from "@/lib/events/eventBus";
 
 import type { DashboardEventName, DashboardEventMap, DashboardChannel } from "@/lib/events/types";
 

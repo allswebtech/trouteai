@@ -99,6 +99,20 @@ export function __resetHttpBackedChatOverrideForTesting(): void {
   cookieCache.clear();
 }
 
+// Test-only: replaces the browser work behind refreshCookiesViaBrowser's dedup, so a check can
+// make a refresh fail without a browser.
+let refreshOverride: typeof doRefresh | null = null;
+
+export function __setCookieRefreshOverrideForTesting(fn: typeof refreshOverride): void {
+  refreshOverride = fn;
+}
+
+export function __refreshCookiesViaBrowserForTesting(
+  ...args: Parameters<typeof refreshCookiesViaBrowser>
+): Promise<string | null> {
+  return refreshCookiesViaBrowser(...args);
+}
+
 async function withAbort<T>(promise: Promise<T>, signal?: AbortSignal | null): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) throw new DOMException("Aborted", "AbortError");
@@ -711,9 +725,11 @@ async function refreshCookiesViaBrowser(
   const pending = pendingRefreshes.get(poolKey);
   if (pending) return pending;
 
-  const promise = doRefresh(poolKey, chatPageUrl, cookieDomain, signal);
+  const promise = (refreshOverride ?? doRefresh)(poolKey, chatPageUrl, cookieDomain, signal);
   pendingRefreshes.set(poolKey, promise);
-  promise.finally(() => pendingRefreshes.delete(poolKey));
+  // The caller gets a failure through `promise`; the cleanup chain must not reject on its own
+  // (an unhandled rejection that is not an abort ends the server).
+  promise.finally(() => pendingRefreshes.delete(poolKey)).catch(() => {});
   return promise;
 }
 

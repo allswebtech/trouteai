@@ -67,10 +67,13 @@ PAGES=$(cd "$APP_DIR/src/app/(dashboard)" && find . -name page.tsx | sed 's#^\./
 PAGES="$PAGES" node "$HERE/e2e.mjs" "http://127.0.0.1:$PORT" "$PASSWORD" "http://127.0.0.1:$MOCK_PORT/v1"
 STATUS=$?
 
+# A clean run logs none of these; one means a part of the server broke even if every answer above
+# was right (for example a module missing from the package), so it fails the test.
 ERRORS=$(grep -nE "Error: |FATAL|Cannot find (module|package)" "$LOG" | head -5)
 if [ -n "$ERRORS" ]; then
   echo "App log errors:"
   echo "$ERRORS"
+  STATUS=1
 fi
 # The server is not needed any more; stop it before the next server starts.
 stop_app

@@ -3,10 +3,12 @@
 // src/app/api exports: POST /api/keys/groups matched the rule of a single key and a key group
 // could not be created over HTTP. Part 1 compares every guarded path with its route file. Part 2
 // starts the built app (`npm run build` first) on a spare port with this check's DATA_DIR, signs
-// in and creates a key group over HTTP. From the repository root:
+// in and creates a key group over HTTP. A request target that is no path (`OPTIONS *`) is answered
+// 400 by the guard, in both parts, and leaves no error in the server log. From the repository root:
 //   DATA_DIR=$(mktemp -d) METHOD_GUARD_PORT=21191 npx tsx --tsconfig tsconfig.json tests/checks/check-g9-method-guard.mts
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import { createRequire } from "node:module";
 import path from "node:path";
 
@@ -61,6 +63,17 @@ for (const { url, methods } of table) {
 }
 check("a method no route has is still refused (PUT /api/keys)", !passes("/api/keys", "PUT"));
 check("and DELETE on the group list", !passes("/api/keys/groups", "DELETE"));
+// A target that is no path (the asterisk form of OPTIONS) is answered 400 by the guard: Next threw
+// "Invalid URL" on it, answered 500 and logged a stack trace for each one.
+function statusFor(url: string, method: string) {
+  let status = 0;
+  const res = { setHeader() {}, end() {}, set statusCode(v: number) { status = v; } };
+  guard.maybeHandleDisallowedMethod({ method, url }, res);
+  return status;
+}
+check("OPTIONS * is answered 400 by the guard", statusFor("*", "OPTIONS") === 400, `status ${statusFor("*", "OPTIONS")}`);
+check("GET * too", statusFor("*", "GET") === 400);
+check("a path and an absolute http URL still pass", passes("/api/health", "GET") && passes("http://localhost/api/health", "GET"));
 
 // Part 2: the built server.
 const PORT = Number(process.env.METHOD_GUARD_PORT || 21191);
@@ -136,6 +149,17 @@ try {
     check("a key is still created (POST /api/keys)", key.status === 200 || key.status === 201, `status ${key.status}`);
     const put = await fetch(`${BASE}/api/keys`, { method: "PUT", headers, body: "{}" });
     check("PUT /api/keys is still refused by the guard", put.status === 405, `status ${put.status}`);
+    const star = await new Promise<string>((resolve) => {
+      const socket = net.connect(PORT, "127.0.0.1");
+      let answer = "";
+      socket.setTimeout(15000, () => socket.destroy());
+      socket.on("data", (chunk) => (answer += chunk));
+      socket.on("error", () => resolve(answer));
+      socket.on("close", () => resolve(answer));
+      socket.write(`OPTIONS * HTTP/1.1\r\nHost: 127.0.0.1:${PORT}\r\nConnection: close\r\n\r\n`);
+    });
+    check("the server answers OPTIONS * with 400", /^HTTP\/1\.1 400 /.test(star), star.split("\r\n")[0]);
+    check("and writes no Invalid URL error to its log", !log.includes("Invalid URL"));
   }
 } finally {
   await stop();

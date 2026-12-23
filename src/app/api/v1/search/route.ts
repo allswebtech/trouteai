@@ -1,8 +1,6 @@
 import { handleSearch, SearchBaseUrlOverrideError } from "@trouteai/open-sse/handlers/search.ts";
 import {
   getProviderCredentialsWithQuotaPreflight,
-  extractApiKey,
-  isValidApiKey,
 } from "@/sse/services/auth";
 import {
   getAllSearchProviders,

@@ -38,6 +38,11 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      # llms.txt and llms-full.txt are made from the README and the other docs; a docs change
+      # without them fails here.
+      - name: llms.txt is current
+        run: node scripts/release/llms-txt.mjs --check
+
       # A throwaway data folder, so the build never reads or writes ~/.trouteai.
       - name: Build
         run: DATA_DIR="$(mktemp -d)" npm run build

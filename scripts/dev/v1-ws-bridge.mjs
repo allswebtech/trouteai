@@ -22,7 +22,6 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 // Must match WS_HANDSHAKE_ORIGIN_HEADER in src/server/origin/wsOrigin.ts.
 const HANDSHAKE_ORIGIN_HEADER = "x-trouteai-ws-handshake";
 const WS_QUERY_TOKEN_KEYS = ["api_key", "token", "access_token"];
-const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 // The largest frame and the largest reassembled message a client may send: 64 MB, the HTTP body
 // limit of the same /v1 endpoints (MAX_BODY_BYTES_LLM_API in bodySizeGuard.ts), which a long
@@ -646,7 +645,7 @@ class WebSocketSession {
     }
 
     const bodyText = await response.text();
-    let body = bodyText;
+    let body;
     try {
       body = bodyText ? JSON.parse(bodyText) : null;
     } catch {

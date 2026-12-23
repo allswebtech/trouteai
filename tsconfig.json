@@ -48,7 +48,7 @@
     "node_modules",
     "electron/node_modules",
     "electron/dist-electron",
-    ".build",
+    ".build/**/*.js",
     "open-sse",
     "dist",
     "coverage",

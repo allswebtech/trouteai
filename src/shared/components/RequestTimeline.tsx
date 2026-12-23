@@ -16,7 +16,6 @@ import {
   type ViewMode,
   VISIBLE_WINDOW_MS,
   BAR_HEIGHT,
-  LANE_GAP,
   LANE_HEIGHT,
   HEADER_HEIGHT,
   AXIS_HEIGHT,

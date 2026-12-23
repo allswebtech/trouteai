@@ -30,7 +30,6 @@ import {
 import { buildMiniAppReplayKey, verifyInitData, parseInitData } from "@/lib/telegram/initData";
 import { proxyChat } from "@/lib/telegram/chatProxy";
 import { formatTelegramGatewayError } from "@/lib/telegram/errorMessage";
-import { resolveTRouteAIBaseUrl } from "@/shared/utils/resolveTRouteAIBaseUrl";
 import * as log from "@/sse/utils/logger";
 
 /**
@@ -69,7 +68,6 @@ function extractInitDataUserId(initData: string): number {
 }
 
 function buildMiniAppLink(botUsername?: string): string {
-  const base = resolveTRouteAIBaseUrl();
   // Deep link: t.me/<bot>?startapp= opens the Mini App with start_param.
   const bot = botUsername || "YOUR_BOT";
   return `https://t.me/${bot}?startapp=miniapp`;

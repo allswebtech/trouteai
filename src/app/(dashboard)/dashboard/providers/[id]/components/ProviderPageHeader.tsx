@@ -8,7 +8,7 @@ import { PageHeader } from "@trouteai/ui-kit/page-header";
 import { Button } from "@/shared/components";
 import ProviderIcon from "@/shared/components/ProviderIcon";
 import { flowColorAlpha } from "@/shared/components/flow/edgeStyles";
-import { getHeaderIconProviderId, providerText } from "../providerPageHelpers";
+import { getHeaderIconProviderId } from "../providerPageHelpers";
 import type { ProviderMessageTranslator } from "../providerPageHelpers";
 import type { ProviderNotice } from "@/lib/providers/catalog";
 

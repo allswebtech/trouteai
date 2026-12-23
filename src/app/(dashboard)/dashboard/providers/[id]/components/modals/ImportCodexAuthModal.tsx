@@ -13,7 +13,6 @@ import {
   SegmentedControl,
   SegmentedPanel,
   SegmentedTabs,
-  Select,
   Textarea,
   Notice,
 } from "@/shared/components";

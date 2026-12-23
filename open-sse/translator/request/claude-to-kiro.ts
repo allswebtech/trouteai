@@ -33,7 +33,6 @@ import {
 } from "../helpers/toolResultOrder.ts";
 import { serializeToolResultContent } from "./openai-to-kiro/messageHelpers.ts";
 import {
-  KIRO_EMPTY_PLACEHOLDER,
   isKiroEmptyPlaceholder,
   kiroSystemTurnSplit,
   wrapSystemReminder,

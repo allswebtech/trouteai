@@ -45,8 +45,27 @@ function getAllowHeader(pathname) {
 // Schemathesis negative tests). Reject them up-front with a clean 405.
 const UNSUPPORTED_METHODS = new Set(["TRACE", "TRACK", "CONNECT"]);
 
+// A request target that is neither a path nor an http(s) URL, such as the asterisk form of
+// `OPTIONS * HTTP/1.1`: Next's router throws `TypeError: Invalid URL` on it, answers 500 and
+// writes a stack trace to the log for every such request, from any caller. Refuse it here.
+function isUnparsableTarget(req) {
+  const rawUrl = typeof req?.url === "string" ? req.url : "";
+  return rawUrl !== "" && !rawUrl.startsWith("/") && !/^https?:\/\//i.test(rawUrl);
+}
+
 function maybeHandleDisallowedMethod(req, res) {
   const method = typeof req?.method === "string" ? req.method.toUpperCase() : "";
+  if (isUnparsableTarget(req)) {
+    res.statusCode = 400;
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(
+      JSON.stringify({
+        error: { code: "BAD_REQUEST", message: "The request target must be a path" },
+      })
+    );
+    return true;
+  }
   const pathname = getPathname(req);
   if (UNSUPPORTED_METHODS.has(method)) {
     res.statusCode = 405;

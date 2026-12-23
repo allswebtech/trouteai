@@ -129,7 +129,7 @@ function resolveHeadroomDetail(config: unknown): {
   headroomStepDetail: { minRows: number } | undefined;
 } {
   const headroomDetail =
-    config && typeof config === "object" && config !== null
+    config && typeof config === "object"
       ? (config as CompressionConfig).headroom
       : undefined;
   const headroomStepDetail =

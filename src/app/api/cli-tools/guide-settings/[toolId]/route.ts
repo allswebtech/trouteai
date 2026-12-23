@@ -81,19 +81,26 @@ export async function POST(request, { params }) {
   const { baseUrl, model, models, modelLabels, catalog } = validation.data;
   // Extract keyId BEFORE validation — Zod strips unknown fields!
   const apiKeyId = typeof rawBody?.keyId === "string" ? rawBody.keyId.trim() : null;
+
+  // An own property only, so "constructor" or "toString" is an unknown tool too. Both refusals
+  // come before the key below: a save that writes nothing must not leave a new key behind.
+  const target = Object.hasOwn(GUIDE_TOOL_TARGETS, toolId) ? GUIDE_TOOL_TARGETS[toolId] : null;
+  if (!target) {
+    return NextResponse.json(
+      { error: `Direct config save not supported for: ${toolId}` },
+      { status: 400 }
+    );
+  }
+  const refusal = guardCliConfigWrite(target.resolve(), {
+    toolLabel: toolId,
+    hostCommand: target.hostCommand,
+  });
+  if (refusal) return refusal;
+
   // If no keyId provided, auto-create a valid DB-backed key instead of using placeholder
   const apiKey = apiKeyId
     ? await resolveApiKey(apiKeyId, validation.data.apiKey)
     : await getOrCreateApiKey();
-
-  const target = GUIDE_TOOL_TARGETS[toolId];
-  if (target) {
-    const refusal = guardCliConfigWrite(target.resolve(), {
-      toolLabel: toolId,
-      hostCommand: target.hostCommand,
-    });
-    if (refusal) return refusal;
-  }
 
   try {
     switch (toolId) {
@@ -176,7 +183,6 @@ async function saveContinueConfig({ baseUrl, apiKey, model }) {
         normalizeApiBase(m.apiBase).includes("trouteai") ||
         normalizeApiBase(m.apiBase).includes(`localhost:${apiPort}`) ||
         normalizeApiBase(m.apiBase).includes(`127.0.0.1:${apiPort}`) ||
-        // eslint-disable-next-line no-restricted-syntax -- teknik string kontrolü, kullanıcı metni araması değil
         String(m.apiKey || "")
           .toLowerCase()
           .includes("sk_trouteai"))

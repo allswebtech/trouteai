@@ -11,18 +11,40 @@ on:
     paths:
       - ".github/workflows/install.yml"
       - "tests/smoke/install-e2e.mjs"
-      - "bin/**"
-      - "scripts/**"
       - "package.json"
       - "package-lock.json"
+      # what the package holds or is built from (the "files" list of package.json)
+      - "bin/**"
+      - "scripts/**"
+      - "src/**"
+      - "open-sse/**"
+      - "public/**"
+      - "config/**"
+      - "docs/openapi.yaml"
+      - "app.cjs"
+      - "next.config.mjs"
+      - "tsconfig.json"
+      - "sixpanel.json"
+      - ".env.example"
   pull_request:
     paths:
       - ".github/workflows/install.yml"
       - "tests/smoke/install-e2e.mjs"
-      - "bin/**"
-      - "scripts/**"
       - "package.json"
       - "package-lock.json"
+      # what the package holds or is built from (the "files" list of package.json)
+      - "bin/**"
+      - "scripts/**"
+      - "src/**"
+      - "open-sse/**"
+      - "public/**"
+      - "config/**"
+      - "docs/openapi.yaml"
+      - "app.cjs"
+      - "next.config.mjs"
+      - "tsconfig.json"
+      - "sixpanel.json"
+      - ".env.example"
   workflow_dispatch:
 
 permissions:
@@ -80,7 +102,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [24, 26]
+        # the oldest version package.json's engines allows, then the newest 24 and 26
+        node: ["22.22.2", 24, 26]
     env:
       NEXT_TELEMETRY_DISABLED: "1"
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"

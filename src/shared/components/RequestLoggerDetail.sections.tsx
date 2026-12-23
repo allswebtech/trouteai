@@ -6,7 +6,6 @@ import JsonTree from "@/shared/components/JsonTree";
 import { useTimestampTitles } from "@/shared/hooks/useTimestampTitles";
 import { JsonTreeExpandControls } from "@/shared/components/JsonTreeExpandControls";
 import { useJsonTreeExpandLevel } from "@/store/jsonTreeExpandStore";
-import { cn } from "@/shared/utils/cn";
 import Button from "./Button";
 import Icon from "./Icon";
 import {

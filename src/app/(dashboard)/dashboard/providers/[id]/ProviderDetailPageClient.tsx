@@ -5,7 +5,7 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { useParams, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
-import { Card, Button, CardSkeleton } from "@/shared/components";
+import { Card, CardSkeleton } from "@/shared/components";
 import FalNativeGate from "./components/FalNativeGate";
 import ProviderTosNotice from "@/shared/components/ProviderTosNotice";
 import {

@@ -49,7 +49,6 @@ import {
   toDiscoveryFailure,
   type DiscoveryFailure,
 } from "@/shared/discovery/degradedCause";
-import { getStaticQoderModels } from "@trouteai/open-sse/services/qoderCli.ts";
 import { getCodexDiscoveryMode } from "@/shared/services/codexDiscoveryPolicy";
 import { deriveConfigFromRegistryModelsUrl } from "./discoveryConfig";
 import {
@@ -70,8 +69,6 @@ import {
 import { fetchKiroAvailableModels } from "@trouteai/open-sse/services/kiroModels.ts";
 import { resolveClineModels } from "@trouteai/open-sse/services/clinepassModels.ts";
 import { buildGlmCodingHeaders, buildGlmModelsUrl } from "@trouteai/open-sse/config/glmProvider.ts";
-import { getImageProvider } from "@trouteai/open-sse/config/imageRegistry.ts";
-import { getVideoProvider } from "@trouteai/open-sse/config/videoRegistry.ts";
 import {
   discoverBedrockNativeModels,
   isBedrockNativeApiError,
@@ -107,12 +104,6 @@ import {
   WATSONX_DEFAULT_BASE_URL,
   buildWatsonxModelsUrl,
 } from "@trouteai/open-sse/config/watsonx.ts";
-import { getEmbeddingProvider } from "@trouteai/open-sse/config/embeddingRegistry.ts";
-import { getRerankProvider } from "@trouteai/open-sse/config/rerankRegistry.ts";
-import {
-  getSpeechProvider,
-  getTranscriptionProvider,
-} from "@trouteai/open-sse/config/audioRegistry.ts";
 import {
   getCachedDiscoveredModels,
   isAutoFetchModelsEnabled,

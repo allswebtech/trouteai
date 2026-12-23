@@ -89,7 +89,7 @@ named suites.
 build with the README's line into a prefix of its own, starts it with `--port`, `--host` and `--data-dir`, makes a key, asks `/v1/models`, stops it
 with SIGTERM (port free, no process left), then upgrades from the released 1.0.10 on the same data folder and prints the idle memory and CPU.
 `.github/workflows/install.yml` packs once on Linux, as the release job does, and runs it with that tarball on Linux, macOS and
-Windows with Node 24 and 26.
+Windows with Node 22.22.2 (the oldest version `engines` allows), 24 and 26, whenever a packed path changes.
 
 `npm test` runs `smoke/run.sh`; `npm run test:all` runs `all.sh` (smoke, context, quota, status,
 answers, models, fit, idle, load, speed and the checks suite). The checks suite runs every
@@ -114,8 +114,8 @@ check file is neither run nor named in `not-here.txt`, or when a reason there is
   content (fake providers, combos, keys and a few hundred requests through `/v1`) to look at the
   dashboard; `shoot.mjs` takes screenshots of it with Playwright.
 - `quality/typecheck-baseline.mjs`: `npm run typecheck:baseline` fails when `tsc` reports more
-  errors than `quality/typecheck-baseline.json`. After fixing old errors, lower the baseline with
-  `npm run typecheck:baseline -- --update`.
+  errors than `quality/typecheck-baseline.json`, in total or in any one file. After fixing old
+  errors, lower the baseline with `npm run typecheck:baseline -- --update`.
 
 ## Options
 

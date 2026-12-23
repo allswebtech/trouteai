@@ -246,9 +246,9 @@ function scanAnchorItems(items: unknown[]): {
     const rec = asRecord(item);
     if (!rec) continue;
     const role = typeof rec.role === "string" ? rec.role.toLowerCase() : "";
-    if (!leadingDeveloper && !firstUser && (role === "system" || role === "developer")) {
+    if (!leadingDeveloper && (role === "system" || role === "developer")) {
       leadingDeveloper = extractMessageAnchor(rec.content);
-    } else if (!firstUser && role === "user") {
+    } else if (role === "user") {
       firstUser = extractMessageAnchor(rec.content);
       break;
     }

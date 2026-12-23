@@ -14,7 +14,6 @@
  *
  */
 
-import { getResolvedModelCapabilities } from "@/lib/modelCapabilities";
 import { evaluateContextLimit } from "@trouteai/open-sse/services/combo/contextOverrideGate";
 import { isRecord } from "@trouteai/open-sse/services/combo/comboData";
 import {

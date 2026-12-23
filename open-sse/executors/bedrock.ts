@@ -669,10 +669,8 @@ export function convertStopReason(reason) {
     case "tool_use":
       return "tool_calls";
     case "max_tokens":
+    // The prompt itself overflowed the window: report it as a length cut-off, not a clean stop.
     case "model_context_window_exceeded":
-      return "length";
-    case "model_context_window_exceeded":
-      // The prompt itself overflowed the window: report it as a length cut-off, not a clean stop.
       return "length";
     case "content_filtered":
     case "guardrail_intervened":

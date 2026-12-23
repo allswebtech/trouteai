@@ -4,8 +4,6 @@ import { getRegistryEntry } from "@trouteai/open-sse/config/providerRegistry.ts"
 import {
   getProviderCredentialsWithQuotaPreflight,
   clearRecoveredProviderState,
-  extractApiKey,
-  isValidApiKey,
 } from "@/sse/services/auth";
 import { handleEmbedding } from "@trouteai/open-sse/handlers/embeddings.ts";
 import { getEmbeddingProvider } from "@trouteai/open-sse/config/embeddingRegistry.ts";

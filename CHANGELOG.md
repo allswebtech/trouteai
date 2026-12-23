@@ -3,6 +3,53 @@
 What changed in each TRouteAI release. Update with `trouteai update`; on a hosting panel,
 deploy again.
 
+## 1.3.3 (2026-12-23): no stop after a failed web chat refresh, safer temporary files, security updates
+
+Updating from 1.3.2 keeps your accounts, keys and combos. No database changes.
+
+### Security
+
+- **ws 8.23.4**, the WebSocket library of the live dashboard and of the providers that use a
+  socket. It fixes two published denial of service advisories.
+- **Removing a rule from a key group removes it from that group only.** Before, the address of
+  one group could remove a rule that belongs to another group.
+- **The Volcengine sign-in page copy is private and kept once.** When the Volcengine console
+  sign-in could not find the account page, it saved a copy of that signed-in page under a fixed
+  name in the shared temporary folder, readable by other users of the computer, and it wrote
+  through a link someone had placed at that name. The copy now goes into a folder of its own that
+  only you can read, and each new copy replaces the one before.
+- **The OpenCode pool status file is opened safely.** TRouteAI reads this file from the shared
+  temporary folder. It checked the file and then opened it by name again, so a link swapped in
+  between was followed. It is now opened once, never through a link, and the checks read the file
+  that was opened.
+
+### Fixed
+
+- **A failed web chat cookie refresh no longer stops TRouteAI.** When a browser-backed provider
+  failed to refresh its sign-in cookies (for example because its browser was closed at that
+  moment), the failure was left unhandled and the whole server stopped. The request now gets the
+  error and the server keeps running.
+- **A refused config save no longer leaves a new API key behind.** On **CLI Code**, saving a
+  tool's config with no key chosen made a new "CLI Auto-Key" first, also when the save was then
+  refused (a tool without a config file to save, or a config file TRouteAI may not write from
+  where it runs). The save is now checked before a key is made.
+- **A request for `*` gets a short answer.** A request such as `OPTIONS *`, which some proxies and
+  scanners send, was answered with a server error and wrote a 14-line error to the log each time.
+  It is now refused with 400 and logs nothing.
+
+### Under the hood
+
+- Next.js 16.5.3 and newer patch and minor releases of the libraries built into the dashboard;
+  one unused library is gone.
+- The install of the packed package is now tested on Node.js 22.22.2, the oldest version TRouteAI
+  supports, and for every change that ships in the package.
+- The type check counts errors per file and reads the route types the build writes; the smoke
+  test fails when the server logs an error; a check holds that `llms.txt` matches the docs.
+- Unused code is gone: 140 unused imports and a few unused values, and an unused copy of the
+  custom tool call translation (its check now runs the live path).
+- The usage report check holds that the server's thread stays free while the separate thread
+  builds a report, by its CPU time and by a timer that must keep firing.
+
 ## 1.3.2 (2026-12-22): the Costs pages no longer hold up every request
 
 Updating from 1.3.1 keeps your accounts, keys and combos. No database changes.

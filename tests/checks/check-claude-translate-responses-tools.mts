@@ -8,7 +8,7 @@ import { openaiResponsesToOpenAIRequest } from "../../open-sse/translator/reques
 import { openaiToOpenAIResponsesRequest } from "../../open-sse/translator/request/openai-responses/toResponses.ts";
 import { collectResponsesCustomToolNames } from "../../open-sse/translator/request/openai-responses/additionalTools.ts";
 import { flattenNamespaceToolName } from "../../open-sse/translator/request/openai-responses/namespaceFlatten.ts";
-import { restoreCustomToolCallItems } from "../../open-sse/translator/helpers/responsesCustomToolItems.ts";
+import { translateNonStreamingClientResponse } from "../../open-sse/handlers/chatCore/nonStreamingClientTranslate.ts";
 import { stripInvalidSchemaConstructs } from "../../open-sse/translator/helpers/schemaCoercion.ts";
 import { antigravityToOpenAIRequest } from "../../open-sse/translator/request/antigravity-to-openai.ts";
 import { openaiToClaudeRequest } from "../../open-sse/translator/request/openai-to-claude.ts";
@@ -172,6 +172,29 @@ const toolNames = (r: Rec) => (r.tools ?? []).map((t: Rec) => t.function?.name ?
   }
   check("unknown allowed_tools entry still errors", threw);
 }
+
+// A non-streaming Responses answer through the client translation the gateway runs for it.
+const restoreCustomToolCallItems = (output: unknown, customToolNames: ReadonlySet<string> | null) => {
+  if (!Array.isArray(output)) return;
+  const result = translateNonStreamingClientResponse({
+    responseBody: { object: "response", status: "completed", output },
+    responsePayloadFormat: "openai-responses",
+    clientResponseFormat: "openai-responses",
+    sourceFormat: "openai-responses",
+    provider: "openai",
+    model: "gpt-4o",
+    requestBody: { input: "hi" },
+    responseToolNameMap: null,
+    customToolNames: customToolNames ?? undefined,
+    requestToolIdentityMap: null,
+    reasoningCacheScope: null,
+    clientHeaders: null,
+    isClaudeCodeCompatible: false,
+    phase: "final",
+  });
+  const translated = (result.response as Rec).output;
+  if (Array.isArray(translated) && translated !== output) output.splice(0, output.length, ...translated);
+};
 
 // --- custom tool names collected under their wire names; non-stream restore -------------------
 {

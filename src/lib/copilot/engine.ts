@@ -301,10 +301,10 @@ async function handleCreateApiKey(
   httpRequest: Request | undefined
 ): Promise<CopilotResponse> {
   const nameMatch = userText.match(
-    /(?:llamad[oa]|named?|par[ae]?)\s*["'']?([a-zA-Z0-9_-]+)["'']?/i
+    /(?:llamad[oa]|named?|par[ae]?)\s*["']?([a-zA-Z0-9_-]+)["']?/i
   );
   const name = nameMatch ? nameMatch[1] : "copilot-key";
-  const scopeMatch = userText.match(/(?:con\s*)?scope?s?\s*:?\s*["'']?([a-zA-Z,]+)["'']?/i);
+  const scopeMatch = userText.match(/(?:con\s*)?scope?s?\s*:?\s*["']?([a-zA-Z,]+)["']?/i);
   const scopes = scopeMatch ? scopeMatch[1] : undefined;
 
   const tool = getCopilotTool("createApiKey");

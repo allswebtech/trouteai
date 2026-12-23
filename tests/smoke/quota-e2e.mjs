@@ -9,16 +9,20 @@
 //   phase: main      setup + all checks; leaves account A limited for 150 s for the restart check
 //          after     run after a restart: account A must still be skipped (no request to it)
 import fs from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 const [
   base,
   password,
   mockUrl,
   phase = "main",
-  stateFile = join(tmpdir(), "quota-e2e-state.json"),
+  stateFile,
 ] = process.argv.slice(2);
+// The state holds an API key: it goes in the caller's own throwaway folder (quota.sh passes one),
+// never under a fixed name in the shared temporary folder.
+if (!stateFile) {
+  console.error("Usage: node quota-e2e.mjs <base-url> <password> <mock-url> <phase> <state-file>");
+  process.exit(2);
+}
 
 const results = [];
 function check(name, ok, detail = "") {
