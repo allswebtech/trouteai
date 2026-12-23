@@ -62,7 +62,6 @@ async function send(conv: string) {
   return { status: res.status, text, ms: Date.now() - s, retryAfter: res.headers.get("retry-after"), shouldRetry: res.headers.get("x-should-retry") };
 }
 const N = Number(process.env.CHECK_REQUESTS || "9");
-const DELAY = Number(process.env.CHECK_DELAY_MS || "300");
 const results = await Promise.all(Array.from({ length: N }, async (_, k) => {
   await new Promise((r) => setTimeout(r, k * 40));
   return send(`c${k + 1}`);

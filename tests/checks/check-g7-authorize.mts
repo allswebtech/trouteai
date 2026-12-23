@@ -58,22 +58,22 @@ check(
 );
 
 before = await traeCount();
-r = await ask(2, stamp("192.168.1.20", false));
+await ask(2, stamp("192.168.1.20", false));
 check("a caller from the local network stores no connection", (await traeCount()) === before);
 
 before = await traeCount();
-r = await ask(3, stamp("127.0.0.1", true));
+await ask(3, stamp("127.0.0.1", true));
 check(
   "a loopback socket that is a proxy or tunnel stores no connection",
   (await traeCount()) === before
 );
 
 before = await traeCount();
-r = await ask(4, { "x-trouteai-peer-ip": `not-the-token|127.0.0.1`, host: "127.0.0.1:20140" });
+await ask(4, { "x-trouteai-peer-ip": `not-the-token|127.0.0.1`, host: "127.0.0.1:20140" });
 check("a forged stamp with a loopback Host stores no connection", (await traeCount()) === before);
 
 before = await traeCount();
-r = await ask(5, {});
+await ask(5, {});
 check("a request with no stamp at all stores no connection", (await traeCount()) === before);
 
 before = await traeCount();
@@ -86,7 +86,7 @@ check(
 check("the success page carries the trace id back", r.text.includes(r.state));
 
 before = await traeCount();
-r = await ask(7, stamp("::1", false));
+await ask(7, stamp("::1", false));
 check("the IPv6 loopback still stores its connection", (await traeCount()) === before + 1);
 
 write(failed ? `${failed} failed` : "all passed");

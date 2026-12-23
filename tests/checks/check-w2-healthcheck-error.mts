@@ -63,9 +63,9 @@ async function press(target: string, reply: { status: number; body: unknown }) {
     return { body: {} };
   });
   const page = mount(GlobalConfigTab);
-  let tree = page.render();
+  page.render();
   await settle();
-  tree = page.render();
+  let tree = page.render();
   // The target field (the kit's Input, type url) and the button with the play icon.
   const field = findAll(
     tree,

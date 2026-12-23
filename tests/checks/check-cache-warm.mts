@@ -65,22 +65,6 @@ function claudeCache(account: string, body: any): CacheFigures {
   return { read: r, write: w, uncached: tok(prompt.length) - r - w, lastMark: tok(lastMark), total: tok(prompt.length) };
 }
 
-// ---- the fake OpenAI-compatible service: automatic prefix caching, per account -----------------
-const openaiStore = new Map<string, Set<string>>();
-function openaiCache(account: string, body: any): CacheFigures {
-  const store = openaiStore.get(account) ?? new Set<string>();
-  openaiStore.set(account, store);
-  let prompt = (body.tools || []).map((t: unknown) => JSON.stringify(t)).join("\n") + "\n";
-  let read = 0;
-  for (const m of body.messages || []) {
-    prompt += JSON.stringify(m) + "\n";
-    if (store.has(prompt)) read = prompt.length;
-    store.add(prompt);
-  }
-  const r = tok(read);
-  return { read: r, write: 0, uncached: tok(prompt.length) - r, lastMark: tok(prompt.length), total: tok(prompt.length) };
-}
-
 type Seen = { kind: "claude"; account: string; body: any; figures: CacheFigures };
 let seen: Seen[] = [];
 // CACHE_PASS_DUMP=<file> writes every upstream body, to see what a failing case sent.

@@ -604,7 +604,6 @@ function convTurn(model: string, steps: number) {
 }
 if (part("F")) for (const account of ACCOUNTS) {
   let prev: any = null;
-  let prevClient: any = null;
   const problems: string[] = [];
   for (let steps = 0; steps <= 6; steps++) {
     const body = convTurn(account.prefix + "claude-opus-5-5", steps);
@@ -638,7 +637,6 @@ if (part("F")) for (const account of ACCOUNTS) {
     };
     info(`F ${account.kind} turn ${steps}: marks client=${marks(body)} upstream=${marks(up)}; system texts=${JSON.stringify(up.system.map((s: any) => String(s.text).slice(0, 40)))}`);
     prev = up;
-    prevClient = body;
   }
   for (const p of problems) info(`F ${account.kind}: ${p}`);
   const drift = problems.filter((p) => !/messages differ from the client's/.test(p));

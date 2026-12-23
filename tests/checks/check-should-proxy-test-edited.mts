@@ -84,7 +84,7 @@ check(
 
 // An edited port with a masked password: still no stored login there.
 reset();
-r = await test({
+await test({
   proxyId: stored!.id,
   proxy: { type: "http", host: "127.0.0.1", port: String(editedPort), username: "", password: "***" },
 });
@@ -97,7 +97,7 @@ check(
 // An edited port with a new login in the body: that login is used.
 reset();
 const newPass = "made-up-" + "new-pass";
-r = await test({
+await test({
   proxyId: stored!.id,
   proxy: { type: "http", host: "127.0.0.1", port: String(editedPort), username: "bravo", password: newPass },
 });
@@ -120,7 +120,7 @@ check("the answer carries no password", !r.text.includes(pass));
 // The stored address with the user name and a masked password ("***", as the list shows it):
 // the mask means keep the stored password, as the save path does.
 reset();
-r = await test({
+await test({
   proxyId: stored!.id,
   proxy: { type: "http", host: "127.0.0.1", port: String(savedPort), username: user, password: "***" },
 });

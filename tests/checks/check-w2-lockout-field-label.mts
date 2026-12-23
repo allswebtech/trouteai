@@ -49,9 +49,9 @@ const sent = stubFetch(async (req) => {
 async function saveWith(baseCooldownMs: number) {
   useNotificationStore.getState().clearAll();
   const page = mount(ModelLockoutCard);
-  let tree: unknown = page.render();
+  page.render();
   await settle();
-  tree = page.render();
+  let tree: unknown = page.render();
   const field = find(tree, (el) => el.props.label === words.modelLockoutBaseCooldown);
   // The card's NumberInput takes the number through onValueChange.
   field?.props.onValueChange(baseCooldownMs);

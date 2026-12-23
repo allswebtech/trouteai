@@ -119,7 +119,7 @@ check(
 );
 
 process.env.TROUTEAI_BASE_URL = "http://203.0.113.7:20340";
-r = await ask({ cookie: true });
+await ask({ cookie: true });
 check(
   "a plain-http base URL off the private network never gets the self-loop key",
   seen.length === 1 &&

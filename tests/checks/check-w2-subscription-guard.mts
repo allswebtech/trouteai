@@ -80,7 +80,7 @@ check(
 const server = createServer((_req, res) => res.end("inside"));
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const port = (server.address() as { port: number }).port;
-let reached = "not reached";
+let reached: string;
 try {
   const res = await fetch(`http://[::ffff:127.0.0.1]:${port}/`, {
     signal: AbortSignal.timeout(5000),

@@ -96,12 +96,11 @@ const sent = stubFetch(async (req: Sent) => {
   return { body: await get() };
 });
 const page = mount(ResilienceTab);
-let tree: unknown;
 for (let i = 0; i < 3; i++) {
-  tree = page.render();
+  page.render();
   await settle();
 }
-tree = page.render();
+let tree: unknown = page.render();
 const cards = findAll(
   tree,
   (el) =>

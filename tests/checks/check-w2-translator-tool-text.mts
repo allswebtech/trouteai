@@ -46,7 +46,7 @@ const referenceTool = (text: string) => {
       if (trimmed.startsWith("{") || trimmed.startsWith("[")) args = JSON.parse(trimmed);
     }
     if (args && typeof args === "object" && !Array.isArray(args)) {
-      return { name, args: JSON.stringify(args || {}) };
+      return { name, args: JSON.stringify(args) };
     }
   } catch {}
   return null;
