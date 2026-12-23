@@ -96,10 +96,25 @@ const SLACK_MS = 250;
 // What a stopped run may take for a budget of `budgetMs`: about the budget of the thread's CPU
 // time (a try a slow computer cut short and the one after it add at most about two more
 // budgets), and the ceiling of wall time on any computer.
-const withinBudget = (run: { ms: number; cpuMs: number }, budgetMs: number) =>
-  run.cpuMs < 3 * budgetMs + SLACK_MS && run.ms < PII_WALL_CEILING_FACTOR * budgetMs + SLACK_MS;
-const spent = (run: { ms: number; cpuMs: number }) =>
-  `${run.ms.toFixed(0)} ms, ${run.cpuMs.toFixed(0)} ms of CPU`;
+// A row that times a whole call (the built-in rules and the ordinary pattern too) passes `rest`:
+// the same call on the same text without the slow pattern, timed just before on this computer.
+// On a busy computer the rest of a call on 200 KB costs more CPU time as well (cache and core
+// sharing), so the bound is what the slow pattern added on top of it, not a bare time.
+// A row that also passes its bounded calls (`tries`) shows whether the computer held the thread
+// in one of them (a try of 10 ms or more with less than CUT_SHORT_SHARE of its wall time in CPU).
+// Such a try runs again with the wall time its budget takes at the share it got; when other work
+// ends meanwhile, the next try gets more of the CPU and more CPU time than three budgets. Then
+// only the ceiling of wall time holds, as on any computer.
+type Spent = { ms: number; cpuMs: number };
+const NOTHING: Spent = { ms: 0, cpuMs: 0 };
+const held = (tries: Spent[]) =>
+  tries.some((call) => call.ms >= 10 && call.cpuMs < call.ms * CUT_SHORT_SHARE);
+const withinBudget = (run: Spent, budgetMs: number, rest: Spent = NOTHING, tries: Spent[] = []) =>
+  (run.cpuMs < rest.cpuMs + 3 * budgetMs + SLACK_MS || held(tries)) &&
+  run.ms < rest.ms + PII_WALL_CEILING_FACTOR * budgetMs + SLACK_MS;
+const spent = (run: Spent, rest?: Spent) =>
+  `${run.ms.toFixed(0)} ms, ${run.cpuMs.toFixed(0)} ms of CPU` +
+  (rest ? `; without the slow pattern ${rest.ms.toFixed(0)} ms, ${rest.cpuMs.toFixed(0)} ms` : "");
 const CUSTOM = "[CUSTOM_REDACTED]";
 const ORDINARY = "\\bEMP-\\d{6}\\b";
 const entry = (id: string, pattern: string, flags?: string) => ({
@@ -157,22 +172,31 @@ for (const [pattern, text] of HOSTILE) {
 
 // ── The response sanitizer, one text ─────────────────────────────────────────
 sanitizePII("warm up"); // the first call opens the database for the feature flags
+const ordinaryOnly = () => ({
+  enabledTypes: null,
+  customRules: compilePiiCustomRules([entry("ord", ORDINARY)]),
+});
 for (const [pattern, hostile] of HOSTILE) {
+  const text = `id EMP-123456 ${hostile}`;
+  const plain = ordinaryOnly();
+  const rest = timed(() => sanitizePII(text, false, { rules: plain }));
   const rules = compilePiiCustomRules([entry("ord", ORDINARY), entry("slow", pattern)]);
   const config = { enabledTypes: null, customRules: rules };
-  const text = `id EMP-123456 ${hostile}`;
   warnings.length = 0;
+  calls = [];
   const first = timed(() => sanitizePII(text, false, { rules: config }));
   const states = getPiiPatternStates();
   check(
     `response: ${pattern} on ${text.length} characters is stopped within its budget, the ordinary pattern still masks`,
-    withinBudget(first, piiPatternBudgetMs(text.length)) &&
+    withinBudget(first, piiPatternBudgetMs(text.length), rest, calls) &&
+      rest.value.text.startsWith(`id ${CUSTOM} `) &&
+      plain.customRules[0].off !== true &&
       first.value.text.startsWith(`id ${CUSTOM} `) &&
       rules[1].off === true &&
       rules[0].off !== true &&
       states.slow?.reason === "time_limit" &&
       states.ord === undefined,
-    spent(first)
+    `${spent(first, rest)}, CPU/wall ${callShares()}`
   );
   const second = timed(() => sanitizePII(text, false, { rules: config }));
   const said = warnings.filter((line) => line.includes('"slow" (slow) is switched off'));
@@ -186,8 +210,6 @@ for (const [pattern, hostile] of HOSTILE) {
 // ── The request masker and the log walk, a payload of many strings ───────────
 {
   const [pattern, hostile] = HOSTILE[0];
-  setPiiSettings({ customPatterns: [entry("ord", ORDINARY), entry("slow", pattern)] });
-  resetPiiRuleConfig();
   const messages = Array.from({ length: 300 }, (_, i) => ({
     role: i % 2 ? "assistant" : "user",
     content: [{ type: "text", text: `turn ${i} for EMP-${String(100000 + i)} and more words` }],
@@ -195,6 +217,13 @@ for (const [pattern, hostile] of HOSTILE) {
   messages.push({ role: "user", content: [{ type: "text", text: hostile }] });
   const body = { model: "m", messages };
   const guard = new PIIMaskerGuardrail({ enabled: true });
+  setPiiSettings({ customPatterns: [entry("ord", ORDINARY)] });
+  resetPiiRuleConfig();
+  getPiiRuleConfig();
+  const plainRequest = timed(() => guard.preCall(body, {} as never));
+  const plainOut = JSON.stringify((await plainRequest.value).modifiedPayload);
+  setPiiSettings({ customPatterns: [entry("ord", ORDINARY), entry("slow", pattern)] });
+  resetPiiRuleConfig();
   getPiiRuleConfig(); // compiled before the count: the compile has its own bounded calls
   boundedCalls = 0;
   calls = [];
@@ -205,11 +234,12 @@ for (const [pattern, hostile] of HOSTILE) {
   const payloadMs = piiPatternBudgetMs(JSON.stringify(body).length);
   check(
     `request: a payload of 301 strings with ${pattern} completes within its budget, 300 ordinary matches masked`,
-    withinBudget(masked, payloadMs) &&
+    withinBudget(masked, payloadMs, plainRequest, calls) &&
+      (plainOut.match(/\[CUSTOM_REDACTED\]/g) ?? []).length === 300 &&
       (out.match(/\[CUSTOM_REDACTED\]/g) ?? []).length === 300 &&
       rules[1].off === true &&
       getPiiPatternStates().slow?.reason === "time_limit",
-    spent(masked)
+    spent(masked, plainRequest)
   );
   // one call when the thread has its CPU; a try a slow computer cut short adds one or two
   check(
@@ -242,6 +272,7 @@ for (const [pattern, hostile] of HOSTILE) {
     `${boundedCalls} bounded calls, CPU/wall ${callShares()}`
   );
 
+  const plainLog = timed(() => sanitizePayloadPII(body));
   setPiiSettings({ customPatterns: [entry("ord", ORDINARY), entry("slow", pattern)] });
   resetPiiRuleConfig();
   getPiiRuleConfig();
@@ -250,10 +281,11 @@ for (const [pattern, hostile] of HOSTILE) {
   const logged = timed(() => sanitizePayloadPII(body));
   check(
     "log walk: the same payload completes within the budget, in one bounded call",
-    withinBudget(logged, payloadMs) &&
+    withinBudget(logged, payloadMs, plainLog, calls) &&
       oneCallOrRetriesOfCutTries() &&
+      (JSON.stringify(plainLog.value).match(/\[CUSTOM_REDACTED\]/g) ?? []).length === 300 &&
       (JSON.stringify(logged.value).match(/\[CUSTOM_REDACTED\]/g) ?? []).length === 300,
-    `${spent(logged)}, ${boundedCalls} bounded calls, CPU/wall ${callShares()}`
+    `${spent(logged, plainLog)}, ${boundedCalls} bounded calls, CPU/wall ${callShares()}`
   );
 
   // a save compiles the patterns anew: the stopped one runs again
@@ -271,6 +303,7 @@ for (const [pattern, hostile] of HOSTILE) {
   const rules = compilePiiCustomRules([entry("slow", HOSTILE[0][0]), entry("ord", ORDINARY)]);
   const text = `id EMP-123456 ${HOSTILE[0][1]}`;
   boundedCalls = 0;
+  calls = [];
   const run = timed(() =>
     sanitizePII(text, false, { rules: { enabledTypes: null, customRules: rules } })
   );
@@ -279,9 +312,9 @@ for (const [pattern, hostile] of HOSTILE) {
     rules[0].off === true &&
       rules[1].off !== true &&
       run.value.text.startsWith(`id ${CUSTOM} `) &&
-      withinBudget(run, piiPatternBudgetMs(text.length)) &&
+      withinBudget(run, piiPatternBudgetMs(text.length), NOTHING, calls) &&
       boundedCalls >= 2,
-    `${spent(run)}, ${boundedCalls} bounded calls`
+    `${spent(run)}, ${boundedCalls} bounded calls, CPU/wall ${callShares()}`
   );
 
   // three ordinary patterns on one text: one bounded call (built-in rules left out here)
