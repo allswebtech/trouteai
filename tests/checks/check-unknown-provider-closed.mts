@@ -18,8 +18,10 @@
 // Fake data and a fake fetch only; no network. Run from the repository root:
 //   sh tests/checks/run.sh check-unknown-provider-closed.mts
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+
+const dataDir = process.env.DATA_DIR;
+if (!dataDir) throw new Error("DATA_DIR must be set");
 
 process.env.API_KEY_SECRET ||= "fake-check-secret-0000000000000000";
 const write = (line: string) => process.stdout.write(line + "\n");
@@ -307,7 +309,7 @@ for (const node of nodes) {
 // chat path does; when there is no node either, the send is refused before anything goes out.
 // Before, both went to OpenAI's or Anthropic's own address with this account's key. The send goes
 // through safeOutboundFetch, so the hosts it looked up are read from the offline guard's log.
-const netLog = path.join(process.env.DATA_DIR || os.tmpdir(), "unknown-provider-net.log");
+const netLog = path.join(dataDir, "unknown-provider-net.log");
 process.env.NO_NETWORK_LOG = netLog;
 const lookedUp = () =>
   (fs.existsSync(netLog) ? fs.readFileSync(netLog, "utf8") : "")

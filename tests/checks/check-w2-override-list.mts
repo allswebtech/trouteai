@@ -5,10 +5,12 @@
 // Run from the repository root:
 //   sh tests/checks/run.sh check-w2-override-list.mts
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { transformSync } from "esbuild";
+
+const dataDir = process.env.DATA_DIR;
+if (!dataDir) throw new Error("DATA_DIR must be set");
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -69,7 +71,7 @@ const { code } = transformSync(
   `export const make = (setAvailableProviders, providersWithActiveConnection) => { const callback = ${callbackText}; return callback; };`,
   { loader: "ts", format: "esm" }
 );
-const moduleFile = path.join(process.env.DATA_DIR || os.tmpdir(), "override-list-callback.mjs");
+const moduleFile = path.join(dataDir, "override-list-callback.mjs");
 fs.writeFileSync(moduleFile, code);
 const { make } = await import(pathToFileURL(moduleFile).href);
 // The helper the tab imports for that callback, the real one.

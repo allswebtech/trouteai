@@ -7,10 +7,12 @@
 // Run from the repository root:
 //   sh tests/checks/run.sh check-w2-logo-upload.mts
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { transformSync } from "esbuild";
+
+const dataDir = process.env.DATA_DIR;
+if (!dataDir) throw new Error("DATA_DIR must be set");
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -48,7 +50,7 @@ const moduleText = `export function make(env) {
   return { logo: (file) => ${LOGO_CALL}, favicon: (file) => ${FAVICON_CALL} };
 }`;
 const { code } = transformSync(moduleText, { loader: "ts", format: "esm" });
-const moduleFile = path.join(process.env.DATA_DIR || os.tmpdir(), "appearance-upload.mjs");
+const moduleFile = path.join(dataDir, "appearance-upload.mjs");
 fs.writeFileSync(moduleFile, code);
 const { make } = await import(pathToFileURL(moduleFile).href);
 

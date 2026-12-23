@@ -9,12 +9,14 @@
 // In-process, no server. Run from the repository root:
 //   sh tests/checks/run.sh check-ui-pages-restored-fixes.mts
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 import { pathToFileURL } from "node:url";
 import { transformSync } from "esbuild";
 import { find, mount, settle, stubFetch, type Sent } from "./page-hooks.mts";
+
+const dataDir = process.env.DATA_DIR;
+if (!dataDir) throw new Error("DATA_DIR must be set");
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -110,7 +112,7 @@ const D = "src/app/(dashboard)/dashboard";
   const to = source.indexOf("function pushFeed(");
   const helpers = source.slice(from, to);
   const { code } = transformSync(`${helpers}\nexport { toPageHealth };`, { loader: "ts", format: "esm" });
-  const file = path.join(process.env.DATA_DIR || os.tmpdir(), "ui-pages-runtime-health.mjs");
+  const file = path.join(dataDir, "ui-pages-runtime-health.mjs");
   fs.writeFileSync(file, code);
   const { toPageHealth } = await import(pathToFileURL(file).href);
   const health = toPageHealth({

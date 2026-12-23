@@ -5,12 +5,14 @@
 // Run from the repository root:
 //   sh tests/checks/run.sh check-w2-runtime-quota.mts
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createElement, Fragment } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { transformSync } from "esbuild";
+
+const dataDir = process.env.DATA_DIR;
+if (!dataDir) throw new Error("DATA_DIR must be set");
 
 const write = (line: string) => process.stdout.write(line + "\n");
 for (const k of ["log", "info", "warn", "debug", "error"] as const) console[k] = () => {};
@@ -60,7 +62,6 @@ check(
     panelStart > componentAt &&
     panelEnd > monitorsAt
 );
-const dataDir = process.env.DATA_DIR || os.tmpdir();
 const loadModule = async (name: string, text: string, loader: "ts" | "tsx") => {
   const { code } = transformSync(text, {
     loader,
