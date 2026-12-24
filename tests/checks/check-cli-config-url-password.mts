@@ -50,6 +50,7 @@ const run = (args: string[], extra: Record<string, string> = {}) => {
 const shown = run(["config"], { HTTPS_PROXY: `http://envuser:${envPass}@other.example:8080` });
 const line = (key: string) =>
   shown.out.split("\n").find((l) => l.trim().startsWith(`${key} `)) ?? "";
+const valueOf = (key: string) => line(key).trim().split(/\s+/)[1];
 check("trouteai config ends without an error", shown.code === 0, `exit ${shown.code}`);
 check(
   "a proxy URL keeps its user and host and hides its password",
@@ -71,8 +72,8 @@ check(
 );
 check(
   "a URL without a password and a port is shown as it is",
-  line("NEXT_PUBLIC_BASE_URL").includes("https://ai.example.com:8443/base") &&
-    line("UPSTREAM_PATH").includes("http://plain.example:8080/a:b@c"),
+  valueOf("NEXT_PUBLIC_BASE_URL") === "https://ai.example.com:8443/base" &&
+    valueOf("UPSTREAM_PATH") === "http://plain.example:8080/a:b@c",
   `${line("NEXT_PUBLIC_BASE_URL").trim()} | ${line("UPSTREAM_PATH").trim()}`
 );
 check(

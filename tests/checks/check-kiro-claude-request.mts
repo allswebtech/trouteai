@@ -2866,7 +2866,9 @@ function randomBody(): { model: string; body: Json; call: Call } {
     seenFeature("cache_control passthrough setting");
     call.cacheSetting = chance(0.7) ? "connection" : "flag";
   }
-  if (chance(0.05)) call.env = { TROUTEAI_KIRO_SEND_THINKING: "0" };
+  // Two draws of the same chance, the second only when the first missed (same cases as before).
+  const thinkingOff = chance(0.05);
+  if (thinkingOff) call.env = { TROUTEAI_KIRO_SEND_THINKING: "0" };
   else if (chance(0.05)) call.env = { TROUTEAI_KIRO_SPLIT_SYSTEM: "first" };
   return { model, body, call };
 }
