@@ -34,6 +34,10 @@ const DEFAULT_PORT = 20017;
 const RESTART_EXIT_CODE = 75;
 const RECOMMENDED_NODE_MAJOR = 26;
 const SECRET_KEY = /PASSWORD|SECRET|TOKEN|PRIVATE|(^|_)KEY$/;
+// The password in a URL value (HTTPS_PROXY=http://user:pass@proxy, a Redis URL): people paste
+// this output when they ask for help, so the user and the host stay and the password does not.
+// A scheme starts only after a character that cannot be part of one, so the scan stays linear.
+const URL_PASSWORD = /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/[^\s:/?#@]*):[^\s/?#]*@/gi;
 
 const SETTINGS_TEMPLATE = `# TRouteAI settings
 # Change a value, save this file, then restart TRouteAI.
@@ -305,7 +309,8 @@ async function startServer(options, dataDir, settingsFile, nodeNote) {
 
 function formatSettingValue(key, value) {
   if (value === "") return dim("(empty)");
-  return SECRET_KEY.test(key) && key !== "REQUIRE_API_KEY" ? "********" : value;
+  if (SECRET_KEY.test(key) && key !== "REQUIRE_API_KEY") return "********";
+  return value.replace(URL_PASSWORD, "$1:********@");
 }
 
 function showSettings(dataDir, settingsFile) {
