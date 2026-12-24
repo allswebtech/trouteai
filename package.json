@@ -186,5 +186,11 @@
     "uuid": "^14.0.3",
     "dompurify": "^3.5.1",
     "minimatch": "^11.0.10"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "@swc/core@1.16.31": true,
+    "@parcel/watcher@2.6.0": true,
+    "better-sqlite3": false
   }
 }
