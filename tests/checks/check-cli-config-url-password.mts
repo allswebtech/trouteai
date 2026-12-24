@@ -39,7 +39,8 @@ fs.writeFileSync(
 const run = (args: string[], extra: Record<string, string> = {}) => {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v === "string" && !["PORT", "HOST", "HTTPS_PROXY", "REDIS_URL"].includes(k)) env[k] = v;
+    const own = ["PORT", "HOST", "HTTPS_PROXY", "REDIS_URL"].includes(k);
+    if (typeof v === "string" && !own) env[k] = v;
   }
   Object.assign(env, { DATA_DIR: home, NO_COLOR: "1", TROUTEAI_UPDATE_CHECK: "false" }, extra);
   const res = spawnSync(process.execPath, ["bin/trouteai.mjs", ...args], { env, encoding: "utf8" });
@@ -47,7 +48,8 @@ const run = (args: string[], extra: Record<string, string> = {}) => {
 };
 
 const shown = run(["config"], { HTTPS_PROXY: `http://envuser:${envPass}@other.example:8080` });
-const line = (key: string) => shown.out.split("\n").find((l) => l.trim().startsWith(`${key} `)) ?? "";
+const line = (key: string) =>
+  shown.out.split("\n").find((l) => l.trim().startsWith(`${key} `)) ?? "";
 check("trouteai config ends without an error", shown.code === 0, `exit ${shown.code}`);
 check(
   "a proxy URL keeps its user and host and hides its password",

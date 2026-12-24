@@ -141,7 +141,8 @@ const growth = (scan: (text: string) => unknown, text: (size: number) => string,
   const smallMs = fastest(() => scan(small));
   const largeMs = fastest(() => scan(large));
   const ratio = largeMs / Math.max(smallMs, 0.05);
-  return { ok: ratio < GROWTH_LIMIT, detail: `${largeMs.toFixed(1)} ms against ${smallMs.toFixed(1)} ms, ${ratio.toFixed(1)} times` };
+  const detail = `${largeMs.toFixed(1)} ms against ${smallMs.toFixed(1)} ms, ${ratio.toFixed(1)} times`;
+  return { ok: ratio < GROWTH_LIMIT, detail };
 };
 const tailAtEnd = (size: number) =>
   "a".repeat(size / 2) + "quota" + "b".repeat(size / 2) + "exceed";
@@ -152,7 +153,11 @@ check(
   tenMb.detail
 );
 // The judge itself: one of the old quadratic expressions on 20 000 against 2 000 characters.
-const quadratic = growth((text) => /quota.*exceed/i.test(text), (size) => "quota".repeat(size / 5), 2e4);
+const quadratic = growth(
+  (text) => /quota.*exceed/i.test(text),
+  (size) => "quota".repeat(size / 5),
+  2e4
+);
 check("the growth judge fails a quadratic scan", !quadratic.ok, quadratic.detail);
 const viaError = "quota".repeat(40000);
 timed("the error path (status 429, message of 200 000 characters)", () =>
