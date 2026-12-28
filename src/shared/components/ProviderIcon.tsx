@@ -134,6 +134,7 @@ const KNOWN_SVGS = new Set([
   "groq",
   "hcnsec",
   "heroku",
+  "hopscotch",
   "huggingchat",
   "huggingface",
   "hyperbolic",
