@@ -9,29 +9,6 @@ on no external TRouteAI service.
 Product priorities, in this order: secure, light (near-zero CPU and memory when idle), very easy
 for non-technical users, fully white-label.
 
-## Stack
-
-- Next.js 16 (App Router, Turbopack), React 19, TypeScript 6 in `src/`; the routing engine is the
-  workspace package `@trouteai/open-sse` in `open-sse/`
-- Node.js 26 recommended; 22.22.2+ and 24+ supported (`engines` in `package.json`); ES modules
-- SQLite through better-sqlite3, then the built-in `node:sqlite`, then sql.js
-  (`src/lib/db/adapters/driverFactory.ts`)
-- Tailwind CSS v4, next-intl (English only: `config/i18n.json`), Zod v4 for input validation
-
-## Commands
-
-| Command                      | What it does                                                      |
-| ---------------------------- | ----------------------------------------------------------------- |
-| `npm install`                | Install; creates or completes `.env` from `.env.example`          |
-| `npm run dev`                | Dev server, port 20017 (data folder `~/.trouteai` unless set)     |
-| `npm run build`              | Production build into `.build/next` (1 to 3 minutes)              |
-| `npm start` / `node app.cjs` | Production server (`app.cjs` is the file hosting panels start)    |
-| `npm run lint`               | ESLint; the baseline is `config/quality/eslint-suppressions.json` |
-| `npm run typecheck:baseline` | `tsc`; fails only when the error count rises above the baseline   |
-| `npm test`                   | Smoke test and offline checks against the build                   |
-| `npm run test:all`           | Every offline suite                                               |
-| `npm pack`                   | Release build (`prepack`) and the npm tarball                     |
-
 ## Verify every change
 
 1. `npm run lint`.
@@ -50,8 +27,7 @@ test. Details: [tests/README.md](tests/README.md).
 ## Layout
 
 - `src/app/(dashboard)/dashboard/*`: dashboard pages. Sidebar entries are in
-  `src/shared/constants/sidebarVisibility/sections.ts` (ids in `types.ts`); the default simple
-  menu is the `minimal` preset in `src/shared/constants/sidebarVisibility.ts`
+  `src/shared/constants/sidebarVisibility/sections.ts` (ids in `types.ts`)
 - `src/app/api/v1/*`: client API (`chat/completions`, `messages`, `responses`, `models`,
   embeddings, images, audio). `/v1/*` is rewritten to `/api/v1/*` in `next.config.mjs`
 - `src/app/api/*`: management API for the dashboard (providers, keys, combos, settings, logs)
@@ -84,7 +60,6 @@ interception in `src/lib/skills` remains.
 
 ## Code style
 
-- Prettier: 2 spaces, semicolons, double quotes, 100 columns, es5 trailing commas
 - Imports: external, then internal (`@/`, `@trouteai/open-sse`), then relative. Import database
   code from the specific `src/lib/db/<module>.ts`, not from `localDb.ts`
 - Path aliases: `@/*` → `src/*`, `@trouteai/open-sse/*` → `open-sse/*`
