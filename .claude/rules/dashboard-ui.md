@@ -18,8 +18,8 @@ action, plain words and no jargon.
   `--color-surface`, `--color-border`, …). No hex values in components, no gradients. Every
   change must look right in the light and the dark theme.
 - **Sidebar.** Ids are in `src/shared/constants/sidebarVisibility/types.ts`, entries in
-  `sections.ts`. The default simple menu is the allow-list `MINIMAL_SHOWN` in
-  `src/shared/constants/sidebarVisibility.ts`; a new entry is hidden there unless you add it.
+  `sections.ts`. A fresh install shows every entry; people hide entries on the Menu page
+  (`hiddenSidebarItems`).
 - **Provider icons** resolve in `src/shared/components/ProviderIcon.tsx`; a new local icon needs
   its id in `KNOWN_SVGS` or `KNOWN_PNGS`.
 - **Scripts.** An inline `<script>` needs the request nonce
