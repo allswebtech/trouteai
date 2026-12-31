@@ -80,6 +80,7 @@ function GenericProviderIcon({ size }: { size: number }) {
 
 const KNOWN_SVGS = new Set([
   "360ai",
+  "aiapi-network",
   "alibaba",
   "anthropic",
   "arcee",

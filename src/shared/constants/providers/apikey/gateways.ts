@@ -152,6 +152,19 @@ export const APIKEY_PROVIDERS_GATEWAYS = {
       "Use an OpenRouter API key and a model ID ending in :free from the live model list to use the shared free allowance.",
     serviceKinds: ["llm", "imageToText"],
   },
+  "aiapi-network": {
+    id: "aiapi-network",
+    serviceKinds: ["llm"],
+    alias: "aiapi-network",
+    name: "AI API (aiapi.network)",
+    icon: "router",
+    color: "#2050FF",
+    textIcon: "AI",
+    passthroughModels: true,
+    website: "https://aiapi.network",
+    apiHint:
+      "Create an API key at https://aiapi.network/keys, then paste it here as a Bearer token.",
+  },
   opper: {
     id: "opper",
     serviceKinds: ["llm"],
