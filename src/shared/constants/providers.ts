@@ -181,6 +181,7 @@ export const AGGREGATOR_PROVIDER_IDS = new Set([
   "aimlapi",
   "novita",
   "opper",
+  "aiapi-network",
   "piapi",
   "getgoapi",
   "laozhang",

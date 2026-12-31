@@ -5227,6 +5227,7 @@
       "agnes": "Use an API key issued for apihub.agnes-ai.com. Trial pricing depends on your account.",
       "aimlapi": "Free tier paused (2026) — AI/ML API is now pay-as-you-go only (min $20 top-up); no recurring free credits.",
       "ai21": "Get an AI21 Studio API key. The $10 trial lasts 7 days and requires no credit card.",
+      "aiapi-network": "Create an API key at https://aiapi.network/keys, then paste it here as a Bearer token. OpenAI-compatible endpoint at https://api.aiapi.network/v1, with a live /v1/models catalog.",
       "alibaba": "Connect Alibaba with an API key.",
       "alibaba-cn": "Connect Alibaba (China) with an API key.",
       "bailian-coding-plan": "Connect Alibaba Coding Plan with an API key.",
